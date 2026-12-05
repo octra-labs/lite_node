@@ -3,13 +3,13 @@
 
 module Transaction = Octra_core.Transaction
 
-type limits = {
+type limits = Proposal_budget.limits = {
   max_txs : int;
   max_bytes : int;
   max_ou : Z.t;
 }
 
-type totals = {
+type totals = Proposal_budget.totals = {
   count : int;
   bytes : int;
   ou : Z.t;
@@ -107,9 +107,13 @@ type build_preview_status =
     }
   | Build_preview_error of string
 
+type 'a confirmed = private {items : 'a list; ids : string list}
+
+val confirmed_txs : Transaction.t list -> Transaction.t confirmed
+val confirmed_members : Transaction.request list -> Transaction.request confirmed
+
 type build_preview_plan = {
-  final_txs : Transaction.t list;
-  final_hashes : string list;
+  members : Transaction.t confirmed;
   rejected_hashes : string list;
   proposed_state_root : string;
   preview_consensus_root : string option;
@@ -132,27 +136,31 @@ type tx_hash_check =
   | Tx_hash_ok of string list
   | Tx_hash_mismatch
 
-type proposal_envelope = {
+type 'a authored = {
   header : Octra_consensus.C_types.epoch_header;
   parent_commit : Octra_consensus.C_types.parent_commit option;
   proposal_id : string;
   txid_hi : int64;
   tx_hashes : string list;
-  txs : Transaction.t list;
+  txs : 'a list;
   receipts_json : string list;
-  frozen_bundle : Consensus_bundle_cache.frozen;
+  frozen_bundle : 'a Consensus_bundle_cache.frozen_block;
 }
 
-type frozen_proposal = {
+type proposal_envelope = Transaction.t authored
+
+type 'a saved_proposal = {
   header : Octra_consensus.C_types.epoch_header;
   tx_hashes : string list;
-  txs : Transaction.t list;
+  txs : 'a list;
   receipts_json : string list;
   proposal_id : string;
   proposal_id_short : string;
 }
 
-type build_preview_request = {
+type frozen_proposal = Transaction.t saved_proposal
+
+type 'tx preview_request = {
   epoch_id : int64;
   epoch_ts : float;
   proposal_id : string;
@@ -162,8 +170,10 @@ type build_preview_request = {
   proposer : string;
   validator_pubkeys : (string * string) list;
   preverify : Octra_core.Preverify_commit.t;
-  txs : Transaction.t list;
+  txs : 'tx list;
 }
+
+type build_preview_request = Transaction.t preview_request
 
 type prepared = {
   execution : Octra_core.Epoch_exec.exec_result;
@@ -172,7 +182,16 @@ type prepared = {
 
 type prepare = build_preview_request -> (prepared, string) result Lwt.t
 
-type make_proposal_deps = {
+type method_preview = Transaction.request preview_request ->
+  (Transaction.request Octra_core.Epoch_exec.executed * Octra_core.Preverify_commit.t, string) result Lwt.t
+
+type method_vote = {
+  lookup : string -> Consensus_bundle_cache.encoded option;
+  capture : method_preview;
+  remember : proposal_id:string -> tx_hashes:string list -> txs:Transaction.request list -> receipts_json:string list -> unit;
+}
+
+type 'a author_deps = {
   current : unit -> bool;
   start_height : int64 -> unit Lwt.t;
   current_epoch : unit -> int;
@@ -185,14 +204,9 @@ type make_proposal_deps = {
   parent_commit :
     epoch_id:int64 ->
     (Octra_consensus.C_types.parent_commit option, string) result;
-  parent_txs : string -> Transaction.t list option;
-  frozen_bundle : string -> Consensus_bundle_cache.frozen option;
-  store_bundle :
-    proposal_id:string ->
-    tx_hashes:string list ->
-    txs:Transaction.t list ->
-    receipts_json:string list ->
-    unit;
+  parent_txs : Octra_consensus.C_types.epoch_header -> Transaction.t list option;
+  frozen_bundle : string -> 'a Consensus_bundle_cache.frozen_block option;
+  publish_bundle : 'a Consensus_bundle_cache.frozen_block -> (unit, string) result;
   staging_txs : ?circles:bool -> unit -> Transaction.t list;
   evict_preview : ?epoch:int64 -> Transaction.t -> unit;
   hold_preview : epoch:int64 -> Transaction.t -> unit;
@@ -210,12 +224,14 @@ type make_proposal_deps = {
     (Octra_core.Epoch_exec.exec_result, string) result Lwt.t;
   prev_eic_root : unit -> string;
   next_txid : unit -> int64;
-  set_proposal : Transaction.t list -> string list -> unit;
+  set_proposal : 'a list -> string list -> unit;
   head_txid_hi : unit -> int64 option;
-  freeze : string -> Consensus_bundle_cache.frozen -> unit;
+  freeze : string -> 'a Consensus_bundle_cache.frozen_block -> unit;
   now : unit -> float;
   previous_epoch_ts : int64 -> float option;
 }
+
+type make_proposal_deps = Transaction.t author_deps
 
 type verify_proposal_deps = {
   current : unit -> bool;
@@ -238,7 +254,7 @@ type verify_proposal_deps = {
   quarantine_mismatch_threshold : int;
   staging_txs : unit -> Transaction.t list;
   cached_bundle :
-    proposal_id:string ->
+    header:Octra_consensus.C_types.epoch_header ->
     Consensus_bundle_fetch.proposal_bundle option;
   validate_preverify_once :
     state_root:string ->
@@ -267,6 +283,7 @@ type verify_proposal_deps = {
   verify_tx_signature : signing:Octra_core.Tx_signature.t -> Transaction.t -> pubkey:string -> bool;
   validator_pubkeys : int64 -> (string * string) list;
   read_local_ledger_root : unit -> string Lwt.t;
+  read_opening_ledger_root : unit -> string option Lwt.t;
   preview :
     build_preview_request ->
     (Octra_core.Epoch_exec.exec_result, string) result Lwt.t;
@@ -289,7 +306,7 @@ type before_precommit_deps = {
   cached_bundle : string -> Consensus_bundle_cache.encoded option;
   sync_bundle :
     tx_hashes:string list ->
-    txs:Transaction.t list ->
+    txs:Transaction.request list ->
     receipts_json:string list ->
     unit;
   mark_unsynced : unit -> unit;
@@ -305,7 +322,7 @@ type precommit_sync_plan =
   | Precommit_sync_decoded of {
       pid_short : string;
       tx_hashes : string list;
-      txs : Transaction.t list;
+      txs : Transaction.request list;
       receipts_json : string list;
     }
   | Precommit_sync_decode_failed of {
@@ -364,7 +381,7 @@ val limits : max_txs:int -> max_bytes:int -> max_ou:Z.t -> limits
 
 val wire_size : Transaction.t -> int
 
-val totals : Transaction.t list -> totals
+val totals : ?private_work:int -> Transaction.t list -> totals
 
 val select_staged :
   hash_tx:(Transaction.t -> string) ->
@@ -372,11 +389,14 @@ val select_staged :
   Transaction.t list ->
   Transaction.t list
 
-val within_limits : limits:limits -> Transaction.t list -> bool
+val within_limits : ?private_work:int -> limits:limits -> Transaction.t list -> bool
 
-val cap : limits:limits -> Transaction.t list -> capped
+val cap : ?private_work:int -> limits:limits -> Transaction.t list -> capped
 
 val precheck :
+  ?calls:Octra_core.Rule_graph.mode ->
+  ?private_work:int ->
+  rate:Octra_core.Resource_lanes.call_rate ->
   ordered:bool ->
   run_many:(Transaction.t list -> Octra_core.Preverify_worker.batch Lwt.t) ->
   Transaction.t list ->
@@ -384,7 +404,12 @@ val precheck :
 
 val prepared_batch : Transaction.t list -> prepared -> Octra_core.Preverify_worker.batch
 
+val first_disabled_bft_tx :
+  ?rules:Octra_core.Rule_graph.t -> chain_id:string -> epoch:int64 -> Transaction.t list -> Transaction.t option
+
 val local_preverify_bundle :
+  ?rules:Octra_core.Rule_graph.t ->
+  chain_id:string -> epoch:int64 ->
   run_many:(Transaction.t list -> Octra_core.Preverify_worker.batch Lwt.t) ->
   tx_hashes:string list ->
   Transaction.t list ->
@@ -396,8 +421,13 @@ val check_local_bundle :
   local_preverify_bundle ->
   (Consensus_bundle_fetch.proposal_bundle, string) result
 
+val payment_slots : ?rules:Octra_core.Rule_graph.t -> chain_id:string -> epoch:int64 ->
+  Octra_core.Private_slots.limits option -> (Octra_core.Private_slots.limits option, string) result
+
 val build_preverify :
+  ?private_work:int ->
   ?private_slots:Octra_core.Private_slots.limits ->
+  ?keys:int ->
   run_many:(Transaction.t list -> Octra_core.Preverify_worker.batch Lwt.t) ->
   limits:limits ->
   Transaction.t list ->
@@ -413,6 +443,8 @@ val handle_proposal_check :
   proposal_check_result Lwt.t
 
 val verify_bundle :
+  ?rules:Octra_core.Rule_graph.t ->
+  ?fees:Octra_core.Fee_state.block ->
   verification_deps ->
   limits:limits ->
   header:Octra_consensus.C_types.epoch_header ->
@@ -619,8 +651,7 @@ val build_proposal_envelope :
   chain_id:string ->
   epoch_id:int64 ->
   prev_state_root:string ->
-  final_hashes:string list ->
-  final_txs:Transaction.t list ->
+  members:'a confirmed ->
   receipts_json:string list ->
   proposed_state_root:string ->
   creator_addr:string ->
@@ -628,7 +659,7 @@ val build_proposal_envelope :
   head_txid_hi:int64 option ->
   parent_commit:Octra_consensus.C_types.parent_commit option ->
   ts:float ->
-  proposal_envelope
+  'a authored
 
 val frozen_proposal :
   Consensus_bundle_cache.frozen ->
@@ -641,18 +672,48 @@ val log_frozen_proposal :
   unit
 
 val verify_proposal :
+  ?methods:method_vote ->
+  ?rules:Octra_core.Rule_graph.t ->
+  ?fees:Octra_core.Fee_state.block ->
   ?prepare:prepare ->
   verify_proposal_deps ->
   chain_id:string ->
   Octra_consensus.C_types.propose ->
   Octra_consensus.C_driver.proposal_verdict Lwt.t
 
+val publish_priced : rules:Octra_core.Rule_graph.t -> fees:Octra_core.Fee_state.block ->
+  member:('a -> Transaction.request) -> current:(unit -> bool) ->
+  publish:('a Consensus_bundle_cache.frozen_block -> (unit, string) result) ->
+  'a Consensus_bundle_cache.frozen_block -> (unit, string) result
+
 val make_proposal :
+  ?rules:Octra_core.Rule_graph.t ->
+  ?fees:Octra_core.Fee_state.block ->
   ?clock:(unit -> float) ->
   ?budget:float ->
   ?prepare:prepare ->
   ?private_slots:Octra_core.Private_slots.limits ->
   make_proposal_deps ->
+  chain_id:string ->
+  root_to_raw32:(string -> string) ->
+  limits:limits ->
+  epoch_id:int64 ->
+  Octra_consensus.C_driver.proposal_plan option Lwt.t
+
+type order_source = {
+  queue : ?circles:bool -> unit -> Transaction.request list;
+  execute : method_preview;
+}
+
+val make_member_proposal :
+  ?orders:order_source ->
+  ?rules:Octra_core.Rule_graph.t ->
+  ?fees:Octra_core.Fee_state.block ->
+  ?clock:(unit -> float) ->
+  ?budget:float ->
+  ?prepare:prepare ->
+  ?private_slots:Octra_core.Private_slots.limits ->
+  Transaction.request author_deps ->
   chain_id:string ->
   root_to_raw32:(string -> string) ->
   limits:limits ->
@@ -681,6 +742,7 @@ val pending_commit :
   Octra_core.Wal.pending_commit
 
 val handle_before_precommit :
+  ?rules:Octra_core.Rule_graph.t ->
   before_precommit_deps ->
   epoch_id:int64 ->
   round:int ->

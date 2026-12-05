@@ -96,7 +96,7 @@ let exercise ?(refuse = false) store op_type nested env =
   run (C.Ledger.flush_dirty_lwt ledger);
   let after = run (S.get_batch_tree_hash store) in
   check "program did not change state" (before <> after);
-  let storage = run (S.load_contract_storage store (if nested then child else address)) in
+  let storage = run (S.load_program_storage store (if nested then child else address)) in
   let value = Hashtbl.find storage "th" in
   S.abort_epoch_batch store;
   Some (after, value, List.rev !receipts)
@@ -108,7 +108,7 @@ let () =
   let store = run (S.open_store path) in
   Fun.protect ~finally:(fun () -> run (S.close store); remove path) (fun () ->
     run (S.begin_epoch_batch ~mode:C.Rule_graph.Prior store);
-    List.iter (fun address -> run (S.deploy_contract store ~address ~owner ~ctype:"CUSTOM"
+    List.iter (fun address -> run (S.deploy_program store ~address ~owner ~ctype:"CUSTOM"
       ~version:"1" ~check:"binary" ~code_hash:Digestif.SHA256.(digest_string code |> to_hex)
       ~bytecode_b64:(Base64.encode_exn code))) [address; child];
     run (S.commit_epoch_batch store "program setup");
@@ -137,7 +137,7 @@ let () =
         (applied epoch invalid))) [""; String.make 31 'a'; String.make 33 'a';
           String.make 64 'z'; String.make 63 '0'; encoded ^ "0";
           encoded ^ String.make 64 'z'; encoded ^ encoded ^ "0"]) [false; true])
-      [C.Transaction.ContractCall; C.Transaction.ProgramExec; C.Transaction.MultiExec])
+      [C.Transaction.LegacyCall; C.Transaction.ProgramExec; C.Transaction.MultiExec])
       [1_662_999; 1_663_000; 1_728_099;
         (Option.get (Octra_consensus.C_quorum_policy.stake_activation_for_chain
         "octra-devnet-9871-cluster")).activation_epoch]);

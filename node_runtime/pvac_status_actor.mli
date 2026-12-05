@@ -15,8 +15,7 @@ type stats = {
 type deps = {
   load_pubkey : registered:bool -> addr:string -> string option Lwt.t;
   hash_pubkey : string -> string;
-  classify_cipher : string -> Octra_core.Pvac_migration.cipher_class;
-  classify_key : string option -> Octra_core.Pvac_migration.key_class;
+  inspect_key : string option -> Octra_core.Pvac_migration.material;
 }
 
 type t

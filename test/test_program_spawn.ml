@@ -2,7 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 module V = Octra_vm
-module VM = V.Contract_vm
+module VM = V.Program_vm
 module C = Octra_core
 module R = C.Rule_graph
 module S = C.Store_irmin
@@ -39,6 +39,14 @@ let reason = function
   | Error (_, reason) -> reason
   | Ok (E.Confirmed _) -> "confirmed"
 
+let tables () =
+  let graph = R.create ~chain_id:env.chain_id ~root_at:(fun _ -> R.Missing) in
+  let found rate table = Option.map (fun found -> found == graph) (Program_spawn.batch_table rate table) in
+  need "batch table differs" (found C.Resource_lanes.Declared (Some graph) = None
+    && found (C.Resource_lanes.Signed {capacity = None}) (Some graph) = Some true
+    && found (C.Resource_lanes.Signed {capacity = Some 1_500_000}) None = None);
+  print_endline "event = program_spawn case = batch_table status = passed"
+
 let signatures () =
   let key = String.make 32 '\005' in
   let secret = Mirage_crypto_ec.Ed25519.priv_of_octets key |> unwrap in
@@ -68,7 +76,7 @@ let leader ~program_mode ~records ~scalar path mode backend tx =
     outcome := Some (if persist_state then Ok (E.Rejected_after_fee {fee = tx.T.ou; error_type = tag; reason})
       else Error (tag, reason));
     Lwt.return_unit in
-  let context ?spawn tx_hash = Shell.make_live_contract_ctx ?spawn ~scalar_work:scalar {
+  let context ?spawn tx_hash = Shell.make_live_program_ctx ~rules:None ?spawn ~scalar_work:scalar {
     Shell.value_journal = V.Tx_effects.value effects; program_journal = V.Tx_effects.program effects;
     trusted_program_keys = V.Program_trust.empty; store = backend.store; get_fhe_pubkey = (fun _ -> None);
     proof_mode = R.Active; fhe_work = R.Active; proof_exec = R.Active; proof_key = R.Active;
@@ -86,7 +94,8 @@ let leader ~program_mode ~records ~scalar path mode backend tx =
     commit_effects = (fun () -> V.Tx_effects.commit_exn effects);
     confirm = (fun () -> outcome := Some (Ok (E.Confirmed tx.ou)); Lwt.return_unit);
   } in
-  let deps = Shell.make_live_vm_tx_deps ~source_create:mode ~metered:true ~inspect_mode:R.Active
+  let receipt_at = if mode = R.Active then Some (env.epoch_id, env.epoch_ts) else None in
+  let deps = Shell.make_live_vm_tx_deps ~rules:None ~receipt_at ~source_create:(fun () -> mode) ~metered:true ~inspect_mode:R.Active
     ~records ~spawn_ctx:(fun spawn -> context ~spawn (T.hash tx)) {
       Shell.runtime; trusted_program_keys = V.Program_trust.empty; program_journal = V.Tx_effects.program effects;
       ledger = backend.ledger; store = backend.store; chaindata;
@@ -98,7 +107,7 @@ let leader ~program_mode ~records ~scalar path mode backend tx =
     } in
   run (Shell.run_vm_tx deps tx);
   C.Store_chaindata.commit_batch chaindata;
-  Option.get !outcome, Option.get (C.Store_chaindata.get_contract_receipt chaindata ~tx_hash:(T.hash tx)))
+  Option.get !outcome, Option.get (C.Store_chaindata.get_program_receipt chaindata ~tx_hash:(T.hash tx)))
 
 let case ?pool_plan ?message ?(body = child_source) ?(fee = 4_000_000) ?(wallet_parent = false)
     ?(program_mode = R.Active) ?(records = R.Active) ?(scalar = true)
@@ -132,10 +141,10 @@ let case ?pool_plan ?message ?(body = child_source) ?(fee = 4_000_000) ?(wallet_
       ~compiler:V.Program_package.Preview ~point_ops:true (Base64.encode_exn parent.package) |> unwrap in
     let rec choose nonce =
       need "parent search limit" (nonce < 100);
-      if Program_spawn.non_key (V.Contract.addr_from_code parent.envelope owner nonce) <> wallet_parent
+      if Program_spawn.non_key (V.Program.addr_from_code parent.envelope owner nonce) <> wallet_parent
       then nonce else choose (nonce + 1) in
     let journal = V.Program_journal.create () in
-    let address, created = run (V.Contract.deploy_async ~journal ~admitted:checked.program
+    let address, created = run (V.Program.deploy_async ~journal ~admitted:checked.program
       ~ctx:{VM.default_ctx with point_ops = true; math = true; scalar_work = true; fhe_work = R.Active;
         proof_exec = R.Active; byte_work = Some (V.Byte_work.create V.Byte_work.consensus_limits)}
       ~limit:1_000_000 store owner "CUSTOM" [||] parent.envelope (choose 1)) in
@@ -149,7 +158,7 @@ let case ?pool_plan ?message ?(body = child_source) ?(fee = 4_000_000) ?(wallet_
       {value with E.program_mode; program_records = records}) in
     let backend = E.make_live_backend ~fold ~math:true store ledger in
     run (backend.begin_batch R.Prior);
-    let before = run (S.load_contract_storage store address) |> S.sorted_storage_pairs in
+    let before = run (S.load_program_storage store address) |> S.sorted_storage_pairs in
     let encoded_message = match package with
       | None -> Yojson.Safe.to_string (`List args)
       | Some encoded -> Yojson.Safe.to_string (`Assoc ["program_create", `String encoded; "params", `List args]) in
@@ -166,12 +175,18 @@ let case ?pool_plan ?message ?(body = child_source) ?(fee = 4_000_000) ?(wallet_
       result, Option.get !receipt in
     let result, receipt = try execute () with
       | C.Exec_resource.Unavailable _ when label = "deep_params" -> failwith "deep parameters exhausted host" in
+    if engine = "leader" && mode = R.Prior then
+      need "prior receipt target changed" (Yojson.Safe.Util.member "program" receipt = `Null)
+    else begin
+      need "receipt target differs" (Yojson.Safe.Util.member "program" receipt = `String address);
+      need "receipt time differs" (Yojson.Safe.Util.member "ts" receipt = `Float env.epoch_ts)
+    end;
     need (label ^ ": " ^ reason result) (receipt_ok result = success);
     Option.iter (fun text -> need (label ^ " refusal: " ^ reason result) (reason result = text)) expected;
-    let child_address = V.Contract.addr_from_code child.envelope address 0 in
-    let meta = run (S.get_contract_meta store child_address) in
+    let child_address = V.Program.addr_from_code child.envelope address 0 in
+    let meta = run (S.get_program_meta store child_address) in
     let record = run (S.read store (V.Program_record.key child_address)) in
-    let after = run (S.load_contract_storage store address) |> S.sorted_storage_pairs in
+    let after = run (S.load_program_storage store address) |> S.sorted_storage_pairs in
     let balance name = (Option.get (C.Ledger.find_opt ledger name)).balance in
     need (label ^ " fee debit") (Z.equal (balance owner) (Z.sub initial tx.ou));
     need (label ^ " nonce") ((Option.get (C.Ledger.find_opt ledger owner)).nonce = 1);
@@ -179,7 +194,7 @@ let case ?pool_plan ?message ?(body = child_source) ?(fee = 4_000_000) ?(wallet_
     let child_work = if body = child_source then 0 else begin
       let admitted = V.Program_package.admit_base64 ~metered:true ~consts:true ~loops:true
         ~compiler:V.Program_package.Preview ~point_ops:true (Base64.encode_exn child.package) |> unwrap in
-      let _, reference = run (V.Contract.deploy_async ~journal:(V.Program_journal.create ())
+      let _, reference = run (V.Program.deploy_async ~journal:(V.Program_journal.create ())
         ~admitted:admitted.program ~ctx:{VM.default_ctx with point_ops = true; math = true;
           scalar_work = true; fhe_work = R.Active; proof_exec = R.Active;
           byte_work = Some (V.Byte_work.create V.Byte_work.consensus_limits)}
@@ -195,7 +210,7 @@ let case ?pool_plan ?message ?(body = child_source) ?(fee = 4_000_000) ?(wallet_
       need "child metadata" (meta.owner = address && meta.check = "source" && meta.version = "2.0 AML-preview");
       need "child record missing" (Option.is_some record);
       need "child record hash" (Option.get record |> C.Store_chaindata.matching_program_record meta.code_hash |> Result.is_ok);
-      need "wallet upgrade accepted" (V.Contract.upgrade ~journal:(V.Program_journal.create ())
+      need "wallet upgrade accepted" (V.Program.upgrade ~journal:(V.Program_journal.create ())
         ~ctx:VM.default_ctx
         store ~address:child_address ~caller:owner ~expected_code_hash:meta.code_hash ~bytecode_raw:parent.envelope
         = Error "only the program owner can upgrade");
@@ -203,10 +218,10 @@ let case ?pool_plan ?message ?(body = child_source) ?(fee = 4_000_000) ?(wallet_
       Option.iter (fun path ->
         let plan = Yojson.Safe.from_file path in
         let params = Yojson.Safe.Util.(member "params" plan |> to_list) in
-        let storage = run (S.load_contract_storage store child_address) |> S.sorted_storage_pairs in
+        let storage = run (S.load_program_storage store child_address) |> S.sorted_storage_pairs in
         need "pool field count" (List.length storage = 53);
         let preparation = V.Program_package.scalar_cost (Option.get package) |> Option.get |> Z.to_int in
-        let creation = V.Contract.creation_work true fee child.envelope params |> Option.get in
+        let creation = V.Program.creation_work true fee child.envelope params |> Option.get in
         need "pool preparation effort missing" (effort >= preparation + creation);
         List.iter (fun (index, field) -> need ("pool " ^ field)
           (List.assoc field storage = Yojson.Safe.Util.to_string (List.nth params index)))
@@ -222,7 +237,7 @@ let case ?pool_plan ?message ?(body = child_source) ?(fee = 4_000_000) ?(wallet_
     let root = run (S.get_head_hash store) |> Option.get in
     `Assoc ["engine", `String engine; "case", `String label; "accepted", `Bool success;
       "reason", `String (reason result); "root", `String root; "effort", `Int effort;
-      "child_work", `Int child_work])
+      "child_work", `Int child_work; "receipt", receipt])
 
 let () =
   need "use test_program_spawn [OUTPUT [POOL]]" (Array.length Sys.argv <= 3);
@@ -233,6 +248,7 @@ let () =
     Filename.concat parent (string_of_int (Unix.getpid ())) in
   need "output exists" (not (Sys.file_exists folder));
   Unix.mkdir folder 0o700;
+  tables ();
   signatures ();
   let child = compile child_source in
   let encoded = Base64.encode_exn child.package in
@@ -297,6 +313,9 @@ let () =
       number "long_abort" "effort" - number "short_abort" "effort" = child_work)) [left; right];
   List.iter2 (fun left right -> need "leader and validator roots differ"
     (Yojson.Safe.Util.member "root" left = Yojson.Safe.Util.member "root" right);
+    if Yojson.Safe.Util.member "case" left <> `String "prior" then
+      need "leader and validator receipts differ"
+        (Yojson.Safe.Util.member "receipt" left = Yojson.Safe.Util.member "receipt" right);
     need "leader and validator effort differs"
       (Yojson.Safe.Util.member "effort" left = Yojson.Safe.Util.member "effort" right)) left right;
   let output = `Assoc ["status", `String "passed"; "cases", `List (left @ right);

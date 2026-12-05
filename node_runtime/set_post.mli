@@ -15,7 +15,7 @@ type deps = {
   warn : string -> unit;
 }
 
-type eligibility = Eligible | Paused | Expired
+type eligibility = Eligible | Paused | Expired | Replaced
 
 type retry = {
   eligible : Octra_core.Transaction.t -> eligibility;

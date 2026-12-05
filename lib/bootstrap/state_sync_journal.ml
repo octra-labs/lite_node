@@ -289,19 +289,15 @@ let hash_region path offset size =
         really_input input buffer 0 size;
         Digestif.SHA256.digest_bytes buffer |> Digestif.SHA256.to_hex))
 
+let hash_channel buffer channel =
+  let rec loop hash =
+    let read = input channel buffer 0 (Bytes.length buffer) in
+    if read = 0 then Digestif.SHA256.get hash |> Digestif.SHA256.to_hex
+    else loop (Digestif.SHA256.feed_bytes hash ~off:0 ~len:read buffer) in
+  loop (Digestif.SHA256.init ())
+
 let hash_file path =
-  protect (fun () ->
-    let channel = open_in_bin path in
-    let buffer = Bytes.create (1024 * 1024) in
-    Fun.protect
-      ~finally:(fun () -> close_in_noerr channel)
-      (fun () ->
-        let rec loop hash =
-          let read = input channel buffer 0 (Bytes.length buffer) in
-          if read = 0 then Digestif.SHA256.get hash |> Digestif.SHA256.to_hex
-          else loop (Digestif.SHA256.feed_bytes hash ~off:0 ~len:read buffer)
-        in
-        loop (Digestif.SHA256.init ())))
+  protect (fun () -> In_channel.with_open_bin path (hash_channel (Bytes.create (1024 * 1024))))
 
 let verify_completed_chunk ~partial (chunk : Manifest.chunk) =
   match hash_region partial chunk.Manifest.offset chunk.size with
@@ -387,7 +383,7 @@ let select_donor ~stage ~current =
           remove_stage (Unix.lstat path).Unix.st_dev path) rest;
         Some (Filename.concat donor "data"))
 
-let read_local root relative chunk =
+let with_local root relative use =
   protect (fun () ->
     if (Unix.lstat root).Unix.st_kind <> Unix.S_DIR then
       failwith "chunk source is not a directory";
@@ -414,11 +410,15 @@ let read_local root relative chunk =
       let opened = Unix.fstat (Unix.descr_of_in_channel input) in
       if opened.Unix.st_dev <> meta.st_dev || opened.st_ino <> meta.st_ino then
         failwith "chunk source changed";
-      LargeFile.seek_in input chunk.Manifest.offset;
-      let body = really_input_string input chunk.size in
-      if Digestif.SHA256.(digest_string body |> to_hex) <> chunk.sha256 then
-        failwith "local chunk hash mismatch";
-      body))
+      use input))
+
+let read_local root relative chunk =
+  with_local root relative (fun input ->
+    LargeFile.seek_in input chunk.Manifest.offset;
+    let body = really_input_string input chunk.size in
+    if Digestif.SHA256.(digest_string body |> to_hex) <> chunk.sha256 then
+      failwith "local chunk hash mismatch";
+    body)
 
 let reuse_chunk ~donor ~path ~partial chunk =
   let rec read = function

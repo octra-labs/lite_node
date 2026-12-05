@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from sync_tip import agreed_head, epoch_value, native_tip
 from validator_common import ValidatorError
 from validator_common import load_wallet
 from validator_common import parse_env
@@ -26,7 +27,6 @@ from validator_process import node_owners
 from validator_process import pm2_entries
 from validator_status import rpc_method
 from validator_status import rpc_status
-from validator_status import recent_heads
 
 ROUND_AGE_SECONDS = 30.0
 MEET_AGE_SECONDS = 150.0
@@ -405,18 +405,6 @@ def running_binary(pid):
         raise ValidatorError("running process is not an octra node")
     return actual
 
-def number(payload, key):
-    try:
-        value = int(payload[key])
-    except (KeyError, TypeError, ValueError) as error:
-        raise ValidatorError("node status has no valid " + key) from error
-    if value < 0:
-        raise ValidatorError("node status has negative " + key)
-    return value
-
-def peer_head(payload):
-    return max(recent_heads(payload), default=None)
-
 def round_value(row, key):
     if not isinstance(row, dict):
         return None
@@ -557,9 +545,10 @@ def snapshot(values, data_dir):
     status = rpc_status(values["OCTRA_API_PORT"])
     if not isinstance(status, dict):
         return {"state": "waiting_rpc", "pid": pid, "running_binary": running}
-    local_head = number(status, "head_epoch")
+    local_head = epoch_value(status.get("head_epoch"))
     peers = rpc_method(values["OCTRA_API_PORT"], "octra_consensusPeerStates")
-    remote_head = peer_head(peers)
+    native = native_tip(values | {"OCTRA_DATA_DIR": str(data_dir)})
+    remote_head = agreed_head(native, local_head, status.get("state_root"))
     voting, voting_reason = vote_state(peers)
     round_status = round_alignment(peers)
     state = sync_state(local_head, remote_head, round_status)

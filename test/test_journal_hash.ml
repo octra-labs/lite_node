@@ -27,13 +27,13 @@ let write_file path raw =
 
 let check_cache bundle =
   let cache = Cache.create ~cap:1 in
-  ignore (Cache.store cache ~pid:"journal"
+  ignore ((Cache.node_runtime cache).restore_members ~proposal_id:"journal"
     ~tx_hashes:bundle.Journal.tx_hashes ~txs:bundle.txs
     ~receipts_json:bundle.receipts_json);
   match Cache.cached cache "journal" with
   | Cache.Cached decoded ->
     expect "recovered transaction hashes"
-      (decoded.tx_hashes = List.map Tx.hash bundle.txs)
+      (decoded.tx_hashes = List.map Tx.request_id bundle.txs)
   | Cache.Missing -> failwith "recovered bundle missing"
   | Cache.Decode_error reason -> failwith reason
 
@@ -50,7 +50,7 @@ let check_refetch ?(via_range = false) base validator_set (cert : Types.finalize
   let released = ref false in
   let response = Octra_consensus.C_driver.{responder_addr = "test";
     tx_hashes = List.map Octra_node_runtime.Text.hash32_hex bundle.Journal.tx_hashes;
-    txs_json = List.map (fun tx -> Yojson.Safe.to_string (Tx.to_yojson tx)) bundle.txs;
+    txs_json = List.map Tx.request_bytes bundle.txs;
     receipts_json = bundle.receipts_json} in
   let deps = Apply.{
     finish_applied = (fun _ -> false);
@@ -61,16 +61,13 @@ let check_refetch ?(via_range = false) base validator_set (cert : Types.finalize
     store_proposer = ignore;
     persist_finality_bundle = Journal.persist_bundle base;
     chaos_after_finality_log = (fun () -> ());
-    cached_bundle = (fun ~proposal_id:_ -> Option.is_some !stored);
-    cached_bundle_data = (fun ~proposal_id:_ -> !stored);
-    cached_bundle_len = (fun ~proposal_id:_ ->
-      match !stored with None -> 0 | Some (_, txs, _) -> List.length txs);
+    cached_bundle_data = (fun _ -> !stored);
     header_has_empty_bundle = (fun _ -> false);
     store_empty_bundle = (fun _ -> failwith "unexpected empty bundle");
-    query_bundle = (fun ~epoch_id ~proposal_id ~validate ->
+    query_bundle = (fun header ~validate ->
       incr queries;
       expect "query targets certificate"
-        (epoch_id = cert.epoch_id && proposal_id = cert.proposal_id);
+        (header = cert.header && Hash.proposal_id header = cert.proposal_id);
       expect "bad peer bundle refused"
         (not (validate {response with tx_hashes = []}));
       expect "peer bundle accepted" (validate response);
@@ -123,12 +120,10 @@ let check_bundle_deadline ?(done_early = false) validator_set (cert : Types.fina
     store_proposer = ignore;
     persist_finality_bundle = (fun _ _ -> ());
     chaos_after_finality_log = (fun () -> ());
-    cached_bundle = (fun ~proposal_id:_ -> false);
-    cached_bundle_data = (fun ~proposal_id:_ -> None);
-    cached_bundle_len = (fun ~proposal_id:_ -> 0);
+    cached_bundle_data = (fun _ -> None);
     header_has_empty_bundle = (fun _ -> false);
     store_empty_bundle = (fun _ -> failwith "unexpected empty bundle");
-    query_bundle = (fun ~epoch_id:_ ~proposal_id:_ ~validate:_ ->
+    query_bundle = (fun _ ~validate:_ ->
       incr queries;
       finished := done_early;
       let open Lwt.Syntax in
@@ -636,7 +631,7 @@ let check_live_round ?(reverse = false) ?(worker = false)
   let pause, resume = Lwt.wait () in
   let saved_root = ref (Some cert.header.proposed_state_root) in
   let cache = Cache.create ~cap:4 in
-  ignore (Cache.store cache ~pid:cert.proposal_id ~tx_hashes:(List.map Tx.hash bundle.txs)
+  ignore ((Cache.node_runtime cache).restore_members ~proposal_id:cert.proposal_id ~tx_hashes:(List.map Tx.request_id bundle.txs)
     ~txs:bundle.txs ~receipts_json:bundle.receipts_json);
   let node_deps = R.node_deps_of_runtime R.{
     committed_epoch_root_raw = (fun _ -> !saved_root);
@@ -721,8 +716,8 @@ let check_live_round ?(reverse = false) ?(worker = false)
     prev_state_root = cert.header.prev_state_root;
     state_root = cert.header.proposed_state_root;
     tx_list_hash = cert.header.tx_list_hash;
-    tx_hashes = List.map Tx.hash bundle.txs;
-    txs_json = List.map (fun tx -> Yojson.Safe.to_string (Tx.to_yojson tx)) bundle.txs;
+    tx_hashes = List.map Tx.request_id bundle.txs;
+    txs_json = List.map Tx.request_bytes bundle.txs;
     receipts_json = bundle.receipts_json;
     receipt_root = cert.header.receipt_root;
     epoch_ts = cert.header.ts;
@@ -735,7 +730,7 @@ let check_live_round ?(reverse = false) ?(worker = false)
     (Result.is_ok (Octra_consensus.C_catchup.verify_record_finality
       ~chain_id:cert.chain_id
       ~expected_validator_set_hash:(Octra_consensus.C_config.validator_set_hash validator_set)
-      ~expected_txid:(Int64.succ cert.header.txid_hi) ~record));
+      ~expected_txid:(Int64.succ cert.header.txid_hi) record));
   let module Apply = Octra_node_runtime.Consensus_finalized_apply in
   let module Fetch = Octra_node_runtime.Consensus_bundle_fetch in
   head := epoch - 1;
@@ -750,12 +745,10 @@ let check_live_round ?(reverse = false) ?(worker = false)
     persist_finality_bundle = node.persist_finality_bundle;
     store_proposer = ignore;
     chaos_after_finality_log = (fun () -> ());
-    cached_bundle = (fun ~proposal_id:_ -> false);
-    cached_bundle_data = (fun ~proposal_id:_ -> None);
-    cached_bundle_len = (fun ~proposal_id:_ -> 0);
+    cached_bundle_data = (fun _ -> None);
     header_has_empty_bundle = (fun _ -> false);
     store_empty_bundle = (fun _ -> failwith "unexpected empty data");
-    query_bundle = (fun ~epoch_id:_ ~proposal_id:_ ~validate:_ -> Fetch.join ~ready query);
+    query_bundle = (fun _ ~validate:_ -> Fetch.join ~ready query);
     store_accepted_bundle = (fun ~proposal_id:_ _ -> failwith "unexpected late data");
     sleep = Lwt_unix.sleep;
     range_bundle = (fun _ ~timeout:_ -> failwith "unexpected range");
@@ -800,7 +793,7 @@ let check_apply_retry ?(foreign = false) ?(missing = false)
   let applies = ref 0 and attested = ref 0 in
   let cache = Cache.create ~cap:4 in
   let store_bundle () =
-    ignore (Cache.store cache ~pid:cert.proposal_id ~tx_hashes:(List.map Tx.hash bundle.Journal.txs)
+    ignore ((Cache.node_runtime cache).restore_members ~proposal_id:cert.proposal_id ~tx_hashes:(List.map Tx.request_id bundle.Journal.txs)
       ~txs:bundle.txs ~receipts_json:bundle.receipts_json) in
   if not missing then store_bundle ();
   let tick () =
@@ -956,7 +949,7 @@ let check_slow_apply validator_set (cert : Types.finalize) next bundle =
   List.iter (fun (value : Types.finalize) ->
     if value.epoch_id = cert.epoch_id then
       finality.store_finalized_with_set ~epoch:(Int64.to_int value.epoch_id) ~validator_set value;
-    ignore (Cache.store cache ~pid:value.proposal_id ~tx_hashes:(List.map Tx.hash bundle.Journal.txs)
+    ignore ((Cache.node_runtime cache).restore_members ~proposal_id:value.proposal_id ~tx_hashes:(List.map Tx.request_id bundle.Journal.txs)
       ~txs:bundle.txs ~receipts_json:bundle.receipts_json)) [cert; next];
   let root () = if !head < epoch then cert.header.prev_state_root
     else if !head = epoch then cert.header.proposed_state_root
@@ -1046,7 +1039,7 @@ let check_hashes () =
       header; proposal_id; precommits = votes; parent_commit = None }
   in
   let finalize = signed header in
-  let bundle = Journal.{ tx_hashes = [raw]; txs = [tx]; receipts_json = [] } in
+  let bundle = Journal.{ tx_hashes = [raw]; txs = [Tx.Exact tx]; receipts_json = [] } in
   check_refetch ~via_range:true (Test_workspace.unique_dir "range-bundle")
     validator_set finalize bundle;
   check_set_drop validator_set finalize bundle;

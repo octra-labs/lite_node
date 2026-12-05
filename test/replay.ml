@@ -1,6 +1,8 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
+module N = Octra_node_runtime
+module Client = Octra_bootstrap.State_sync_client
 module R = Epoch_replay
 module J = R.J
 module Store = Octra_core.Store_irmin
@@ -12,7 +14,6 @@ module Rule = Octra_core.Rule_graph
 module C = Octra_consensus.C_config
 module V = Octra_core.Validator_set_update
 module Manifest = Octra_bootstrap.State_sync_manifest
-module Anchor = Octra_bootstrap.Sync_anchor
 module Roots = Octra_bootstrap.Root_win
 module Verify = Octra_bootstrap.State_sync_verify
 module Migration = Octra_core.Pvac_migration_check
@@ -37,10 +38,22 @@ let entries name =
 
 let certificate path =
   let value = R.get (Manifest.load_certificate path) in
-  let validators = entries "OCTRA_VALIDATORS" in
-  let exporters = entries "OCTRA_STATE_SYNC_EXPORTERS" in
-  R.get (Manifest.verify_certificate
-    ~validator_set:validators ~exporter_set:exporters value)
+  let checkpoint = value.Manifest.checkpoint in
+  let chain_id = some "chain" (Sys.getenv_opt "OCTRA_CHAIN_ID") in
+  R.require "replay chain configuration differs" (chain_id = checkpoint.chain_id);
+  if chain_id = N.Opening_release.chain then
+    let inputs, keys = R.get (N.Snapshot_inputs.release N.Opening_release.assigned Sys.getenv_opt
+      ~chain:chain_id ~config:checkpoint.config_hash ~validators:[] ~exporters:[]) in
+    let cert = R.get (Manifest.verify_reference_certificate ?rules:inputs.rules
+      ~validator_set:inputs.validators ~exporter_set:inputs.exporters value) in
+    cert, inputs, keys
+  else
+    let validators = entries "OCTRA_VALIDATORS" and exporters = entries "OCTRA_STATE_SYNC_EXPORTERS" in
+    let cert = R.get (Manifest.verify_certificate ~validator_set:validators ~exporter_set:exporters value) in
+    let configured_hash = R.get (N.Snapshot_authority.local_config ()) in
+    let keys = R.get (Epoch_store.network ~getenv:Sys.getenv_opt
+      ~chain_id ~config_hash:checkpoint.config_hash ~configured_hash) in
+    cert, Client.{rules = None; profile = None; migration = None; validators; exporters}, keys
 
 let digest value = Digestif.SHA256.(to_hex (digest_string value))
 
@@ -56,18 +69,12 @@ let file_digest path =
     loop Digestif.SHA256.empty)
 
 let prepare cert_path =
-  let cert = certificate cert_path in
-  let checkpoint = cert.Manifest.checkpoint in
-  let configured_hash =
-    R.get (Octra_node_runtime.State_sync_http.configured_config_hash ()) in
-  let trust = R.get (Epoch_store.network ~getenv:Sys.getenv_opt
-    ~chain_id:checkpoint.chain_id ~config_hash:checkpoint.config_hash
-    ~configured_hash) in
+  let cert, inputs, trust = certificate cert_path in
   let worker = some "proof worker executable" (Sys.getenv_opt "OCTRA_PVAC_VERIFY_WORKER") in
   Unix.access worker [Unix.X_OK];
   let worker_hash = file_digest worker in
   R.get (Octra_core.Pvac_verify_worker.ready_sync ());
-  cert, trust, worker_hash
+  cert, inputs, trust, worker_hash
 
 let environment () =
   Unix.environment ()
@@ -84,6 +91,8 @@ let environment () =
 
 let trace_json (trace : R.trace) =
   let strings values = `List (List.map (fun value -> `String value) values) in
+  let checks rows = `Assoc (List.map (fun (lane, count) ->
+    Octra_core.Resource_lanes.to_string lane, `Int count) rows) in
   `Assoc [
     "event", `String "epoch";
     "epoch", `String (Int64.to_string trace.epoch);
@@ -91,6 +100,8 @@ let trace_json (trace : R.trace) =
     "index_root", `String trace.index_root;
     "state_root", `String trace.state_root;
     "confirmed", strings trace.confirmed;
+    "confirmed_checks", checks trace.confirmed_checks;
+    "charged_checks", checks trace.charged_checks;
     "rejections", strings trace.rejections;
     "fees", `String (Z.to_string trace.fees);
     "checked_root", `String trace.entry_root;
@@ -106,25 +117,25 @@ let write output value =
 let run ~data ~cert_path ~range_paths ~output =
   let open Lwt.Syntax in
   let pages = R.Input.prepare range_paths in
-  let cert, trust, worker_hash = prepare cert_path in
+  let cert, inputs, trust, worker_hash = prepare cert_path in
   let checkpoint = cert.Manifest.checkpoint in
+  let opening = Option.map (fun _ -> R.get (Octra_bootstrap.Sync_anchor.raw_validator_set inputs.validators)) inputs.rules in
   let chain_id = checkpoint.chain_id in
-  let ready_config_hash = checkpoint.config_hash in
+  let read_env = R.get (N.Consensus_profile.result_env ?rules:inputs.rules ~chain_id Sys.getenv_opt) in
+  let activation = R.get (Octra_core.Private_result_policy.activation_epoch_of read_env) in
+  let ready_config_hash = match inputs.rules with
+    | Some rules -> some "assigned ready configuration" (Rule.ready_config_hash rules)
+    | None -> checkpoint.config_hash in
   let marker = read (Filename.concat data "replay_copy") 256 |> String.trim in
   R.require "replay requires an explicit snapshot copy" (marker = cert.manifest_hash);
-  let* verified = Verify.verify checkpoint data in
+  let* verified = Verify.verify ?rules:inputs.rules ?execution_profile:inputs.profile checkpoint data in
   R.get verified;
   let head = some "snapshot head" (Head.load data) in
-  let encoded = some "checkpoint finality" (Manifest.finality cert) in
-  let anchor = R.get (Anchor.decode encoded) in
-  let signed_roots = Roots.read (Filename.concat data Roots.name) |> R.get in
-  R.require "replay ready root window is incomplete"
-    (List.length signed_roots = min head.epoch_id Roots.width);
-  let signed_roots = R.get (Roots.verify ~anchor:(Anchor.finality anchor) signed_roots) in
-  let roots = ref ((head.epoch_id, head.state_root) :: signed_roots) in
-  let chain = Data.open_chaindata (Filename.concat data "chaindata") in
+  let chain = Data.open_chaindata ?rules:inputs.rules (Filename.concat data "chaindata") in
   Lwt.finalize (fun () ->
     let floor = some "history floor" (R.get (Data.history_floor chain)) in
+    let history = R.get (Verify.checkpoint_history ?rules:inputs.rules ~floor cert data) in
+    let roots = ref ((head.epoch_id, head.state_root) :: history.ready) in
     let* store = Store.open_store (Filename.concat data "irmin_store") in
     Lwt.finalize (fun () ->
       let ledger = Ledger.create store in
@@ -134,19 +145,23 @@ let run ~data ~cert_path ~range_paths ~output =
           (Data.get_epoch_header chain epoch) in
         Roots.select ~stored ~signed:(List.assoc_opt epoch !roots)
       in
-      let rules = Rule.create_ready ~ready_config_hash ~chain_id ~root_at:(fun epoch ->
+      let lookup epoch =
         match root_at epoch with
         | Error reason -> Rule.Unreadable reason
         | Ok (Some root) -> Rule.Root root
         | Ok None ->
-          match Rule.root_after_floor ~chain_id ~floor_epoch:(Floor.epoch floor) ~epoch with
-          | Some root -> Rule.Root root
-          | None -> Rule.Missing)
+          let root = match inputs.rules, history.opening with
+            | Some _, Some (height, root) when epoch = height -> Some root
+            | Some _, _ -> None
+            | None, _ -> Rule.root_after_floor ~chain_id ~floor_epoch:(Floor.epoch floor) ~epoch in
+          Option.fold ~none:Rule.Missing ~some:(fun root -> Rule.Root root) root in
+      let rules = match inputs.rules with
+        | Some graph -> R.get (Rule.restore_ready graph ~chain_id ~ready_config_hash ~root_at:lookup)
+        | None -> Rule.create_ready ~ready_config_hash ~chain_id ~root_at:lookup
       in
       let migration = R.get (Migration.load_env ~chain_id ~data_dir:data ~getenv:Sys.getenv_opt) in
-      R.get (Migration.bind_floor migration ~config_hash:ready_config_hash
+      R.get (Migration.bind_floor migration ~config_hash:checkpoint.config_hash
         ~floor_config_hash:(Floor.config_hash floor) ~floor_epoch:(Floor.epoch floor));
-      let activation = R.get (Octra_core.Private_result_policy.activation_epoch_of Sys.getenv_opt) in
       let context = Epoch_store.{
         store; ledger; chaindata = chain; rules; trust; chain_id;
         ready_root = (fun epoch -> Lwt.return (R.get (root_at epoch)));
@@ -159,13 +174,13 @@ let run ~data ~cert_path ~range_paths ~output =
         eic = some "epoch index" head.epoch_index_root;
         txid = Int64.succ head.txid_hi;
       } in
-      let rec loop cursor count = function
-        | [] -> Lwt.return (cursor, count)
+      let rec loop pinned cursor count = function
+        | [] -> Lwt.return (pinned, cursor, count)
         | (record : J.record) :: rest ->
           let* active = Store.get_meta store V.active_meta_key in
           let* pending = Store.get_meta store V.pending_meta_key in
           let source = Octra_node_runtime.Consensus_validator_anchor.{
-            getenv = Sys.getenv_opt; chain_id;
+            getenv = Sys.getenv_opt; chain_id; rules = Some rules;
             current_height = (fun () -> Int64.pred cursor.J.epoch);
             active_raw = (fun () -> active);
             pending_raw = (fun () -> pending);
@@ -174,17 +189,23 @@ let run ~data ~cert_path ~range_paths ~output =
                 (Octra_consensus.C_relief_log.disk ~data_dir:data) ~through_height);
           } in
           let validators = R.get
-            (Octra_node_runtime.Consensus_validator_anchor.expected_set source ~epoch:record.epoch_id) in
-          let prepared = J.prepare_record ~chain_id
+            (Octra_node_runtime.Consensus_validator_anchor.expected_set ?opening source ~epoch:record.epoch_id) in
+          let prepared = J.prepare_record ~rules ~chain_id
             ~expected_validator_set_hash:(C.validator_set_hash validators) ~cursor record in
-          let deps = Epoch_store.deps context ~cursor ~prepared in
+          let* parent = if Rule.has_table rules then
+            let+ snapshot = Store.capture_read_snapshot store in
+            Some (R.get snapshot, pinned)
+          else Lwt.return_none in
+          let deps = Epoch_store.deps ?pinned:parent context ~cursor ~prepared in
           let* trace = R.run deps ~cursor ~prepared in
+          let pinned = Octra_consensus.C_types.{certificate = certificate_of_finalize record.finality.finalize;
+            validator_set = record.finality.validator_set} in
           roots := (prepared.epoch_int, trace.state_root) :: !roots;
           write output (trace_json trace);
           Printf.printf "event = replay_epoch status = verified epoch = %Ld\n%!" trace.epoch;
-          loop prepared.next_cursor (count + 1) rest
+          loop pinned prepared.next_cursor (count + 1) rest
       in
-      let rec ranges cursor count = function
+      let rec ranges pinned cursor count = function
         | [] -> Lwt.return (cursor, count)
         | page :: rest ->
           let records =
@@ -193,8 +214,8 @@ let run ~data ~cert_path ~range_paths ~output =
           in
           begin match records with
           | J.Records (_ :: _ as records) ->
-            let* cursor, count = loop cursor count records in
-            ranges cursor count rest
+            let* pinned, cursor, count = loop pinned cursor count records in
+            ranges pinned cursor count rest
           | _ -> Lwt.fail_with "replay range is empty or unavailable"
           end
       in
@@ -208,7 +229,7 @@ let run ~data ~cert_path ~range_paths ~output =
         "worker_sha256", `String worker_hash;
         "first_epoch", `String (Int64.to_string cursor.epoch);
       ]);
-      let* final, count = ranges cursor 0 pages in
+      let* final, count = ranges (Floor.parent_commit floor) cursor 0 pages in
       write output (`Assoc [
         "event", `String "complete";
         "epochs", `Int count;
@@ -223,7 +244,7 @@ let () =
   try
     match Array.to_list Sys.argv with
     | [_; "--check"; cert_path] ->
-      let cert, _, worker_hash = prepare cert_path in
+      let cert, _, _, worker_hash = prepare cert_path in
       Printf.printf "event = replay_check status = pass manifest = %s worker_sha256 = %s\n%!"
         cert.Manifest.manifest_hash worker_hash
     | _ :: data :: cert_path :: range_path :: output_path :: more ->

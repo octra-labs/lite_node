@@ -106,30 +106,32 @@ let lookup_confirmed_tx chaindata txh =
       Store_chaindata.find_tx_by_hash_recent
         chaindata ~hash:txh ~recent_epochs ~max_records
 
-let transaction ~find_drop ?(account_nonce = fun _ -> None) chaindata ~params =
+let transaction ~find_drop ?(account_nonce = fun _ -> None) ?fits chaindata ~params =
   match Rpc.require_hash params 0 "hash" with
   | Error e ->
     err e
   | Ok txh ->
-    let pending = Staging.find_by_hash txh in
+    let pending = Staging.find_member txh in
     let queue_state =
       match pending with
       | None -> None
       | Some tx ->
+        let fee_parent = Octra_core.Head_manifest.get_cached () in
         Option.bind
-          (account_nonce tx.Transaction.from)
-          (fun confirmed -> Staging.queue_state ~confirmed
-            ?head:(Option.map (fun head -> Int64.of_int head.Octra_core.Head_manifest.epoch_id)
-              (Octra_core.Head_manifest.get_cached ())) txh)
+          (account_nonce (fst (Transaction.request_position tx)))
+          (fun confirmed -> Staging.queue_state ~confirmed ?fee_parent ?fits
+            ?head:(Option.map (fun head -> Int64.of_int head.Octra_core.Head_manifest.epoch_id) fee_parent) txh)
     in
     let confirmed =
       if Option.is_some pending then None
       else lookup_confirmed_tx chaindata txh
     in
-    let rejected =
-      if Option.is_some pending || Option.is_some confirmed then None
-      else Store_chaindata.get_rejected_tx chaindata txh
-    in
+    let entry = if Option.is_some pending || Option.is_some confirmed then Ok None
+      else Store_chaindata.get_rejected_entry chaindata txh in
+    (match entry with
+    | Error _ -> err Rpc.service_unavailable
+    | Ok entry ->
+    let rejected = Option.map fst entry in
     let dropped =
       if Option.is_some pending || Option.is_some confirmed ||
          Option.is_some rejected
@@ -164,9 +166,13 @@ let transaction ~find_drop ?(account_nonce = fun _ -> None) chaindata ~params =
         (Tx_view.transaction_lookup ~pending ~confirmed ~rejected ~dropped)
     with
     | Ok response ->
-      ok response
+      let charged = if Option.is_some confirmed then Store_chaindata.charged_fields chaindata txh else [] in
+      (match entry, response with
+       | Some (_, (_ :: _ as price)), `Assoc fields -> ok (`Assoc (fields @ price))
+       | _, `Assoc fields when charged <> [] -> ok (`Assoc (fields @ charged))
+       | _ -> ok response)
     | Error e ->
-      err e
+      err e)
 
 let transactions chaindata ~params =
   let query = History.transactions_query params in
@@ -255,7 +261,7 @@ let drop_json (row : Tx_drop.row) =
   ]
 
 let drop_is_superseded chaindata (row : Tx_drop.row) =
-  Option.is_some (Staging.find_by_hash row.hash)
+  Option.is_some (Staging.find_member row.hash)
   || Option.is_some (Store_chaindata.get_tx_by_hash chaindata row.hash)
   || Option.is_some (Store_chaindata.get_rejected_tx chaindata row.hash)
 

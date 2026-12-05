@@ -48,14 +48,18 @@ let audit () =
   check (List.length entries = Hashtbl.length Pool.hash_index) "hash index size differs";
   check (List.length entries = Pool.Index.cardinal !(Pool.view_index)) "view index size differs";
   check (List.length entries = Pool.Evict_index.cardinal !(Pool.evict_index)) "eviction index size differs";
-  check (List.length (List.filter (fun item -> (usage item).regular > 0) entries)
-    = Pool.Byte_index.cardinal !(Pool.byte_index)) "byte index size differs";
+  let ends = List.filter (fun item -> (usage item).regular > 0 && not (List.exists (fun next ->
+    next.Transaction.from = item.Transaction.from && next.nonce > item.nonce) entries)) entries
+    |> List.map Transaction.hash |> List.sort String.compare in
+  let indexed = Pool.Prices.to_list !(Pool.byte_index) |> List.map (fun ((e : Pool.entry), _) -> e.hash) |> List.sort String.compare in
+  check (ends = indexed) "sender price index differs";
   check (List.length entries = Pool.Recent_index.cardinal !(Pool.recent_index)) "recent index size differs";
   Hashtbl.iter (fun key (entry : Pool.entry) ->
-    check (key = entry.tx.from ^ string_of_int entry.tx.nonce) "staging key differs";
-    check (entry.bytes = measured entry.tx) "entry measurement differs";
-    check (entry.usage = usage entry.tx) "entry lane differs";
-    check (entry.hash = Transaction.hash entry.tx) "entry hash differs") Pool.staging;
+    let tx = Option.get (Pool.ordinary entry.tx) in
+    check (key = tx.from ^ string_of_int tx.nonce) "staging key differs";
+    check (entry.bytes = measured tx) "entry measurement differs";
+    check (entry.usage = usage tx) "entry lane differs";
+    check (entry.hash = Transaction.hash tx) "entry hash differs") Pool.staging;
   let cost = List.fold_left (fun sum item -> Z.add sum (Transaction.ou_cost item)) Z.zero entries in
   check (Pool.staging_total_ou () = cost) "OU counter differs"
 
@@ -342,6 +346,86 @@ let check_lifecycle () =
   Pool.clear ();
   audit ()
 
+let reference capacity work count tx items =
+  let cost item = Z.to_int (Transaction.ou_cost item) and fee item = Z.to_int item.Transaction.ou in
+  let sum f rows = List.fold_left (fun n item -> n + f item) 0 rows in
+  let regular item = (usage item).regular in
+  let compare_bytes a b =
+    let rate = Int.compare (fee a * measured b) (fee b * measured a) in
+    if rate <> 0 then rate else String.compare (a.Transaction.from ^ string_of_int a.nonce) (b.Transaction.from ^ string_of_int b.nonce) in
+  let fits rows = sum regular rows + measured tx <= capacity in
+  let room rows = sum cost rows + cost tx <= work && List.length rows < count in
+  let both = not (room items) in
+  let rec choose rows taken =
+    if fits rows && room rows then Some (List.sort compare_bytes taken) else
+    let eligible item = item.Transaction.from <> tx.Transaction.from && regular item > 0
+      && fee tx * measured item > fee item * measured tx
+      && (not both || fee tx * cost item > fee item * cost tx)
+      && not (List.exists (fun other -> other.Transaction.from = item.from && other.nonce > item.nonce) rows) in
+    match List.sort compare_bytes (List.filter eligible rows) with
+    | [] -> None
+    | first :: _ -> choose (List.filter (fun other -> Transaction.hash other <> Transaction.hash first) rows) (first :: taken) in
+  let own = List.filter (fun item -> item.Transaction.from = tx.Transaction.from) items in
+  if sum regular own + measured tx > capacity then None
+  else if fits items then Some [] else choose items []
+
+let check_prices () =
+  Pool.clear ();
+  let first = tx ~fee:1000 ~message:(String.make 64 'a') 2 1 in
+  let size = measured first in
+  let limits = rules ~regular:size ~sender:size ~duty:size ~duty_sender:size in
+  ignore (add ~byte_limits:limits first);
+  let bid fee count =
+    let item = tx ~fee 3 1 in
+    Pool.byte_plan limits ~ou_limit:(Z.of_int 10000) ~tx_limit:count
+      ~added:(usage item) item (Transaction.ou_cost item) (measured item)
+    |> Result.to_option |> Option.map (List.map (fun e -> Option.get (Pool.ordinary e.Pool.tx))) in
+  check (bid 1000 1 = None && bid 1000 2 = Some [first] && bid 1001 1 = Some [first])
+    "equal work price displaced an entry";
+  let random = Random.State.make [|2026; 11; 23|] in
+  let pick n = Random.State.int random n in
+  let item sender nonce =
+    let base = tx ~fee:(500 * (1 + pick 6)) ~message:(String.make (pick 9 * 24) 'x') sender nonce in
+    match pick 3 with
+    | 0 when nonce = 1 -> {base with op_type = ValidatorReady}
+    | 1 -> {base with op_type = MultiExec}
+    | _ -> base in
+  for _ = 1 to 60 do
+    Pool.clear ();
+    let rows = List.init 4 (fun i -> List.init (1 + pick 3) (fun n -> item (i + 1) (n + 1))) |> List.concat in
+    List.iter (fun row -> ignore (add row)) rows;
+    audit ();
+    let bytes = (Pool.staging_bytes ()).regular and work = Z.to_int (Pool.staging_total_ou ()) in
+    for i = 0 to 7 do
+      let bid = tx ~fee:(500 * (1 + pick 12)) ~message:(String.make (pick 9 * 24) 'y') (if i mod 2 = 0 then 1 else 8) 4 in
+      let regular = max (measured bid) (bytes + measured bid - (i mod 4) * measured bid) in
+      let limits = rules ~regular ~sender:regular ~duty:100000 ~duty_sender:100000 in
+      let ou = if i mod 3 = 0 then work + 10000 else work in
+      let count = List.length rows + (i mod 2) in
+      let actual = Pool.byte_plan limits ~ou_limit:(Z.of_int ou) ~tx_limit:count ~added:(usage bid)
+        bid (Transaction.ou_cost bid) (measured bid) |> Result.to_option |> Option.map (List.map (fun e -> Option.get (Pool.ordinary e.Pool.tx))) in
+      check (actual = reference regular ou count bid rows) "two price selection differs"
+    done
+  done;
+  Pool.clear ()
+
+let selection_bytes senders =
+  Pool.clear ();
+  for i = 1 to senders do ignore (add (tx (10 + i) 1)) done;
+  let room = (Pool.staging_bytes ()).regular in
+  let limits = rules ~regular:room ~sender:room ~duty:10000 ~duty_sender:10000 in
+  let item = tx ~fee:2000 9 1 in
+  let work = Transaction.ou_cost item and bytes = measured item and added = usage item in
+  let capacity = Pool.staging_total_ou () in
+  let pick () = match Pool.byte_plan limits ~ou_limit:capacity ~tx_limit:senders ~added item work bytes with
+    | Ok [_] -> () | _ -> failwith "expected one replacement" in
+  pick ();
+  let start = Gc.allocated_bytes () in
+  for _ = 1 to 8 do pick () done;
+  let bytes = (Gc.allocated_bytes () -. start) /. 8. in
+  Pool.clear ();
+  bytes
+
 let () =
   check_measure ();
   check_config ();
@@ -352,4 +436,10 @@ let () =
   check_duty_reserve ();
   check_replace ();
   check_lifecycle ();
+  check_prices ();
+  let small = selection_bytes 8 in
+  let senders = 1024 in
+  let large = selection_bytes senders in
+  check (large < float_of_int (senders * (Sys.word_size / 8))) "price selection copied the pool";
+  Printf.printf "event = price_selection small_bytes = %.0f large_bytes = %.0f\n%!" small large;
   print_endline "status = pass test = staging_bytes"

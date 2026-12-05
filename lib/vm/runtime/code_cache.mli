@@ -5,6 +5,6 @@ type key
 type 'a t
 
 val create : unit -> 'a t
-val key : mode:int -> point_ops:bool -> trusted:Program_attestation.key list -> string -> key
+val key : ?slots:bool -> mode:int -> point_ops:bool -> trusted:Program_attestation.key list -> string -> key
 val fits : key -> 'a -> bool
 val run : ?retain:('a -> 'a) -> 'a t -> key -> (unit -> ('a, 'e) result) -> ('a, 'e) result

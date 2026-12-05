@@ -182,7 +182,7 @@ let seed path =
     let retired = Z.sub Octra_core.Denomination.max_supply balance in
     ["emission_remaining", "0";
      "total_supply", Z.to_string balance;
-     E.standard_key, E.standard_name;
+     E.standard_key, "security_curve";
      E.activation_key, string_of_int emission_epoch;
      E.initial_key, "0";
      E.retired_key, Z.to_string retired]
@@ -201,9 +201,7 @@ let backend_at root store ledger step =
   expect "active account rules" (ctx.X.account_mode = G.Active);
   let backend =
     X.make_live_backend ~emission_policy:Octra_core.Emission_policy.Guard
-      ~emission_schedule:(Octra_core.Emission_schedule.Security_curve {
-        activation_epoch = emission_epoch;
-      })
+      ~emission_schedule:(Archive_terms.schedule emission_epoch)
       ~legacy_total_supply:(Z.to_string balance)
       ~sender_key_activation_epoch:0 ~validator_policy:policy ~fold store ledger
   in

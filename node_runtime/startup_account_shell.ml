@@ -103,18 +103,21 @@ let run_create_joining deps =
       "validator account = %s action = create_failed error = %s"
       deps.wallet_addr e
 
-let run deps =
+let run ~chain_id deps =
   match plan
           ~ledger_empty:(deps.ledger_empty ())
           ~observer_mode:deps.observer_mode
           ~wallet_present:(deps.wallet_present ())
           ~consensus_port_configured:(deps.consensus_port_configured ()) with
+  | Genesis_bootstrap when chain_id = "octra-mainnet" ->
+    invalid_arg "mainnet genesis is not a startup operation"
   | Genesis_bootstrap -> run_genesis deps; true
   | Observer_existing ->
     Octra_log.info "init"
       "observer mode = true local_account_creation = skipped epoch_production = skipped";
     false
-  | Create_joining_account -> run_create_joining deps; false
+  | Create_joining_account when chain_id <> "octra-mainnet" -> run_create_joining deps; false
+  | Create_joining_account
   | Skip_consensus_account ->
     Octra_log.info "init"
       "consensus mode = true local_account_creation = skipped reason = fund_with_transfer";

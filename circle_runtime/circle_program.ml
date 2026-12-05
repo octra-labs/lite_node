@@ -24,13 +24,13 @@ type descriptor = {
 }
 
 type octb = {
-  bytecode : Octra_vm.Contract_vm.instr array;
+  bytecode : Octra_vm.Program_vm.instr array;
   profile : Octra_vm.Code_check.profile;
 }
 
 type code =
   | Octb of octb
-  | Wasm_v1 of {
+  | Wasm of {
       code_b64 : string;
       code_raw : string;
       exports : Octra_core.Circle_wasm_host.export_info list;
@@ -94,17 +94,27 @@ let prune_loaded_cache loaded_cache =
       else begin Hashtbl.remove loaded_cache key; keep slots bytes rest end in
   keep loaded_cache_limit (32 * 1024 * 1024) entries
 
+let octb admitted = {
+  bytecode = Octra_vm.Code_check.code admitted;
+  profile = Octra_vm.Code_check.profile admitted;
+}
+
+let stored_read origin ~address ~view ~point_ops encoded raw project strict =
+  let matches () = Option.fold ~none:false
+    ~some:(fun reader -> Octra_core.Circle_origin.accepts reader ~address encoded) origin in
+  match strict with
+  | Error _ when not (Octra_vm.Program_envelope.is_program raw) && matches () ->
+    Octra_vm.Code_check.decode_archive ~view ~point_ops raw
+    |> Result.map project |> Result.map_error Octra_vm.Code_check.error_message
+  | _ -> strict
+
 let decode_bytecode ?(view = false) ?(trusted = []) ?(point_ops = false) code_b64 =
   try
     match
       Octra_vm.Code_check.decode_deploy
         ~view ~trusted ~point_ops (Base64.decode_exn code_b64)
     with
-    | Ok admitted ->
-      Ok {
-        bytecode = Octra_vm.Code_check.code admitted;
-        profile = Octra_vm.Code_check.profile admitted;
-      }
+    | Ok admitted -> Ok (octb admitted)
     | Error e -> Error (Octra_vm.Code_check.error_message e)
   with
   | (Stack_overflow | Out_of_memory) as error -> raise error
@@ -226,6 +236,7 @@ let yojson_of_descriptor (t : descriptor) =
   ]
 
 let describe
+    ?origin
     ?snapshot
     ?(manifest_profile = Octra_core.Circle_wasm_host.Manifest)
     ?(float_mode = Octra_core.Rule_graph.Prior)
@@ -262,9 +273,13 @@ let describe
               | Octra_core.Circles.Octb ->
                 begin
                   let* checked = Octra_core.Exec_resource.joined (fun () ->
-                    Octra_vm.Contract.methods_checked
+                    Octra_vm.Program.methods_checked
                       ~source:(Octra_vm.Program_envelope.is_program raw_code)
-                      ~trusted:[] ~point_ops:true raw_code) () in
+                      ~trusted:[] ~point_ops:true raw_code
+                    |> Result.map_error Octra_vm.Code_check.error_message
+                    |> stored_read origin ~address:circle_id ~view:true ~point_ops:true code_b64 raw_code
+                      (fun admitted -> let code = Octra_vm.Code_check.code admitted in
+                        Octra_vm.Program.extract_methods code, Array.length code)) () in
                   match checked with
                   | Ok (methods, _) ->
                     Lwt.return (Ok {
@@ -278,9 +293,9 @@ let describe
                         {name; view; execution = Standard}) methods;
                     })
                   | Error e ->
-                    Lwt.return (Error ("invalid circle bytecode: " ^ Octra_vm.Code_check.error_message e))
+                    Lwt.return (Error ("invalid circle bytecode: " ^ e))
                 end
-              | Octra_core.Circles.Wasm_v1 ->
+              | Octra_core.Circles.Wasm ->
                 let* wasm_descriptor_result =
                   Octra_core.Circle_wasm_host.describe
                     ~optional:true
@@ -322,6 +337,7 @@ let describe
     end
 
 let load
+    ?origin
     ?launch
     ?snapshot
     ?(optional = false)
@@ -346,7 +362,7 @@ let load
       ^ ":" ^ Option.fold ~none:"missing"
         ~some:(fun code -> Digestif.SHA256.(digest_string code |> to_hex)) code_opt in
     begin
-      match Hashtbl.find_opt loaded_cache cache_key with
+      match (if info.runtime = Octra_core.Circles.Wasm then Hashtbl.find_opt loaded_cache cache_key else None) with
       | Some entry ->
         let loaded = { entry.loaded with info } in
         Hashtbl.replace
@@ -377,7 +393,8 @@ let load
               | Octra_core.Circles.Octb ->
                 begin
                   let* checked = Octra_core.Exec_resource.joined ?launch
-                    (fun () -> decode_bytecode ~view:optional ~trusted ~point_ops code_b64) () in
+                    (fun () -> decode_bytecode ~view:optional ~trusted ~point_ops code_b64
+                      |> stored_read origin ~address:circle_id ~view:optional ~point_ops code_b64 raw_code octb) () in
                   match checked with
                   | Ok admitted ->
                     Lwt.return (Ok {
@@ -391,7 +408,7 @@ let load
                          (Octra_core.Circle_wasm_host.Rejected
                             ("invalid circle bytecode: " ^ e)))
                 end
-              | Octra_core.Circles.Wasm_v1 ->
+              | Octra_core.Circles.Wasm ->
                 let* wasm_descriptor_result =
                   Octra_core.Circle_wasm_host.describe
                     ~optional
@@ -428,7 +445,7 @@ let load
                               circle_id;
                               info;
                               code =
-                                Wasm_v1 {
+                                Wasm {
                                   code_b64;
                                   code_raw = raw_code;
                                   exports = wasm_descriptor.exports;

@@ -54,12 +54,12 @@ let test_intake () = List.iter (fun duty ->
         (Option.get tx.public_key) |> Result.get_ok;
       let seen = ref [] in
       let runtime = Rest.{swarm_ref = ref None;
-        proof_mode = (fun () -> Octra_core.Rule_graph.Prior);
-        compute_mode = (fun () -> Octra_core.Rule_graph.Prior);
-        settle_mode = (fun () -> Octra_core.Rule_graph.Prior);
-        marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
+        reward_state = (fun () -> Ok None);
+        proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
+        pin_duty = Test_workspace.no_duty_read;
+        check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
         signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
-        duty_head = (fun () -> Some (10L, Octra_core.Rule_graph.Prior));
+        duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (10L, Octra_core.Rule_graph.Prior); marks = false});
         preverify_admit = (fun tx -> seen := tx :: !seen; Ok ());
         save_drops = ignore; find_drop = (fun _ -> None); drops_by_addr = (fun _ ~limit:_ ~offset:_ -> [])} in
       let submit = Rest.add_tx_to_staging ~relay:false ~bft_mode:true runtime ledger in
@@ -130,11 +130,11 @@ let test_circle_intake () =
           (Option.get tx.public_key) |> Result.get_ok) [allowed; refused];
       let seen = ref [] in
       let drops = ref [] in
-      let runtime = Rest.{swarm_ref = ref None; duty_head = (fun () -> None);
-        proof_mode = (fun () -> Octra_core.Rule_graph.Prior);
-        compute_mode = (fun () -> Octra_core.Rule_graph.Prior);
-        settle_mode = (fun () -> Octra_core.Rule_graph.Prior);
-        marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
+      let runtime = Rest.{swarm_ref = ref None; duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false});
+        reward_state = (fun () -> Ok None);
+        proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
+        pin_duty = Test_workspace.no_duty_read;
+        check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
         signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
         preverify_admit = (fun tx -> seen := tx :: !seen; Ok ());
         save_drops = (fun rows -> drops := rows @ !drops);
@@ -202,6 +202,14 @@ let test_circle_intake () =
 
 let test_program_intake () =
   let module Lane = Octra_core.Resource_lanes in
+  let module G = Octra_core.Rule_graph in
+  let chain_id = "octra-mainnet" in
+  let plan = G.{anchor_epoch = 42; activation_epoch = 43; anchor_state_root = String.make 64 'a'} in
+  let root_at epoch = if epoch = 42 then G.Root plan.anchor_state_root else G.Missing in
+  let rows = G.startup_checks (G.create ~chain_id ~root_at) |> List.map (fun (row : G.check) ->
+    row.name, if row.name = "tx_network" then None else Some plan) in
+  let rules = G.open_table ~chain_id ~root_at ~round_epoch:(Some 43L) rows
+    ~table_hash:"80ae02e1cc9a915b22dd4e64030164bec40bba50f9f125d8061080493492a5fd" |> Result.get_ok in
   let budget = Lane.default_budget Lane.Program in
   let setting = "OCTRA_BFT_RELEASE_PROFILE" in
   let prior = Sys.getenv_opt setting in
@@ -219,17 +227,23 @@ let test_program_intake () =
         Ledger.add_account_with_pubkey ledger allowed.from (Z.of_int 100_000_000)
           (Option.get allowed.public_key) |> Result.get_ok;
         let seen = ref [] in
-        let mode = ref Octra_core.Rule_graph.Active in
-        let runtime = Rest.{swarm_ref = ref None; duty_head = (fun () -> None);
-          proof_mode = (fun () -> !mode);
-          compute_mode = (fun () -> Octra_core.Rule_graph.Prior);
-          settle_mode = (fun () -> Octra_core.Rule_graph.Prior);
-          marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
-          signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
+        let point = ref None in
+        let runtime = Rest.{swarm_ref = ref None; duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false});
+          reward_state = (fun () -> Ok None);
+          proof_mode = Lane.queue_after (Some rules) ~chain_id;
+          pin_duty = Test_workspace.no_duty_read;
+          check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
+          signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> !point);
           preverify_admit = (fun tx -> seen := tx :: !seen; Ok ());
           save_drops = (fun rows -> expect "unexpected queue drop" (rows = []));
           find_drop = (fun _ -> None); drops_by_addr = (fun _ ~limit:_ ~offset:_ -> [])} in
         let submit = Rest.add_tx_to_staging ~relay:false ~bft_mode:true runtime ledger in
+        List.iter (fun head ->
+          point := head;
+          expect "program queue accepted absent head" (submit allowed = Error "proof queue head unavailable");
+          expect "unknown queue head changed pool" (Pool.staging_size () = 0 && !seen = []))
+          [None; Some (-1L); Some Int64.max_int];
+        point := Some 42L;
         List.iter (fun ou ->
           let refused = call ~ou () in
           let result = submit refused in
@@ -248,10 +262,10 @@ let test_program_intake () =
            && Z.equal (Ledger.find ledger allowed.from).balance (Z.of_int 100_000_000));
         Pool.clear ();
         let refused = call ~ou:(Z.succ budget.max_ou) () in
-        mode := Octra_core.Rule_graph.Prior;
+        point := Some 41L;
         expect "prior program intake changed" (submit refused = Ok (Tx.hash refused));
         Pool.clear ();
-        mode := Octra_core.Rule_graph.Active;
+        point := Some 42L;
         expect "program non-bft policy changed"
           (Rest.add_tx_to_staging ~relay:false runtime ledger refused = Ok (Tx.hash refused)))))
     [Tx.ProgramExec; Tx.MultiExec])
@@ -268,11 +282,11 @@ let test_deploy_intake () =
     Fun.protect ~finally:(fun () -> Pool.clear (); Lwt_main.run (Store.close store)) (fun () ->
       let ledger = Ledger.create store in
       let mode = ref G.Prior in
-      let runtime = Rest.{swarm_ref = ref None; duty_head = (fun () -> None);
-        proof_mode = (fun () -> !mode); preverify_admit = (fun _ -> Ok ());
-        compute_mode = (fun () -> Octra_core.Rule_graph.Prior);
-        settle_mode = (fun () -> Octra_core.Rule_graph.Prior);
-        marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
+      let runtime = Rest.{swarm_ref = ref None; duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false});
+        reward_state = (fun () -> Ok None);
+        proof_mode = (fun _ -> Ok !mode); preverify_admit = (fun _ -> Ok ());
+        pin_duty = Test_workspace.no_duty_read;
+        check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
         signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
         save_drops = (fun rows -> expect "deploy replaced queue data" (rows = []));
         find_drop = (fun _ -> None); drops_by_addr = (fun _ ~limit:_ ~offset:_ -> [])} in
@@ -317,11 +331,11 @@ let test_circle_bytes () =
   let exact = {empty with Tx.message = Some (String.make size 'a')} in
   let larger = {empty with Tx.message = Some (String.make (size + 1) 'a')} in
   expect "circle byte count matches gate" (Lane.tx_bytes exact = budget.max_bytes);
-  expect "circle byte limit inclusive" (Lane.circle_check exact = Ok ());
+  expect "circle byte limit inclusive" (Lane.circle_check ~rate:Lane.Declared exact = Ok ());
   expect "circle byte excess refused"
-    (Lane.circle_check larger = Error "circle resource limit: bytes");
+    (Lane.circle_check ~rate:Lane.Declared larger = Error "circle resource limit: bytes");
   expect "circle policy leaves other lanes unchanged"
-    (Lane.circle_check {larger with Tx.op_type = ProgramExec; ou = Z.succ budget.max_ou} = Ok ())
+    (Lane.circle_check ~rate:Lane.Declared {larger with Tx.op_type = ProgramExec; ou = Z.succ budget.max_ou} = Ok ())
 
 let test_circle_selection () =
   let module Lane = Octra_core.Resource_lanes in
@@ -398,12 +412,12 @@ let test_delivery () =
         |> Result.get_ok;
       let checked = ref [] in
       let runtime = Rest.{swarm_ref = ref None;
-        proof_mode = (fun () -> Octra_core.Rule_graph.Prior);
-        compute_mode = (fun () -> Octra_core.Rule_graph.Prior);
-        settle_mode = (fun () -> Octra_core.Rule_graph.Prior);
-        marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
+        reward_state = (fun () -> Ok None);
+        proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
+        pin_duty = Test_workspace.no_duty_read;
+        check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
         signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
-        duty_head = (fun () -> Some (10L, Octra_core.Rule_graph.Prior));
+        duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (10L, Octra_core.Rule_graph.Prior); marks = false});
         preverify_admit = (fun value ->
           checked := value :: !checked;
           if Tx.verify value public then Ok () else Error "invalid duty signature");
@@ -413,17 +427,13 @@ let test_delivery () =
       let response, resolve = Lwt.task () in
       let reason = match failure with
         | Post.Retry reason | Post.Wait reason | Post.Refused reason -> reason in
-      let network = Delivery.{
-        broadcast = (fun frame -> frames := frame :: !frames);
-        post = (fun value ->
-          expect "HTTP post starts after staging and gossip"
-            (Pool.find_by_hash (Tx.hash value) = Some value
-             && List.length !frames = List.length !sent + 1);
-          sent := value :: !sent;
-          if List.length !sent = 1 then
-            if completion = `Immediate then Lwt.return_error failure else response
-          else Lwt.return_ok ());
-      } in
+      let deliver frame value =
+        expect "transport receives staged duty" (Pool.find_by_hash (Tx.hash value) = Some value);
+        frames := frame :: !frames;
+        sent := value :: !sent;
+        if List.length !sent = 1 then
+          if completion = `Immediate then Lwt.return_error failure else response
+        else Lwt.return_ok () in
       let clock, consumed = ref 0., ref false in
       let post = Post.create Post.{
         now = (fun () -> !clock); wait = (fun _ -> fst (Lwt.task ()));
@@ -433,7 +443,7 @@ let test_delivery () =
         warn = (fun reason -> warnings := reason :: !warnings);
       } in
       Fun.protect ~finally:(fun () -> Post.stop post; Lwt.cancel response) (fun () ->
-        let stage = Delivery.stage ~bft_mode:true runtime ledger in
+        let stage tx = Lwt_main.run (Delivery.stage ~bft_mode:true runtime ledger tx) in
         expect "malformed duty has no retained item" (Result.is_error (stage {tx with signature = "bad"}));
         expect "malformed duty has no effects"
           (!checked = [] && Pool.staging_size () = 0 && not (Post.pending post));
@@ -443,7 +453,7 @@ let test_delivery () =
         expect "queued duty has one identity" (Pool.find_by_hash (Tx.hash tx) = Some tx);
         let retry = Post.{retain = true; eligible = (fun _ -> Eligible);
           post = (fun ~current value ->
-            if current () then Delivery.retry ~bft_mode:true runtime ledger network value
+            if current () then Delivery.retry ~bft_mode:true runtime ledger ~deliver value
             else Lwt.return_error (Wait "delivery replaced"));
         } in
         Delivery.put ~retry post staged;
@@ -497,7 +507,7 @@ let test_delivery () =
               (hash = Tx.hash tx && tx_json = Yojson.Safe.to_string (Tx.to_yojson tx))
           | _ -> failwith "duty gossip decode") !frames;
         let sent_count, frame_count = List.length !sent, List.length !frames in
-        let refused = Lwt_main.run (Delivery.retry ~bft_mode:true runtime ledger network (alias tx)) in
+        let refused = Lwt_main.run (Delivery.retry ~bft_mode:true runtime ledger ~deliver (alias tx)) in
         expect "changed retry identity is refused"
           (refused = Error (Post.Refused "validator duty staging hash mismatch"));
         expect "changed retry has no network effects"
@@ -521,8 +531,8 @@ let test_proposal () =
       cached_head = (fun () -> Some (head (epoch - 1))); current_round = (fun () -> 0);
       parent_commit = (fun ~epoch_id:_ -> Ok None); frozen_bundle = (fun _ -> None);
       parent_txs = (fun _ -> None);
-      store_bundle = (fun ~proposal_id:_ ~tx_hashes:_ ~txs:_ ~receipts_json ->
-        expect "invalid envelope must not become a rejection receipt" (receipts_json = []));
+      publish_bundle = (fun block ->
+        expect "invalid envelope must not become a rejection receipt" (block.receipts_json = []); Ok ());
       staging_txs = (fun ?(circles = true) () ->
         if circles then [bad; good] else Octra_node_runtime.Circle_refill.without [bad; good]);
       admits_tx = (fun _ -> true);
@@ -604,11 +614,11 @@ let test_hold_intake () =
         let rows = ref [] in
         let point () = Some (Int64.of_int !current) in
         let runtime = Rest.{swarm_ref = ref None; signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = point;
-          compute_mode = (fun () -> Octra_core.Rule_graph.Prior);
-          settle_mode = (fun () -> Octra_core.Rule_graph.Prior);
-          marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
-          proof_mode = (fun () -> Octra_core.Rule_graph.Prior);
-          duty_head = (fun () -> Some (10L, Octra_core.Rule_graph.Prior));
+          reward_state = (fun () -> Ok None);
+          pin_duty = Test_workspace.no_duty_read;
+          check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
+          proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
+          duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (10L, Octra_core.Rule_graph.Prior); marks = false});
           preverify_admit = (fun tx -> seen := tx :: !seen; Ok ());
           save_drops = (fun drops -> rows := drops @ !rows);
           find_drop = (fun _ -> None); drops_by_addr = (fun _ ~limit:_ ~offset:_ -> [])} in
@@ -821,7 +831,7 @@ let test_hold_growth () =
         (state = Some (Pool.Wait_preview {after; attempts = min 6 count; expires_at = expires}));
       let fields = Octra_node_runtime.Tx_view.transaction_lookup_response
         ?queue_state:state ~decode_message:Fun.id ~hash
-        (Octra_node_runtime.Tx_view.Lookup_pending tx) |> Result.get_ok |> Yojson.Safe.Util.to_assoc in
+        (Octra_node_runtime.Tx_view.Lookup_pending (Exact tx)) |> Result.get_ok |> Yojson.Safe.Util.to_assoc in
       expect "RPC hold fields missing"
         (List.assoc "stage_status" fields = `String "waiting_preview"
          && List.assoc "resume_after_epoch" fields = `Intlit (Int64.to_string after)
@@ -846,6 +856,7 @@ let test_hold_growth () =
 let () =
   Mirage_crypto_rng_unix.use_default ();
   let cases = match Array.to_list Sys.argv with
+    | [_; "--delivery"] -> ["delivery", test_delivery]
     | [_; "--intake-ready"] ->
       ["hold_capacity", (fun () -> test_hold_capacity ~send:(function
         | Pool.Preview.Ready (head, hash) -> Pool.Preview.send (Check (head, hash))

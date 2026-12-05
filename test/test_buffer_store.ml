@@ -47,7 +47,7 @@ let rows size shared generation owner =
 
 let state store owners =
   Lwt_list.map_s (fun owner ->
-    let* table = S.load_contract_storage store owner in
+    let* table = S.load_program_storage store owner in
     Lwt.return (owner, S.sorted_storage_pairs table)) owners
 
 let snapshot output name store owners =
@@ -108,7 +108,7 @@ let run output size count shared =
   let values generation = List.mapi (fun index owner ->
     owner, if size = 0 then [] else rows size shared generation index) owners in
   let write store values () = Lwt_list.iter_s (fun (owner, rows) ->
-    S.save_contract_storage store owner (Hashtbl.of_seq (List.to_seq rows))) values in
+    S.save_program_storage store owner (Hashtbl.of_seq (List.to_seq rows))) values in
   let path = Filename.concat output "store" in
   need "store already exists" (not (Sys.file_exists path));
   let* store = S.open_store ~fresh:true path in
@@ -175,7 +175,7 @@ let run output size count shared =
   save (Filename.concat output "result.json") (`Assoc ["status", `String "passed";
     "payload_bytes", `Int size; "owners", `Int count; "shared_contents", `Bool shared;
     "slots_per_owner", `Int 16; "keep_test_epochs", `Int 9;
-    "production_keep_epochs", `Int S.gc_keep_epochs; "final", final;
+    "production_keep_epochs", (match S.gc_keep_epochs with Some keep -> `Int keep | None -> `Null); "final", final;
     "storage_only", `Bool true; "pool_execution", `Bool false;
     "proofs_generated", `Int 0; "production_fix", `Bool false]);
   Lwt.return_unit

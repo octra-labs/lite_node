@@ -1,0 +1,7 @@
+(rule
+ (target Cargo.toml)
+ (action (copy %{dep:vault_workspace.toml} %{target})))
+
+(rule
+ (target Cargo.lock)
+ (action (copy %{dep:rust_circle_vault/Cargo.lock} %{target})))

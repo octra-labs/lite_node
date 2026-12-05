@@ -44,7 +44,7 @@ let decode_read call raw =
     let signature = Octra_net.Oce1.get_sig64 cursor in
     if digest <> Protocol.call_sign_bytes call || signature <> call.Protocol.signature then
       invalid_arg "compute read call differs";
-    let validators = Octra_net.Oce1.get_string_bounded
+    let validators = Octra_net.Oce1.get_string_limited
       ~max:Octra_core.Compute_history.max_context_bytes cursor
       |> Octra_consensus.C_codec.decode_validator_set in
     check_set call validators;
@@ -77,11 +77,11 @@ let decode_scope raw =
   if String.length raw > Octra_core.Compute_history.max_context_bytes then
     invalid_arg "compute scope size";
   Octra_net.Oce1.decode (fun cursor ->
-    let call = Octra_net.Oce1.get_string_bounded
+    let call = Octra_net.Oce1.get_string_limited
       ~max:Octra_core.Compute_history.max_context_bytes cursor
       |> Protocol.decode |> function Protocol.Call call -> call
         | _ -> invalid_arg "compute scope call" in
-    let context = Octra_net.Oce1.get_string_bounded
+    let context = Octra_net.Oce1.get_string_limited
       ~max:Octra_core.Compute_history.max_context_bytes cursor in
     call, decode_read call context) raw
 
@@ -147,7 +147,7 @@ let decode wire =
     invalid_arg "compute record size";
   Octra_net.Oce1.decode (fun cursor ->
     let get () = Protocol.decode
-      (Octra_net.Oce1.get_string_bounded ~max:263_168 cursor) in
+      (Octra_net.Oce1.get_string_limited ~max:263_168 cursor) in
     let get_list limit convert =
       let count = Octra_net.Oce1.get_u16 cursor in
       if count > limit then invalid_arg "compute record count";
@@ -173,9 +173,9 @@ let decode wire =
     let validators =
       if Octra_net.Oce1.remaining cursor = 0 then None
       else begin
-        if Octra_net.Oce1.get_string_bounded ~max:10 cursor <> "validators" then
+        if Octra_net.Oce1.get_string_limited ~max:10 cursor <> "validators" then
           invalid_arg "compute record extension";
-        let raw = Octra_net.Oce1.get_string_bounded
+        let raw = Octra_net.Oce1.get_string_limited
           ~max:Octra_core.Compute_history.max_job_bytes cursor in
         let validators = Octra_consensus.C_codec.decode_validator_set raw in
         check_set call validators;

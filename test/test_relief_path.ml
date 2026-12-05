@@ -719,7 +719,7 @@ let test_snapshot () =
     let image_header = {cert.header with proposed_state_root = parent.header.proposed_state_root} in
     let image_final = finalize selected 65 image_header in
     let parent_commit = C.{certificate = C.certificate_of_finalize image_final; validator_set = selected} in
-    let floor = get (Floor.create ~chain_id:chain ~epoch:(Int64.to_int height)
+    let floor = get (Floor.create ~rules:None ~chain_id:chain ~epoch:(Int64.to_int height)
       ~state_root:folded ~ledger_state_root:proof.ledger_state_root ~txid_hi:0L
       ~config_hash:(hex "config")
       ~validator_set_hash:(Octra_node_runtime.Text.raw_to_hex
@@ -745,7 +745,8 @@ let test_snapshot () =
     M.write_json (Sync.anchor_path imported) (M.certificate_json published);
     let seed () = Seed.seed ~data_dir:imported ~chain_id:chain ~floor:(Ok (Some loaded))
       ~head:(Int64.to_int height) ~root:(Some folded) ~txid:(Some 0L)
-      ~trusted:(fun () -> Ok trusted) ~exporters:(fun () -> Ok trusted) ~active:source in
+      ~authority:(fun () -> Ok Octra_node_runtime.Sync_cert.{chain; config = published.checkpoint.config_hash;
+        validators = trusted; exporters = trusted; rules = None}) ~active:source in
     check "snapshot seeds journal" (seed () = Ok Seed.Seeded);
     check "snapshot seed repeats" (seed () = Ok Seed.Current);
     check "snapshot seeds relief" (Octra_consensus.C_relief_log.latest
@@ -814,7 +815,8 @@ let test_snapshot () =
         let open Lwt.Syntax in
         let* saved = Chain.keep_relief wrong set final in
         match saved with Ok () -> Lwt.return_unit | Error why -> Lwt.fail_with why in
-      let runtime = N.Consensus_finality_runtime.create_node_runtime ~before_apply
+      let rules = Octra_core.Rule_graph.create ~chain_id:chain ~root_at:(fun _ -> failwith "unexpected rule anchor") in
+      let runtime = N.Consensus_finality_runtime.create_node_runtime ~rules ~before_apply
         N.Consensus_finality_runtime.{
           committed_epoch_root_raw = (fun epoch -> if epoch = !head then Some next.header.proposed_state_root else None);
           data_dir = directory; bundles = N.Consensus_bundle_cache.node_runtime cache;

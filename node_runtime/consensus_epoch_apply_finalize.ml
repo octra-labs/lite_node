@@ -5,7 +5,9 @@ module Footer = Consensus_epoch_apply_footer
 module Tree = Consensus_epoch_apply_tree
 
 type effects = {
+  rules : Octra_core.Rule_graph.t option;
   footer : Footer.node_deps;
+  timed : Octra_core.Epoch_exec.env -> Z.t list -> Octra_core.Reward_epoch.result Lwt.t;
   tree : Tree.finalize_effects;
   hash : unit -> string Lwt.t;
 }
@@ -24,7 +26,8 @@ type input = {
   ready_state_root_at : int -> string option Lwt.t;
   ready_max_lag : int;
   confirmed_fees : Z.t;
-  confirmed_txs : Octra_core.Transaction.t list;
+  paid_fees : Z.t list;
+  confirmed_txs : Octra_core.Transaction.request list;
   deferred_count : int;
   short : string -> string;
 }
@@ -43,14 +46,20 @@ type node_effects = {
   get_meta : string -> string option;
 }
 
-let node_effects deps =
+let node_effects ?rules =
+  let reader = Consensus_profile.execution_reader rules Sys.getenv_opt in
+  fun ?voting_set ?closing deps ->
+  let execution_profile = match reader with Ok read -> read | Error reason -> failwith reason in
   let live_backend =
-    Octra_core.Epoch_exec.make_live_backend
-      ~execution_profile:(fun ~chain_id ~epoch ->
-        Consensus_profile.execution_profile ~chain_id ~epoch Sys.getenv_opt)
-      deps.store deps.ledger
+    Octra_core.Epoch_exec.make_live_backend ?rules ?closing ~execution_profile deps.store deps.ledger
   in
   {
+    rules;
+    timed = (fun env paid ->
+      let open Lwt.Syntax in
+      let backend = {live_backend with voting_set} in
+      let* backend = Octra_core.Epoch_exec.reward_backend ~backend ~env in
+      Octra_core.Epoch_exec.settle_timed_epoch ~backend ~env ~paid);
     footer = {
       get_meta = deps.get_meta;
       set_meta = (fun key value ->
@@ -81,8 +90,12 @@ let node_effects deps =
 
 let run effects input =
   let open Lwt.Syntax in
+  let timed = Octra_core.Reward_profile.active effects.rules ~chain_id:input.chain_id ~epoch:input.epoch_id
+    |> Octra_core.Reward_payout.unwrap in
   let* footer =
-    Footer.run_node
+    Footer.run_node ?rules:effects.rules
+      ?timed:(if timed then Some effects.timed else None)
+      ~paid:input.paid_fees
       effects.footer
       {
         chain_id = input.chain_id;

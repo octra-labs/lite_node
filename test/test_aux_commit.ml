@@ -16,7 +16,7 @@ let save_aux chain epoch =
     ~epoch_id:epoch ~ts:(float_of_int epoch);
   List.iter (fun label ->
     Case.SC.save_receipt chain ~tx_hash:(Case.hash label)
-      ~contract_addr:"octPROGRAM" ~method_name:"run" ~success:true
+      ~program_addr:"octPROGRAM" ~method_name:"run" ~success:true
       ~effort_used:1 ~events_json:(`List []) ~error:None ~epoch_id:epoch)
     (if epoch = 0 then ['a'] else ['a'; 'b']);
   List.iter (fun label ->
@@ -29,14 +29,14 @@ let save_aux chain epoch =
 let check_aux dir expected =
   Case.with_stores dir (fun chaindata _ ->
     let receipt hash = Lwt_main.run
-      (Octra_vm.Contract_rpc.receipt ~chaindata ~tx_hash:(Case.hash hash)) in
+      (Octra_vm.Program_rpc.receipt ~chaindata ~tx_hash:(Case.hash hash)) in
     let epoch = function
       | None -> None
       | Some (_, _, _, _, _, _, epoch, _) -> Some epoch in
     let rejected label = epoch (Case.SC.get_rejected_tx chaindata (Case.hash label)) in
     let future_rows = Case.SC.rejected_by_epoch_rows chaindata 1 ~limit:100 ~offset:0 in
     let current = rejected 'd' in
-    let receipt_epoch = match Case.SC.get_contract_receipt chaindata ~tx_hash:(Case.hash 'a') with
+    let receipt_epoch = match Case.SC.get_program_receipt chaindata ~tx_hash:(Case.hash 'a') with
       | Some (`Assoc fields) -> List.assoc_opt "epoch" fields
       | _ -> None in
     let checks = [
@@ -67,7 +67,7 @@ let child action =
       Unix._exit 2)
   | pid -> Case.wait pid
 
-let commit ?(rollback = true) ?(legacy = false) dir head point mode = child (fun () ->
+let commit ?(rollback = true) ?(legacy = false) ?(term = false) dir head point mode = child (fun () ->
   Case.with_stores dir (fun chaindata store ->
     let ledger = Ledger.create store in
     let pre_state_root = Option.get (Lwt_main.run (Case.SI.get_head_hash store)) in
@@ -97,7 +97,7 @@ let commit ?(rollback = true) ?(legacy = false) dir head point mode = child (fun
       total_reward = Z.zero; proposer_total = Z.zero; each_validator = Z.zero;
       reward_burned = Z.zero; excluded = [];
       remainder = Z.zero; new_emission_remaining = Z.zero;
-      new_total_supply = Z.zero; new_supply_retired = Z.zero;
+      new_total_supply = Some Z.zero; new_supply_retired = Z.zero;
       supply_tracking_active = false;
     } in
     let deps = Commit.{
@@ -107,6 +107,8 @@ let commit ?(rollback = true) ?(legacy = false) dir head point mode = child (fun
       exit = (fun () -> failwith "unexpected delayed exit");
     } in
     let observed = ref false in
+    let sent, wake = Lwt.wait () in
+    let resume, release = Lwt.wait () in
     let interrupt event =
       if event = point then begin
         observed := true;
@@ -148,6 +150,7 @@ let commit ?(rollback = true) ?(legacy = false) dir head point mode = child (fun
           original.write_wal (Case.Wal.of_json bytes)
         end else original.write_wal entry);
       Commit.chaos = (fun event ->
+        if term && event = "after_wal" then Unix.kill (Unix.getpid ()) Sys.sigterm;
         if not rollback then interrupt event;
         if rollback && mode <> "success" && event = "after_chaindata_committed" then raise Commit_stop);
       commit_chaindata_batch = (fun anchor ->
@@ -158,6 +161,10 @@ let commit ?(rollback = true) ?(legacy = false) dir head point mode = child (fun
         interrupt "before_retire";
         original.retire_auxiliary head;
         interrupt "after_retire");
+      commit_irmin_batch = (fun message ->
+        let open Lwt.Syntax in
+        let* () = if term then resume else Lwt.return_unit in
+        original.commit_irmin_batch message);
       delete_wal = (fun epoch ->
         interrupt "before_commit_wal";
         original.delete_wal epoch;
@@ -165,7 +172,7 @@ let commit ?(rollback = true) ?(legacy = false) dir head point mode = child (fun
     } in
     let stopped =
       try
-        Lwt_main.run (Commit.run_commit ~effects ~failure_effects {
+        let apply () = Commit.run_commit ~effects ~failure_effects {
           epoch_id = 1; pre_state_root; post_state_root; post_consensus_root;
           prev_state_root = head.state_root; parent_commit; start_txid; tx_count = 1;
           finalized_by = "octFROM"; finalized_at = 1.;
@@ -176,9 +183,30 @@ let commit ?(rollback = true) ?(legacy = false) dir head point mode = child (fun
             reward_members = [{reward_address = "octFROM"; reward_public_key = None;
               reward_weight = Z.one}]};
           epoch_receipts_json = []; commit_id = "inline-cut"; prev_generation = 0;
+          prior_epoch = 0;
           planned_txid_hi = start_txid; epoch_index_hash; epoch_index_root;
           progress = Commit.commit_progress ();
-        });
+        } in
+        if not term then Lwt_main.run (apply ()) else begin
+          let module V = Octra_node_runtime.Epoch_visibility in
+          let state = V.create () in
+          V.with_term state (fun wait ->
+            let id = Lwt_unix.on_signal Sys.sigterm (fun _ -> Lwt.wakeup_later wake ()) in
+            Fun.protect ~finally:(fun () -> Lwt_unix.disable_signal_handler id) (fun () ->
+              Lwt_main.run (Lwt_unix.with_timeout 5. (fun () ->
+                let open Lwt.Syntax in
+                let writer = V.try_apply state apply in
+                let closed = wait () in
+                let* () = sent in
+                let* () = Lwt.pause () in
+                Case.expect "signal released unfinished commit" (Lwt.is_sleeping closed);
+                Case.expect "signal test missed active WAL" (List.length (Case.Wal.read_pending dir) = 1);
+                Lwt.wakeup release ();
+                let* () = closed in
+                Case.expect "signal released unfinished commit" (Lwt.state writer = Lwt.Return (V.Applied ()));
+                Case.expect "signal left epoch journal" (Case.Wal.read_pending dir = []);
+                Lwt.return_unit))))
+        end;
         false
       with Commit_stop | Cut_error -> true in
     Case.expect "inline commit failure was suppressed" (stopped = (mode <> "success"));
@@ -366,6 +394,14 @@ let run_cut_prefix root kind stop after mode =
 
 let run root =
   let failed = ref false in
+  let dir, head = prepare root "term" in
+  Case.expect "signal interrupted epoch commit"
+    (commit ~term:true dir head "control" "success" = Unix.WEXITED 0);
+  let saved = Option.get (Case.HM.load dir) in
+  Case.expect "signal lost committed epoch" (saved.epoch_id = 1 && saved.txid_hi = Int64.succ head.txid_hi);
+  Case.expect "signal left recovery work" (Case.Wal.read_pending dir = [] && Case.Marker.read_marker dir = None);
+  Case.expect "restart changed committed epoch" (Case.recover dir = Unix.WEXITED 0 && Case.HM.load dir = Some saved);
+  check_aux dir 1;
   completed_wal root;
   List.iter (fun (point, expected) ->
     run_forward ~old_head:true root point "kill" expected)

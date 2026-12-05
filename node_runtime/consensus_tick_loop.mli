@@ -7,7 +7,7 @@ type deps = {
   current_epoch : unit -> int;
   consensus_finalized : unit -> bool;
   find_finalized : int -> Octra_consensus.C_types.finalize option;
-  cached_bundle_for_pid : string -> bool;
+  has_body : Octra_consensus.C_types.epoch_header -> bool;
   header_has_empty_bundle : Octra_consensus.C_types.epoch_header -> bool;
   store_empty_bundle_for_header : Octra_consensus.C_types.epoch_header -> unit;
   queue_missing_bundle : target_epoch:int64 -> reason:string -> unit;

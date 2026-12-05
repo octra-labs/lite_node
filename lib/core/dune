@@ -8,11 +8,12 @@
  (foreign_archives octra_circle_wasm_host)
  (c_library_flags (:include circle_wasm_native_clib_flags.sexp))
  (libraries
+  issue_source
   lwt lwt.unix unix
   cohttp-lwt-unix
   base64
   yojson
-  zarith
+  zarith psq
   uri
   lmdb
   irmin-pack.unix

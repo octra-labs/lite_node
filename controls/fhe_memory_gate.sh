@@ -17,11 +17,11 @@ if [ "${1:-}" = "--recrypt" ]; then
 fi
 if [ "${1:-}" = "--bytes" ]; then
   opam exec -- python3 "$ROOT/controls/lib/gc_build.py" -- dune build --cache=disabled --root "$ROOT" --build-dir "$BUILD_DIR" -j1 \
-    test/test_contract_rpc_guard.exe test/test_view_root.exe test/test_byte_work.exe \
+    test/test_program_rpc_guard.exe test/test_view_root.exe test/test_byte_work.exe \
     test/test_byte_modes.exe test/test_int_text.exe test/test_decode_work.exe \
     test/test_vector_space.exe \
     bin/octra_pvac_worker.exe
-  opam exec -- "$BUILD_DIR/default/test/test_contract_rpc_guard.exe" --bytes
+  opam exec -- "$BUILD_DIR/default/test/test_program_rpc_guard.exe" --bytes
   opam exec -- "$BUILD_DIR/default/test/test_view_root.exe" --bytes
   opam exec -- "$BUILD_DIR/default/test/test_byte_work.exe"
   opam exec -- "$BUILD_DIR/default/test/test_byte_modes.exe"
@@ -54,7 +54,7 @@ opam exec -- python3 "$ROOT/controls/lib/gc_build.py" -- dune build --cache=disa
   test/test_fhe_task.exe test/test_fhe_memory.exe test/test_fhe_work.exe test/test_vm_effects.exe \
   test/native_math.exe test/test_cipher_views.exe test/test_circle_program.exe \
   test/test_native_alloc.exe test/test_proof_wait.exe test/test_pvac_verify_worker.exe \
-  test/test_contract_rpc_guard.exe test/test_view_root.exe test/test_vm_transition.exe \
+  test/test_program_rpc_guard.exe test/test_view_root.exe test/test_vm_transition.exe \
   test/vault.wasm \
   test/test_private_transition_receipt.exe test/test_epoch_exec_reward_atomic.exe \
   test/test_run_exit.exe test/test_journal_hash.exe test/test_catchup_shell.exe \
@@ -75,11 +75,11 @@ opam exec -- sh test/fd_limit.sh "$BUILD_DIR/default/test/test_pvac_verify_worke
 opam exec -- "$BUILD_DIR/default/test/test_private_transition_receipt.exe" migration_retry
 opam exec -- "$BUILD_DIR/default/test/test_proof_wait.exe"
 opam exec -- "$BUILD_DIR/default/test/test_vm_transition.exe"
-opam exec -- "$BUILD_DIR/default/test/test_contract_rpc_guard.exe"
+opam exec -- "$BUILD_DIR/default/test/test_program_rpc_guard.exe"
 opam exec -- python3 "$ROOT/controls/lib/gc_build.py" -- dune runtest --cache=disabled --root "$ROOT" --build-dir "$BUILD_DIR" \
   --force -j1 test/test_circle_view_cap
 "$BUILD_DIR/default/test/native_math.exe"
 opam exec -- "$BUILD_DIR/default/test/test_cipher_views.exe"
 sh controls/proof_gate.sh formal/coq/aux_restore.v formal/coq/fhe_work.v formal/coq/r1cs_build.v \
-  formal/coq/fhe_queue.v formal/coq/proof_wait.v formal/coq/recrypt.v
+  formal/coq/fhe_queue.v formal/coq/proof_wait.v formal/coq/recrypt.v formal/coq/point_scales.v
 printf 'event = gate name = fhe_memory status = passed\n'

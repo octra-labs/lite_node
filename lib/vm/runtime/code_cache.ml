@@ -3,6 +3,7 @@
 
 type key = {
   mode : int;
+  slots : bool;
   point_ops : bool;
   trusted : Program_attestation.key list;
   raw : string;
@@ -22,12 +23,12 @@ let max_bytes = 32 * 1024 * 1024
 
 let create () = { entries = []; lock = Mutex.create () }
 
-let key ~mode ~point_ops ~trusted raw =
-  { mode; point_ops; trusted; raw;
+let key ?(slots = false) ~mode ~point_ops ~trusted raw =
+  { mode; slots; point_ops; trusted; raw;
     hash = Digestif.SHA256.(digest_string raw |> to_raw_string) }
 
 let same left right =
-  left.mode = right.mode && left.point_ops = right.point_ops
+  left.mode = right.mode && left.slots = right.slots && left.point_ops = right.point_ops
   && String.equal left.hash right.hash && left.trusted = right.trusted
   && String.equal left.raw right.raw
 

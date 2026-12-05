@@ -169,13 +169,13 @@ if [ "${1:-}" = "--consensus" ]; then
   opam exec -- python3 "$ROOT/controls/lib/gc_build.py" -- dune build --cache=disabled --root "$ROOT" --build-dir "$BUILD_DIR" -j1 \
     test/test_byte_work.exe test/test_vm_effects.exe test/test_vm_transition.exe \
     test/test_rule_graph.exe test/test_consensus_profile_golden.exe \
-    test/test_contract_rpc_guard.exe
+    test/test_program_rpc_guard.exe
   opam exec -- python3 "$ROOT/controls/lib/gc_build.py" -- dune build --cache=disabled --root "$ROOT" --build-dir "$BUILD_DIR" -j1 \
     test/test_circle_program.exe
   opam exec -- "$ROOT/$BUILD_DIR/default/test/test_byte_work.exe"
   opam exec -- "$ROOT/$BUILD_DIR/default/test/test_vm_effects.exe"
   opam exec -- "$ROOT/$BUILD_DIR/default/test/test_vm_transition.exe" --bytes
-  opam exec -- "$ROOT/$BUILD_DIR/default/test/test_contract_rpc_guard.exe" --bytes
+  opam exec -- "$ROOT/$BUILD_DIR/default/test/test_program_rpc_guard.exe" --bytes
   opam exec -- "$ROOT/$BUILD_DIR/default/test/test_rule_graph.exe"
   opam exec -- "$ROOT/$BUILD_DIR/default/test/test_circle_program.exe" --inspect
   opam exec -- "$ROOT/$BUILD_DIR/default/test/test_circle_program.exe" --events

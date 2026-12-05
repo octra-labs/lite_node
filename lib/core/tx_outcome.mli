@@ -1,22 +1,28 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-type rejection = {
+type 'a refused = {
   position : int;
-  tx : Transaction.t;
+  tx : 'a;
   error_type : string;
   reason : string;
   charged : bool;
 }
 
-type partition = {
+type rejection = Transaction.t refused
+
+type 'a rows = {
   preverify : string list;
-  rejections : rejection list;
+  rejections : 'a refused list;
 }
 
-type item =
+type partition = Transaction.t rows
+
+type 'a note =
   | Preverify of string
-  | Rejection of rejection
+  | Rejection of 'a refused
+
+type item = Transaction.t note
 
 val encode_rejection : rejection -> string
 val parse : string -> (item, string) result
@@ -46,3 +52,19 @@ val decode_final :
   (partition, string) result
 val encode : string list -> rejection list -> string list
 val equal : rejection list -> rejection list -> bool
+
+val verify_replay : inputs:Transaction.t list -> confirmed:Transaction.t list -> rejections:rejection list ->
+  observed:Transaction.t list -> charged:Transaction.t list -> (Transaction.t * string * string) list ->
+  (unit, string) result
+
+module Signed : sig
+  val build : ?charged:Transaction.request list -> inputs:Transaction.request list ->
+    (Transaction.request * string * string) list -> (Transaction.request refused list, string) result
+  val encode : string list -> Transaction.request refused list -> string list
+  val split : string list -> (Transaction.request rows, string) result
+  val merge : confirmed:Transaction.request list -> rejections:Transaction.request refused list ->
+    (Transaction.request list, string) result
+  val verify_replay : inputs:Transaction.request list -> confirmed:Transaction.request list ->
+    rejections:Transaction.request refused list -> observed:Transaction.request list -> charged:Transaction.request list ->
+    (Transaction.request * string * string) list -> (unit, string) result
+end

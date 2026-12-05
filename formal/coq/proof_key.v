@@ -523,3 +523,52 @@ Print Assumptions switch_stored_key.
 Print Assumptions switch_amount.
 Print Assumptions switch_value.
 Print Assumptions switch_supply.
+
+Module WalletSeries.
+Section Terms.
+Context {A : Type} (step : A -> A) (first : A).
+
+Fixpoint advance n (x : A) :=
+  match n with O => x | S i => step (advance i x) end.
+
+Lemma advance_sum a b x : advance (a + b) x = advance a (advance b x).
+Proof. induction a; simpl; congruence. Qed.
+
+Lemma returns_multiple d q : advance d first = first ->
+  advance (q * d) first = first.
+Proof. intro closed. induction q; [reflexivity|].
+  simpl Nat.mul. rewrite advance_sum, IHq. exact closed. Qed.
+
+Lemma returns_remainder n d : 0 < d -> advance d first = first ->
+  advance n first = advance (n mod d) first.
+Proof.
+  intros positive closed. pose proof (Nat.div_mod n d ltac:(lia)) as split.
+  replace n with (n mod d + n / d * d) at 1 by lia.
+  rewrite advance_sum, returns_multiple by assumption. reflexivity.
+Qed.
+
+Lemma proper_remainder d : 2 <= d < 337 -> 0 < 337 mod d.
+Proof.
+  intros range. assert (table : forallb (fun k => 0 <? 337 mod k) (seq 2 335) = true)
+    by (vm_compute; reflexivity).
+  apply forallb_forall with (x := d) in table; [apply Nat.ltb_lt; exact table|].
+  apply in_seq. lia.
+Qed.
+
+Theorem first_return : step first <> first -> advance 337 first = first ->
+  forall k, 0 < k < 337 -> advance k first <> first.
+Proof.
+  intros moves closed k. induction k as [k ih] using lt_wf_ind.
+  intros range returned. destruct (Nat.eq_dec k 1) as [same|other].
+  - subst. exact (moves returned).
+  - pose proof (proper_remainder k ltac:(lia)) as positive.
+    pose proof (Nat.mod_upper_bound 337 k ltac:(lia)) as smaller.
+    apply (ih (337 mod k) smaller ltac:(lia)).
+    rewrite <- (returns_remainder 337 k ltac:(lia) returned). exact closed.
+Qed.
+End Terms.
+Example composite_closes_early :
+  negb false <> false /\ advance negb 4 false = false /\ advance negb 2 false = false.
+Proof. repeat split; discriminate. Qed.
+Print Assumptions first_return.
+End WalletSeries.

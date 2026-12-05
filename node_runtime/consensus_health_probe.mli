@@ -76,7 +76,8 @@ val peer_roots : weights:C_driver.root_weights ->
   C_driver.epoch_root_response_record list -> majority list
 val own_root_proved : weights:C_driver.root_weights -> local_root:string ->
   C_driver.epoch_root_response_record list -> bool
-val target_ceiling : head:int64 -> head_time:float option -> now:float ->
+val target_ceiling : time_for:(epoch_id:int64 -> Octra_consensus.Epoch_time.rule) ->
+  head:int64 -> head_time:float option -> now:float ->
   allowance:int -> int64 option
 val peer_target : weights:C_driver.root_weights -> ceiling:int64 ->
   C_driver.epoch_root_response_record list -> int64 option

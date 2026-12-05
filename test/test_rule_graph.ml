@@ -850,6 +850,8 @@ let () =
       parameters = Octra_core.Validator_policy.parameters;
       snapshot_interval = 64L;
       evidence_epochs = Octra_core.Validator_policy.evidence_epochs;
+      exit_wait = Octra_core.Validator_policy.exit_wait;
+      exit_window = Octra_core.Validator_policy.exit_window;
     }
   in
   require

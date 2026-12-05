@@ -1,0 +1,22 @@
+[package]
+name = "octra-owner-proof"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+resolver = "2"
+
+[[test]]
+name = "output_pipe"
+harness = false
+
+[dependencies]
+hex = "=0.4.3"
+sha2 = "=0.10.9"
+sp1-sdk = { version = "=6.10.0", features = ["native-gnark"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.release]
+debug = 0
+incremental = false

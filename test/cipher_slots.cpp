@@ -150,14 +150,63 @@ static int emit_large(const char* path) {
     return 0;
 }
 
-static int history_images() {
+static pvac::Cipher history_part(const pvac::PubKey& pk, const pvac::SecKey& sk,
+    pvac::Fp value, pvac::SeedableRng& rng) {
+    using namespace pvac;
+    Layer layer{};
+    layer.rule = RRule::BASE;
+    layer.seed.nonce = rng.nonce128();
+    layer.seed.ztag = prg_layer_ztag(pk.canon_tag, layer.seed.nonce);
+    auto mask = prf_R_slots(pk, sk, layer.seed, 1);
+    auto budget = entropy::Budget::compute(pk.prm, 0);
+    delta::Gen gen{pk, sk, layer.seed};
+    auto noise = delta::Set::make(gen, budget, 1);
+    layer.R_com = compute_R_com_base(pk.canon_tag, layer.seed.ztag, layer.seed.nonce.lo, layer.seed.nonce.hi, mask);
+    compute_layer_PC(layer, sk, mask, 1);
+    layer.R_PC.clear();
+    idx::Selector sel(pk.prm.B);
+    graph::Emitter emit{pk, layer.seed};
+    graph::SigEdge sig(pk, sel);
+    auto nodes = sig.build(field::Op::sub({value}, noise.agg), rng);
+    auto edges = nodes.fmap([&](const graph::SigNode& n) {
+        return emit(static_cast<uint16_t>(n.pos), n.pol, field::Op::mul(n.coef, mask), rng);
+    });
+    graph::N2Edge pair(pk, sel);
+    for (int i = 0; i < budget.n2; ++i)
+        edges += graph::realize(emit, mask, pair.build(noise[i], 1, rng), rng);
+    graph::N3Edge triple(pk, sel);
+    for (int i = 0; i < budget.n3; ++i)
+        edges += graph::realize(emit, mask, triple.build(noise[budget.n2 + i], 1, rng), rng);
+    Cipher result;
+    result.slots = 1;
+    result.L.push_back(layer);
+    result.c0 = field::Op::zeros(1);
+    result.E = reduction::permute(reduction::merge(std::move(edges), pk), rng).unwrap();
+    return result;
+}
+
+static int history_images(bool deep) {
     pvac::PubKey key;
     pvac::SecKey secret;
     std::array<uint8_t, 32> seed{};
     seed.fill(62);
     pvac::keygen_from_seed(pvac::Params{}, key, secret, seed.data());
-    const auto cipher = pvac::enc_value_seeded(key, secret, 3, seed.data());
+    auto rng = pvac::make_seeded_rng(seed.data());
+    auto encrypt = [&](uint64_t value) {
+        const auto share = rng.fp_nonzero();
+        const auto left = history_part(key, secret, pvac::fp_add(pvac::fp_from_u64(value), share), rng);
+        const auto right = history_part(key, secret, pvac::fp_neg(share), rng);
+        return pvac::ct_add(key, left, right);
+    };
+    auto cipher = encrypt(3);
+    size_t bases = deep ? 8 : 2;
     for (const auto tag : {pvac_ser::VERSION_V1, pvac_ser::VERSION_V2}) {
+        while (pvac::base_layer_indices(cipher).size() < bases)
+            cipher = pvac::ct_add(key, cipher, encrypt(0));
+        const auto amount = pvac::dec_value(key, secret, cipher);
+        if (amount.hi != 0 || amount.lo != 3 || pvac::base_layer_indices(cipher).size() != bases)
+            throw std::runtime_error("history image differs");
+        if (deep) bases += 2;
         pvac_ser::Writer out;
         out.header_version(pvac_ser::TAG_CIPHER, tag);
         out.u64(cipher.slots);
@@ -184,7 +233,8 @@ static int history_images() {
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--emit-large") return emit_large(argv[2]);
     if (argc == 2 && std::string(argv[1]) == "--cost") return circuit_sizes();
-    if (argc == 2 && std::string(argv[1]) == "--history") return history_images();
+    if (argc == 2 && std::string(argv[1]) == "--history") return history_images(false);
+    if (argc == 2 && std::string(argv[1]) == "--history-depth") return history_images(true);
     if (argc != 1) return 1;
     constexpr std::array<uint64_t, 6> values = {0, 1, 8, 9, 65536, 65537};
     size_t cases = 0;

@@ -28,7 +28,7 @@ type fatal =
 type deps = {
   rules : Octra_core.Rule_graph.t;
   find_finalized : int -> C_types.finalize option;
-  cached_bundle : string -> cached_bundle option;
+  cached_bundle : C_types.epoch_header -> cached_bundle option;
   receipt_root_matches : C_types.epoch_header -> string list -> bool;
   header_has_empty_bundle : C_types.epoch_header -> bool;
   staging_txs : unit -> Transaction.t list;
@@ -37,7 +37,7 @@ type deps = {
 type node_deps = {
   rules : Octra_core.Rule_graph.t;
   find_finalized : int -> C_types.finalize option;
-  cached_bundle : string -> cached_bundle option;
+  cached_bundle : C_types.epoch_header -> cached_bundle option;
   receipt_root_matches : C_types.epoch_header -> string list -> bool;
   header_has_empty_bundle : C_types.epoch_header -> bool;
   staging_txs : unit -> Transaction.t list;
@@ -113,7 +113,7 @@ let selected rules ~epoch ?(effects = []) txs receipts_json =
           |> Result.map_error Octra_core.Rule_graph.fault_message in
         let* program = Octra_core.Rule_graph.program_result rules ~epoch
           |> Result.map_error Octra_core.Rule_graph.fault_message in
-        let* () = Octra_core.Tx_envelope.check_charged ~program mode partition.rejections in
+        let* () = Octra_core.Tx_envelope.check_charged ~at:(rules, epoch) ~program mode partition.rejections in
         Octra_core.Tx_envelope.check_rule rules ~epoch inputs in
       match checked with
       | Error error -> Error (Outcome_invalid error)
@@ -134,7 +134,7 @@ let choose_override (deps : deps) request txs =
   | Error _ as error -> error
   | Ok selected ->
     match
-      Octra_core.Preverify_receipt_policy.check
+      Octra_core.Preverify_receipt_policy.check ~rules:deps.rules ~chain_id:(Octra_core.Rule_graph.chain_id deps.rules)
         ~rejections:selected.rejections
         ~epoch_id:request.epoch_id
         ~receipts:selected.preverify_json
@@ -149,7 +149,7 @@ let choose_consensus (deps : deps) request =
   | Some finalize ->
     let header = finalize.C_types.header in
     let proposal_id = C_hash.proposal_id header in
-    match deps.cached_bundle proposal_id with
+    match deps.cached_bundle header with
     | Some (_tx_hashes, txs, receipts_json) ->
       if deps.receipt_root_matches header receipts_json then
         selected deps.rules ~epoch:request.epoch_id txs receipts_json

@@ -152,10 +152,11 @@ let join parts =
       else if not (String.equal (hash raw) first.hash) then
         Error "range part hash does not match"
       else
-        try
-          let json = Yojson.Safe.from_string raw in
-          match view json with
-          | Ok (Full _) -> Ok json
-          | Ok (Part _) -> Error "range parts contain a nested part"
-          | Error _ as error -> error
-        with _ -> Error "range parts do not contain JSON")
+        Result.bind (Octra_net.Json_depth.check raw) (fun () ->
+          try
+            let json = Yojson.Safe.from_string raw in
+            match view json with
+            | Ok (Full _) -> Ok json
+            | Ok (Part _) -> Error "range parts contain a nested part"
+            | Error _ as error -> error
+          with _ -> Error "range parts do not contain JSON"))

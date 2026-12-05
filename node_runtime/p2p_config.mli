@@ -2,6 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 val standard_profiles :
+  ?profile:Consensus_profile.peer_profile ->
   ?policy:Octra_consensus.C_quorum_policy.t -> chain_id:string ->
   ?program_trust_hash:string -> (string -> string option) ->
   Octra_net.P2p_swarm.profile list
@@ -167,6 +168,8 @@ val upgrade_log_message :
   string
 
 val startup_config :
+  ?opening:Octra_consensus.C_types.validator_set ->
+  ?policy:Octra_consensus.C_quorum_policy.t ->
   ?eviction_source:(int64 -> (Octra_consensus.C_types.validator_set, string) result) ->
   env:env ->
   chain_id:string ->
@@ -255,9 +258,10 @@ val node_startup_swarm_params :
 
 val swarm_config : swarm_params -> Octra_net.P2p_swarm.config
 
-val create_swarm : swarm_params -> Octra_net.P2p_swarm.t
+val create_swarm : ?local:Octra_net.P2p_advertise.t -> swarm_params -> Octra_net.P2p_swarm.t
 
 val start_node_swarm :
+  ?local:Octra_net.P2p_advertise.t ->
   node_swarm_start_deps ->
   listen_port:int ->
   chain_id:string ->
@@ -271,6 +275,10 @@ val start_node_swarm :
   node_swarm_start
 
 val node_stack :
+  ?opening:Octra_consensus.C_types.validator_set ->
+  ?profile:Consensus_profile.peer_profile ->
+  ?policy:Octra_consensus.C_quorum_policy.t ->
+  ?local:Octra_net.P2p_advertise.t ->
   ?eviction_source:(int64 -> (Octra_consensus.C_types.validator_set, string) result) ->
   node_stack_deps ->
   (node_stack, string) result

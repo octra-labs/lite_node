@@ -17,13 +17,13 @@ let calls () =
     "source cache bypassed compiler signature";
   let a = Code_check.code first and b = Code_check.code second in
   check (a != b && a = b) "checked instruction array shared";
-  a.(0) <- Contract_vm.REVERT;
+  a.(0) <- Program_vm.REVERT;
   check (Code_check.code (get (Code_check.decode_program_source ~point_ops:true raw)) = b)
     "checked code mutated";
   let state code =
     let value = Local_vm.run ~trace:false (Local_vm.config ~view:true ~method_name:"read" ~args:[] ()) code
       |> Result.get_ok in
-    check (value.stop = Local_vm.Returned && value.result = Contract_vm.VInt (Z.of_int 17))
+    check (value.stop = Local_vm.Returned && value.result = Program_vm.VInt (Z.of_int 17))
       "checked program execution differs";
     value.effort, value.result, value.storage in
   check (state (Code_check.code first) = state (Code_check.code second)) "warm effort differs";
@@ -55,8 +55,8 @@ let retention () =
 
 let performance () =
   let raw = Bytecode.encode (Array.concat [
-    [|Contract_vm.LDI (0, Contract_vm.VInt Z.one)|];
-    Array.make 1600 (Contract_vm.ADD (0, 0, 0)); [|Contract_vm.STOP|]]) in
+    [|Program_vm.LDI (0, Program_vm.VInt Z.one)|];
+    Array.make 1600 (Program_vm.ADD (0, 0, 0)); [|Program_vm.STOP|]]) in
   let measure () =
     let before = Gc.allocated_bytes () and started = Sys.time () in
     let value = get (Code_check.decode_deploy raw) in
@@ -69,8 +69,8 @@ let performance () =
 
 let expanded () =
   let regs = List.init 255 (fun _ -> 0) in
-  let raw = Bytecode.encode (Array.append [|Contract_vm.STOP|]
-    (Array.make 5800 (Contract_vm.EMIT ("e", regs)))) in
+  let raw = Bytecode.encode (Array.append [|Program_vm.STOP|]
+    (Array.make 5800 (Program_vm.EMIT ("e", regs)))) in
   let first = get (Code_check.decode_deploy ~point_ops:true raw) in
   let second = get (Code_check.decode_deploy ~point_ops:true raw) in
   check (Code_check.effects first == Code_check.effects second)

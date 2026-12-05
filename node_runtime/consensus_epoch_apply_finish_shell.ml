@@ -38,14 +38,16 @@ type request = {
   consensus_mode : bool;
   override_proposer_info : Octra_core.Epochlog.proposer_info option;
   override_reward : Reward.t option;
+  voting_set : (int * Octra_consensus.C_types.validator_set) option;
   epoch_env : Env.node_env;
   tree_ref : Octra_core.Tree.t ref;
   epoch_start : float;
   validator_addr : string;
   ready_state_root_at : int -> string option Lwt.t;
   ready_max_lag : int;
-  pending_tx_saves : (Transaction.t * int) list ref;
+  pending_tx_saves : Transaction.request list ref;
   confirmed_fees : Z.t ref;
+  paid_fees : Z.t list ref;
   processed_hashes : string list ref;
   pre_state_hash : string;
   pre_consensus_root : string;
@@ -89,10 +91,22 @@ type node_deps = {
   set_profile : string -> unit;
 }
 
-let run (deps : deps) (request : request) =
+let voting_pubkeys ~epoch_id = function
+  | None -> invalid_arg "epoch voting set is missing"
+  | Some (height, _) when height <> epoch_id -> invalid_arg "epoch voting set height differs"
+  | Some (_, (set : Octra_consensus.C_types.validator_set)) ->
+    List.map (fun member ->
+      member.Octra_consensus.C_types.address, Base64.encode_exn member.pubkey) set.validators
+
+let run ?rules (deps : deps) (request : request) =
   let open Lwt.Syntax in
   let epoch_id = deps.current_epoch () in
-  let validator_pubkeys = deps.validator_pubkeys request.epoch_env in
+  let timed = Octra_core.Reward_profile.active rules ~chain_id:request.epoch_env.chain_id ~epoch:epoch_id
+    |> Octra_core.Reward_payout.unwrap in
+  let validator_pubkeys =
+    if timed then
+      voting_pubkeys ~epoch_id request.voting_set
+    else deps.validator_pubkeys request.epoch_env in
   let validator_ctx = deps.validator_context validator_pubkeys in
   let active_validators = validator_ctx.Footer.active in
   let n_validators = validator_ctx.Footer.count in
@@ -138,7 +152,7 @@ let run (deps : deps) (request : request) =
     ~proposer_source
     ~proposer:proposer_addr
     ~validators_sha;
-  let confirmed_txs = List.rev_map fst !(request.pending_tx_saves) in
+  let confirmed_txs = List.rev !(request.pending_tx_saves) in
   let epoch_ts =
     match
       Env.resolve_epoch_ts
@@ -165,6 +179,7 @@ let run (deps : deps) (request : request) =
         ready_state_root_at = request.ready_state_root_at;
         ready_max_lag = request.ready_max_lag;
         confirmed_fees = !(request.confirmed_fees);
+        paid_fees = List.rev !(request.paid_fees);
         confirmed_txs;
         deferred_count = List.length !(request.deferred_stealth_txs);
         short = request.short;
@@ -203,33 +218,33 @@ let run (deps : deps) (request : request) =
   in
   Lwt.return { proposer_source; proposer_addr; post }
 
-let cutover ~switch ~chain_id ~applied_epoch =
-  if
-    not
-      (Consensus_profile.switch_after
-         ~chain_id
-         ~applied_epoch)
-  then
-    Lwt.return_unit
-  else
-    switch (applied_epoch + 1)
+let cutover rules ~switch ~chain_id ~applied_epoch =
+  match Octra_core.Rule_graph.quorum_at ?rules ~chain_id (Int64.of_int applied_epoch) with
+  | Error reason -> Lwt.fail_with reason
+  | Ok policy ->
+    let policy = Option.value policy ~default:(Octra_consensus.C_quorum_policy.for_chain chain_id) in
+    let assigned = Option.fold ~none:[] ~some:Octra_core.Rule_graph.table_changes rules in
+    if List.exists (fun (at, _) -> applied_epoch = at - 1) assigned
+      || Consensus_profile.switch_for policy ~chain_id ~applied_epoch then switch (applied_epoch + 1)
+    else Lwt.return_unit
 
-let switch_profile ~swarm ~chain_id ~epoch ~env =
+let switch_profile rules ~swarm ~chain_id ~epoch ~env =
   match swarm with
   | None ->
     Octra_log.warn "consensus"
       "event = profile_switch status = no_swarm epoch = %d"
       epoch;
-    Lwt.return_ok (Consensus_profile.hash ~chain_id ~epoch env)
+    Lwt.return (Result.map (fun profile -> Consensus_profile.peer_hash ?profile ~chain_id ~epoch env)
+      (Consensus_profile.assigned_profile rules ~chain_id ~height:(Int64.of_int epoch) env))
   | Some swarm ->
     Octra_net.P2p_swarm.switch_profile swarm ~epoch:(Int64.of_int epoch)
 
-let after_post deps ~chain_id ~applied_epoch =
-  cutover
+let after_post rules deps ~chain_id ~applied_epoch =
+  cutover rules
     ~switch:(fun epoch ->
       let open Lwt.Syntax in
       let* result =
-        switch_profile
+        switch_profile rules
           ~swarm:!(deps.swarm_opt)
           ~chain_id
           ~epoch
@@ -243,8 +258,28 @@ let after_post deps ~chain_id ~applied_epoch =
     ~chain_id
     ~applied_epoch
 
-let run_node (deps : node_deps) request =
-  run
+let finalized_reward ?rules state ~chain_id ~consensus_mode ~epoch_id ~proposer_addr ~validator_pubkeys =
+  let at = Int64.of_int epoch_id in
+  match Octra_core.Rule_graph.first_parent rules ~epoch:at with
+  | Some _ ->
+    let ( let* ) = Result.bind in
+    let* final, validator_set = Consensus_finality_state.find_finalized_with_set state epoch_id
+      |> Option.to_result ~none:"opening reward certificate missing" in
+    if final.chain_id <> chain_id || final.epoch_id <> at || final.header.creator_addr <> proposer_addr then
+      Error "opening reward certificate differs" else
+    let* reward = Reward.resolve_for_epoch ?rules ~chain_id ~epoch_id:at ~proposer_addr ~validator_pubkeys final.parent_commit in
+    Reward.prove_finality ?rules ~validator_set final reward
+  | None -> match Consensus_finality_state.find_finalized state epoch_id with
+  | Some final ->
+    Reward.resolve_for_epoch ?rules ~chain_id ~epoch_id:(Int64.of_int epoch_id)
+      ~proposer_addr ~validator_pubkeys final.Octra_consensus.C_types.parent_commit
+  | None when consensus_mode -> Error "finalized reward source is missing"
+  | None -> Ok (Reward.full_set ~proposer_addr ~validator_pubkeys)
+
+let run_node ?rules =
+  let effects = Finalize.node_effects ?rules in
+  fun ?closing (deps : node_deps) request ->
+  run ?rules
     {
       current_epoch = (fun () -> !(deps.current_epoch));
       validator_pubkeys = Env.current_validator_pubkeys;
@@ -273,23 +308,7 @@ let run_node (deps : node_deps) request =
                 commit_round = 0;
               };
             }));
-      reward = (fun ~consensus_mode ~epoch_id ~proposer_addr ~validator_pubkeys ->
-        match
-          Consensus_finality_state.find_finalized
-            deps.finality_state
-            epoch_id
-        with
-        | Some finalize ->
-          Reward.resolve_for_epoch
-            ~chain_id:request.epoch_env.chain_id
-            ~epoch_id:(Int64.of_int epoch_id)
-            ~proposer_addr
-            ~validator_pubkeys
-            finalize.Octra_consensus.C_types.parent_commit
-        | None when consensus_mode ->
-          Error "finalized reward source is missing"
-        | None ->
-          Ok (Reward.full_set ~proposer_addr ~validator_pubkeys));
+      reward = finalized_reward ?rules deps.finality_state ~chain_id:request.epoch_env.chain_id;
       trace = (fun () -> Footer.trace ~env:deps.env);
       emit_replay_proposer = (fun trace ~epoch_id ~proposer_source ~proposer ~validators_sha ->
         Footer.emit_replay_proposer
@@ -301,14 +320,14 @@ let run_node (deps : node_deps) request =
           ~validators_sha);
       finalize = (fun input ->
         Finalize.run
-          (Finalize.node_effects {
+          (effects ?voting_set:request.voting_set ?closing {
             store = deps.store;
             ledger = deps.ledger;
             get_meta = deps.get_meta;
           })
           input);
       post = (fun input ->
-        Post.run_node
+        Post.run_node ?rules
           (Post.refs
             ~current_epoch:deps.current_epoch
             ~finality_state:deps.finality_state
@@ -333,6 +352,6 @@ let run_node (deps : node_deps) request =
             exit = deps.exit;
           }
           input);
-      after_post = after_post deps;
+      after_post = after_post rules deps;
     }
     request

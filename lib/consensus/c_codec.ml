@@ -33,15 +33,15 @@ type round_fetch = {
   through_round : int;
 }
 
-let get_string max c = O.get_string_bounded ~max c
+let get_string max c = O.get_string_limited ~max c
 
 let get_exact_bytes len c =
-  let value = O.get_bytes_bounded ~max:len c in
+  let value = O.get_bytes_limited ~max:len c in
   if String.length value <> len then failwith "consensus codec: bad byte length";
   value
 
 let get_exact_string len c =
-  let value = O.get_string_bounded ~max:len c in
+  let value = O.get_string_limited ~max:len c in
   if String.length value <> len then failwith "consensus codec: bad string length";
   value
 
@@ -56,9 +56,9 @@ let get_epoch_ts c =
   | Ok _ -> epoch_ts
   | Error error -> failwith ("consensus codec: " ^ error)
 
-let get_tx_hashes c = O.get_list_bounded ~max:max_proposal_txs O.get_hash32 c
+let get_tx_hashes c = O.get_list_limited ~max:max_proposal_txs O.get_hash32 c
 let get_json_list c =
-  O.get_list_bounded ~max:max_proposal_txs (get_string max_json_bytes) c
+  O.get_list_limited ~max:max_proposal_txs (get_string max_json_bytes) c
 
 let encode_epoch_header buf (h : epoch_header) =
   O.put_u16 buf h.proto_version;
@@ -204,7 +204,7 @@ let decode_validator_set payload =
       (fun c ->
         let weighted = O.get_bool c in
         let entries =
-          O.get_list_bounded
+          O.get_list_limited
             ~max:max_validators
             (fun c ->
               let address = get_string max_addr_bytes c in
@@ -233,7 +233,7 @@ let decode_validator_set payload =
           failwith "consensus codec: author tag differs"
         else
           let height = O.get_u64 c in
-          let authors = O.get_list_bounded ~max:max_validators (fun c ->
+          let authors = O.get_list_limited ~max:max_validators (fun c ->
             let address = get_string max_addr_bytes c in
             let pubkey = get_exact_bytes 32 c in
             let weight = get_string 256 c |> Z.of_string in
@@ -293,7 +293,7 @@ let decode_commit_certificate payload =
       let header = decode_epoch_header c in
       let proposal_id = O.get_hash32 c in
       let precommits =
-        O.get_list_bounded ~max:max_validators get_commit_vote c
+        O.get_list_limited ~max:max_validators get_commit_vote c
       in
       { chain_id; epoch_id; commit_round; header; proposal_id; precommits })
     payload
@@ -319,11 +319,11 @@ let put_parent_commit_fields buf (parent : parent_commit) =
 
 let get_parent_commit_fields c =
   let certificate =
-    O.get_bytes_bounded ~max:(16 * 1024 * 1024) c
+    O.get_bytes_limited ~max:(16 * 1024 * 1024) c
     |> decode_commit_certificate
   in
   let validator_set =
-    O.get_bytes_bounded ~max:(4 * 1024 * 1024) c
+    O.get_bytes_limited ~max:(4 * 1024 * 1024) c
     |> decode_validator_set
   in
   { certificate; validator_set }
@@ -341,7 +341,7 @@ let put_parent_commit buf parent =
   O.put_bytes buf (encode_parent_commit parent)
 
 let get_parent_commit c =
-  O.get_bytes_bounded ~max:(20 * 1024 * 1024) c
+  O.get_bytes_limited ~max:(20 * 1024 * 1024) c
   |> decode_parent_commit
 
 let encode_propose (p : propose) =
@@ -416,7 +416,7 @@ let decode_finalize payload =
     let header = decode_epoch_header c in
     let proposal_id = O.get_hash32 c in
     let precommits =
-      O.get_list_bounded ~max:max_validators get_commit_vote c
+      O.get_list_limited ~max:max_validators get_commit_vote c
     in
     let parent_commit =
       if header.proto_version = proto_version_parent_legacy then None
@@ -631,11 +631,11 @@ let decode_catchup_epoch_record_v2 c =
   let commit_round = get_round c in
   let reward_source = Some (C_reward_source.decode_from c) in
   let finalize =
-    O.get_bytes_bounded ~max:(32 * 1024 * 1024) c
+    O.get_bytes_limited ~max:(32 * 1024 * 1024) c
     |> decode_finalize
   in
   let validator_set =
-    O.get_bytes_bounded ~max:(4 * 1024 * 1024) c
+    O.get_bytes_limited ~max:(4 * 1024 * 1024) c
     |> decode_validator_set
   in
   { epoch_id; prev_state_root; state_root; tx_list_hash; tx_hashes; txs_json;
@@ -682,7 +682,7 @@ let decode_catchup_range_response_v1 ?(max_records = max_catchup_records) payloa
     let request_id = get_string max_request_id_bytes c in
     let status = get_string max_status_bytes c in
     let error_code = O.get_option (get_string max_error_bytes) c in
-    let records = O.get_list_bounded ~max:(min max_records max_catchup_records) decode_catchup_epoch_record_v1 c in
+    let records = O.get_list_limited ~max:(min max_records max_catchup_records) decode_catchup_epoch_record_v1 c in
     let next_epoch = O.get_option O.get_u64 c in
     let responder_addr = get_string max_addr_bytes c in
     let signature = get_exact_string max_signature_bytes c in
@@ -705,7 +705,7 @@ let decode_catchup_range_response_v2 ?(max_records = max_catchup_records) payloa
     let request_id = get_string max_request_id_bytes c in
     let status = get_string max_status_bytes c in
     let error_code = O.get_option (get_string max_error_bytes) c in
-    let records = O.get_list_bounded ~max:(min max_records max_catchup_records) decode_catchup_epoch_record_v2 c in
+    let records = O.get_list_limited ~max:(min max_records max_catchup_records) decode_catchup_epoch_record_v2 c in
     let next_epoch = O.get_option O.get_u64 c in
     let responder_addr = get_string max_addr_bytes c in
     let signature = get_exact_string max_signature_bytes c in

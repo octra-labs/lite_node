@@ -17,6 +17,11 @@ let owner = "oct" ^ String.make 44 '1'
 let address = "oct" ^ String.make 44 '2'
 let child = "oct" ^ String.make 44 '3'
 
+let rules = C.Rule_graph.create ~chain_id:chain ~root_at:(fun epoch ->
+  match C.Rule_graph.root_after_floor ~chain_id:chain ~floor_epoch:activation ~epoch with
+  | Some root -> C.Rule_graph.Root root
+  | None -> C.Rule_graph.Missing)
+
 let with_store path action =
   let store = run (S.open_store path) in
   Fun.protect ~finally:(fun () -> run (S.close store)) (fun () -> action store)
@@ -64,11 +69,11 @@ let test_emission () =
   let check_emit declaration cap =
     let env = Oct_emit.make_env ~metered:true false false declaration [] [] [] [] [] [] [] in
     check "legacy emitter capacity differs" (env.capacity = cap);
-    for _ = 1 to cap - 1 do Oct_emit.emit env Contract_vm.NOP done;
+    for _ = 1 to cap - 1 do Oct_emit.emit env Program_vm.NOP done;
     check "legacy emitter refused below limit" (env.emitted = cap - 1);
-    Oct_emit.emit env Contract_vm.NOP;
+    Oct_emit.emit env Program_vm.NOP;
     check "legacy emitter exact limit differs" (List.length env.code = cap);
-    let refused = try Oct_emit.emit env Contract_vm.NOP; false
+    let refused = try Oct_emit.emit env Program_vm.NOP; false
       with Oct_emit.Emission_limit -> true in
     check "legacy emitter exceeded capacity" refused;
     check "legacy emitter mutated on refusal" (env.emitted = cap && List.length env.code = cap)
@@ -77,8 +82,8 @@ let test_emission () =
     let env = Oct_gen.make_env ~metered:true ~loops:false Oct_gen.Source declaration
       [] [] [] [] [] [] [] [] [] in
     check "source emitter capacity differs" (env.capacity = cap);
-    for _ = 1 to cap do Oct_gen.emit env Contract_vm.NOP done;
-    let refused = try Oct_gen.emit env Contract_vm.NOP; false
+    for _ = 1 to cap do Oct_gen.emit env Program_vm.NOP done;
+    let refused = try Oct_gen.emit env Program_vm.NOP; false
       with Oct_gen.Emission_limit -> true in
     check "source emitter exceeded capacity" refused;
     check "source emitter mutated on refusal" (env.emitted = cap && List.length env.code = cap)
@@ -99,14 +104,14 @@ let test_compile () =
   let right = Oct_compile.compile ~metered:true small in
   check "small orbit refused" (left.error = None && right.error = None);
   check "meter changed ordinary compiler bytes" (left = right);
-  check "RPC refused ordinary source" (Result.is_ok (run (Contract_rpc.compile_aml ~source:small)));
+  check "RPC refused ordinary source" (Result.is_ok (run (Program_rpc.compile_aml ~source:small)));
   let text = orbit 160 "return missing_name" in
   let old = Oct_compile.compile text in
   let now = Oct_compile.compile ~metered:true text in
   check "prior compiler lost late error" (old.error <> None && old.error <> now.error);
   check "emission refusal differs" (now.error = Some "Program instruction limit exceeded");
-  check "RPC omitted emission counter" ((Contract_rpc.compile_source text None).error = now.error);
-  check "RPC accepted excessive orbit" (Result.is_error (run (Contract_rpc.compile_aml
+  check "RPC omitted emission counter" ((Program_rpc.compile_source text None).error = now.error);
+  check "RPC accepted excessive orbit" (Result.is_error (run (Program_rpc.compile_aml
     ~source:(orbit 160 "return result"))));
   let resolver path = if path = "main.aml" then Some text else None in
   check "multi-file emitter escaped limit"
@@ -142,13 +147,47 @@ let old_key = lazy (
   let pk, _ = Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (Bytes.make 32 '\012') in
   Pvac_ffi.serialize_pubkey pk |> Bytes.to_string)
 
+let test_call_work () =
+  let body = "program Large { public fn get(): int { return 1 } public fn text(): string { return \""
+    ^ String.make 51_000 'a' ^ "\" } }" in
+  let raw = (V.Oct_compile.compile body).bytecode in
+  let encoded = Base64.encode_exn raw in
+  let height = (Option.get (C.Rule_graph.scalar_work_activation_for_chain chain)).activation_epoch in
+  let rules = C.Rule_graph.create ~chain_id:chain ~root_at:(fun epoch ->
+    match C.Rule_graph.root_after_floor ~chain_id:chain ~floor_epoch:height ~epoch with
+    | Some root -> C.Rule_graph.Root root | None -> C.Rule_graph.Missing) in
+  Test_workspace.with_dir "program-image" (fun dir -> with_store (Filename.concat dir "state") (fun store ->
+    run (S.begin_epoch_batch ~mode:C.Rule_graph.Active store);
+    run (S.set_meta store "last_epoch" (string_of_int (height - 1)));
+    run (S.deploy_program store ~address ~owner ~ctype:"CUSTOM" ~version:"1" ~check:"binary"
+      ~code_hash:Digestif.SHA256.(digest_string raw |> to_hex) ~bytecode_b64:encoded);
+    run (S.commit_epoch_batch store "large program");
+    let root () = run (S.state_hash store) in
+    let before = root () in
+    let answer = run (V.Program_rpc.program_info_params ~rules ~store ~ledger:(C.Ledger.create store)
+      (`List [`String address; `String "call_work"])) |> Result.get_ok in
+    let field key = Yojson.Safe.Util.member key answer in
+    let needed = field "image_work" |> Yojson.Safe.Util.to_string |> int_of_string in
+    let limit = C.Rule_graph.vm_floor in
+    check "image quote is not from the committed program" (field "ledger_root" = `String before
+      && field "code_hash" = `String Digestif.SHA256.(digest_string raw |> to_hex));
+    check "image does not exceed the default allowance" (16 * String.length encoded > limit);
+    let call limit = run (V.Program.execute_call_async ~ctx:{V.Program_vm.default_ctx with scalar_work = true}
+      ~journal:(V.Program_journal.create ()) ~limit store address "get" [] owner Z.zero) in
+    let low = call limit and high = call (2 * needed) in
+    check "default work reached the method" (not low.success && low.error = Some "program input effort exceeds limit");
+    check "funded call did not execute the method" (high.success && high.return_value = Some (V.Program_vm.VInt Z.one)
+      && high.effort_used >= needed && needed >= 16 * String.length encoded && root () = before);
+    Printf.printf "event = program_image bytes = %d image_work = %d used = %d result = 1\n%!"
+      (String.length raw) needed high.effort_used))
+
 let setup store old =
   let bytes = Lazy.force code in
   run (S.begin_epoch_batch ~mode:C.Rule_graph.Prior store);
   run (S.set_meta store "last_epoch" "1");
   run (S.set_pvac_pubkey store child (Lazy.force key));
   if old then S.write_blob store (S.pvac_hash (Lazy.force old_key)) (Lazy.force old_key);
-  List.iter (fun target -> run (S.deploy_contract store ~address:target ~owner ~ctype:"CUSTOM"
+  List.iter (fun target -> run (S.deploy_program store ~address:target ~owner ~ctype:"CUSTOM"
     ~version:"1" ~check:"binary" ~code_hash:Digestif.SHA256.(digest_string bytes |> to_hex)
     ~bytecode_b64:(Base64.encode_exn bytes))) [address; child];
   run (S.commit_epoch_batch store "program keys")
@@ -156,7 +195,7 @@ let setup store old =
 let execute store epoch kind nested key_name =
   let ledger = C.Ledger.create store in
   get (C.Ledger.add_account ledger owner (Z.of_int 10_000_000));
-  let fold height = X.prior_fold height |> Result.map (fun plan ->
+  let fold height = N.Set_rule.key_fold rules height |> Result.map (fun plan ->
     {plan with X.proof_exec = C.Rule_graph.proof_exec_at ~chain_id:chain ~epoch:height;
       proof_key = C.Rule_graph.proof_key_at ~chain_id:chain ~epoch:height;
       fhe_work = C.Rule_graph.fhe_work_at ~chain_id:chain ~epoch:height}) in
@@ -191,8 +230,8 @@ let test_transition () =
         check "test stores have different state" (run (S.get_head_hash history) = run (S.get_head_hash image));
         let old = "blobs/" ^ S.pvac_hash (Lazy.force old_key) in
         List.iter (fun epoch ->
-          let lhs, _, left_root, _, _ = execute history epoch C.Transaction.ContractCall false old in
-          let rhs, _, right_root, _, _ = execute image epoch C.Transaction.ContractCall false old in
+          let lhs, _, left_root, _, _ = execute history epoch C.Transaction.LegacyCall false old in
+          let rhs, _, right_root, _, _ = execute image epoch C.Transaction.LegacyCall false old in
           check "prior history key control failed" (match lhs with Ok (X.Confirmed _) -> true | _ -> false);
           check "prior image key control failed" (match rhs with Ok (X.Rejected_after_fee _) -> true | _ -> false);
           check "pre-activation key rule changed" (left_root <> right_root)) [1_737_332; 1_737_333; activation - 1];
@@ -208,14 +247,14 @@ let test_transition () =
           check "registered key differs between stores" (lhs = rhs);
           let outcome, _, _, _, _ = lhs in
           check "registered key failed" (match outcome with Ok (X.Confirmed _) -> true | _ -> false)
-        ) [false; true]) [C.Transaction.ContractCall; C.Transaction.ProgramExec; C.Transaction.MultiExec])
+        ) [false; true]) [C.Transaction.LegacyCall; C.Transaction.ProgramExec; C.Transaction.MultiExec])
           [activation; activation + 1];
         Unix.unlink (S.pvac_blob_path history (S.pvac_hash (Lazy.force key)));
         List.iter (fun kind -> List.iter (fun nested ->
           let refused = host_error (fun () -> execute history activation kind nested child) in
           S.abort_epoch_batch history;
           check "missing registered key became transaction outcome" refused
-        ) [false; true]) [C.Transaction.ContractCall; C.Transaction.ProgramExec; C.Transaction.MultiExec])));
+        ) [false; true]) [C.Transaction.LegacyCall; C.Transaction.ProgramExec; C.Transaction.MultiExec])));
   print_endline "status = pass test = program_key_transition"
 
 let package_text envelope body =
@@ -252,7 +291,7 @@ let test_deploy_compile () =
       List.iter (fun epoch ->
         let ledger = C.Ledger.create store in
         get (C.Ledger.add_account ledger owner (Z.of_int 100_000_000));
-        let backend = X.make_live_backend ~fold:X.prior_fold store ledger in
+        let backend = X.make_live_backend ~fold:(N.Set_rule.key_fold rules) store ledger in
         run (backend.begin_batch C.Rule_graph.Prior);
         let tx = C.Transaction.{from = owner; to_ = address; amount = Z.zero;
           nonce = 1; ou = Z.of_int 1_000_000; timestamp = 170.; signature = "";
@@ -325,7 +364,7 @@ let test_declaration () =
       List.iter (fun epoch ->
         let ledger = C.Ledger.create store in
         get (C.Ledger.add_account ledger owner (Z.of_int 100_000_000));
-        let fold height = X.prior_fold height |> Result.map (fun plan ->
+        let fold height = N.Set_rule.key_fold rules height |> Result.map (fun plan ->
           {plan with X.program_mode = C.Rule_graph.Active; fhe_work = C.Rule_graph.Active}) in
         let backend = X.make_live_backend ~fold store ledger in
         run (backend.begin_batch C.Rule_graph.Prior);
@@ -352,7 +391,7 @@ let test_source_work () =
   let code_hash = Digestif.SHA256.(digest_string plain.bytecode |> to_hex) in
   Test_workspace.with_dir "source-work" (fun dir ->
     with_store (Filename.concat dir "store") (fun store ->
-      run (S.deploy_contract store ~address ~owner ~ctype:"CUSTOM" ~version:plain.version
+      run (S.deploy_program store ~address ~owner ~ctype:"CUSTOM" ~version:plain.version
         ~check:"binary" ~code_hash ~bytecode_b64:(Base64.encode_exn plain.bytecode));
       let source_files multi body =
         if multi then V.Program_package.[
@@ -362,7 +401,7 @@ let test_source_work () =
       let execute ?(compiler = "protocol") ?(multi = false) ?(expected_hash = code_hash) epoch body =
         let ledger = C.Ledger.create store in
         get (C.Ledger.add_account ledger owner (Z.of_int 100_000_000));
-        let fold height = X.prior_fold height |> Result.map (fun plan ->
+        let fold height = N.Set_rule.key_fold rules height |> Result.map (fun plan ->
           {plan with X.program_records = C.Rule_graph.Active}) in
         let backend = X.make_live_backend ~fold store ledger in
         run (backend.begin_batch C.Rule_graph.Prior);
@@ -370,7 +409,7 @@ let test_source_work () =
         let sources = V.Program_record.{main = "main.aml"; compiler; loops = false; files} in
         let tx = C.Transaction.{from = owner; to_ = address; amount = Z.zero;
           nonce = 1; ou = Z.of_int 1_000_000; timestamp = 170.; signature = "";
-          public_key = None; op_type = ContractUpgrade;
+          public_key = None; op_type = LegacyUpgrade;
           message = Some (V.Program_upgrade.source_message ~expected_code_hash:expected_hash);
           encrypted_data = Some (Base64.encode_exn (V.Program_record.encode_sources sources))} in
         Gc.compact ();
@@ -406,7 +445,7 @@ let test_source_work () =
               compiler multi reason (match package with Ok _ -> "ok" | Error e -> V.Program_package.error_message e)) in
         check "honest historical output differs" (compiled.error = None && code <> "");
         let expected_hash = Digestif.SHA256.(digest_string code |> to_hex) in
-        run (S.deploy_contract store ~address ~owner ~ctype:"CUSTOM" ~version:compiled.version
+        run (S.deploy_program store ~address ~owner ~ctype:"CUSTOM" ~version:compiled.version
           ~check:"binary" ~code_hash:expected_hash
           ~bytecode_b64:(Base64.encode_exn code));
         let prior, _ = execute ~compiler ~multi ~expected_hash (activation - 1) body in
@@ -415,7 +454,7 @@ let test_source_work () =
         let active, _ = execute ~compiler ~multi ~expected_hash activation body in
         check "honest historical publication accepted after activation" (rejected active))
         [false; true]) ["historical"; "package_historical"];
-      run (S.deploy_contract store ~address ~owner ~ctype:"CUSTOM" ~version:plain.version
+      run (S.deploy_program store ~address ~owner ~ctype:"CUSTOM" ~version:plain.version
         ~check:"binary" ~code_hash ~bytecode_b64:(Base64.encode_exn plain.bytecode));
       let text = "program History { state { n: u256 } public fn read(): int { "
         ^ String.concat " " (List.init 5_800 (fun _ -> "self.n = 1"))
@@ -434,6 +473,7 @@ let test_source_work () =
   print_endline "status = pass test = source_work"
 
 let all () =
+  test_call_work ();
   test_emission ();
   test_compile ();
   test_registry ();
@@ -443,6 +483,7 @@ let all () =
   test_source_work ()
 
 let () = if Array.length Sys.argv = 2 then match Sys.argv.(1) with
+  | "image" -> test_call_work ()
   | "source" -> test_source_work ()
   | "declaration" -> test_declaration ()
   | _ -> failwith "unknown program input test"

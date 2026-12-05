@@ -616,7 +616,36 @@ let test_collect_exception () =
   expect "worker exit requires normal verification" (Lwt_main.run applied = []);
   expect "worker exit releases running entry" ((Pool.stats pool).running = 0)
 
+let test_result_reserve () =
+  let clock = ref 0 in
+  let size n = List.assoc n [1, Some 4; 2, Some 4; 3, Some max_int; 4, Some 5;
+    5, None; 6, Some 0; 7, Some 0; 8, Some 0] in
+  let pool = Pool.create ~now:(fun () -> float_of_int !clock) ~max_complete:1
+    ~reserve:{slots = 2; bytes = 8; size} {
+    eligible = (fun _ -> true);
+    verify = (fun _ item ->
+      let n = item.Transaction.nonce in
+      if n = 9 then Lwt.return_ok (Pool.Verification_rejected (n, "invalid"))
+      else Lwt.return_ok (Pool.Verification_ready n));
+    bind = (fun _ _ -> Lwt.return (Pool.Source_invalid "invalid"));
+  } in
+  let check n expected =
+    clock := n;
+    ignore (Pool.admit pool (tx n));
+    advance ();
+    let keys = List.init n (fun i -> tx (i + 1)) in
+    let kept = List.filter_map (Pool.artifact pool) keys in
+    expect ("result reserve differs at " ^ string_of_int n) (kept = expected) in
+  List.iter (fun (n, kept) -> check n kept)
+    [1, [1]; 2, [1; 2]; 3, [1; 2; 3]; 4, [1; 2; 4]; 5, [4; 5];
+     6, [4; 6]; 7, [4; 6; 7]; 8, [6; 7; 8]; 9, [7; 8]];
+  expect "fresh refusal missing" ((Pool.stats pool).invalid = 1);
+  Pool.retain pool (fun hash -> hash = Transaction.hash (tx 8));
+  expect "result reserve not released" ((Pool.stats pool).invalid = 0
+    && Lwt_main.run (Pool.collect pool [tx 7; tx 8]) = [Transaction.hash (tx 8), 8])
+
 let () =
+  test_result_reserve ();
   test_collect_reverse ();
   test_collect_batch ();
   test_collect ();

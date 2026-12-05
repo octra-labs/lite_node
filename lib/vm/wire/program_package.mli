@@ -27,7 +27,7 @@ type compiler = Protocol | Source | Preview
 val compiler_mode : ?preview:Octra_core.Rule_graph.mode -> Octra_core.Rule_graph.mode -> compiler
 val source_id : string
 val preview_id : string
-val admit_transition : ?metered:bool -> ?loops:bool -> ?consts:bool -> point_ops:bool -> string -> (admitted, error) result
+val admit_transition : ?slots:bool -> ?metered:bool -> ?loops:bool -> ?consts:bool -> point_ops:bool -> string -> (admitted, error) result
 
 val error_message : error -> string
 val normalize : main:string -> source list -> (source list, error) result
@@ -65,6 +65,10 @@ val compile_sources_at :
   sources:source list ->
   (compiled, error) result
 
+val compile_source_fields :
+  slots:bool -> view:bool -> metered:bool -> loops:bool -> compiler:compiler ->
+  point_ops:bool -> main:string -> sources:source list -> (compiled, error) result
+
 val compile_sources_in :
   view:bool -> metered:bool -> loops:bool -> compiler:compiler ->
   point_ops:bool -> main:string -> sources:source list -> (compiled, error) result
@@ -83,6 +87,7 @@ val scalar_cost : string -> Z.t option
 val source_cost : source list -> Z.t option
 
 val admit_base64 :
+  ?slots:bool ->
   ?metered:bool ->
   ?compiler:compiler ->
   ?point_ops:bool ->

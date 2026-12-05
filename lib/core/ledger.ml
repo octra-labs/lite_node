@@ -96,6 +96,16 @@ let abort_journal l =
 let journal_active l =
   l.epoch_journals <> []
 
+let balance_change l addr =
+  match l.epoch_journals with
+  | [] -> Error "ledger journal is not active"
+  | journal :: _ ->
+    match Hashtbl.find_opt journal.accounts addr with
+    | None -> Ok Z.zero
+    | Some prior ->
+      let cash = Option.fold ~none:Z.zero ~some:(fun item -> item.balance) in
+      Ok (Z.sub (cash (Hashtbl.find_opt l.cache addr)) (cash prior))
+
 let record_account l addr =
   List.iter
     (fun journal ->
@@ -121,8 +131,7 @@ let can_load_cipher cipher =
 let is_active_account acc =
   Z.gt acc.Ledger_types.balance Z.zero
 
-let create_from_store store =
-  let accounts = run_s (Store_irmin.load_all_accounts store) in
+let of_accounts ?rules store accounts =
   if not (List.for_all (fun (_, acc) ->
     can_load_cipher acc.Ledger_types.encrypted_balance) accounts) then
     failwith "ledger cipher format unsupported; run fhe_audit on a data copy";
@@ -131,10 +140,11 @@ let create_from_store store =
   let total_supply = ref Z.zero in
   let active_accounts = ref 0 in
   let zeros = ref 0 in
+  let keep_zero = Option.is_some (Option.bind rules Rule_graph.opening_ledger) in
   List.iter (fun (addr, acc) ->
     let acc =
       match acc.Ledger_types.encrypted_balance with
-      | Some "0" ->
+      | Some "0" when not keep_zero ->
         incr zeros;
         Hashtbl.replace dirty_addrs addr ();
         { acc with encrypted_balance = None }
@@ -153,20 +163,25 @@ let create_from_store store =
     spent_nonces = Hashtbl.create 1000;
     epoch_journals = [] }
 
-let create store =
-  create_from_store store
+let load ?rules store =
+  of_accounts ?rules store (run_s (Store_irmin.load_all_accounts store))
 
-let freeze source =
+let create_from_store store = load store
+let create = create_from_store
+
+let clean source =
   if source.dirty || Hashtbl.length source.dirty_addrs > 0 then
     Error "ledger clone requires flushed accounts"
   else if journal_active source then
     Error "ledger clone requires no active journal"
-  else
-    Ok {
-      items = Hashtbl.copy source.cache;
-      supply = source.total_supply;
-      active = source.active_accounts;
-    }
+  else Ok ()
+
+let freeze source =
+  Result.map (fun () -> {
+    items = Hashtbl.copy source.cache;
+    supply = source.total_supply;
+    active = source.active_accounts;
+  }) (clean source)
 
 let thaw store snap =
   {
@@ -345,23 +360,6 @@ let fhe_encrypt_balance l addr amt priv_b64 ~tx_hash ~epoch_id =
        | Error e -> Error e
        | Ok () -> update_enc_balance l addr new_enc)
 
-let fhe_decrypt_balance l addr amt priv_b64 ~tx_hash ~epoch_id =
-  match get_account_internal l addr with
-  | None -> Error "Account missing"
-  | Some a ->
-    let (pk, sk) = Crypto.FheBalance.derive_pvac_keys priv_b64 in
-    let current = Option.value ~default:"0" a.encrypted_balance in
-    (match Crypto.FheBalance.get_balance pk sk current with
-     | Error e -> Error e
-     | Ok enc_bal when Z.lt enc_bal amt -> Error "Encrypted balance too small"
-     | Ok _enc_bal ->
-       (match Crypto.FheBalance.withdraw pk sk ~current_cipher:(Some current) ~amount:amt ~tx_hash ~epoch_id with
-        | Error e -> Error e
-        | Ok new_enc ->
-          match credit l addr amt with
-          | Error e -> Error e
-          | Ok () -> update_enc_balance l addr new_enc))
-
 let set_pvac_pubkey l addr pk_blob =
   let exists = Hashtbl.mem l.cache addr || get_account_internal l addr <> None in
   if not exists then
@@ -377,11 +375,16 @@ let set_pvac_pubkey l addr pk_blob =
 let get_pvac_pubkey ?registered l addr =
   Store_irmin.get_pvac_pubkey ?registered l.store addr
 
+let pvac_plan_key ~registered l addr =
+  let file blob = `File blob in
+  Store_irmin.read_pvac_key ~registered ~local:file
+    ~stored:(fun hash blob -> if registered then `Digest hash else file blob) l.store addr
+
 let get_pvac_key_hash l addr =
   Store_irmin.get_pvac_hash l.store addr
 
-let pvac_key_is_bound l addr =
-  Store_irmin.pvac_is_bound l.store addr
+let pvac_key_is_linked l addr =
+  Store_irmin.pvac_is_linked l.store addr
 
 let get_pvac_kat l addr =
   Store_irmin.get_pvac_kat l.store addr
@@ -393,11 +396,6 @@ let set_pvac_kat l addr kat_hex =
         Hashtbl.add journal.kats addr (Store_irmin.get_pvac_kat l.store addr))
     l.epoch_journals;
   Store_irmin.set_pvac_kat l.store addr kat_hex
-
-let clear_encrypted_balance l addr =
-  match get_account_internal l addr with
-  | Some a -> set_account_internal l addr { a with encrypted_balance = None }
-  | None -> ()
 
 let delete_pvac_pubkey l addr =
   Store_irmin.delete_pvac_pubkey l.store addr
@@ -430,30 +428,6 @@ let apply_op01_burn l ~from ~to_ amount nonce =
       mark_op01_burn_executed l;
       Ok ()
 
-let fhe_encrypt_with_cipher l addr amt ~delta_cipher_str =
-  match get_account_internal l addr with
-  | None -> Lwt.return (Error "Account missing")
-  | Some a when Z.lt a.balance amt -> Lwt.return (Error "Not enough public balance")
-  | Some a ->
-    let open Lwt.Syntax in
-    let* pk_opt = get_pvac_pubkey l addr in
-    match pk_opt with
-    | None -> Lwt.return (Error "No PVAC pubkey registered")
-    | Some pk_blob ->
-      (match Crypto.FheBalance.load_pubkey_result pk_blob with
-       | Error e -> Lwt.return (Error e)
-       | Ok pk ->
-         let current = Option.value ~default:"0" a.encrypted_balance in
-         (match Crypto.FheBalance.decode_cipher delta_cipher_str with
-          | Error e -> Lwt.return (Error ("bad delta cipher: " ^ e))
-          | Ok delta_ct ->
-            (match Crypto.FheBalance.deposit_with_pubkey pk ~current_cipher:(Some current) ~delta_cipher:delta_ct with
-             | Error e -> Lwt.return (Error e)
-             | Ok new_enc ->
-               match debit_amount_only l addr amt with
-               | Error e -> Lwt.return (Error e)
-               | Ok () -> Lwt.return (update_enc_balance l addr new_enc))))
-
 let fhe_get_encrypted_balance l addr priv_b64 =
   if not (Crypto.WalletKey.verify_privkey_for_address addr priv_b64) then Error "Bad privkey"
   else
@@ -468,10 +442,10 @@ let fhe_get_encrypted_balance l addr priv_b64 =
     else
       Error "Legacy encrypted balance is disabled"
 
-let hash_with_contracts l =
+let hash_with_programs l =
   Store_irmin.state_hash l.store
 
-let hash = hash_with_contracts
+let hash = hash_with_programs
 
 let flush l =
   if l.dirty then l.dirty <- false
@@ -677,11 +651,6 @@ module Overlay = struct
      | Some a -> write o addr { a with encrypted_balance = Some cipher }
      | None -> ());
     Ok ()
-
-  let clear_encrypted_balance o addr =
-    match read o addr with
-    | Some a -> write o addr { a with encrypted_balance = None }
-    | None -> ()
 
   let apply_op01_burn o ~from ~to_ amount nonce =
     if not (String.equal from op01_burn_authority) then

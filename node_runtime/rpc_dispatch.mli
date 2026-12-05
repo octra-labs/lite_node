@@ -145,6 +145,10 @@ val batch_plan :
   (Octra_core.Rpc.request, Octra_core.Rpc.rpc_error) result list ->
   (bool * (Octra_core.Rpc.request, Octra_core.Rpc.rpc_error) result) list
 
+val read_limit : Octra_core.Rpc.rpc_error
+
+val take_read : unit -> bool
+
 val process_body :
   Rpc_http.meta ->
   string ->

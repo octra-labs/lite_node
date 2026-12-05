@@ -595,8 +595,10 @@ let driver_probe_config (deps : driver_probe_deps) =
   }
 
 let driver_probe_deps (deps : driver_probe_deps) driver =
+  let wake_ready = Octra_consensus.C_driver.health_wake driver in
   Consensus_health_shell.{
     head_time = deps.head_time;
+    time_for = driver.Octra_consensus.C_driver.time_for;
     now = deps.now;
     root_weights = (fun ~epoch_id ->
       let module D = Octra_consensus.C_driver in
@@ -633,8 +635,7 @@ let driver_probe_deps (deps : driver_probe_deps) driver =
       Octra_consensus.C_driver.peer_state_snapshot driver
       |> peer_snapshot_text);
     drain_pending_finalized = deps.drain_pending_finalized;
-    wake_ready = (fun () ->
-      Octra_consensus.C_driver.wake_ready driver);
+    wake_ready;
     require_sync = deps.require_sync;
     run_catchup_to_target = (fun ~target_epoch ~reason ->
       deps.run_catchup_to_target driver ~target_epoch ~reason);
@@ -652,12 +653,11 @@ let run_driver_probe (deps : driver_probe_deps) driver =
     ~http_target:(fun () ->
       let* plan = D.load_validator_set_plan driver in
       let chain_id = driver.D.config.chain_id in
-      let current = driver.D.stake_vs in
       let validator_hash epoch =
-        D.validator_set_at ~chain_id ~current ~epoch plan
+        D.planned_set driver ~epoch plan
         |> Octra_consensus.C_config.validator_set_hash
       in
-      Consensus_join_rpc.http_head deps.getenv ~chain_id ~validator_hash
+      Consensus_join_rpc.http_head ~policy:driver.policy deps.getenv ~chain_id ~validator_hash
         ~after:(Int64.of_int (deps.committed_head_epoch ())))
     (driver_probe_config deps)
     (driver_probe_deps deps driver) in
@@ -737,22 +737,22 @@ let rec poll_loop (deps : deps) ~interval =
   let* () = poll_step deps in
   poll_loop deps ~interval
 
-let launch (deps : launch_deps) =
+let launch ?(own = Lwt.async) (deps : launch_deps) =
   deps.hold_startup ();
-  Lwt.async (fun () ->
+  own (fun () ->
     let open Lwt.Syntax in
     let* ready = deps.pending_recovery () in
     if not ready then Lwt.return_unit
     else
       let* () = deps.start_driver () in
       let* () = Lwt.catch deps.startup_probe (probe_failed "health_startup_failed") in
-      Lwt.async deps.poll_loop;
+      let polling = Lwt.apply deps.poll_loop () in
       deps.log_started ();
-      Lwt.return_unit)
+      polling)
 
-let launch_health (deps : deps) ~hold_startup ~start_driver ~poll_interval
+let launch_health ?own (deps : deps) ~hold_startup ~start_driver ~poll_interval
     ~pending_delay ~pending_recovery ~log_started =
-  launch {
+  launch ?own {
     start_driver;
     startup_probe = (fun () -> startup_probe deps);
     poll_loop = (fun () -> poll_loop deps ~interval:poll_interval);
@@ -774,8 +774,8 @@ let health_deps_of_driver (deps : 'driver driver_deps) driver =
       deps.reset_liveness driver ~source);
   }
 
-let launch_driver (deps : 'driver driver_deps) driver =
-  launch_health
+let launch_driver ?own (deps : 'driver driver_deps) driver =
+  launch_health ?own
     (health_deps_of_driver deps driver)
     ~hold_startup:deps.hold_startup
     ~start_driver:(fun () -> deps.start_driver driver)
@@ -832,7 +832,7 @@ let prepared_start prepare start driver =
 let launch_consensus_driver ?(prepare = ignore) deps driver =
   let launch = consensus_driver_deps deps in
   let start_driver = prepared_start prepare launch.start_driver in
-  launch_driver { launch with start_driver } driver
+  launch_driver ~own:(Octra_consensus.C_driver.run_health driver) { launch with start_driver } driver
 
 let launch_node_consensus_driver ?prepare runtime driver =
   launch_consensus_driver

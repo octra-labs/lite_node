@@ -12,6 +12,18 @@ let release owner =
     owner.descriptor <- None;
     Unix.close descriptor
 
+let take owner path =
+  match owner.descriptor with
+  | None -> invalid_arg "store ownership is not active"
+  | Some descriptor ->
+    let held = Unix.fstat descriptor in
+    let found = Unix.stat path in
+    if held.st_dev <> found.st_dev || held.st_ino <> found.st_ino then
+      invalid_arg "store ownership path differs";
+    let next = {descriptor = Some descriptor} in
+    owner.descriptor <- None;
+    next
+
 let acquire ?(wait_seconds = 0.) path =
   if not (Float.is_finite wait_seconds) || wait_seconds < 0. then
     invalid_arg "store ownership wait is invalid";

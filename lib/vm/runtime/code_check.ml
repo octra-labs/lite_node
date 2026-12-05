@@ -37,8 +37,8 @@ let verifier_error = function
   | Contract_vm.Verifier.CapabilityKind (pc, kind) ->
     Printf.sprintf "capability kind %s at pc %d" (Z.to_string kind) pc
 
-let admit ~program ~point_ops code =
-  match Contract_vm.Verifier.verify code with
+let admit ?(stored = false) ~program ~point_ops code =
+  match Contract_vm.Verifier.verify ~stored code with
   | Error err -> Error (Verify_error (verifier_error err))
   | Ok () ->
     match if point_ops then None else Opcode_policy.first_standard code with
@@ -143,11 +143,14 @@ let decode ?(view = false) ?(point_ops = false) raw =
   | Error err -> Error (Decode_error err)
   | Ok code -> of_code ~point_ops code
 
-let of_program ?(point_ops = false) ?(facts = Program_type_flow.empty_facts) code =
+let of_program ?(slots = false) ?(point_ops = false) ?(facts = Program_type_flow.empty_facts) code =
+  if not slots && List.exists (fun (call : Program_type_flow.xcall) ->
+    List.exists (function Program_type_flow.Stored_call | Emit | Journal -> true | _ -> false) call.capabilities) facts.xcalls then
+    Error (Verify_error "stored call is not active") else
   match admit ~program:true ~point_ops code with
   | Error error -> Error error
   | Ok admitted ->
-    (match Program_type_flow.check ~facts admitted.admitted_code with
+    (match Program_type_flow.check ~slots ~facts admitted.admitted_code with
      | Ok () -> Ok { admitted with profile = Program facts }
      | Error error -> Error (Verify_error ("Program type flow: " ^ Program_type_flow.error_message error)))
 
@@ -263,13 +266,13 @@ let fact_kinds value =
     read [] values
   | _ -> None
 
-let fact_capabilities value =
+let fact_capabilities ~slots value =
   match value with
   | `List values ->
     let rec read acc = function
       | [] -> Some (List.rev acc)
       | `String value :: rest ->
-        (match Program_type_flow.capability_of_name value with
+        (match Program_type_flow.capability_of_name ~slots value with
          | Some capability -> read (capability :: acc) rest
          | None -> None)
       | _ -> None
@@ -277,7 +280,7 @@ let fact_capabilities value =
     read [] values
   | _ -> None
 
-let fact_xcalls value =
+let fact_xcalls ~slots value =
   match value with
   | `List values ->
     let rec read seen acc = function
@@ -288,7 +291,7 @@ let fact_xcalls value =
                cert_field "capabilities" fields with
          | Some pc, Some method_name, Some inputs, Some output, Some capabilities
            when pc >= 0 && method_name <> "" && not (Slots.mem pc seen) ->
-           (match fact_kinds inputs, fact_capabilities capabilities with
+           (match fact_kinds inputs, fact_capabilities ~slots capabilities with
             | Some inputs, Some capabilities ->
               read (Slots.add pc seen)
                 ({ Program_type_flow.pc; method_name; inputs; output; capabilities } :: acc)
@@ -318,7 +321,7 @@ let fact_calls value =
     read Slots.empty [] values
   | _ -> None
 
-let cert_facts fields =
+let cert_facts ~slots fields =
   match cert_field "facts" fields with
   | Some (`Assoc values) ->
     (match cert_field "root" values,
@@ -335,7 +338,7 @@ let cert_facts fields =
           let xcalls =
             match cert_field "xcalls" values with
             | None -> Some []
-            | Some value -> fact_xcalls value
+            | Some value -> fact_xcalls ~slots value
           in
           (match storage, xcalls with
            | Some storage, Some xcalls ->
@@ -369,7 +372,7 @@ let valid_provenance fields =
   && valid_digest source_hash
   && valid_digest verification_hash
 
-let verify_program_cert ~attested ~trusted raw_code code raw =
+let verify_program_cert ?(slots = false) ~attested ~trusted raw_code code raw =
   try
     match Octra_core.Json_tree.read raw with
     | `Assoc fields ->
@@ -390,7 +393,7 @@ let verify_program_cert ~attested ~trusted raw_code code raw =
         (match if attested then Program_attestation.verify ~trusted raw else Ok () with
          | Error error -> Error ("program compiler attestation: " ^ Program_attestation.error_message error)
          | Ok () ->
-           (match cert_facts fields with
+           (match cert_facts ~slots fields with
             | None -> Error "program certificate facts mismatch"
             | Some facts ->
               (match cert_effects fields with
@@ -430,7 +433,7 @@ let decode_program ?(view = false) ?(trusted = []) ?(point_ops = false) raw =
           (fun program -> { program with compiler_version = Some version })
           (of_program ~point_ops ~facts code)
 
-let decode_program_source ?(view = false) ?(point_ops = false) raw =
+let decode_program_source ?(slots = false) ?(view = false) ?(point_ops = false) raw =
   match Program_envelope.decode raw with
   | Error error -> Error (Decode_error (Program_envelope.error_message error))
   | Ok envelope ->
@@ -440,6 +443,7 @@ let decode_program_source ?(view = false) ?(point_ops = false) raw =
       match
         verify_program_cert
           ~attested:false
+          ~slots
           ~trusted:[]
           envelope.code
           code
@@ -449,7 +453,7 @@ let decode_program_source ?(view = false) ?(point_ops = false) raw =
       | Ok (facts, version) ->
         Result.map
           (fun program -> { program with compiler_version = Some version })
-          (of_program ~point_ops ~facts code)
+          (of_program ~slots ~point_ops ~facts code)
 
 let scalar_cost raw =
   if Program_envelope.is_program raw then
@@ -471,10 +475,15 @@ type saved =
 let checked : saved Code_cache.t = Code_cache.create ()
 let view_checked : saved Code_cache.t = Code_cache.create ()
 
-let reuse ~view ~mode ~trusted ~point_ops raw compute =
+let read_code ~mode ~view ~active raw =
+  if mode = 3 then
+    Bytecode.decode_image ~view ~active ~stored:true raw |> Result.map (fun image -> image.Bytecode.code)
+  else Decode.code ~view ~active raw
+
+let reuse ?(slots = false) ~view ~mode ~trusted ~point_ops raw compute =
   if view && not (view_allowed raw) then Error (Verify_error "program read effort exceeds limit") else
   let checked = if view then view_checked else checked in
-  let key = Code_cache.key ~mode ~point_ops ~trusted raw in
+  let key = Code_cache.key ~slots ~mode ~point_ops ~trusted raw in
   let retain = function
     | Image image as value when not (Code_cache.fits key value) ->
       Checked (image.profile, image.admitted_effects, image.compiler_version)
@@ -483,12 +492,12 @@ let reuse ~view ~mode ~trusted ~point_ops raw compute =
   | Error _ as error -> error
   | Ok (Image image) -> Ok image
   | Ok (Checked (profile, admitted_effects, compiler_version)) ->
-    let code = if mode = 0 then Ok raw
+    let code = if mode = 0 || mode = 3 then Ok raw
       else Program_envelope.decode raw
         |> Result.map (fun envelope -> envelope.Program_envelope.code)
         |> Result.map_error (fun error -> Decode_error (Program_envelope.error_message error)) in
     Result.bind code (fun raw ->
-      Decode.code ~view ~active:point_ops raw
+      read_code ~mode ~view ~active:point_ops raw
       |> Result.map_error (fun error -> Decode_error error)
       |> Result.map (fun admitted_code ->
         {admitted_code; admitted_effects; profile; compiler_version}))
@@ -496,6 +505,12 @@ let reuse ~view ~mode ~trusted ~point_ops raw compute =
 let decode ?(view = false) ?(point_ops = false) raw =
   reuse ~view ~mode:0 ~point_ops ~trusted:[] raw
     (fun () -> decode ~view ~point_ops raw)
+
+let decode_archive ~view ~point_ops raw =
+  reuse ~view ~mode:3 ~point_ops ~trusted:[] raw (fun () ->
+    match read_code ~mode:3 ~view ~active:point_ops raw with
+    | Error why -> Error (Decode_error why)
+    | Ok code -> admit ~stored:true ~program:false ~point_ops code)
 
 let decode_program ?(view = false) ?(trusted = []) ?(point_ops = false) raw =
   reuse ~view ~mode:1 ~point_ops ~trusted raw
@@ -505,9 +520,9 @@ let decode_deploy ?(view = false) ?(trusted = []) ?(point_ops = false) raw =
   if Program_envelope.is_program raw then decode_program ~view ~trusted ~point_ops raw
   else decode ~view ~point_ops raw
 
-let decode_program_source ?(view = false) ?(point_ops = false) raw =
-  reuse ~view ~mode:2 ~point_ops ~trusted:[] raw
-    (fun () -> decode_program_source ~view ~point_ops raw)
+let decode_program_source ?(slots = false) ?(view = false) ?(point_ops = false) raw =
+  reuse ~slots ~view ~mode:2 ~point_ops ~trusted:[] raw
+    (fun () -> decode_program_source ~slots ~view ~point_ops raw)
 
 let compiler_version program = program.compiler_version
 

@@ -2,7 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 module Work = Octra_core.Rpc_work
-module Rpc = Octra_vm.Contract_rpc
+module Rpc = Octra_vm.Program_rpc
 module Read = Octra_vm.Source_read
 
 type route = Source | Compile | Verify | View
@@ -168,7 +168,7 @@ let test_public_view path =
         ~bytecode_b64:(Base64.encode_exn bytecode) in
       Store.commit_epoch_batch store "read seed");
     let root = run (Store.get_commit_hash store) in
-    let profile ~epoch = Ok Rpc.{epoch; point_ops = true; math = false;
+    let profile ~epoch = Ok Rpc.{epoch; slots = false; archived_image = None; program_bytes = false; program_xcalls = false; wallet_keys = false; point_ops = true; math = false;
       object_cost = false; int_work = Octra_vm.Int_work.Active;
       fhe_work = Octra_core.Rule_graph.Prior; proof_exec = Octra_core.Rule_graph.Prior;
       proof_key = Octra_core.Rule_graph.Prior; wasm_float = Octra_core.Rule_graph.Prior} in

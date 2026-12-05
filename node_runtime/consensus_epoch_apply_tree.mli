@@ -25,7 +25,7 @@ type finalize_request = {
   epoch_start : float;
   proposer_addr : string;
   validator_addr : string;
-  confirmed_txs : Transaction.t list;
+  confirmed_txs : Transaction.request list;
   deferred_count : int;
   state_hash : string;
   short : string -> string;
@@ -39,8 +39,7 @@ type finalize_result = {
 }
 
 val parent : Tree.t -> string option
-val txs_serialized : Transaction.t list -> string list
-val tx_hashes_pairs : Transaction.t list -> (string * string) list
+val member_material : Transaction.request list -> tx_material
 val tx_material : Transaction.t list -> tx_material
 val node :
   ?timestamp:float ->

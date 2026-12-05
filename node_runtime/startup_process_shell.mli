@@ -30,6 +30,8 @@ val network_config :
   env:(string -> string option) ->
   network_config
 
+val operator_rpc : env:(string -> string option) -> network_config -> (string option, string) result
+
 val parse_int :
   default:int ->
   string ->
@@ -73,6 +75,12 @@ val ensure_data_dir :
   data_dir:string ->
   exit_fatal:(unit -> unit) ->
   unit
+
+val check_mainnet :
+  role:Octra_consensus.C_role.t ->
+  init_mode:bool ->
+  string ->
+  (Octra_net.P2p_advertise.t, string) result
 
 val load_wallet :
   path:string ->

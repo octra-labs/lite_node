@@ -1,7 +1,7 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-module Vm = Octra_vm.Contract_vm
+module Vm = Octra_vm.Program_vm
 module Host = Octra_core.Circle_wasm_host
 
 type operation =
@@ -153,7 +153,7 @@ let dispatch ~(ctx : Vm.exec_ctx) ~depth ~address ~value ~storage ~events json =
         if depth >= Vm.call_depth_max then Lwt.return (Error "circle call depth exceeded")
         else if not (Vm.is_valid_addr target) then Lwt.return (Error "circle address invalid")
         else
-          let scope = Vm.{depth = depth + 1; limit = Some fuel;
+          let scope = Vm.{site = None; depth = depth + 1; limit = Some fuel;
             memory = ctx.fhe_memory; bytes = ctx.byte_work} in
           let* result = ctx.call_async address target method_name params scope in
           Lwt.return (Result.map (fun (result : Vm.subcall_result) ->

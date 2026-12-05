@@ -1,6 +1,14 @@
 (dirs
  (:standard \ runtime_data))
 
+(subdir contracts/examples/rust_circle_factory
+ (copy_files ../../../programs/examples/rust_circle_factory/Cargo.*)
+ (subdir src (copy_files ../../../../programs/examples/rust_circle_factory/src/*.rs)))
+
+(subdir contracts/examples/rust_circle_sdk
+ (copy_files ../../../programs/examples/rust_circle_sdk/Cargo.*)
+ (subdir src (copy_files ../../../../programs/examples/rust_circle_sdk/src/*.rs)))
+
 (env
  (_
   (link_flags (:standard (:include native_link.sexp)))))

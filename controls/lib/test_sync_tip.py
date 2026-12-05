@@ -160,7 +160,8 @@ class SyncTipTest(unittest.TestCase):
         self.assertEqual(tip["head"], 42)
         self.assertEqual(tip["sources"][0]["head"], 1000000)
         state = {"process": "online", "rpc": "ready", "head_epoch": 40, "peer_epoch": 9999999}
-        self.assertEqual(upgrade.sync_target(state, tip), 42)
+        self.assertIsNone(upgrade.sync_target(state, tip))
+        self.assertEqual(upgrade.sync_target(state | {"head_root": native["root"]}, tip), 42)
         self.assertIsNone(upgrade.sync_target(state, {"head": 9999999}))
 
     def test_native_without_http(self):

@@ -76,7 +76,7 @@ let check_route route ~epoch ~trusted txs receipts =
     let module Journal = Octra_node_runtime.Consensus_finality_journal in
     let validator_set, finalize = certificate header in
     Test_workspace.with_dir "tx_journal" (fun base ->
-      let bundle = Journal.{tx_hashes = hashes; txs; receipts_json = receipts} in
+      let bundle = Journal.{tx_hashes = hashes; txs = List.map (fun tx -> Tx.Exact tx) txs; receipts_json = receipts} in
       let file = Filename.concat base "finality/pending_finalized.json" in
       let saved () = if Sys.file_exists file then Some (Yojson.Safe.from_file file) else None in
       if route = 5 then Journal.persist_certificate base ~validator_set finalize;
@@ -100,11 +100,10 @@ let check_route route ~epoch ~trusted txs receipts =
       write_finality = (fun _ -> touched ());
       persist_finality_certificate = (fun ~validator_set:_ value -> touched (); value);
       store_proposer = (fun _ -> touched ()); persist_finality_bundle = (fun _ _ -> touched ());
-      chaos_after_finality_log = (fun () -> ()); cached_bundle = (fun ~proposal_id:_ -> true);
-      cached_bundle_data = (fun ~proposal_id:_ -> Some (hashes, txs, receipts));
-      cached_bundle_len = (fun ~proposal_id:_ -> List.length txs);
+      chaos_after_finality_log = (fun () -> ());
+      cached_bundle_data = (fun _ -> Some (hashes, List.map (fun tx -> Tx.Exact tx) txs, receipts));
       header_has_empty_bundle = (fun _ -> false); store_empty_bundle = (fun _ -> touched ());
-      query_bundle = (fun ~epoch_id:_ ~proposal_id:_ ~validate:_ -> Lwt.return_none);
+      query_bundle = (fun _ ~validate:_ -> Lwt.return_none);
       store_accepted_bundle = (fun ~proposal_id:_ _ -> touched ());
       sleep = (fun _ -> failwith "unexpected wait"); bundle_wait_timeout_seconds = 1.;
       range_bundle = (fun _ ~timeout:_ -> Lwt.return_none);
@@ -291,6 +290,84 @@ let test_replay_receipts () =
       expect "chain override cannot disable new rule" (accepted = (epoch < envelope_height)))
       heights)
 
+let test_balance_inputs () =
+  let module E = Octra_core.Tx_envelope in
+  let module G = Octra_core.Rule_graph in
+  let chain_id = "octra-mainnet" in
+  let plan = G.{anchor_epoch = 42; activation_epoch = 43; anchor_state_root = String.make 64 'a'} in
+  let root_at _ = G.Root plan.anchor_state_root in
+  let plain = G.create ~chain_id ~root_at in
+  let rows = List.map (fun (row : G.check) ->
+    row.name, if row.name = "tx_network" then None else Some plan) (G.startup_checks plain) in
+  let table_hash = "80ae02e1cc9a915b22dd4e64030164bec40bba50f9f125d8061080493492a5fd" in
+  let table = G.open_table ~chain_id ~table_hash ~root_at rows ~round_epoch:(Some 43L) |> Result.get_ok in
+  let assign continuation_hash encrypt decrypt = G.bind_balance table ~continuation_hash
+    ~old_head_hash:(String.make 64 'b') ~ready_config_hash:(String.make 64 'c')
+    ~money_profile_hash:(String.make 64 'd') ~encrypt ~decrypt |> Result.get_ok in
+  let enc = assign "892b411db11e03aed6eafc1d231beee530333e08f72ef32cb709d26c4ad2eb31" true false in
+  let dec = assign "165e760b61fc7afc112cb0b38fa1471b9bae607dcce80bb0d607577d453badfc" false true in
+  let sample, key = signed () in
+  List.iter (fun (rules, allowed) ->
+    List.iter (fun epoch ->
+      List.iter (fun op ->
+        let input = Tx.sign_with_privkey {sample with op_type = op} key in
+        let yes = epoch >= 43 && Some op = allowed in
+        let at = Int64.of_int epoch in
+        let wanted = if yes then Ok () else Error "private transfers not active" in
+        let decision label value = expect (label ^ ": " ^ Tx.op_type_to_string op) (value = wanted) in
+        expect "private operation picker differs" (E.permits ~rules ~chain_id ~epoch:at op = yes);
+        decision "private graph decision differs" (E.check_rule rules ~epoch [input]);
+        decision "private epoch decision differs" (E.check_epoch ~rules ~chain_id ~epoch:at [input]);
+        decision "private ingress decision differs"
+          (Result.map ignore (Octra_node_runtime.Node_rest_facade.check_ingress rules ~head:(fun () -> Some (epoch - 1)) [input]));
+        if epoch >= 43 then begin
+          decision "private confirmed outcome differs" (E.check_outcome ~rules ~chain_id ~epoch:at ~receipts:[] [input]);
+          let rows = Outcome.build ~inputs:[input] [input, "validation", "refused"] |> Result.get_ok in
+          decision "private rejected outcome differs"
+            (E.check_outcome ~rules ~chain_id ~epoch:at ~receipts:(Outcome.encode [] rows) [])
+        end)
+        [Tx.EncryptOp; Tx.DecryptOp; Tx.StealthOp; Tx.ClaimOp; Tx.KeySwitch; Tx.RecryptOp; Tx.PrivateOp])
+      [42; 43; 44]) [table, None; enc, Some Tx.EncryptOp; dec, Some Tx.DecryptOp];
+  let input = Tx.sign_with_privkey {sample with op_type = Tx.EncryptOp} key in
+  expect "private permission skipped duplicate nonce"
+    (E.check_epoch ~rules:enc ~chain_id ~epoch:43L [input; input] = Error "duplicate sender nonce");
+  expect "private permission ignored signing key"
+    (Result.is_error (E.check_epoch ~rules:enc ~chain_id ~epoch:43L [{input with public_key = None}]));
+  List.iter (fun (chain_id, epoch) ->
+    expect "private permission crossed network or height"
+      (not (E.permits ~rules:enc ~chain_id ~epoch Tx.EncryptOp) &&
+       Result.is_error (E.check_epoch ~rules:enc ~chain_id ~epoch [input])))
+    ["octra-devnet-9871-cluster", 43L; chain_id, -1L; chain_id, Int64.max_int];
+  expect "private ingress guessed a missing head" (Octra_node_runtime.Node_rest_facade.check_ingress enc
+    ~head:(fun () -> None) [input] = Error "transaction rule head unavailable")
+
+let test_private_inputs () =
+  let module E = Octra_core.Tx_envelope in
+  let module G = Octra_core.Rule_graph in
+  let chain_id = "octra-mainnet" in
+  let tx, secret = signed () in
+  let closed = Error "private transfers not active" in
+  let original = Tx.sign_with_privkey {tx with op_type = KeySwitch; message = None} secret in
+  let marked = Tx.sign_with_privkey {original with message = Some "wallet_renewal"} secret in
+  expect "historical key receipt changed" (E.check_payment_rules ~chain_id ~epoch:11 [marked] = Ok ());
+  expect "historical key policy changed"
+    (E.permits_tx ~chain_id ~epoch:11L marked = E.permits ~chain_id ~epoch:11L original.op_type);
+  let unreadable = Error "parent read failed" in
+  let check = E.check_outcome ~chain_id ~epoch:11L in
+  expect "ordinary transfer required a private rule"
+    (E.check_private ~chain_id ~keyed:(fun () -> failwith "unexpected rule read") [tx] = Ok ());
+  List.iter (fun op_type ->
+    let input = Tx.sign_with_privkey {tx with Tx.op_type} secret in
+    let rejected = Outcome.build ~inputs:[input] [input, "validation", "refused"] |> Result.get_ok in
+    let receipts = Outcome.encode [] rejected in
+    expect "private confirmed input accepted" (check ~receipts:[] [input] = closed);
+    expect "private rejected input accepted" (check ~receipts [] = closed);
+    expect "private anchor failure lost"
+      (E.check_private ~chain_id ~keyed:(fun () -> unreadable) [input] = unreadable);
+    expect "active private key rule refused"
+      (E.check_private ~chain_id ~keyed:(fun () -> Ok G.Active) [input] = Ok ()))
+    [Tx.EncryptOp; Tx.DecryptOp]
+
 let test_compute_source () =
   let module Source = Octra_node_runtime.Consensus_epoch_apply_source in
   let module Graph = Octra_core.Rule_graph in
@@ -368,7 +445,7 @@ let extra_receipt ~epoch tx =
       let root = Lwt_main.run (Store.get_head_hash store) in
       let backend = Exec.make_live_backend ~validator_policy:Octra_core.Validator_policy.Inactive
         ~emission_policy:Octra_core.Emission_policy.Guard
-        ~emission_schedule:Octra_core.Emission_schedule.Inactive ~legacy_total_supply:"100000"
+        ~emission_schedule:Octra_core.Emission_schedule.inactive ~legacy_total_supply:"100000"
         store ledger in
       let env = Exec.{chain_id = "octra-devnet-9871-cluster"; epoch_id = epoch;
         proposer_addr = tx.from; validator_addrs = []; validator_pubkeys = [];
@@ -418,7 +495,7 @@ let extra_finalized ~epoch ~keys ~voters receipts =
     | Some plan -> Graph.Root plan.anchor_state_root
     | None -> Graph.Missing) in
   let deps = Source.{rules; find_finalized = (fun _ -> Some finalize);
-    cached_bundle = (fun id -> if id = proposal_id then Some ([], [], receipts) else None);
+    cached_bundle = (fun body -> if body = header then Some ([], [], receipts) else None);
     receipt_root_matches = (fun header rows -> Hash.receipt_root rows = header.Types.receipt_root);
     header_has_empty_bundle = (fun _ -> false); staging_txs = (fun () -> [])} in
   let selected = Source.choose deps Source.{epoch_id = epoch; override_ordered_txs = None;
@@ -490,6 +567,8 @@ let () =
   Mirage_crypto_rng_unix.use_default ();
   test_eviction_extra ();
   test_compute_source ();
+  test_balance_inputs ();
+  test_private_inputs ();
   test_anchor ();
   test_exec_preflight ();
   test_source_paths ();

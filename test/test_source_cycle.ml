@@ -111,19 +111,19 @@ let () =
         save (Filename.concat output ("block_" ^ string_of_int at ^ ".json")) row;
         advance (at + 1) remainder rows in
     let rows = advance at transactions [] in
-    let ctx = {V.Contract_vm.default_ctx with math = true; point_ops = true; scalar_work = true;
+    let ctx = {V.Program_vm.default_ctx with math = true; point_ops = true; scalar_work = true;
       proof_exec = R.Active; fhe_work = R.Active; proof_key = R.Active;
       byte_work = Some (V.Byte_work.create V.Byte_work.consensus_limits)} in
     List.iter (fun view ->
       let method_name = member "method" view |> to_string in
-      let result = V.Contract.execute_view_call ~ctx store pool method_name
+      let result = V.Program.execute_view_call ~ctx store pool method_name
         (member "params" view |> to_list) owner in
       need ("final view failed: " ^ method_name ^ ": " ^ Option.value ~default:"none" result.error) result.success;
       let value = match result.return_value with
-        | Some (V.Contract_vm.VString text) -> `String text
-        | Some (V.Contract_vm.VInt value | V.Contract_vm.VU64 value | V.Contract_vm.VU128 value | V.Contract_vm.VU256 value) ->
+        | Some (V.Program_vm.VString text) -> `String text
+        | Some (V.Program_vm.VInt value | V.Program_vm.VU64 value | V.Program_vm.VU128 value | V.Program_vm.VU256 value) ->
           `String (Z.to_string value)
-        | Some (V.Contract_vm.VBool value) -> `Bool value
+        | Some (V.Program_vm.VBool value) -> `Bool value
         | _ -> failwith "view result type differs" in
       need ("final view differs: " ^ method_name) (value = member "result" view)) (member "views" plan |> to_list);
     let at = (List.hd (List.rev rows) |> member "epoch" |> to_int) + 1 in

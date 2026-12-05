@@ -50,7 +50,7 @@ let io ?(payload="") ?(has_tx=fun _ -> false) ?(find_tx=fun _ -> None)
     find_tx;
     sender_pk;
     find_account;
-    add_tx;
+    add_tx = (fun item -> Lwt.return (add_tx item));
     send_payload = (fun payload -> sent := payload :: !sent);
     send_batch = (List.iter (fun build -> Option.iter (fun payload -> sent := payload :: !sent) (build ())));
     broadcast_payload = (fun payload -> broadcast := payload :: !broadcast);
@@ -58,6 +58,7 @@ let io ?(payload="") ?(has_tx=fun _ -> false) ?(find_tx=fun _ -> None)
     close_peer = (fun () -> closed := true);
     now = (fun () -> 1000.0);
     max_drift;
+    timed = (fun () -> false);
     signing = (fun () -> Octra_core.Tx_signature.Historical);
   } in
   io, sent, broadcast, reported, closed
@@ -142,7 +143,7 @@ let test_network_numbers () =
     Octra_net.Oce1.encode (fun buffer -> Octra_net.Oce1.put_string buffer json)] in
   let rejected json =
     assert_true "invalid number reached hash comparison"
-      (match Plan.check_tx ~hash ~tx_json:json with Plan.Decode_error _ -> true | _ -> false);
+      (match Plan.check_tx ~metered:false ~hash ~tx_json:json with Plan.Decode_error _ -> true | _ -> false);
     List.iter (fun payload ->
       let source, _, broadcast, reported, closed = io ~payload
         ~sender_pk:(fun _ -> fail "invalid number reached signature check")
@@ -163,7 +164,7 @@ let test_network_numbers () =
     let json = `Assoc (("amount", `String raw) :: ("ou", `String raw)
       :: List.remove_assoc "ou" (List.remove_assoc "amount" fields)) |> Yojson.Safe.to_string in
     assert_true "numeric spelling changed signed hash"
-      (match Plan.check_tx ~hash ~tx_json:json with Plan.Decoded got -> got = item | _ -> false);
+      (match Plan.check_tx ~metered:false ~hash ~tx_json:json with Plan.Decoded got -> got = item | _ -> false);
     List.iter (fun payload ->
       let source, _, broadcast, reported, _ = io ~payload
         ~sender_pk:(fun _ -> Some pub) ~add_tx:(fun _ -> Ok hash) () in
@@ -533,24 +534,37 @@ let test_nested_message () =
   let hash = Octra_core.Transaction.hash item in
   let encoded = Yojson.Safe.to_string (Octra_core.Transaction.to_yojson item) in
   let nested = String.make 20_000 '[' ^ "0" ^ String.make 20_000 ']' in
-  let tx_json = String.sub encoded 0 (String.length encoded - 1)
-    ^ ",\"extra\":" ^ nested ^ "}" in
-  List.iter (fun modern ->
-    List.iter (fun broken ->
-      let tx_json = if broken then tx_json ^ "?" else tx_json in
-      let payload = if modern then
-        Octra_net.P2p_tx_gossip.encode (Octra_net.P2p_tx_gossip.Tx {hash; tx_json})
-        else Octra_net.Oce1.encode (fun buffer -> Octra_net.Oce1.put_string buffer tx_json) in
-      let admitted = ref 0 in
-      let io, _, _, _, _ = io ~payload ~sender_pk:(fun _ -> Some pub)
-        ~add_tx:(fun actual ->
-          assert_true "nested field changed signed transaction" (actual = item);
-          incr admitted; Ok hash) () in
-      Lwt_main.run (Octra_node_runtime.P2p_tx_handler.handle io);
-      assert_true (Printf.sprintf "nested gossip acceptance differs modern = %b broken = %b count = %d"
-        modern broken !admitted) (!admitted = if broken then 0 else 1)
+  let within = String.make 63 '[' ^ "0" ^ String.make 63 ']' in
+  List.iter (fun (extra, fits) ->
+    let tx_json = String.sub encoded 0 (String.length encoded - 1)
+      ^ ",\"extra\":" ^ extra ^ "}" in
+    List.iter (fun modern ->
+      List.iter (fun broken ->
+        let tx_json = if broken then tx_json ^ "?" else tx_json in
+        let payload = if modern then
+          Octra_net.P2p_tx_gossip.encode (Octra_net.P2p_tx_gossip.Tx {hash; tx_json})
+          else Octra_net.Oce1.encode (fun buffer -> Octra_net.Oce1.put_string buffer tx_json) in
+        let admitted = ref 0 in
+        let io, _, _, _, _ = io ~payload ~sender_pk:(fun _ -> Some pub)
+          ~add_tx:(fun actual ->
+            assert_true "nested field changed signed transaction" (actual = item);
+            incr admitted; Ok hash) () in
+        Lwt_main.run (Octra_node_runtime.P2p_tx_handler.handle io);
+        assert_true (Printf.sprintf "nested gossip acceptance differs modern = %b broken = %b fits = %b count = %d"
+          modern broken fits !admitted) (!admitted = if broken || not fits then 0 else 1)
+      ) [false; true]
     ) [false; true]
-  ) [false; true];
+  ) [within, true; nested, false];
+  let deep_json = String.sub encoded 0 (String.length encoded - 1) ^ ",\"extra\":" ^ nested ^ "}" in
+  let inv = Octra_net.P2p_tx_gossip.encode (Octra_net.P2p_tx_gossip.Inv [hash]) in
+  let refused, sent, _, reported, _ = io
+    ~payload:(Octra_net.P2p_tx_gossip.encode (Octra_net.P2p_tx_gossip.Tx {hash; tx_json = deep_json})) () in
+  Lwt_main.run (Octra_node_runtime.P2p_tx_handler.handle refused);
+  Lwt_main.run (Octra_node_runtime.P2p_tx_handler.handle {refused with payload = inv});
+  let fresh, asked, _, _, _ = io ~payload:inv () in
+  Lwt_main.run (Octra_node_runtime.P2p_tx_handler.handle fresh);
+  assert_true (Printf.sprintf "deep gossip refusal not remembered sent = %d asked = %d" (List.length !sent) (List.length !asked))
+    (!sent = [] && !asked = [Octra_net.P2p_tx_gossip.encode (Octra_net.P2p_tx_gossip.Get [hash])] && !reported = []);
   List.iter (fun kind ->
     assert_true "nested control payload accepted"
       (Result.is_error (Octra_core.Bft_control_check.validate_message kind (Some nested))))
@@ -642,7 +656,7 @@ let test_parse_wait () =
      "pending"; "bump"; "late_missing"; "late_balance"; "late_nonce"]) payloads
 
 let direct_ops = Octra_core.Transaction.[
-  Standard; PrivateOp; ContractDeploy; ContractCall; ProgramExec; MultiExec; ContractUpgrade;
+  Standard; PrivateOp; LegacyDeploy; LegacyCall; ProgramExec; MultiExec; LegacyUpgrade;
   CircleDeploy; CircleProgramUpdate; CircleAssetPut; CircleAssetPutEncrypted;
   CircleSealedSlotPut; CircleSlotPolicyPut; CircleStateDescriptorPut; CircleBalanceCellPut;
   CircleRegisterCellPut; CircleTransportPolicyPut; CircleHfhePolicyPut; CircleKeyPolicyPut;
@@ -658,8 +672,8 @@ let test_parse_kinds () =
   let expected = function
     | T.EncryptOp | T.DecryptOp | T.KeySwitch | T.StealthOp | T.ClaimOp -> P.Encrypted
     | T.ProgramDeploy -> P.Program
-    | T.Standard | T.PrivateOp | T.ContractDeploy | T.ContractCall | T.ProgramExec
-    | T.MultiExec | T.ContractUpgrade | T.CircleDeploy | T.CircleProgramUpdate
+    | T.Standard | T.PrivateOp | T.LegacyDeploy | T.LegacyCall | T.ProgramExec
+    | T.MultiExec | T.LegacyUpgrade | T.CircleDeploy | T.CircleProgramUpdate
     | T.CircleAssetPut | T.CircleAssetPutEncrypted | T.CircleSealedSlotPut
     | T.CircleSlotPolicyPut | T.CircleStateDescriptorPut | T.CircleBalanceCellPut
     | T.CircleRegisterCellPut | T.CircleTransportPolicyPut | T.CircleHfhePolicyPut
@@ -791,7 +805,7 @@ let test_read_dispatch () =
     let callbacks = Life.{guard = source.guard; has_tx = source.has_tx; find_tx = source.find_tx;
       sender_pk = source.sender_pk; find_account = source.find_account;
       add_tx = source.add_tx; now = source.now;
-      max_drift = source.max_drift; signing = source.signing} in
+      max_drift = source.max_drift; timed = source.timed; signing = source.signing} in
     let transport = Life.{send_tx_gossip = source.send_payload; send_batch = source.send_batch;
       broadcast_tx_gossip = source.broadcast_payload; report_bad_peer = source.report_bad_peer;
       close_peer = source.close_peer} in
@@ -806,7 +820,7 @@ let test_read_dispatch () =
       Condition.broadcast condition; Mutex.unlock mutex in
     let handler conn frame =
       N.until_closed conn (Life.handle_frame_with_transport ~observer:false ~peer_id:conn.N.peer_id
-        ~tx:callbacks ~transport ~on_consensus:(fun () -> Lwt.wakeup_later wake ())
+        ~tx:callbacks ~transport ~on_consensus:(fun () -> Lwt.wakeup_later wake (); Lwt.return_unit)
         ~on_resource_compute:(fun () -> fail "unexpected resource frame") frame)
       |> Lwt.map (fun _ -> ()) in
     let reader = N.read_loop ~tx_idle_s:(if action = "expire" then 0.25 else 10.)
@@ -870,7 +884,7 @@ let test_mixed_receive () =
   let base = tx ~from ~to_ ~timestamp:1000. in
   let heavy = {base with T.op_type = KeySwitch; encrypted_data = Some "{}"} in
   let required = T.[ValidatorBond; ValidatorEvidence; ValidatorExit; ValidatorWithdraw;
-    ContractCall; ProgramExec; CircleCall] in
+    LegacyCall; ProgramExec; CircleCall] in
   let mixed = required @ direct_ops in
   let records = heavy :: List.init 63 (fun index ->
     {base with T.op_type = List.nth mixed (index mod List.length mixed);

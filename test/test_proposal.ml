@@ -172,7 +172,7 @@ let test_local_preverify_ready () =
   let txs = [tx 1; tx 2] in
   let shaped =
     Lwt_main.run
-      (C.local_preverify_bundle
+      (C.local_preverify_bundle ~chain_id:"octra-test" ~epoch:12L
          ~run_many:fake_batch
          ~tx_hashes:(List.map Transaction.hash txs)
          txs)
@@ -188,7 +188,7 @@ let test_local_preverify_disabled () =
   in
   let shaped =
     Lwt_main.run
-      (C.local_preverify_bundle
+      (C.local_preverify_bundle ~chain_id:"octra-test" ~epoch:12L
          ~run_many:(fun _ ->
            worker_called := true;
            fake_batch [])
@@ -283,7 +283,7 @@ let test_validator_preverify_wait () =
          validation)
   in
   let local =
-    C.local_preverify_bundle
+    C.local_preverify_bundle ~chain_id:"octra-test" ~epoch:12L
       ~run_many:validate_many
       ~tx_hashes:hashes
       [item]
@@ -725,9 +725,10 @@ let make_proposal_deps ?(state_attested = true) ?(quarantine_active = false)
     parent_commit = (fun ~epoch_id:_ -> Ok None);
     parent_txs = (fun _ -> None);
     frozen_bundle = (fun _ -> frozen);
-    store_bundle = (fun ~proposal_id ~tx_hashes ~txs ~receipts_json ->
-      stored_bundles :=
-        (proposal_id, tx_hashes, txs, receipts_json) :: !stored_bundles);
+    publish_bundle = (fun block ->
+      Result.map (fun () -> stored_bundles := (C_hash.proposal_id block.Cache.header, block.tx_hashes,
+        block.txs, block.receipts_json) :: !stored_bundles)
+        (Cache.publish_block (Cache.create ~cap:1) ~member:(fun tx -> Transaction.Exact tx) block));
     staging_txs = (fun ?(circles = true) () ->
       if circles then staging else Octra_node_runtime.Circle_refill.without staging);
     evict_preview = (fun ?epoch:_ _ -> failwith "unexpected preview eviction");
@@ -910,6 +911,66 @@ let test_circle_budget () =
   expect "circle excess omitted before preview"
     (List.for_all (fun request -> request.C.txs = [ordinary]) !(probe.preview_requests))
 
+let proposal_table ?program_calls ?(circle_calls = false) ?(extra = []) ~height ~root ~timed table_hash =
+  let module G = Octra_core.Rule_graph in
+  let chain_id = "octra-mainnet" in
+  let plan = G.{anchor_epoch = height; anchor_state_root = root; activation_epoch = height + 1} in
+  let root_at epoch = if epoch = height then G.Root root else G.Missing in
+  let needed = ["validator_quorum"; "stake"; "seatless"; "standard"; "math"; "proof_key"; "cipher_migration"] in
+  let rows = G.startup_checks (G.create ~chain_id ~root_at)
+    |> List.map (fun (check : G.check) ->
+      check.name, if List.mem check.name needed || List.mem check.name extra ||
+        timed && check.name = "epoch_time" then Some plan else None) in
+  match G.open_table ?program_calls ~circle_calls ~chain_id ~table_hash ~root_at rows ~round_epoch:(Some (Int64.of_int (height + 1))) with
+  | Ok table -> table
+  | Error reason -> failwith reason
+
+let test_balance_proposal () =
+  let module G = Octra_core.Rule_graph in
+  let chain_id = "octra-mainnet" in
+  let require = function Ok value -> value | Error reason -> failwith reason in
+  let table = proposal_table ~height:42 ~root:(String.make 64 'a') in
+  let prior = table ~timed:false "c1cb0c74d3cf8439c1356f91ea882127d25128a734403da09f76288b962a4730" in
+  let active = table ~timed:true "564bedf3c187019e93b3780dfb1424f061d3395750b3876ceb6e1508982b26fd" in
+  let bind table continuation_hash = require (G.bind_balance table ~continuation_hash
+    ~old_head_hash:(String.make 64 'b') ~ready_config_hash:(String.make 64 'c')
+    ~money_profile_hash:(String.make 64 'd') ~encrypt:true ~decrypt:false) in
+  let early = bind prior "e82dcf7f29b5905ff39536bf1de7e37135c61a4bfad14702f991047b1b9ea0f7" in
+  let rules = bind active "6829a29c9f2dc386c2941b0c59bdd9e831415f105ffc8dc0322b30716f16abed" in
+  let signed index op_type =
+    let who = Circle_proposal.identity index in
+    let public = Base64.encode_exn who.public in
+    let key = Mirage_crypto_ec.Ed25519.priv_to_octets who.secret |> Base64.encode_exn in
+    let item = {(tx ~ou:3000 1) with Transaction.from = who.address; to_ = who.address;
+      amount = Z.one; public_key = Some public; op_type} in
+    let item = Transaction.sign_with_privkey item key in
+    expect "balance transaction signature differs" (Transaction.verify item public);
+    item in
+  let encrypt = signed 31 Transaction.EncryptOp and decrypt = signed 32 Transaction.DecryptOp in
+  let public = signed 33 Transaction.Standard in
+  let staging = [encrypt; decrypt; public] in
+  let saved = ref None in
+  let select ?rules ?frozen height =
+    let deps, probe = make_proposal_deps ~staging ?frozen ~current_epoch:height () in
+    let plan = Lwt_main.run (C.make_proposal ?rules deps ~chain_id ~root_to_raw32:Fun.id
+      ~limits:generous_limits ~epoch_id:(Int64.of_int height)) in
+    saved := Option.map snd (List.nth_opt !(probe.frozen_writes) 0);
+    plan in
+  let check expected = function
+    | None -> fail "balance proposal missing"
+    | Some (proposal : Octra_consensus.C_driver.proposal_plan) ->
+      expect "balance proposal selection differs"
+        (proposal.tx_hashes = List.map Transaction.hash (Transaction.consensus_order expected)) in
+  check [public] (select 43);
+  List.iter (fun rules -> check [public] (select ~rules 43)) [prior; early; active];
+  check [public] (select ~rules 42);
+  let plan = select ~rules 43 in
+  check [public; encrypt] plan;
+  let frozen = Option.get !saved in
+  check [public; encrypt] (select ~rules ~frozen 43);
+  List.iter (fun rules -> expect "frozen private proposal accepted" (select ~rules ~frozen 43 = None))
+    [prior; early; active]
+
 let test_compute_budget () =
   let module Bill = Octra_core.Compute_bill in
   let chain_id = "octra-devnet-9871-cluster" in
@@ -1023,8 +1084,7 @@ let test_make_reuse_frozen_bundle () =
       ~chain_id:"octra-test"
       ~epoch_id:12L
       ~prev_state_root:(raw 'p')
-      ~final_hashes
-      ~final_txs
+      ~members:(C.confirmed_txs final_txs)
       ~receipts_json:["receipt"]
       ~proposed_state_root:(raw 's')
       ~creator_addr:"oct_creator"
@@ -1051,7 +1111,15 @@ let test_make_reuse_frozen_bundle () =
   expect "make frozen stored"
     (!(probe.stored_bundles) =
      [envelope.proposal_id, final_hashes, final_txs, ["receipt"]]);
-  expect "make frozen no freeze write" (!(probe.frozen_writes) = [])
+  expect "make frozen no freeze write" (!(probe.frozen_writes) = []);
+  let saved = envelope.frozen_bundle in
+  List.iter (fun frozen ->
+    let deps, probe = make_proposal_deps ~frozen ~staging:[tx 2] () in
+    expect "author published a different frozen body" (run_make_proposal deps = None);
+    expect "refused frozen body changed proposal state" (!(probe.stored_bundles) = [] &&
+      !(probe.set_proposals) = [] && !(probe.frozen_writes) = [] && !(probe.preview_requests) = []))
+    [{saved with txs = [tx 2]}; {saved with tx_hashes = [Transaction.hash (tx 2)]};
+     {saved with receipts_json = []}]
 
 let test_make_preview_rejections () =
   let confirmed = tx 1 in
@@ -1289,7 +1357,7 @@ let test_refill_saved () =
       if !moved && mode = field then changed else before in
     let base, probe = make_proposal_deps ~staging:[first; refused; extra] () in
     let conflict = C.build_proposal_envelope ~chain_id:"octra-test" ~epoch_id:12L
-      ~prev_state_root:(raw 'p') ~final_hashes:[] ~final_txs:[] ~receipts_json:[]
+      ~prev_state_root:(raw 'p') ~members:(C.confirmed_txs []) ~receipts_json:[]
       ~proposed_state_root:(raw 'z') ~creator_addr:"oct_creator"
       ~next_txid:7L ~head_txid_hi:(Some 6L) ~parent_commit:None ~ts:99. in
     let deps = {base with C.current = (fun () -> !live);
@@ -1371,7 +1439,7 @@ let test_refill_saved () =
         (O.build ~inputs:[first; refused] [refused, "bad", "rejected"]) in
       let receipts = O.encode [] outcomes in
       let expected = C.build_proposal_envelope ~chain_id:"octra-test" ~epoch_id:12L
-        ~prev_state_root:(raw 'p') ~final_hashes:hashes ~final_txs:items ~receipts_json:receipts
+        ~prev_state_root:(raw 'p') ~members:(C.confirmed_txs items) ~receipts_json:receipts
         ~proposed_state_root:expected ~creator_addr:"oct_creator" ~next_txid:7L
         ~head_txid_hi:(Some 6L) ~parent_commit:None ~ts:99. in
       expect "refill changed checked envelope" (plan.header = expected.header);
@@ -1408,14 +1476,13 @@ let test_publish_failure () =
       action () in
     let deps = {base with C.set_proposal = (fun txs hashes ->
         publish `Set (fun () -> base.set_proposal txs hashes));
-      store_bundle = (fun ~proposal_id ~tx_hashes ~txs ~receipts_json ->
-        publish `Store (fun () -> base.store_bundle ~proposal_id ~tx_hashes ~txs ~receipts_json));
+      publish_bundle = (fun block -> publish `Store (fun () -> base.publish_bundle block));
       freeze = (fun key value -> publish `Freeze (fun () -> base.freeze key value))} in
     let propagated = try ignore (run_make_proposal deps); false with
       | Octra_core.Exec_resource.Unavailable Time -> true in
     expect "publication failure hidden" propagated;
     let expected = match phase with
-      | `Set -> [`Set] | `Store -> [`Store; `Set] | `Freeze -> [`Freeze; `Store; `Set] in
+      | `Set -> [`Set; `Store] | `Store -> [`Store] | `Freeze -> [`Freeze; `Set; `Store] in
     expect "publication failure retried" (!calls = expected);
     expect "publication failure wrote freeze" (!(probe.frozen_writes) = [])) [`Set; `Store; `Freeze]
 
@@ -1510,6 +1577,62 @@ let test_private_refill_steps () =
     expect "refill evidence differs"
       (List.map (fun r -> r.Octra_core.Tx_outcome.tx) partition.rejections = [List.nth private_txs 3])
   | _ -> fail "refill proposal missing"
+
+let test_circle_target path =
+  let module Core = Octra_core in
+  let release = Octra_node_runtime.Opening_release.read (In_channel.with_open_bin path In_channel.input_all)
+    |> Result.get_ok in
+  let rules = Option.get release.rules and chain_id = release.chain and epoch = 13L in
+  let signed index nonce op =
+    let who = Circle_proposal.identity index in
+    let key = Mirage_crypto_ec.Ed25519.priv_to_octets who.secret |> Base64.encode_exn in
+    let message = if op = Transaction.CircleProgramUpdate then Some "{\"code_b64\":\"YQ==\"}" else None in
+    let receiver = (Circle_proposal.identity 45).address in
+    Transaction.sign_with_privkey {(tx ~ou:2000000 nonce) with from = who.address; to_ = receiver;
+      public_key = Some (Base64.encode_exn who.public); op_type = op; message;
+      amount = if op = Transaction.Standard then Z.one else Z.zero} key in
+  let update = signed 40 2 Transaction.CircleProgramUpdate and later = signed 40 3 Transaction.Standard in
+  let earlier = signed 40 1 Transaction.Standard and other = signed 41 1 Transaction.Standard in
+  let tag = "circle_target_refused" and why = "circle update requires a public target" in
+  let row error_type = Core.Tx_outcome.{position = 0; tx = update; error_type; reason = why; charged = false} in
+  let archive error_type =
+    let receipt = Core.Tx_outcome.encode_rejection (row error_type) in
+    Core.Tx_envelope.check_outcome ~rules ~epoch ~chain_id ~receipts:[receipt] [] in
+  let staged = Transaction.consensus_order [earlier; update; later; other] in
+  let retained = Transaction.consensus_order [earlier; other] in
+  let seen = ref [] in
+  let preview (request : C.build_preview_request) =
+    seen := request :: !seen;
+    let confirmed, rejected = List.partition (fun item -> item <> update) request.txs in
+    Result.map (fun (result : Core.Epoch_exec.exec_result) ->
+      let rows = List.map (fun (row : Core.Epoch_exec.tx_reject) -> {row with error_type = tag; reason = why})
+        result.artifacts.rejected in
+      {result with artifacts = {result.artifacts with rejected = rows}})
+      (exec_result ~confirmed ~rejected ~post_state_root:(raw 'q')) in
+  List.iter (fun prepared ->
+    seen := [];
+    let deps, probe = make_proposal_deps ~staging:staged ~preview_result:preview ~current_epoch:13 () in
+    let removed = ref [] in
+    let deps = {deps with evict_preview = (fun ?epoch:_ item -> removed := item :: !removed)} in
+    let prepare request = Lwt.return_ok C.{execution = Result.get_ok (preview request); preverify = request.preverify} in
+    let plan = Lwt_main.run (C.make_proposal ~rules ?prepare:(if prepared then Some prepare else None)
+      ~clock:(fun () -> 0.) ~budget:15. deps ~chain_id ~root_to_raw32:Fun.id ~limits:generous_limits ~epoch_id:epoch) in
+    expect "replacement not previewed" (List.exists (fun r -> List.mem update r.C.txs) !seen);
+    expect "replacement affected other sender" (Option.map (fun (p : C_driver.proposal_plan) -> p.tx_hashes) plan
+      = Some (List.map Transaction.hash retained));
+    expect "replacement removal differs" (!removed = [update]);
+    expect "private replacement recorded" (match !(probe.stored_bundles) with
+      | [_, _, rows, []] -> rows = retained | _ -> false);
+    let header = (Option.get plan).header in
+    let check rows = Octra_node_runtime.Consensus_bundle_validation.check_inputs ~rules ~historical_charges:true
+      ~header ~rejections:rows [update] in
+    expect "private replacement bundle accepted" (check [row tag] = Error why);
+    let outcome = preview {(List.hd !seen) with txs = [update]} in
+    expect "replacement cause changed" (C.verify_preview_partition ~inputs:[update] ~confirmed:[]
+      ~rejections:[row "circle_program_invalid"] outcome = Error "preview_rejection_mismatch")
+  ) [false; true];
+  expect "private replacement receipt accepted" (archive tag = Error why);
+  expect "ordinary replacement refusal lost" (archive "circle_program_invalid" = Ok ())
 
 let test_make_rejection_only () =
   let rejected = tx 1 in
@@ -2298,8 +2421,11 @@ let test_refill_core () =
         let+ value = run ~epoch_id ~proposal_id ~expected_prev_root ~preverify ~parent_commit ~reward ~env ~txs in
         if !calls = 2 then saved := Some value;
         Result.map (fun execution -> C.{execution; preverify}) value in
-      let shell : Shell.deps = {chain_id = "octra-test"; program_trust = Octra_vm.Program_trust.empty;
-        backend = {run; prepare}; ready_state_root_at = (fun _ -> Lwt.return_none);
+      let rules = Core.Rule_graph.create ~chain_id:"octra-test" ~root_at:(fun _ -> Core.Rule_graph.Missing) in
+      let shell : Shell.deps = {chain_id = "octra-test"; rules;
+        backend = {run; prepare; inputs = (fun ~capture:_ ~epoch_id:_ ~proposal_id:_ ~expected_prev_root:_
+          ~preverify:_ ~parent_commit:_ ~reward:_ ~env:_ ~txs:_ -> failwith "ordinary preview requested signed inputs")};
+        ready_state_root_at = (fun _ -> Lwt.return_none);
         ready_max_lag = -1; warn = ignore} in
       let prepare = Shell.prepare_at ~mode:(fun ~epoch:_ -> Ok Core.Rule_graph.Active)
         shell 12L |> Result.get_ok |> Option.get in
@@ -2646,7 +2772,7 @@ let test_bundle_underpriced_tx () =
   let call =
     {
       (tx ~ou:1 2) with
-      Transaction.op_type = Transaction.ContractCall;
+      Transaction.op_type = Transaction.LegacyCall;
     }
   in
   let program =
@@ -3067,8 +3193,8 @@ let test_preview_plan_reject_retry () =
         rejected;
       })
   in
-  expect "preview final txs" (plan.C.final_txs = confirmed);
-  expect "preview final hashes" (plan.C.final_hashes = final_hashes);
+  expect "preview final txs" (plan.C.members.items = confirmed);
+  expect "preview final hashes" (plan.C.members.ids = final_hashes);
   expect "preview rejected hashes"
     (plan.C.rejected_hashes = List.map Transaction.hash rejected);
   expect "preview proposed root held" (plan.C.proposed_state_root = raw 'c');
@@ -3104,7 +3230,7 @@ let test_preview_plan_empty_root () =
         rejected = [];
       })
   in
-  expect "empty final txs" (plan.C.final_txs = []);
+  expect "empty final txs" (plan.C.members.items = []);
   expect "empty preview root" (plan.C.proposed_state_root = expected)
 
 let test_preview_plan_error_defer () =
@@ -3120,8 +3246,8 @@ let test_preview_plan_error_defer () =
       ~input_txs
       ~preview:(C.Build_preview_error "boom")
   in
-  expect "error final txs" (plan.C.final_txs = []);
-  expect "error final hashes" (plan.C.final_hashes = []);
+  expect "error final txs" (plan.C.members.items = []);
+  expect "error final hashes" (plan.C.members.ids = []);
   expect "error proposed root" (plan.C.proposed_state_root = raw 'c');
   expect "error marker" (plan.C.preview_error = Some "boom")
 
@@ -3167,7 +3293,7 @@ let test_preview_output_reject_retry () =
       ~preview_result
   in
   expect "output identifies confirmed"
-    (output.C.plan.final_txs = [confirmed]);
+    (output.C.plan.members.items = [confirmed]);
   expect "output rejected count" (output.rejected_count = 1);
   expect "output receipts" (List.length output.receipts_json = 1);
   expect "output retry marker"
@@ -3228,7 +3354,7 @@ let verify_proposal_deps ?(quarantine = false) ?(root = raw 'p')
     ?(current = fun () -> true)
     ?(prev_streak = 0) ?(state_streak = 0)
     ?(driver_available = false) ?(staging = [])
-    ?(cached_bundle = fun ~proposal_id:_ -> None)
+    ?(cached_bundle = fun ~header:_ -> None)
     ?(now = 99.0)
     ?(previous_epoch_ts = Some 89.0)
     ?(share_txs = fun _ -> ())
@@ -3290,6 +3416,7 @@ let verify_proposal_deps ?(quarantine = false) ?(root = raw 'p')
     verify_tx_signature = (fun ~signing:_ _ ~pubkey:_ -> true);
     validator_pubkeys = (fun _ -> ["oct_validator", "pub"]);
     read_local_ledger_root = (fun () -> Lwt.return ledger_root);
+    read_opening_ledger_root = (fun () -> failwith "unexpected opening ledger read");
     preview = (fun request ->
       previews := request :: !previews;
       Lwt.return (preview_result request));
@@ -3456,7 +3583,7 @@ let test_prepare_reuse () =
         execution = Result.get_ok (exec_result ~confirmed:request.txs
           ~rejected:[] ~post_state_root:(raw 'l'))} in
     let deps, _, _, _, _, _, proposals, previews = verify_proposal_deps
-      ~staging:[item] ~cached_bundle:(fun ~proposal_id:_ ->
+      ~staging:[item] ~cached_bundle:(fun ~header:_ ->
         if cached then Some (received [item]) else None) () in
     let deps = {deps with verify_tx_signature = (fun ~signing:_ _ ~pubkey:_ ->
       incr signatures; true)} in
@@ -3492,7 +3619,7 @@ let test_prepare_cancel () =
           ~rejected:[] ~post_state_root:(raw 'l'))} in
     let deps, quarantines, _, _, _, _, proposals, _ = verify_proposal_deps
       ~current:(fun () -> !current) ~staging:[item]
-      ~cached_bundle:(fun ~proposal_id:_ -> if cached then Some (received [item]) else None) () in
+      ~cached_bundle:(fun ~header:_ -> if cached then Some (received [item]) else None) () in
     let verify () = C.verify_proposal ~prepare deps ~chain_id:"octra-test" (proposal_for_txs [item]) in
     let pending = verify () in
     expect "prepare pending" (Lwt.is_sleeping pending && !calls = 1);
@@ -3561,7 +3688,7 @@ let test_verify_worker_retry () =
     let proposal = proposal_for_txs inputs in
     let deps, quarantines, prev, state, _, stores, proposals, previews =
       verify_proposal_deps ~prev_streak:2 ~state_streak:2
-        ~cached_bundle:(fun ~proposal_id:_ -> Some (received inputs))
+        ~cached_bundle:(fun ~header:_ -> Some (received inputs))
         ~validate_preverify_once:(fun ~state_root:_ ~tx_hashes:_ inputs ->
           if !online then fake_batch inputs
           else if partial then
@@ -3601,7 +3728,7 @@ let test_verify_worker_refusal () =
   List.iter (fun batch ->
     let deps, quarantines, _, _, _, stores, proposals, previews =
       verify_proposal_deps
-        ~cached_bundle:(fun ~proposal_id:_ -> Some (received inputs))
+        ~cached_bundle:(fun ~header:_ -> Some (received inputs))
         ~validate_preverify_once:(fun ~state_root:_ ~tx_hashes:_ _ ->
           Lwt.return batch) ()
     in
@@ -3803,7 +3930,7 @@ let test_prepare_inputs () =
     Lwt.return (Result.map (fun execution -> C.{execution; preverify = request.preverify})
       (outcome_preview ~accepted ~rejected ~reason:"method not found" request)) in
   let deps, _, _, _, _, _, _, _ = verify_proposal_deps
-    ~cached_bundle:(fun ~proposal_id:_ -> Some bundle) () in
+    ~cached_bundle:(fun ~header:_ -> Some bundle) () in
   expect "different execution inputs accepted" (verdict_accepts (Lwt_main.run
     (C.verify_proposal ~prepare deps ~chain_id:"octra-test" proposal)));
   expect "different execution inputs reused" (!calls = [[accepted; rejected]; [accepted]]);
@@ -3824,7 +3951,7 @@ let test_verify_reproduced_rejection () =
   in
   let deps, _, _, _, _, _, set_proposals, previews =
     verify_proposal_deps
-      ~cached_bundle:(fun ~proposal_id:_ -> Some bundle)
+      ~cached_bundle:(fun ~header:_ -> Some bundle)
       ~preview_result:
         (outcome_preview
            ~accepted
@@ -3872,7 +3999,7 @@ let test_verify_paid () =
           reason = "input refused"; charged = true}]; confirmed_fees = paid.ou; tx_count = 1}}} in
   let bundle = F.{txs = []; receipts_json = receipts; rejections = outcomes} in
   let deps, _, _, _, _, _, _, _ = verify_proposal_deps
-    ~cached_bundle:(fun ~proposal_id:_ -> Some bundle)
+    ~cached_bundle:(fun ~header:_ -> Some bundle)
     ~preview_result:(fun _ -> fail "validator skipped prepared execution") () in
   expect "ordered validator refused paid outcome"
     (verdict_accepts (Lwt_main.run (C.verify_proposal ~prepare deps ~chain_id proposal)));
@@ -3949,7 +4076,7 @@ let test_receipt_order () =
         valid_round = None; header = plan.header; tx_hashes = plan.tx_hashes;
         parent_commit = plan.parent_commit; proposer = plan.header.creator_addr; signature = "sig"} in
       let deps, _, _, _, _, _, _, _ = verify_proposal_deps ~staging
-        ~cached_bundle:(fun ~proposal_id:_ -> Some bundle)
+        ~cached_bundle:(fun ~header:_ -> Some bundle)
         ~validate_preverify_once:(fun ~state_root:_ ~tx_hashes:_ txs -> Lwt.return (batch txs)) () in
       expect "validator refused execution-ordered receipts"
         (verdict_accepts (Lwt_main.run (C.verify_proposal ~prepare deps ~chain_id proposal)));
@@ -3966,7 +4093,7 @@ let test_receipt_order () =
                 {receipt with reason = "second verification"}) entry.receipt in
               {entry with receipt}) result.ready in
             Lwt.return W.{result with ready} in
-          let deps = {deps with cached_bundle = (fun ~proposal_id:_ -> None);
+          let deps = {deps with cached_bundle = (fun ~header:_ -> None);
             validate_preverify_once = checked} in
           let prepare request = incr calls; prepare request in
           expect "receipt input change refused" (verdict_accepts (Lwt_main.run
@@ -3990,7 +4117,7 @@ let test_receipt_order () =
           tx_hashes = proposal.tx_hashes;
           txs_json = List.map (fun item -> Transaction.to_yojson item |> Yojson.Safe.to_string) bundle.txs;
           receipts_json = bundle.receipts_json} in
-        let deps = {deps with cached_bundle = (fun ~proposal_id:_ -> None);
+        let deps = {deps with cached_bundle = (fun ~header:_ -> None);
           driver_available = (fun () -> true);
           validate_bundle = (fun ~header:_ ~expected_hashes:_ _ ->
             Some Octra_node_runtime.Consensus_bundle_validation.{tx_hashes = List.map Transaction.hash bundle.txs;
@@ -4027,7 +4154,7 @@ let test_verify_forged_rejection () =
   in
   let deps, _, _, _, _, _, set_proposals, previews =
     verify_proposal_deps
-      ~cached_bundle:(fun ~proposal_id:_ -> Some bundle)
+      ~cached_bundle:(fun ~header:_ -> Some bundle)
       ~share_txs:(fun txs -> shared := txs :: !shared)
       ~preview_result:
         (outcome_preview
@@ -4043,6 +4170,106 @@ let test_verify_forged_rejection () =
   expect "forged rejection previews" (List.length !previews = 1);
   expect "forged rejection proposal" (!set_proposals = []);
   expect "forged rejection shared" (!shared = [])
+
+let test_proof_queue () =
+  let module Core = Octra_core in
+  let module Pool = Core.Tx_staging in
+  let module Wiring = Octra_node_runtime.Consensus_driver_wiring in
+  let chain_id = "octra-mainnet" in
+  let table ?program_calls ~circle_calls extra =
+    proposal_table ?program_calls ~circle_calls ~extra ~height:42 ~root:(String.make 64 'a') ~timed:true in
+  let common = ["circle"; "wasm_compute"] in
+  let rule_names = ["program_source"; "tx_envelope"; "vm_bytes"; "scalar_work"; "proof_exec"] in
+  let on = table ~program_calls:true ~circle_calls:true (rule_names @ common)
+    "9ac92c607119978bbe4ad0459710283c2f5a8a15025217101c380a6d4ff55227" in
+  let off = table ~circle_calls:true common "7558def07017ac4b6abe47c635d70fb43b270b24a63773d0c2c42c9fe0990deb" in
+  let closed = table ~circle_calls:false common "468e551694252c1af412a31db25fdd1a305f7ebdae53631315609c4da0fd270f" in
+  let input i ou op_type =
+    let who = Circle_proposal.identity i in
+    Circle_proposal.signed ~ou who ~op_type ~to_:who.address ~nonce:1 ~message:"[]" ~method_:None in
+  let pay = input 31 1000 Transaction.Standard in
+  let call = input 32 5000 Transaction.CircleCall in
+  let lane = Core.Resource_lanes.default_budget Program in
+  let large = input 33 (Z.to_int lane.max_ou + 1) Transaction.ProgramExec in
+  let exact = input 34 (Z.to_int lane.max_ou) Transaction.ProgramExec in
+  let build rules at stamp items =
+    let deps, _ = make_proposal_deps ~current_epoch:at ~staging:items ~now:stamp ~previous_epoch_ts:(Some 89.) () in
+    let limits = C.limits ~max_txs:10 ~max_bytes:1_000_000 ~max_ou:(Z.of_int 50_000_000) in
+    let plan = Lwt_main.run (C.make_proposal ~rules deps ~chain_id ~root_to_raw32:Fun.id
+      ~limits ~epoch_id:(Int64.of_int at)) |> Option.get in
+    List.sort String.compare plan.tx_hashes in
+  let both = List.sort String.compare [Transaction.hash pay; Transaction.hash large] in
+  expect "early proof queue skipped work" (build on 42 99. [large; pay] = both);
+  let prior_mode = Core.Resource_lanes.queue_mode (Some off) ~chain_id (Some 43L) |> Result.get_ok in
+  expect "disabled queue changed work" (prior_mode = Core.Rule_graph.Prior
+    && Core.Resource_lanes.queue_check ~mode:prior_mode ~rate:Core.Resource_lanes.Declared large = Ok ());
+  expect "unassigned Program entered proposal" (build off 43 89.25 [exact; pay] = [Transaction.hash pay]);
+  expect "assigned work at the ceiling was missed" (build on 43 89.25 [exact; pay] =
+    List.sort String.compare [Transaction.hash pay; Transaction.hash exact]);
+  expect "assigned proof queue accepted excess work" (build on 43 89.25 [large; pay] = [Transaction.hash pay]);
+  let at = ref 42 in
+  let node rules = Wiring.node_standard_adapters ~rules Wiring.{chain_id;
+    getenv = (fun _ -> None); get_meta = (fun _ -> None); wallet_addr = pay.from; wallet_pub = Option.get pay.public_key;
+    duty_state = (fun _ -> Ok Core.Set_fold.empty); read_prev_ledger_root = (fun () -> Lwt.return_none);
+    find_account = (fun _ -> Some {Core.Ledger.empty_account with balance = Z.of_int 100_000_000});
+    cached_head = (fun () -> Some {(head ()) with epoch_id = !at}); next_txid = (fun () -> 0L);
+    proposal_state = Octra_node_runtime.Consensus_proposal_state.create (); catchup_active = ref false;
+    staging_epoch_capacity = Z.of_int 50_000_000; save_drops = ignore; write_pending = ignore;
+    validator_pubkeys_for_epoch = (fun ~wallet_addr:_ ~wallet_pub:_ ~epoch:_ -> [])} in
+  let active = node on and prior = node off in
+  let members items = List.sort String.compare (List.map Transaction.hash items) in
+  Pool.clear ();
+  Fun.protect ~finally:Pool.clear (fun () ->
+    List.iter (fun item -> Pool.add_smart ~head:42L ~lookup:(fun _ -> Some (Z.of_int 100_000_000, 0)) item
+      |> Result.get_ok |> ignore) [pay; large; exact; call];
+    expect "closed call entered proposal pool"
+      (members ((node closed).staging_epoch_txs ()) = members [pay]);
+    active.hold_preview ~epoch:43L call;
+    expect "disabled queue applied hold" (members (prior.staging_epoch_txs ()) = members [pay; call]);
+    expect "assigned queue lost independent work" (members (active.staging_epoch_txs ()) = members [pay; exact]);
+    expect "assigned queue dropped retained call" (Pool.find_by_hash (Transaction.hash call) = Some call);
+    incr at;
+    expect "next head did not release call" (members (active.staging_epoch_txs ()) = members [pay; exact; call]))
+
+let test_ready_offer () =
+  let table extra digest = proposal_table ~circle_calls:true ~extra:("circle" :: extra)
+    ~height:42 ~root:(String.make 64 'a') ~timed:false digest in
+  Ready_offer.run ~table ~head:(head ()) ~limits:generous_limits
+    ~build:(fun epoch -> fst (make_proposal_deps ~current_epoch:epoch ()))
+
+let test_proposal_clock () =
+  let chain_id = "octra-mainnet" in
+  let table = proposal_table ~height:10 ~root:"5c21e92b1f16a7fdaac8bd1602d6ca686341a8e1cb9f608880ebf3f3b0dd1710" in
+  let ready = table ~timed:true "03c8485ff4ad02bc4ea317e49a97717ca41eb7367bb14b78ed06717f7f4fd91a" in
+  let slow = table ~timed:false "06e3a5f4ea6697f569d7c188491e24e1f88a8bd7e09776a3b69772983f7d6a1c" in
+  expect "different clock network accepted"
+    (Result.is_error (Octra_core.Rule_graph.proposal_clock (Some ready) ~chain_id:"octra-test"));
+  let build rules height now =
+    let deps, _ = make_proposal_deps ~current_epoch:height ~round:0 ~now ~previous_epoch_ts:(Some 89.) () in
+    Lwt_main.run (C.make_proposal ~rules deps ~chain_id ~root_to_raw32:Fun.id ~limits:generous_limits
+      ~epoch_id:(Int64.of_int height)) in
+  let accept rules now (plan : Octra_consensus.C_driver.proposal_plan) =
+    let header = plan.header in
+    let proposal = C_types.{chain_id; epoch_id = header.epoch_id; round = 0; valid_round = None; header;
+      tx_hashes = plan.tx_hashes; parent_commit = plan.parent_commit; proposer = header.creator_addr; signature = "sig"} in
+    let deps, _, _, _, _, _, _, _ = verify_proposal_deps ~now ~previous_epoch_ts:(Some 89.) () in
+    verdict_accepts (Lwt_main.run (C.verify_proposal ~rules deps ~chain_id proposal)) in
+  List.iter (fun rules ->
+    let ordinary = build rules 11 99. in
+    expect "ordinary interval not built" (Option.is_some ordinary);
+    expect "ordinary interval not accepted" (accept rules 99. (Option.get ordinary))) [slow; ready];
+  expect "early short interval built" (build ready 10 89.25 = None);
+  List.iter (fun height ->
+    expect "disabled short interval built" (build slow height 89.25 = None);
+    let fast = build ready height 89.25 in
+    expect "assigned short interval not built" (Option.is_some fast);
+    let fast = Option.get fast in
+    expect "proposal timestamp differs" (fast.header.ts = 89.25);
+    expect "assigned short interval not accepted" (accept ready 89.25 fast);
+    expect "disabled short interval accepted" (not (accept slow 89.25 fast));
+    expect "future short proposal accepted" (not (accept ready 83. fast));
+    let rewind = {fast with header = {fast.header with ts = 88.75}} in
+    expect "backward proposal accepted" (not (accept ready 89.25 rewind))) [11; 12]
 
 let test_verify_old_valid_round () =
   let item = tx 1 in
@@ -4270,8 +4497,7 @@ let test_build_proposal_envelope () =
       ~chain_id:"octra-test"
       ~epoch_id:12L
       ~prev_state_root:(raw 'p')
-      ~final_hashes
-      ~final_txs
+      ~members:(C.confirmed_txs final_txs)
       ~receipts_json
       ~proposed_state_root:(raw 's')
       ~creator_addr:"oct_creator"
@@ -4299,8 +4525,7 @@ let test_envelope_activation () =
         ~chain_id:"octra-test"
         ~epoch_id
         ~prev_state_root:(raw 'p')
-        ~final_hashes:[]
-        ~final_txs:[]
+        ~members:(C.confirmed_txs [])
         ~receipts_json:[]
         ~proposed_state_root:(raw 's')
         ~creator_addr:"oct_creator"
@@ -4331,8 +4556,7 @@ let test_frozen_proposal () =
       ~chain_id:"octra-test"
       ~epoch_id:12L
       ~prev_state_root:(raw 'p')
-      ~final_hashes
-      ~final_txs
+      ~members:(C.confirmed_txs final_txs)
       ~receipts_json
       ~proposed_state_root:(raw 's')
       ~creator_addr:"oct_creator"
@@ -4769,6 +4993,11 @@ let test_circle_host ?(cut_only = false) () =
 
 let () =
   Circle_host.worker ();
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--host-route" then begin
+    test_circle_path ~focus:true ();
+    print_endline "event = host_route status = passed";
+    exit 0
+  end;
   if Array.length Sys.argv = 3 && Sys.argv.(1) = "--hfhe-checks" then begin
     List.iter (fun accepted -> Test_workspace.with_dir "proof_routes" (fun output ->
       Circle_host.proof_path ~retry:true ~range:true ~cold:true ~accepted
@@ -4797,8 +5026,22 @@ let () =
     print_endline "event = hfhe_window status = passed";
     exit 0
   end;
+  if Array.length Sys.argv = 4 && Sys.argv.(1) = "--first-proposal" then begin
+    let make (h : Octra_core.Head_manifest.t) ledger_root = fst (make_proposal_deps
+      ~current_epoch:(h.epoch_id + 1) ~round:0 ~now:(h.ts +. 10.) ~previous_epoch_ts:(Some h.ts)
+      ~ledger_root ~cached_head:(Some h) ()) in
+    let verify (h : Octra_core.Head_manifest.t) ledger_root root =
+      let deps, _, _, _, _, _, _, _ = verify_proposal_deps ~root ~ledger_root
+        ~now:(h.ts +. 10.) ~previous_epoch_ts:(Some h.ts) () in deps in
+    First_proposal.run ~make ~verify ~limits:generous_limits Sys.argv.(2) Sys.argv.(3);
+    exit 0
+  end;
   if Array.length Sys.argv = 2 && Sys.argv.(1) = "--active-cut" then begin
     test_circle_host ~cut_only:true ();
+    exit 0
+  end;
+  if Array.length Sys.argv = 3 && Sys.argv.(1) = "--circle-target" then begin
+    test_circle_target Sys.argv.(2);
     exit 0
   end;
   if Array.length Sys.argv = 2 && Sys.argv.(1) = "--preview-selection" then begin
@@ -4879,7 +5122,52 @@ let () =
     print_endline "status = pass test = receipt_order";
     exit 0
   end;
+  if Array.to_list Sys.argv = [Sys.argv.(0); "--ready-publication"] then begin
+    let rules = proposal_table ~circle_calls:true ~extra:["circle"; "ready_exec"; "duty_marks"]
+      ~height:42 ~root:(String.make 64 'a') ~timed:false "b506a8d5288a5dd512e793de675d15d414a759a7d172a3a71c0b70d67fad45dc" in
+    let head = {(head ()) with txid_hi = 0L; epoch_index_hash = Some (String.make 64 'c')} in
+    List.iter (fun (steps, kind) ->
+      Duty_station.with_site ~committed:false rules head (Duty_publication.successor steps kind))
+      [1, `Valid; 2, `Valid; 3, `Expired; 1, `Missing; 1, `Wrong; 1, `Split; 0, `Fork];
+    Duty_station.with_site ~committed:false rules head Duty_publication.check;
+    let failures = List.filter_map (fun kind ->
+      try Duty_station.with_site ~committed:false rules head (Duty_publication.committed_write kind); None
+      with Failure why -> Some why) [`Seed; `Rewind; `Restore] in
+    if failures <> [] then failwith (String.concat "; " failures);
+    print_endline "status = pass test = ready_publication";
+    exit 0
+  end;
+  if Array.length Sys.argv >= 2 && Sys.argv.(1) = "--duty-link" then begin
+    let port = match Array.to_list Sys.argv with [_; _] -> None | [_; _; port] -> Some (int_of_string port)
+      | _ -> invalid_arg "duty link arguments" in
+    let rules = proposal_table ~circle_calls:true ~extra:["circle"; "ready_exec"; "duty_marks"]
+      ~height:42 ~root:(String.make 64 'a') ~timed:false "b506a8d5288a5dd512e793de675d15d414a759a7d172a3a71c0b70d67fad45dc" in
+    if port = None then begin
+      Duty_link.check_prior ();
+      let single = proposal_table ~circle_calls:true ~extra:["circle"; "ready_exec"]
+        ~height:42 ~root:(String.make 64 'a') ~timed:false "62ae1e0b158abdb80c7c689dd9aeb7f0122705e9f719e6fd5f749ed9283c43ce" in
+      Duty_link.check_actor rules ~start:42 ~moved:false ~lost:false ~grouped:false;
+      Duty_link.check_actor rules ~start:43 ~moved:true ~lost:false ~grouped:true;
+      Duty_link.check_actor rules ~start:43 ~moved:false ~lost:true ~grouped:true;
+      Duty_link.check_actor single ~start:43 ~moved:false ~lost:false ~grouped:false
+    end;
+    Duty_station.with_site rules (head ()) (fun site ->
+      Duty_link.run_link site port (fun epoch -> fst (make_proposal_deps ~current_epoch:epoch ())) generous_limits);
+    exit 0
+  end;
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--ready-offer" then begin
+    test_ready_offer ();
+    exit 0
+  end;
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--clock" then begin
+    test_ready_offer ();
+    test_proof_queue ();
+    test_proposal_clock ();
+    print_endline "status = pass test = proposal_clock";
+    exit 0
+  end;
   if Array.length Sys.argv = 2 && Sys.argv.(1) = "--compute" then begin
+    test_balance_proposal ();
     test_compute_budget ();
     test_paid_proposal ();
     test_preview_moved ();
@@ -4930,6 +5218,7 @@ let () =
   test_build_head_progress ();
   test_make_reuse_frozen_bundle ();
   test_circle_budget ();
+  test_balance_proposal ();
   test_compute_budget ();
   test_paid_proposal ();
   test_preview_moved ();
@@ -5008,6 +5297,9 @@ let () =
   test_receipt_order ();
   test_verify_forged_rejection ();
   test_verify_old_valid_round ();
+  let image = Sys.executable_name in
+  expect "proposal clock checks failed"
+    (Lwt_main.run (Lwt_process.exec (image, [|image; "--clock"|])) = Unix.WEXITED 0);
   test_future_reproposal_prior ();
   test_future_reproposal_active ();
   test_time_recovery ();

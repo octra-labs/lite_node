@@ -24,6 +24,7 @@ type deps = {
   stealth_defer_count : (string, int) Hashtbl.t;
   deferred_stealth_txs : Transaction.t list ref;
   confirmed_fees : Z.t ref;
+  paid_fees : Z.t list ref;
   short_addr : string -> string;
   log_rejected : Transaction.t -> string -> string -> unit;
   confirm_tx : Transaction.t -> unit;
@@ -50,7 +51,9 @@ val trace_enc_balance :
   unit
 
 val run :
+  ?rules:Octra_core.Rule_graph.t ->
   ?compute:Octra_core.Compute_bill.verifier ->
+  ?closing:Octra_core.Epoch_exec.closing ->
   deps ->
   Transaction.t list ->
   unit Lwt.t

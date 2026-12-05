@@ -420,7 +420,8 @@ let scan_all t f =
     incr seg_id
   done
 
-let fold_strict ?end_at t ~init ~f =
+let fold_strict ?(start_at = (0, header_size)) ?end_at t ~init ~f =
+  let first, start = start_at in
   let last = match end_at with None -> t.current_seg | Some (segment, _) -> segment in
   let inspect_segment state segment =
     let path = seg_path t.dir segment in
@@ -463,7 +464,9 @@ let fold_strict ?end_at t ~init ~f =
                       | Error reason -> Error (Record_rejected (segment, offset, reason))
                       | Ok state -> records state (offset + 4 + record.length)
                 in
-                records state header_size)
+                let offset = if segment = first then start else header_size in
+                if offset > size then Error (Scan_io "transaction start exceeds segment length")
+                else records state offset)
   in
   let rec segments state segment =
     if segment > last then Ok state
@@ -474,7 +477,8 @@ let fold_strict ?end_at t ~init ~f =
   in
   try
     if last < 0 || last > t.current_seg then Error (Segment_missing last)
-    else segments init 0
+    else if first < 0 || first > last || start < header_size then Error (Scan_io "invalid transaction start")
+    else segments init first
   with
   | Unix.Unix_error (error, call, path) ->
       Error (Scan_io (Printf.sprintf "%s: %s: %s" call path (Unix.error_message error)))
@@ -483,12 +487,22 @@ let fold_strict ?end_at t ~init ~f =
 let current_position t =
   (t.current_seg, t.current_offset)
 
-let truncate_to ?(sync = Unix.fsync) ?(remove = Unix.unlink) t ~seg_id ~offset =
+let truncate_to ?prefix ?after ?(sync = Unix.fsync) ?(remove = Unix.unlink) t ~seg_id ~offset =
   if t.readonly then failwith "txlog: truncate on read-only log";
   let target = seg_id, offset in
   if Option.fold ~none:false ~some:((<>) target) t.cut then
     failwith "txlog: a different cut is incomplete";
-  (match fold_strict ~end_at:target t ~init:() ~f:(fun () _ -> Ok ()) with
+  (match prefix, after with
+   | Some _, Some _ -> invalid_arg "txlog: two retained cursors"
+   | Some _, None -> ()
+   | None, inherited ->
+     let start_at = Option.map (fun ((segment, pos) as cursor, proof) ->
+       if cursor > target then failwith "txlog: retained cursor exceeds cut";
+       let fd = Unix.openfile (seg_path t.dir segment) [Unix.O_RDONLY; Unix.O_CLOEXEC] 0 in
+       Fun.protect ~finally:(fun () -> Unix.close fd) (fun () ->
+         if not (Disk_read.Prefix.matches proof fd pos) then failwith "txlog: retained prefix changed");
+       cursor) inherited in
+     match fold_strict ?start_at ~end_at:target t ~init:() ~f:(fun () _ -> Ok ()) with
    | Ok () -> ()
    | Error reason -> failwith (scan_error_message reason));
   let later = Sys.readdir t.dir |> Array.to_list |> List.filter_map (fun name ->
@@ -502,6 +516,7 @@ let truncate_to ?(sync = Unix.fsync) ?(remove = Unix.unlink) t ~seg_id ~offset =
   let fd = Unix.openfile (seg_path t.dir seg_id) [Unix.O_RDWR; Unix.O_CLOEXEC] 0 in
   let owned = ref false in
   Fun.protect ~finally:(fun () -> if not !owned then Unix.close fd) (fun () ->
+    Option.iter (fun proof -> if not (Disk_read.Prefix.matches proof fd offset) then failwith "txlog: retained prefix changed") prefix;
     t.cut <- Some target;
     Unix.ftruncate fd offset;
     sync fd;

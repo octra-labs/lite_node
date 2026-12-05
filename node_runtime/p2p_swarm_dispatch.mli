@@ -7,7 +7,7 @@ type tx_deps = {
   find_tx : string -> Octra_core.Transaction.t option;
   sender_pk : Octra_core.Transaction.t -> string option;
   find_account : string -> Octra_core.Ledger.account option;
-  add_tx : Octra_core.Transaction.t -> (string, string) result;
+  add_tx : Octra_core.Transaction.t -> (string, string) result Lwt.t;
   send_payload : string -> unit;
   send_batch : (unit -> string option) list -> unit;
   broadcast_payload : string -> unit;
@@ -15,6 +15,7 @@ type tx_deps = {
   close_peer : unit -> unit;
   now : unit -> float;
   max_drift : float;
+  timed : unit -> bool;
   signing : unit -> Octra_core.Tx_signature.t;
 }
 
@@ -22,12 +23,14 @@ type deps = {
   observer : bool;
   peer_id : string;
   tx : tx_deps;
-  on_consensus : unit -> unit;
+  on_consensus : unit -> unit Lwt.t;
   on_resource_compute : unit -> unit;
 }
 
 val handle_frame :
   ?duty_head:(unit -> (int64 * Octra_core.Rule_graph.mode) option) ->
+  ?orders:P2p_tx_handler.orders ->
+  ?ingress:Octra_core.Tx_envelope.ingress ->
   ?bft_mode:bool ->
   deps ->
   Octra_net.P2p_frame.frame ->

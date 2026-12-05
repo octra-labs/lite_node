@@ -254,11 +254,11 @@ let verify_signature ~signer_set ~message signature =
       else
         Error "invalid checkpoint signature"
 
-let verify_quorum ~validator_set body signatures =
+let verify_quorum ?policy ~validator_set body signatures =
   let* () = validate body in
   let* () =
     let module C = Octra_consensus.C_types in
-    let policy = Octra_consensus.C_quorum_policy.for_chain body.chain_id in
+    let policy = Option.value policy ~default:(Octra_consensus.C_quorum_policy.for_chain body.chain_id) in
     if not (Octra_consensus.C_quorum_policy.seatless policy body.epoch) then Ok ()
     else
       let decode (member : C.validator_info) =
@@ -289,7 +289,7 @@ let verify_quorum ~validator_set body signatures =
       ) (Ok ()) signatures
     in
     if not
-      (Octra_consensus.C_types.has_quorum_at
+      (Octra_consensus.C_types.has_quorum_at ?policy
          ~chain_id:body.chain_id
          ~epoch_id:body.epoch
          validator_set

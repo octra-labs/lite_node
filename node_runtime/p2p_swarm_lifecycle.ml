@@ -7,9 +7,10 @@ type tx_callbacks = {
   find_tx : string -> Octra_core.Transaction.t option;
   sender_pk : Octra_core.Transaction.t -> string option;
   find_account : string -> Octra_core.Ledger.account option;
-  add_tx : Octra_core.Transaction.t -> (string, string) result;
+  add_tx : Octra_core.Transaction.t -> (string, string) result Lwt.t;
   now : unit -> float;
   max_drift : float;
+  timed : unit -> bool;
   signing : unit -> Octra_core.Tx_signature.t;
 }
 
@@ -24,7 +25,7 @@ type transport = {
 type deps = {
   observer : bool;
   tx : tx_callbacks;
-  on_consensus : Octra_net.P2p_conn.t -> Octra_net.P2p_frame.frame -> unit;
+  on_consensus : Octra_net.P2p_conn.t -> Octra_net.P2p_frame.frame -> unit Lwt.t;
   on_resource_compute : Octra_net.P2p_conn.t -> Octra_net.P2p_frame.frame -> unit;
 }
 
@@ -33,9 +34,10 @@ type node_deps = {
   guard : Octra_net.P2p_tx_gossip_guard.t;
   find_tx : string -> Octra_core.Transaction.t option;
   find_account : string -> Octra_core.Ledger.account option;
-  add_tx : Octra_core.Transaction.t -> (string, string) result;
+  add_tx : Octra_core.Transaction.t -> (string, string) result Lwt.t;
   now : unit -> float;
   max_drift : float;
+  timed : unit -> bool;
   signing : unit -> Octra_core.Tx_signature.t;
   driver_ref : Octra_consensus.C_driver.t option ref;
   resource_compute : Resource_compute_service.t option;
@@ -82,12 +84,13 @@ let dispatch_tx_deps
     close_peer = transport.close_peer;
     now = tx.now;
     max_drift = tx.max_drift;
+    timed = tx.timed;
     signing = tx.signing;
   }
 
 let handle_frame_with_transport
     ?duty_head
-    ?bft_mode
+    ?orders ?ingress ?bft_mode
     ~observer
     ~peer_id
     ~(tx : tx_callbacks)
@@ -97,7 +100,7 @@ let handle_frame_with_transport
     frame =
   P2p_swarm_dispatch.handle_frame
     ?duty_head
-    ?bft_mode
+    ?orders ?ingress ?bft_mode
     {
       observer;
       peer_id;
@@ -107,11 +110,11 @@ let handle_frame_with_transport
     }
     frame
 
-let handle_frame ?duty_head ?bft_mode (deps : deps) swarm conn frame =
+let handle_frame ?duty_head ?orders ?ingress ?bft_mode (deps : deps) swarm conn frame =
   let open Lwt.Syntax in
   let* _ = Octra_net.P2p_conn.until_closed conn (handle_frame_with_transport
     ?duty_head
-    ?bft_mode
+    ?orders ?ingress ?bft_mode
     ~observer:deps.observer
     ~peer_id:conn.Octra_net.P2p_conn.peer_id
     ~tx:deps.tx
@@ -121,8 +124,8 @@ let handle_frame ?duty_head ?bft_mode (deps : deps) swarm conn frame =
     frame) in
   Lwt.return_unit
 
-let start ?duty_head ?bft_mode deps swarm =
-  Octra_net.P2p_swarm.start swarm ~on_message:(handle_frame ?duty_head ?bft_mode deps swarm)
+let start ?duty_head ?orders ?ingress ?bft_mode deps swarm =
+  Octra_net.P2p_swarm.start swarm ~on_message:(handle_frame ?duty_head ?orders ?ingress ?bft_mode deps swarm)
 
 let node_tx_callbacks (deps : node_deps) =
   {
@@ -137,15 +140,14 @@ let node_tx_callbacks (deps : node_deps) =
     add_tx = deps.add_tx;
     now = deps.now;
     max_drift = deps.max_drift;
+    timed = deps.timed;
     signing = deps.signing;
   }
 
 let forward_consensus driver_ref conn frame =
   match !driver_ref with
-  | Some driver ->
-    Lwt.async (fun () ->
-      Octra_consensus.C_driver.on_p2p_message driver conn frame)
-  | None -> ()
+  | Some driver -> Octra_consensus.C_driver.on_p2p_message driver conn frame
+  | None -> Lwt.return_unit
 
 let forward_resource_compute service conn frame =
   match service with
@@ -165,5 +167,5 @@ let node_lifecycle_deps (deps : node_deps) =
     on_resource_compute = forward_resource_compute deps.resource_compute;
   }
 
-let node_task ?duty_head ?bft_mode ~swarm deps =
-  Option.map (start ?duty_head ?bft_mode (node_lifecycle_deps deps)) swarm
+let node_task ?duty_head ?orders ?ingress ?bft_mode ~swarm deps =
+  Option.map (start ?duty_head ?orders ?ingress ?bft_mode (node_lifecycle_deps deps)) swarm

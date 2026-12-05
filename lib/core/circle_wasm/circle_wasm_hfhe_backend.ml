@@ -46,7 +46,7 @@ let verify_zero_using verify ~keyed ~math ~pubkey ~cipher ~proof =
   verify (VW.with_rules ~keyed ~math (VW.P.Zero {pubkey; cipher; proof}))
 
 let verify_range_using verify ~keyed ~math ~strict ~pubkey ~cipher ~proof ~commitment =
-  verify (VW.with_rules ~keyed ~math (VW.P.Range_bound {pubkey; cipher; proof; commitment; strict}))
+  verify (VW.with_rules ~keyed ~math (VW.P.Range_keyed {pubkey; cipher; proof; commitment; strict}))
 
 let verify_claim_using verify ~keyed ~math ~strict ~pubkey ~cipher ~proof ~commitment =
   verify (VW.with_rules ~keyed ~math (VW.P.Claim {pubkey; cipher; proof; commitment; strict}))
@@ -293,9 +293,25 @@ let cipher_pair ~pairs operation pk lhs rhs =
   else
     value_json (`String (Crypto.FheBalance.encode_cipher (operation pk lhs rhs)))
 
-let run_action_cap ?(verify = verify_request) ~pairs ~keyed ~math ~cap fields =
+let ordinary_key ~inputs:_ fields = require_pubkey fields "pubkey_b64"
+
+let next_key slot =
+  let previous = !slot in
+  slot := None;
+  fun ~inputs fields ->
+    match inputs, List.assoc_opt "pubkey_b64" fields, previous with
+    | false, Some (`String wire), Some (prior, pk) when String.equal wire prior -> Ok pk
+    | true, Some (`String wire), _ ->
+      Result.map (fun pk -> slot := Some (wire, pk); pk) (ordinary_key ~inputs fields)
+    | _ -> ordinary_key ~inputs fields
+
+let run_action_cap ?(read_key = ordinary_key) ?(verify = verify_request) ~pairs ~keyed ~math ~cap fields =
   let open Crypto.FheBalance in
   match List.assoc_opt "action" fields with
+  | Some (`String ("inputs_zero" | "inputs_range" | "inputs_bound")) ->
+    (match read_key ~inputs:true fields with
+    | Ok _ -> value_json `Null
+    | Error reason -> error_json reason)
   | Some (`String "encrypt_value_seeded") ->
     begin
       match require_pubkey fields "pubkey_b64", require_seckey fields "seckey_b64", require_int64 fields "amount", require_seed fields "seed_b64" with
@@ -468,7 +484,7 @@ let run_action_cap ?(verify = verify_request) ~pairs ~keyed ~math ~cap fields =
   | Some (`String "verify_zero") ->
     begin
       match
-        require_pubkey fields "pubkey_b64",
+        read_key ~inputs:false fields,
         require_string fields "ciphertext",
         require_string fields "proof"
       with
@@ -489,7 +505,7 @@ let run_action_cap ?(verify = verify_request) ~pairs ~keyed ~math ~cap fields =
   | Some (`String "verify_range") ->
     begin
       match
-        require_pubkey fields "pubkey_b64",
+        read_key ~inputs:false fields,
         require_string fields "ciphertext",
         require_string fields "proof",
         require_string fields "amount_commitment",
@@ -521,7 +537,7 @@ let run_action_cap ?(verify = verify_request) ~pairs ~keyed ~math ~cap fields =
   | Some (`String "verify_bound") ->
     begin
       match
-        require_pubkey fields "pubkey_b64",
+        read_key ~inputs:false fields,
         require_string fields "ciphertext",
         require_string fields "proof",
         require_string fields "amount_commitment",
@@ -555,7 +571,7 @@ let run_action_cap ?(verify = verify_request) ~pairs ~keyed ~math ~cap fields =
   | _ ->
     error_json "missing action"
 
-let run_action ?(verify = verify_request) fields =
+let run_action ?read_key ?(verify = verify_request) fields =
   let keyed =
     match List.filter (fun (name, _) -> name = "proof_key") fields with
     | [] -> Ok false
@@ -575,21 +591,27 @@ let run_action ?(verify = verify_request) fields =
     | _ -> Error "invalid hfhe_pairs"
   in
   match require_cap fields, math, pairs, keyed with
-  | Ok cap, Ok math, Ok pairs, Ok keyed -> run_action_cap ~verify ~pairs ~keyed ~math ~cap fields
+  | Ok cap, Ok math, Ok pairs, Ok keyed -> run_action_cap ?read_key ~verify ~pairs ~keyed ~math ~cap fields
   | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> error_json e
 
-let call_json_using ?(verify = verify_request) input_json =
+let call_json_using ?key ?start ?(verify = verify_request) input_json =
+  let clear () = Option.iter (fun slot -> slot := None) key in
   let output_json =
-    if not (Hfhe_policy.request_allowed input_json) then
-      error_json "hfhe request exceeds resource policy"
+    if not (Hfhe_policy.request_allowed input_json) then begin
+      clear (); error_json "hfhe request exceeds resource policy"
+    end
     else try
       match Yojson.Safe.from_string input_json with
+      | `Assoc ["check_fuel", `Int fuel] when fuel >= 0 ->
+        let reply = match start with Some start -> start fuel | None -> unavailable_json "circle check channel absent" in
+        (match reply with `Assoc fields when List.assoc_opt "ok" fields = Some (`Bool true) -> () | _ -> clear ());
+        reply
       | `Assoc fields ->
-        run_action ~verify fields
+        run_action ?read_key:(Option.map next_key key) ~verify fields
       | _ ->
-        error_json "invalid payload"
+        clear (); error_json "invalid payload"
     with _ ->
-      unavailable_json "hfhe backend exception"
+      clear (); unavailable_json "hfhe backend exception"
   in
   Yojson.Safe.to_string output_json
 

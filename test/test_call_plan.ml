@@ -325,15 +325,99 @@ let test_effort_limit () =
   ok "effort high" (C.effort_limit (Z.of_int 2_000_000) = 2_000_000);
   ok "effort huge cap" (C.effort_limit (Z.pow (Z.of_int 2) 200) = 1_000_000)
 
+let test_call_rate () =
+  let module L = Octra_core.Resource_lanes in
+  ok "call rate" (Z.equal L.work_rate (Z.of_int 1_000));
+  List.iter (fun (ou, work) -> ok ("granted work " ^ string_of_int ou) (Z.equal (L.granted L.Program (Z.of_int ou)) (Z.of_int work)))
+    [1_000, 1_000_000; 1_098, 1_098_000; 1_464, 1_464_000; 10_000, 10_000_000; 200_000, 10_000_000];
+  List.iter (fun (ou, work) -> ok ("circle work " ^ string_of_int ou) (Z.equal (L.granted L.Circle_compute (Z.of_int ou)) (Z.of_int work)))
+    [1_000, 1_000_000; 1_002, 1_002_000; 20_000, 20_000_000; 20_001, 20_000_000]
+
+let test_call_work () =
+  let module L = Octra_core.Resource_lanes in
+  let module T = Octra_core.Transaction in
+  let active = Octra_core.Rule_graph.Active in
+  let tx ?(op = T.ProgramExec) ou message = T.{from = addr; to_ = addr; public_key = None; amount = Z.zero; nonce = 1; ou = Z.of_int ou;
+    timestamp = 0.; signature = ""; op_type = op; message = Some message; encrypted_data = None} in
+  let create = "{\"program_create\":\"AA==\",\"params\":[]}" in
+  let work ?op rate ou message = Z.to_int (L.call_work rate (tx ?op ou message)) in
+  let signed capacity = L.Signed {capacity = Some capacity} in
+  ok "work rate id" (L.rate_id = "signed_ou_rate:direct_calls:batch_calls:stored_batch_route:circle_calls:program_lane_cap:circle_lane_cap:source_capacity_from_minimum:deploy_capacity_from_minimum");
+  ok "call work" (work (signed 1_500_000) 5_000 "[]" = 5_000_000);
+  ok "creation below minimum" (work (signed 1_500_000) 1_000 create = 1_000_000);
+  ok "creation at minimum" (work (signed 1_500_000) 200_000 create = 1_500_000);
+  ok "creation lane cap" (work (signed 20_000_000) 200_000 create = 10_000_000);
+  ok "declared work" (work L.Declared 5_000 "[]" = 1_000_000 && work L.Declared 2_000_000 create = 2_000_000);
+  ok "stored call work" (work ~op:T.LegacyCall (signed 1_500_000) 5_000 "[]" = 5_000_000);
+  ok "stored call declared" (work ~op:T.LegacyCall L.Declared 5_000 "[]" = 1_000_000);
+  ok "stored call source" (work ~op:T.LegacyCall (signed 1_500_000) 200_000 create = 10_000_000);
+  let calls = "[{\"to\":\"" ^ addr ^ "\",\"method\":\"run\"},{\"to\":\"" ^ addr ^ "\",\"method\":\"run\"}]" in
+  ok "batch call work" (work ~op:T.MultiExec (signed 1_500_000) 3_000 calls = 3_000_000
+    && work ~op:T.MultiExec (signed 1_500_000) 400_000 calls = 10_000_000
+    && work ~op:T.MultiExec (L.Signed {capacity = None}) 400_000 create = 10_000_000);
+  ok "batch call declared" (work ~op:T.MultiExec L.Declared 3_000 calls = 1_000_000
+    && work ~op:T.MultiExec L.Declared 2_000_000 calls = 2_000_000);
+  ok "queue signed" (L.queue_check ~mode:active ~rate:(signed 1_500_000) (tx 10_000_001 "[]") = Ok ()
+    && L.queue_check ~mode:active ~rate:(signed 20_000_000) (tx 200_000 create) = Ok ());
+  ok "queue declared" (L.queue_check ~mode:active ~rate:L.Declared (tx 10_000_001 "[]") = Error "program resource limit: ou")
+
+let test_circle_work () =
+  let module L = Octra_core.Resource_lanes in
+  let module T = Octra_core.Transaction in
+  let active = Octra_core.Rule_graph.Active in
+  let tx ou = T.{from = addr; to_ = addr; public_key = None; amount = Z.zero; nonce = 1; ou = Z.of_int ou;
+    timestamp = 0.; signature = ""; op_type = CircleCall; message = Some "[]"; encrypted_data = Some "ping"} in
+  let signed = L.Signed {capacity = None} in
+  let reserve rate ou = Z.to_int (L.work ~rate (tx ou)).L.ou in
+  ok "circle reserve" (reserve signed 1_000 = 1_000_000 && reserve signed 1_002 = 1_002_000
+    && reserve signed 20_000 = 20_000_000 && reserve signed 20_001 = 20_000_000);
+  ok "circle declared reserve" (reserve L.Declared 1_002 = 1_000_000 && reserve L.Declared 20_001 = 1_000_000
+    && reserve L.Declared 2_000_000 = 2_000_000);
+  let full = Error "circle resource limit: ou" in
+  ok "circle queue signed" (L.queue_check ~mode:active ~rate:signed (tx 20_000_001) = Ok ()
+    && L.circle_check ~rate:signed (tx 20_000_001) = Ok ());
+  ok "circle queue declared" (L.queue_check ~mode:active ~rate:L.Declared (tx 20_000_001) = full
+    && L.queue_check ~mode:active ~rate:L.Declared (tx 20_000_000) = Ok ());
+  let pair ou = [tx ou; {(tx ou) with nonce = 2}] in
+  ok "circle block signed" (L.circle_work ~rate:signed (pair 10_000) = Ok ()
+    && L.circle_work ~rate:signed (pair 10_001) = Error "circle work exceeds block budget");
+  ok "circle block declared" (L.circle_work ~rate:L.Declared (pair 10_001) = Ok ());
+  ok "circle rate terms" (L.rate_terms L.Circle_compute signed = ["work_per_raw", "1000"; "work_cap", "20000000"]
+    && L.rate_terms L.Program signed = ["work_per_raw", "1000"; "work_cap", "10000000"]
+    && L.rate_terms L.Circle_compute L.Declared = ["work_per_raw", "1"])
+
+let test_deploy_work () =
+  let module L = Octra_core.Resource_lanes in
+  let module T = Octra_core.Transaction in
+  let active = Octra_core.Rule_graph.Active in
+  let tx ?(op = T.ProgramDeploy) ou = T.{from = addr; to_ = addr; public_key = None; amount = Z.zero; nonce = 1; ou = Z.of_int ou;
+    timestamp = 0.; signature = ""; op_type = op; message = Some "[]"; encrypted_data = Some (String.make 2_048 'A')} in
+  let signed capacity = L.Signed {capacity = Some capacity} and bare = L.Signed {capacity = None} in
+  let work rate item = Option.map Z.to_int (L.deploy_work rate item) in
+  let reserve rate item = Z.to_int (L.work ~rate item).L.ou in
+  ok "deployment minimum" (Z.equal (T.ou_cost (tx 0)) (Z.of_int 202_000));
+  ok "deployment at minimum" (work (signed 1_500_000) (tx 202_000) = Some 1_500_000);
+  ok "deployment below minimum" (work (signed 1_500_000) (tx 201_999) = None);
+  ok "deployment lane cap" (work (signed 20_000_000) (tx 202_000) = Some 5_000_000);
+  ok "deployment without capacity" (work bare (tx 202_000) = None && work L.Declared (tx 202_000) = None);
+  ok "deployment operation" (work (signed 1_500_000) (tx ~op:T.ProgramExec 202_000) = None
+    && work (signed 1_500_000) (tx ~op:T.LegacyDeploy 202_000) = None);
+  ok "deployment reserve" (reserve (signed 1_500_000) (tx 202_000) = 1_500_000 && reserve (signed 20_000_000) (tx 202_000) = 5_000_000);
+  ok "deployment declared reserve" (reserve L.Declared (tx 5_000_000) = 1_000_000 && reserve bare (tx 5_000_000) = 1_000_000
+    && reserve (signed 1_500_000) (tx 201_999) = 1_000_000);
+  ok "deployment queue" (L.queue_check ~mode:active ~rate:(signed 20_000_000) (tx 202_000) = Ok ());
+  ok "deployment fit" (L.deploy_fits (signed 5_000_000) && not (L.deploy_fits (signed 5_000_001))
+    && L.deploy_fits bare && L.deploy_fits L.Declared)
+
 let test_deploy_payload () =
-  let raw = Octra_vm.Bytecode.encode [|Octra_vm.Contract_vm.STOP|] in
-  let target = Octra_vm.Contract.addr_from_code raw deployer 7 in
+  let raw = Octra_vm.Bytecode.encode [|Octra_vm.Program_vm.STOP|] in
+  let target = Octra_vm.Program.addr_from_code raw deployer 7 in
   let b64 = Base64.encode_string raw in
   let unsafe_raw =
     Octra_vm.Bytecode.encode
-      [|Octra_vm.Contract_vm.ROPE_APPLY (0, 1, 2, 3); Octra_vm.Contract_vm.STOP|]
+      [|Octra_vm.Program_vm.ROPE_APPLY (0, 1, 2, 3); Octra_vm.Program_vm.STOP|]
   in
-  let unsafe_target = Octra_vm.Contract.addr_from_code unsafe_raw deployer 7 in
+  let unsafe_target = Octra_vm.Program.addr_from_code unsafe_raw deployer 7 in
   (match C.parse_deploy_payload ~bytecode_b64:b64 ~deployer ~nonce:7 ~target with
   | C.Deploy_ready plan ->
     ok "deploy raw" (String.equal plan.bytecode_raw raw);
@@ -405,14 +489,14 @@ let test_deploy_fee () =
   | C.Deploy_fee_rejected _ -> fail "deploy exact fee rejected")
 
 let test_deploy_input () =
-  let raw = Octra_vm.Bytecode.encode [|Octra_vm.Contract_vm.STOP|] in
-  let target = Octra_vm.Contract.addr_from_code raw deployer 7 in
+  let raw = Octra_vm.Bytecode.encode [|Octra_vm.Program_vm.STOP|] in
+  let target = Octra_vm.Program.addr_from_code raw deployer 7 in
   let b64 = Base64.encode_string raw in
   let unsafe_raw =
     Octra_vm.Bytecode.encode
-      [|Octra_vm.Contract_vm.MATMUL_FP (0, 1, 2, 3, 4, 5); Octra_vm.Contract_vm.STOP|]
+      [|Octra_vm.Program_vm.MATMUL_FP (0, 1, 2, 3, 4, 5); Octra_vm.Program_vm.STOP|]
   in
-  let unsafe_target = Octra_vm.Contract.addr_from_code unsafe_raw deployer 7 in
+  let unsafe_target = Octra_vm.Program.addr_from_code unsafe_raw deployer 7 in
   (match C.plan_deploy_input ~bytecode_b64_opt:(Some b64) ~deployer ~nonce:7 ~target with
   | C.Deploy_input_ready plan ->
     ok "deploy input raw" (String.equal plan.bytecode_raw raw);
@@ -460,6 +544,10 @@ let () =
   test_rpc_json_helpers ();
   test_readonly_call ();
   test_effort_limit ();
+  test_call_rate ();
+  test_call_work ();
+  test_circle_work ();
+  test_deploy_work ();
   test_deploy_payload ();
   test_deploy_reject ();
   test_deploy_fee ();

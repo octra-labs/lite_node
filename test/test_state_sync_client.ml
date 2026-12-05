@@ -81,14 +81,9 @@ let signer_set wallets =
     })
   |> Octra_consensus.C_types.make_validator_set
 
-let runtime_set wallets =
-  wallets
-  |> List.map (fun wallet ->
-    Octra_consensus.C_types.{
-      address = wallet.Octra_core.Crypto.Wallet.address;
-      pubkey = Base64.decode_exn wallet.pub;
-    })
-  |> Octra_consensus.C_types.make_validator_set
+let historical chain =
+  let module A = Octra_node_runtime.Snapshot_authority in
+  A.certificate (expect_ok (A.create ~chain ~rules:None None))
 
 let chunks payload chunk_size =
   let rec loop index offset items =
@@ -114,12 +109,11 @@ let manifest_file path payload chunk_size =
     chunks = chunks payload chunk_size;
   }
 
-let sample ?(valid_for = 3_600L) wallets payload state_label =
+let sample ?migration ?(valid_for = 3_600L) ?(config_hash = sha "config") wallets payload state_label =
   let validators = signer_set wallets in
   let exporters = signer_set [List.hd wallets] in
   let state_root = sha state_label in
   let ledger_root = String.make 128 'a' in
-  let config_hash = sha "config" in
   let head = Octra_core.Head_manifest.{
     schema_version = 3;
     generation = 777;
@@ -153,7 +147,8 @@ let sample ?(valid_for = 3_600L) wallets payload state_label =
   let files = [
     manifest_file "HEAD.json" head_json chunk_size;
     manifest_file "chaindata/blob" payload chunk_size;
-  ] in
+  ] @ Option.to_list (Option.map (fun body ->
+    manifest_file Octra_core.Pvac_migration_check.state_relative_path body chunk_size) migration) in
   let manifest = Manifest.{
     checkpoint_hash;
     snapshot_id = checkpoint_hash;
@@ -187,6 +182,51 @@ let sample ?(valid_for = 3_600L) wallets payload state_label =
   } in
   validators, exporters, config_hash, head_json, certificate
 
+let migration_files root wallets =
+  let module Records = Octra_core.Pvac_migration_check in
+  let address = (List.hd wallets).Octra_core.Crypto.Wallet.address in
+  let records amount =
+    let verdict = Octra_core.Pvac_legacy_public_replay.replay_history ~addr:address [`Assoc
+      ["from", `String address; "to_", `String address; "op_type", `String "encrypt"; "amount", `String amount]] in
+    Records.create ~chain_id:"octra-devnet-bft" ~snapshot_epoch:7 ~state_root:(sha "history")
+      ~activation_epoch:8 [Records.{address; source_cipher_hash = sha "source"; total = 1; decision = verdict}] |> expect_ok in
+  let other = Records.to_yojson (records "4") |> expect_ok |> Yojson.Safe.Util.to_assoc in
+  let records = records "3" in
+  let pin = Records.root records |> Option.get in
+  let body = Records.to_yojson records |> expect_ok |> Yojson.Safe.to_string in
+  let changed = Yojson.Safe.to_string (`Assoc (("root", `String pin) :: List.remove_assoc "root" other)) in
+  let payload = "saved rows" in
+  let sample ?migration () =
+    let validators, exporters, _, head, cert = sample ?migration wallets payload "state" in
+    ignore (Manifest.verify_certificate ~validator_set:validators ~exporter_set:exporters cert |> expect_ok);
+    head, cert in
+  let head, assigned = sample ~migration:body () and _, empty = sample () in
+  let import ?migration cert dir = Client.run_sync ?migration
+    ~verify_state:(fun _ _ -> Lwt.return_ok ()) cert [] dir in
+  let refuse ?migration cert name reason =
+    let dir = Filename.concat root name in
+    Lwt.catch (fun () -> import ?migration cert dir >>= fun () -> fail "unexpected snapshot accepted")
+      (function Client.Sync_error actual when actual = reason && not (Sys.file_exists dir) -> Lwt.return_unit
+        | exn -> Lwt.fail exn) in
+  refuse ~migration:pin empty "missing" "snapshot migration accept state is missing" >>= fun () ->
+  refuse assigned "unexpected" "unexpected migration accept state" >>= fun () ->
+  let staged name bytes =
+    let dir = Filename.concat root name in
+    let data = Filename.concat dir "data" in
+    List.iter (fun (path, bytes) -> write_file (Filename.concat data path) bytes)
+      ["HEAD.json", head; "chaindata/blob", payload; Records.state_relative_path, bytes];
+    dir in
+  let reject migration cert dir reason =
+    Lwt.catch (fun () -> import ~migration cert dir >>= fun () -> fail "different history accepted")
+      (function Failure why when why = reason && not (Sys.file_exists (Filename.concat dir "snapshot_verified.json")) ->
+        Lwt.return_unit | exn -> Lwt.fail exn) in
+  reject (sha "other") assigned (staged "other" body) "migration artifact root does not match configured root" >>= fun () ->
+  let _, changed_cert = sample ~migration:changed () in
+  reject pin changed_cert (staged "amount" changed) "migration accept root mismatch" >>= fun () ->
+  let right = staged "assigned" body in
+  import ~migration:pin assigned right >|= fun () ->
+  if not (Sys.file_exists (Filename.concat right "snapshot_verified.json")) then fail "verified history missing"
+
 let listen () =
   let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   Lwt_unix.bind socket (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) >>= fun () ->
@@ -196,27 +236,21 @@ let listen () =
   | _ -> fail "listener address differs"
 
 let server ?(reply = fun _ -> Lwt.return_none)
-    ~socket ~data_dir ~chain_id ~config_hash ~validator_set ~requests () =
+    ~socket ~data_dir ~chain_id ~requests () =
+  let authority = historical chain_id in
   let callback _connection request _body =
     let uri = Cohttp.Request.uri request in
     match Uri.path uri with
     | "/state-sync/manifest" ->
-        Http.handle_manifest
-          ~data_dir
-          ~chain_id
-          ~config_hash
-          ~validator_set
+        Http.handle_manifest ~authority ~data_dir ~chain_id
           ~current_epoch:(ref 777)
     | "/state-sync/chunk" ->
+        if Cohttp.Request.meth request <> `GET then fail "expected chunk GET";
         requests := uri :: !requests;
         reply uri >>= (function
           | Some response -> Lwt.return response
           | None ->
-              Http.handle_chunk
-                ~data_dir
-                ~chain_id
-                ~config_hash
-                ~validator_set
+              Http.handle_chunk ~authority ~data_dir ~chain_id
                 (Uri.query uri))
     | _ ->
         Cohttp_lwt_unix.Server.respond_string ~status:`Not_found ~body:"" ()
@@ -293,7 +327,7 @@ let test_choice_cancel root certificate =
   | Lwt.Fail Lwt.Canceled -> Lwt.return_unit
   | _ -> fail "cancelled selection did not stop"
 
-let test_chunk_resume root certificate data_dir validators ~delay =
+let test_chunk_resume root certificate data_dir ~delay =
   listen () >>= fun (socket, port) ->
   let file = List.find (fun file -> file.Manifest.path = "chaindata/blob")
     certificate.Manifest.manifest.files in
@@ -310,8 +344,7 @@ let test_chunk_resume root certificate data_dir validators ~delay =
   in
   let service = server ~reply ~socket ~data_dir
     ~chain_id:certificate.checkpoint.chain_id
-    ~config_hash:certificate.checkpoint.config_hash
-    ~validator_set:validators ~requests () in
+    ~requests () in
   let source () = expect_ok (Source.create ~allow_private_http:false (source_url port)) in
   let verified = ref 0 in
   let sync () = Client.run_sync certificate [source ()] root
@@ -347,10 +380,12 @@ let test_chunk_resume root certificate data_dir validators ~delay =
         fail "failed download lost its verified prefix";
       let _, partial, _ = expect_ok (Journal.prepare_file
         ~stage:(Filename.concat root "data") file) in
-      let output = open_out_gen [Open_wronly; Open_binary] 0o600 partial in
-      Fun.protect ~finally:(fun () -> close_out_noerr output) (fun () ->
-        seek_out output (Int64.to_int damaged.offset);
-        output_char output '\255');
+      let corrupt path =
+        let output = open_out_gen [Open_wronly; Open_binary] 0o600 path in
+        Fun.protect ~finally:(fun () -> close_out_noerr output) (fun () ->
+          seek_out output (Int64.to_int damaged.offset);
+          output_char output '\255') in
+      corrupt partial;
       requests := [];
       unavailable := false;
       sync () >>= fun () ->
@@ -366,10 +401,38 @@ let test_chunk_resume root certificate data_dir validators ~delay =
         ~path:journal_path ~manifest_hash:certificate.manifest_hash) in
       if not (List.for_all (Journal.is_completed journal file.path) file.chunks) then
         fail "resumed journal is incomplete";
+      corrupt destination;
+      Unix.unlink journal_path;
+      requests := [];
+      sync () >>= fun () ->
+      if List.length !requests <> 1 || count file.path damaged.index <> 1 then
+        fail "final file repair must fetch only the damaged chunk";
+      if !verified <> 2 || expect_ok (Journal.hash_file destination) <> file.sha256 then
+        fail "repaired final file failed verification";
+      Unix.LargeFile.truncate destination last.offset;
+      Unix.link destination partial;
+      requests := [];
+      unavailable := true;
+      Lwt.try_bind sync
+        (fun () -> Lwt.fail_with "incomplete repair was accepted")
+        (function
+          | Failure reason when reason = Printf.sprintf
+              "chunk retry budget exhausted path = %s index = %d" file.path last.index ->
+              Lwt.return_unit
+          | exn -> Lwt.fail exn) >>= fun () ->
+      if !verified <> 2 || Sys.file_exists (Filename.concat root "snapshot_verified.json")
+         || List.length !requests <> 2 || count file.path last.index <> 2 then
+        fail "interrupted repair exposed unverified data or fetched intact chunks";
+      requests := [];
+      unavailable := false;
+      sync () >>= fun () ->
+      if List.length !requests <> 1 || count file.path last.index <> 1
+         || !verified <> 3 || expect_ok (Journal.hash_file destination) <> file.sha256 then
+        fail "restarted repair lost verified chunks";
       Lwt.return_unit)
     (fun () -> Lwt.cancel service; remove_tree root; Lwt.return_unit)
 
-let test_rotation root wallets payload certificate data_dir validators =
+let test_rotation root wallets payload certificate data_dir =
   let lock = expect_ok (Journal.stage_lock root) in
   let test_lock blocked =
     match Unix.fork () with
@@ -427,8 +490,7 @@ let test_rotation root wallets payload certificate data_dir validators =
     else Lwt.return_none
   in
   let service = server ~reply ~socket ~data_dir
-    ~chain_id:certificate.checkpoint.chain_id ~config_hash:certificate.checkpoint.config_hash
-    ~validator_set:validators ~requests () in
+    ~chain_id:certificate.checkpoint.chain_id ~requests () in
   let verified = ref 0 in
   let sync () =
     let source = expect_ok (Source.create ~allow_private_http:false (source_url port)) in
@@ -995,7 +1057,7 @@ let test_cert_file trust certificate =
   if reply <> Error Cache.Stopped then fail "stopped file cache returned data";
   Lwt.return_unit
 
-let test_http_cert root wallets certificate validators =
+let test_http_cert root wallets certificate =
   let path = Filename.concat root "http-certificate.json" in
   let keys = ["OCTRA_STATE_SYNC_ENABLE"; "OCTRA_STATE_SYNC_CERT";
     "OCTRA_VALIDATORS"; "OCTRA_STATE_SYNC_EXPORTERS"; "OCTRA_CONSENSUS_CONFIG_HASH"] in
@@ -1008,8 +1070,7 @@ let test_http_cert root wallets certificate validators =
   let write certificate = Manifest.write_json path (Manifest.certificate_json certificate) in
   let snapshot = Int64.to_int certificate.checkpoint.epoch in
   let read ?(chain = chain_id) ?(epoch = snapshot + 1_061) ?(expected = certificate) status =
-    Http.handle_manifest ~data_dir:root ~chain_id:chain ~config_hash
-      ~validator_set:validators ~current_epoch:(ref epoch) >>= fun (response, body) ->
+    Http.handle_manifest ~authority:(historical chain) ~data_dir:root ~chain_id:chain ~current_epoch:(ref epoch) >>= fun (response, body) ->
     Cohttp_lwt.Body.to_string body >|= fun raw ->
     if Cohttp.Response.status response <> status then
       fail (Printf.sprintf "certificate HTTP status differs lag = %d expected = %d actual = %d"
@@ -1023,8 +1084,7 @@ let test_http_cert root wallets certificate validators =
       else `Service_unavailable, "old_epoch" in
     let epoch = snapshot + lag + 1 in
     read ~epoch status >>= fun () ->
-    Http.handle_head ~data_dir:root ~chain_id ~config_hash
-      ~validator_set:validators ~current_epoch:(ref epoch) >>= fun (response, body) ->
+    Http.handle_head ~authority:(historical chain_id) ~data_dir:root ~chain_id ~current_epoch:(ref epoch) >>= fun (response, body) ->
     Cohttp_lwt.Body.to_string body >|= fun raw ->
     if Cohttp.Response.status response <> `OK then fail "snapshot head is unavailable";
     let json = Yojson.Safe.from_string raw in
@@ -1043,19 +1103,18 @@ let test_http_cert root wallets certificate validators =
   write certificate;
   Lwt.finalize (fun () ->
     let active = List.init Octra_node_runtime.Sync_cert.capacity (fun _ ->
-      Http.handle_manifest ~data_dir:root ~chain_id ~config_hash
-        ~validator_set:validators ~current_epoch:(ref 778)) in
+      Http.handle_manifest ~authority:(historical chain_id) ~data_dir:root ~chain_id ~current_epoch:(ref 778)) in
     let file = List.hd certificate.manifest.files in
     let chunk = List.hd file.chunks in
     let snapshot_id = certificate.manifest.snapshot_id in
     mkdir_p (State_sync.snapshot_dir root snapshot_id);
-    Http.handle_chunk ~data_dir:root ~chain_id ~config_hash ~validator_set:validators
+    Http.handle_chunk ~authority:(historical chain_id) ~data_dir:root ~chain_id
       ["snapshot", [snapshot_id]; "path", [file.path]; "index", [string_of_int chunk.index];
        "sha256", [chunk.sha256]] >>= fun (response, body) ->
     Cohttp_lwt.Body.drain_body body >>= fun () ->
     if Cohttp.Response.status response = `Too_many_requests then
       fail "shared certificate load exhausted HTTP capacity";
-    Http.handle_head ~data_dir:root ~chain_id ~config_hash ~validator_set:validators
+    Http.handle_head ~authority:(historical chain_id) ~data_dir:root ~chain_id
       ~current_epoch:(ref 778) >>= fun (response, body) ->
     Cohttp_lwt.Body.drain_body body >>= fun () ->
     if Cohttp.Response.status response <> `OK then
@@ -1174,11 +1233,12 @@ let run () =
       Char.chr (index land 255))
   in
   let wallets = List.init 5 (fun index -> wallet (index + 1)) in
+  migration_files (Filename.concat root "history") wallets >>= fun () ->
   let validators, exporters, config_hash, head_json, certificate =
     sample wallets payload "state"
   in
   let trust = Octra_node_runtime.Sync_cert.{
-    validators; exporters; config = config_hash; chain = certificate.checkpoint.chain_id;
+    rules = None; validators; exporters; config = config_hash; chain = certificate.checkpoint.chain_id;
   } in
   test_cert_hit trust certificate;
   test_cert_model trust certificate;
@@ -1188,8 +1248,7 @@ let run () =
   test_cert_file trust certificate >>= fun () ->
   test_cert_cancel trust certificate >>= fun () ->
   test_verify_cancel trust certificate >>= fun () ->
-  test_http_cert root wallets certificate validators >>= fun () ->
-  let runtime_validators = runtime_set wallets in
+  test_http_cert root wallets certificate >>= fun () ->
   let snapshot_id = certificate.Manifest.manifest.snapshot_id in
   let good_snapshot = State_sync.snapshot_dir good_data snapshot_id in
   let bad_snapshot = State_sync.snapshot_dir bad_data snapshot_id in
@@ -1266,8 +1325,6 @@ let run () =
       ~socket:left_socket
       ~data_dir:bad_data
       ~chain_id:certificate.checkpoint.chain_id
-      ~config_hash
-      ~validator_set:runtime_validators
       ~requests
       ()
   in
@@ -1276,8 +1333,6 @@ let run () =
       ~socket:right_socket
       ~data_dir:good_data
       ~chain_id:certificate.checkpoint.chain_id
-      ~config_hash
-      ~validator_set:runtime_validators
       ~requests
       ()
   in
@@ -1318,13 +1373,12 @@ let run () =
     (fun source _ -> Client.check_manifest_chunk certificate [source; source]) >>= fun () ->
   test_choice_cancel (Filename.concat root "choice-cancel") certificate >>= fun () ->
   test_chunk_resume (Filename.concat root "chunk-resume") certificate good_data
-    runtime_validators ~delay:0.0 >>= fun () ->
+    ~delay:0.0 >>= fun () ->
   Client.timeout_seconds := 1.0;
   test_chunk_resume (Filename.concat root "chunk-timeout") certificate good_data
-    runtime_validators ~delay:1.5 >>= fun () ->
+    ~delay:1.5 >>= fun () ->
   Client.timeout_seconds := 5.0;
-  test_rotation (Filename.concat root "rotation") wallets payload certificate good_data
-    runtime_validators >>= fun () ->
+  test_rotation (Filename.concat root "rotation") wallets payload certificate good_data >>= fun () ->
   Client.retries := 6;
   Client.concurrency := 3;
   Client.source_concurrency := 2;
@@ -1371,7 +1425,17 @@ let run () =
   remove_tree root;
   Lwt.return_unit
 
-let () =
+let replay_sample () =
+  let wallets = List.init 5 (fun index -> wallet (index + 1)) in
+  let _, config_hash = expect_ok (Octra_node_runtime.Consensus_profile.ready_inputs
+    ~chain_id:"octra-devnet-bft" (fun _ -> None)) in
+  let _, _, _, _, cert = sample ~config_hash wallets "historical replay" "historical head" in
+  let member wallet = wallet.Octra_core.Crypto.Wallet.address ^ ":" ^ wallet.pub in
+  print_endline (Yojson.Safe.to_string (`Assoc ["certificate", Manifest.certificate_json cert;
+    "validators", `String (String.concat "," (List.map member wallets)); "exporters", `String (member (List.hd wallets));
+    "other", `String (member (List.nth wallets 1))]))
+
+let () = if Sys.argv = [|Sys.executable_name; "--replay-sample"|] then replay_sample () else begin
   if not Conduit_lwt_tls.available then fail "native TLS backend unavailable";
   test_conflicting_quorum ();
   test_equivalent_quorum_proofs ();
@@ -1380,3 +1444,4 @@ let () =
   test_transport_guard ();
   Lwt_main.run (run ());
   print_endline "status = pass test = state_sync_client"
+end

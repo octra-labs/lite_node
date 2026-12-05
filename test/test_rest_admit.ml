@@ -42,12 +42,12 @@ let standard_tx () =
 let runtime () =
   R.{
     swarm_ref = ref None;
-    proof_mode = (fun () -> Octra_core.Rule_graph.Prior);
-    compute_mode = (fun () -> Octra_core.Rule_graph.Prior);
-    settle_mode = (fun () -> Octra_core.Rule_graph.Prior);
-    marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
+    reward_state = (fun () -> Ok None);
+    proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
+    pin_duty = Test_workspace.no_duty_read;
+    check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
     signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
-    duty_head = (fun () -> None);
+    duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false});
     preverify_admit = (fun _ -> Ok ());
     save_drops = ignore;
     find_drop = (fun _ -> None);
@@ -118,12 +118,12 @@ let test_preverify () =
   let runtime =
     R.{
       swarm_ref = ref None;
-      proof_mode = (fun () -> Octra_core.Rule_graph.Prior);
-      compute_mode = (fun () -> Octra_core.Rule_graph.Prior);
-      settle_mode = (fun () -> Octra_core.Rule_graph.Prior);
-      marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
+      reward_state = (fun () -> Ok None);
+      proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
+      pin_duty = Test_workspace.no_duty_read;
+      check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
       signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
-      duty_head = (fun () -> None);
+      duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false});
       preverify_admit = (fun tx ->
         admitted := Transaction.hash tx :: !admitted;
         Ok ());
@@ -143,12 +143,12 @@ let test_preverify () =
   let runtime =
     R.{
       swarm_ref = ref None;
-      proof_mode = (fun () -> Octra_core.Rule_graph.Prior);
-      compute_mode = (fun () -> Octra_core.Rule_graph.Prior);
-      settle_mode = (fun () -> Octra_core.Rule_graph.Prior);
-      marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
+      reward_state = (fun () -> Ok None);
+      proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
+      pin_duty = Test_workspace.no_duty_read;
+      check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
       signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
-      duty_head = (fun () -> None);
+      duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false});
       preverify_admit = (fun _ -> Error "pre_verify_busy pending = 6 limit = 6");
       save_drops = ignore;
       find_drop = (fun _ -> None);
@@ -193,12 +193,12 @@ let test_eviction () =
   let runtime =
     R.{
       swarm_ref = ref None;
-      proof_mode = (fun () -> Octra_core.Rule_graph.Prior);
-      compute_mode = (fun () -> Octra_core.Rule_graph.Prior);
-      settle_mode = (fun () -> Octra_core.Rule_graph.Prior);
-      marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
+      reward_state = (fun () -> Ok None);
+      proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
+      pin_duty = Test_workspace.no_duty_read;
+      check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
       signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
-      duty_head = (fun () -> None);
+      duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false});
       preverify_admit = (fun _ -> Ok ());
       save_drops = (fun drops -> saved := drops @ !saved);
       find_drop = (fun _ -> None);
@@ -234,7 +234,7 @@ let test_duty_refresh () =
   let checked = ref 0 in
   let runtime = R.{
     (runtime ()) with
-    duty_head = (fun () -> Some (!head, Octra_core.Rule_graph.Prior));
+    duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (!head, Octra_core.Rule_graph.Prior); marks = false});
     save_drops = (fun drops -> saved := drops @ !saved);
     preverify_admit = (fun _ -> incr checked; Ok ());
   } in
@@ -295,7 +295,7 @@ let test_duty_flood () =
   Staging.clear ();
   let ledger = ledger () in
   let runtime = R.{ (runtime ()) with
-    duty_head = (fun () -> Some (10L, Octra_core.Rule_graph.Prior)) } in
+    duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (10L, Octra_core.Rule_graph.Prior); marks = false}) } in
   let message = Yojson.Safe.to_string (`Assoc [
     "consensus_pubkey", `String "key";
     "head_epoch", `String "10";
@@ -352,7 +352,7 @@ let test_duty_flood () =
   expect "confirmed progress reopens duty slot"
     (submit next = Ok (Transaction.hash next));
   Staging.clear ();
-  let prior = R.{ runtime with duty_head = (fun () -> None) } in
+  let prior = R.{ runtime with duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false}) } in
   let future = duty 100 in
   expect "prior policy retains general queue behavior"
     (R.add_tx_to_staging ~relay:false ~bft_mode:true prior ledger future
@@ -388,7 +388,7 @@ let test_duty_peer_head () =
   let ledger = ledger () in
   let head = ref 10L in
   let runtime = R.{ (runtime ()) with
-    duty_head = (fun () -> Some (!head, Octra_core.Rule_graph.Prior)) } in
+    duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (!head, Octra_core.Rule_graph.Prior); marks = false}) } in
   let message = Yojson.Safe.to_string (`Assoc [
     "consensus_pubkey", `String "key";
     "head_epoch", `String "11";
@@ -439,7 +439,7 @@ let test_delivery_retry () =
   let ledger = ledger () in
   ignore (Ledger.add_account ledger address (Z.of_int 1_000_000) |> Result.get_ok);
   let head = ref 100L in
-  let runtime = R.{ (runtime ()) with duty_head = (fun () -> Some (!head, G.Active)) } in
+  let runtime = R.{ (runtime ()) with duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (!head, G.Active); marks = false}) } in
   let duty epoch =
     let message = Yojson.Safe.to_string (`Assoc [
       "consensus_pubkey", `String public;
@@ -513,9 +513,8 @@ let test_compute_paths () =
   let head = ref (activation - 2) in
   let count = ref 0 in
   let runtime = R.{(runtime ()) with
-    compute_mode = (fun () -> G.vm_bytes_at ~chain_id ~epoch:(!head + 1));
-    settle_mode = (fun () -> G.settle_at ~chain_id ~epoch:(!head + 1));
-    marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
+    check_ingress = R.check_ingress (G.create ~chain_id ~root_at:(fun _ -> G.Missing))
+      ~head:(fun () -> Some !head);
     preverify_admit = (fun _ -> incr count; Ok ())} in
   let ledger = ledger () in
   let base = standard_tx () in
@@ -556,13 +555,14 @@ let test_compute_paths () =
             peer_id = "compute-peer"; has_tx = (fun _ -> false); find_tx = (fun _ -> None);
             sender_pk = (fun _ -> tx.public_key);
             find_account = Ledger.find_opt ledger;
-            add_tx = R.add_tx_to_staging ~relay:false runtime ledger;
+            add_tx = R.stage_tx ~relay:false runtime ledger;
             send_payload = (fun _ -> fail "unexpected compute fetch");
             send_batch = (fun _ -> fail "unexpected compute fetch");
             broadcast_payload = (fun _ -> incr gossip);
             report_bad_peer = (fun _ -> fail "compute peer punished");
             close_peer = (fun () -> fail "compute peer closed");
-            now = Unix.gettimeofday; signing = (fun () -> Octra_core.Tx_signature.Historical); max_drift = 300.});
+            now = Unix.gettimeofday; signing = (fun () -> Octra_core.Tx_signature.Historical);
+            timed = (fun () -> false); max_drift = 300.});
           expect "compute gossip activation" (!gossip = if accepted then 1 else 0));
         expect "compute queue size" (Staging.staging_size () = if accepted then 1 else 0);
         expect "compute preverification activation" (!count = if accepted then 1 else 0);
@@ -605,7 +605,34 @@ let devnet_payloads () =
   ]) in
   encrypt, stealth
 
+let test_mainnet_ingress ledger (base : Transaction.t) ~secret ~encrypt =
+  let module G = Octra_core.Rule_graph in
+  let rules = G.create ~chain_id:"octra-mainnet" ~root_at:(fun _ -> G.Missing) in
+  Staging.clear ();
+  List.iter (fun op_type ->
+    let tx = Transaction.sign_with_privkey {base with op_type; to_ = base.from;
+      ou = Z.of_int 10_000; encrypted_data = Some encrypt} secret in
+    expect "release profile must permit the ingress control" (Transaction.bft_consensus_admits_op op_type);
+    List.iter (fun (head, reason) ->
+      let calls = ref 0 in
+      let runtime = R.{ (runtime ()) with
+        check_ingress = R.check_ingress rules ~head:(fun () -> head);
+        preverify_admit = (fun _ -> incr calls; Ok ());
+        save_drops = (fun _ -> fail "refused private transfer wrote staging drops");
+      } in
+      let before = Ledger.find ledger tx.from in
+      expect "mainnet RPC private refusal"
+        (Lwt_main.run (R.validate_and_submit_tx runtime ledger tx) = Error ("malformed_transaction", reason));
+      expect "mainnet gossip staging private refusal"
+        (R.add_tx_to_staging ~relay:false ~bft_mode:true runtime ledger tx = Error reason);
+      expect "private refusal reached preverify or staging" (!calls = 0 && Staging.staging_size () = 0);
+      expect "private refusal changed sender" (Ledger.find ledger tx.from = before))
+      [Some 10, "private transfers not active"; None, "private transfer head unavailable";
+       Some max_int, "private transfer head unavailable"])
+    [Transaction.EncryptOp; Transaction.DecryptOp]
+
 let test_devnet_profile () =
+  let module G = Octra_core.Rule_graph in
   let module Submit = Octra_node_runtime.Submit_rpc in
   let module Rpc = Octra_core.Rpc in
   expect "devnet BFT mode" (Sys.getenv_opt "OCTRA_CONSENSUS_MODE" = Some "bft");
@@ -629,10 +656,14 @@ let test_devnet_profile () =
       (fun () ->
         let ledger = Ledger.create store in
         Ledger.add_account ledger base.from (Z.of_int 1_000_000) |> Result.get_ok;
+        test_mainnet_ingress ledger base ~secret ~encrypt;
         let checked = ref [] in
         let drops = ref [] in
+        let chain_id = "octra-devnet-9871-cluster" in
+        let rules = G.create ~chain_id ~root_at:(fun _ -> fail "devnet private ingress read an anchor") in
+        let head = (Option.get (G.vm_bytes_activation_for_chain chain_id)).activation_epoch - 1 in
         let runtime = R.{ (runtime ()) with
-          compute_mode = (fun () -> Octra_core.Rule_graph.Active);
+          check_ingress = R.check_ingress rules ~head:(fun () -> Some head);
           preverify_admit = (fun tx -> checked := tx :: !checked; Ok ());
           save_drops = (fun items -> drops := items @ !drops);
         } in

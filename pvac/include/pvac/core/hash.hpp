@@ -332,6 +332,10 @@ struct Shake256 {
     }
 
     void pad() {
+        if (pos == rate) {
+            keccakf();
+            pos = 0;
+        }
         size_t idx = pos;
         size_t w = idx / 8;
         size_t sh = (idx % 8) * 8;

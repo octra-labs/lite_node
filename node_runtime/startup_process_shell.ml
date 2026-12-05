@@ -67,11 +67,26 @@ let network_config ~env =
     p2p_port = int_env env "OCTRA_P2P_PORT" 9000;
     consensus_port = int_env env "OCTRA_CONSENSUS_PORT" 0;
     consensus_peers = csv_env env "OCTRA_PEERS";
-    chain_id = string_env env "OCTRA_CHAIN_ID" "octra-mainnet";
+    chain_id = (match env "OCTRA_CHAIN_ID" with
+      | Some id when String.trim id <> "" -> id
+      | _ -> invalid_arg "chain id is required");
   }
 
 let epoch_duration =
   Epoch_cadence.minimum_seconds
+
+let operator_rpc ~env config =
+  let configured = env "OCTRA_OPERATOR_RPC_URL" in
+  if config.chain_id <> "octra-mainnet" then Ok configured
+  else if config.api_port < 1 || config.api_port > 65535 ||
+    (match env "OCTRA_API_PORT" with None -> false | Some raw -> raw <> string_of_int config.api_port) then
+    Error "invalid mainnet RPC port"
+  else
+    let local = Uri.make ~scheme:"http" ~host:"127.0.0.1" ~port:config.api_port ~path:"/rpc" ()
+      |> Uri.to_string in
+    match configured with
+    | Some url when url <> local -> Error "mainnet operator RPC must use the local API port"
+    | _ -> Ok (Some local)
 
 let node_start_messages ~version ~validator ~storage ~store_path config =
   [
@@ -103,6 +118,65 @@ let log_node_start ~info ~version ~validator ~storage ~store_path
 
 let data_dir ~env =
   string_env env "OCTRA_DATA_DIR" "data"
+
+let restricted_input row =
+  let key = match String.index_opt row '=' with
+    | None -> row
+    | Some stop -> String.sub row 0 stop in
+  let groups = ["OCTRA_REPLAY_"; "OCTRA_CHAOS_"; "OCTRA_SKIP_"; "OCTRA_P2P_UPGRADE_"; "OCTRA_P2P_ROLLBACK_"] in
+  let names = ["OCTRA_BFT_RELEASE_PROFILE"; "OCTRA_BFT_CRYPTO_PROFILE"; "OCTRA_BFT_ADMIT_OPS";
+    "OCTRA_BFT_PROPOSAL_MAX_BYTES"; "OCTRA_BFT_PROPOSAL_MAX_TXS"; "OCTRA_BFT_PROPOSAL_MAX_OU";
+    "OCTRA_BFT_TIMEOUT_BASE_MS"; "OCTRA_BFT_TIMEOUT_ROUND_MS"; "OCTRA_BFT_PROPOSE_TIMEOUT_MS";
+    "OCTRA_BFT_PROPOSAL_BUILD_GRACE_MS"; "OCTRA_BFT_PROPOSAL_VERIFY_GRACE_MS"; "OCTRA_BFT_LIVENESS_STALL_SEC";
+    "OCTRA_VALIDATOR_READY_MAX_LAG_EPOCHS"; "OCTRA_CATCHUP_SOFT_MAX_LAG"; "OCTRA_QUARANTINE_POLL_SEC";
+    "OCTRA_QUARANTINE_MISMATCH_THRESHOLD"; "OCTRA_QUARANTINE_AHEAD_STREAK_THRESHOLD";
+    "OCTRA_QUARANTINE_AHEAD_GRACE_EPOCHS"; "OCTRA_QUARANTINE_AHEAD_DRIFT_TOLERANCE";
+    "OCTRA_EXIT_AFTER_REPLAY"; "OCTRA_ALLOW_UNSAFE_QUORUM"; "OCTRA_CONSENSUS_ALLOW_DYNAMIC_PEERS";
+    "OCTRA_EMISSION_GUARD"; "OCTRA_LEGACY_TOTAL_SUPPLY_RAW"; "OCTRA_P2P_REQUIRE_BINARY_HASH";
+    "OCTRA_VALIDATORS_NEXT"; "OCTRA_VALIDATORS_NEXT_EPOCH"; "OCTRA_VALIDATORS_ACTIVATE_EPOCH";
+    "OCTRA_STEALTH_MIN_OU"; "OCTRA_STEALTH_FEE_JITTER_MIN"; "OCTRA_STEALTH_FEE_JITTER_MAX";
+    "OCTRA_STEALTH_MAX_PER_EPOCH"; "OCTRA_STEALTH_MAX_DEFER"; "OCTRA_STEALTH_INLINE_VERIFY";
+    "OCTRA_FHE_MAX_PER_EPOCH"; "OCTRA_MULTI_EXEC_MAX_CALLS"; "OCTRA_FEE_RECIPIENT";
+    "OCTRA_PREVERIFY_RECEIPT_ACTIVATION_EPOCH"; "OCTRA_PROPOSAL_PROTOCOL_ACTIVATION_EPOCH";
+    "OCTRA_PVAC_MIGRATION_ROOT";
+    Octra_core.Validator_policy.env_name] in
+  if List.mem key names || List.exists (fun prefix -> String.starts_with ~prefix key) groups
+  then Some key else None
+
+let start_members local =
+  let ( let* ) = Result.bind in
+  let* assigned = Opening_release.funded_members () in
+  match local, assigned with
+  | None, Some _ -> Ok ()
+  | None, None -> Error "mainnet requires an explicit validator set"
+  | Some raw, _ when String.trim raw = "" -> Error "mainnet requires an explicit validator set"
+  | Some raw, assigned ->
+    let rows = String.split_on_char ',' raw in
+    let matches row = match Validators.parsed_entry row with
+      | Some (addr, key) -> Octra_core.Crypto.Address.verify_address_pubkey addr (Base64.encode_exn key)
+      | None -> false in
+    if Validators.entry_errors ~label:"current" rows <> [] || not (List.for_all matches rows) then
+      Error "mainnet validator set is invalid"
+    else Option.fold ~none:(Ok ()) ~some:(Snapshot_inputs.members rows) assigned
+
+let check_mainnet ~role ~init_mode data_dir =
+  let env = Sys.getenv_opt in
+  let ( let* ) = Result.bind in
+  let* _ = Octra_core.Emission_schedule.of_env ~chain_id:"octra-mainnet" env in
+  let* () =
+    match Array.find_map restricted_input (Unix.environment ()) with
+    | Some key -> Error ("mainnet rejects " ^ key)
+    | None -> Ok () in
+  if init_mode then Error "mainnet cannot initialize a new chain"
+  else if role = Octra_consensus.C_role.Single then Error "mainnet requires a BFT role"
+  else
+    let* () = start_members (env "OCTRA_VALIDATORS") in
+    match Octra_core.Head_manifest.load_result data_dir with
+    | Missing -> Error "mainnet requires a committed HEAD"
+    | Corrupt reason -> Error ("mainnet HEAD is invalid: " ^ reason)
+    | Present _ ->
+      let listen_port = (network_config ~env).consensus_port in
+      Lwt_main.run (Octra_net.P2p_advertise.read ~env ~listen_port)
 
 let ensure_data_dir ~init_mode ~data_dir ~exit_fatal =
   if not (Sys.file_exists data_dir) then begin

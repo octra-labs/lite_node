@@ -211,3 +211,37 @@ Theorem settle_order : forall xs ys s,
 Proof.
   intros. repeat rewrite settle_applied. apply consume_order; assumption.
 Qed.
+
+Inductive lane_steps : Z -> Z -> list cost -> Prop :=
+| lane_done p f : 0 <= p -> 0 <= f -> lane_steps p f nil
+| lane_pvac p f n xs : 0 <= n <= 1 -> lane_steps p f xs ->
+    lane_steps (p + 1) f (Cost 1 n :: xs)
+| lane_fhe p f xs : lane_steps p f xs ->
+    lane_steps p (f + 1) (Cost 1 0 :: xs).
+
+Lemma lane_totals p f xs : lane_steps p f xs ->
+  0 <= p /\ 0 <= f /\ Forall valid_cost xs /\ total_fhe xs <= p + f /\ total_stealth xs <= p.
+Proof.
+  intros steps. induction steps.
+  - cbn [total_fhe total_stealth]. repeat split; try lia. constructor.
+  - destruct IHsteps as [a [b [safe [c d]]]].
+    cbn [total_fhe total_stealth fhe_cost stealth_cost].
+    split; [lia|]. split; [lia|]. split; [constructor; [unfold valid_cost; simpl; lia|exact safe]|split; lia].
+  - destruct IHsteps as [a [b [safe [c d]]]].
+    cbn [total_fhe total_stealth fhe_cost stealth_cost].
+    split; [lia|]. split; [lia|]. split; [constructor; [unfold valid_cost; simpl; lia|exact safe]|split; lia].
+Qed.
+
+Theorem receipt_slots p f xs : lane_steps p f xs ->
+  exists left, consume (Slots (p + f) p) xs = Some left.
+Proof.
+  intros steps. destruct (lane_totals p f xs steps) as [a [b [safe [c d]]]].
+  eexists. apply consume_enough; simpl; try assumption. unfold valid; simpl; lia.
+Qed.
+
+Example one_fhe : lane_steps 0 1 (Cost 1 0 :: nil) /\ consume (Slots 0 0) (Cost 1 0 :: nil) = None.
+Proof.
+  split; [replace 1 with (0 + 1) by lia; apply lane_fhe; apply lane_done; lia | reflexivity].
+Qed.
+
+Print Assumptions receipt_slots.

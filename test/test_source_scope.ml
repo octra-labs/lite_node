@@ -2,9 +2,9 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 module R = Octra_vm.Program_record
-module Rpc = Octra_vm.Contract_rpc
+module Rpc = Octra_vm.Program_rpc
 module Compile = Octra_vm.Oct_compile
-module Vm = Octra_vm.Contract_vm
+module Vm = Octra_vm.Program_vm
 module S = Octra_core.Store_irmin
 module C = Octra_core.Store_chaindata
 module E = Octra_core.Epoch_exec
@@ -36,9 +36,9 @@ let inputs ?(body = source) compiler loops = R.{main = "main.aml";
 let output (compiled : Compile.compile_result) =
   expect "test source did not compile" (compiled.error = None);
   let code = Octra_vm.Bytecode.decode compiled.bytecode |> Result.get_ok in
-  let state = Octra_vm.Contract.setup_call_state ~caller:"caller" ~address:"program"
+  let state = Octra_vm.Program.setup_call_state ~caller:"caller" ~address:"program"
     ~value:Z.zero ~storage_tbl:(Hashtbl.create 1) ~method_name:"run" ~params:[] () in
-  let result = Octra_vm.Contract.run_from_dispatcher state code in
+  let result = Octra_vm.Program.run_from_dispatcher state code in
   expect "test program did not finish" result.success;
   result.return_value
 
@@ -50,10 +50,10 @@ let test_compilers () =
       (output old = Some (Vm.VInt (Z.of_int 9)));
     expect "scoped image changed separate local"
       (output scoped = Some (Vm.VInt (Z.of_int 7)));
-    let result = Rpc.compile_record ~main:"main.aml" ~meta:None ~source
+    let result = Rpc.compile_record ~slots:false ~main:"main.aml" ~meta:None ~source
       ~files_json:None ~stored:old.bytecode in
     expect "RPC verified image with escaped local" (Result.is_error result);
-    ignore (Rpc.compile_record ~main:"main.aml" ~meta:None ~source
+    ignore (Rpc.compile_record ~slots:false ~main:"main.aml" ~meta:None ~source
       ~files_json:None ~stored:scoped.bytecode |> ok);
     let compiler = if syntax = Octra_vm.Oct_gen.Source then "source" else "forms" in
     expect "publication verified image with escaped local"
@@ -89,11 +89,11 @@ let test_formats () =
           let meta = S.{address; owner; code_hash = Digestif.SHA256.(digest_string image |> to_hex);
             version = result.version; ctype = "CUSTOM"; check = kind} in
           expect "verification list retained unsafe code"
-            (match Rpc.verify_compilation ~main ~meta:(Some meta) ~source:body ~files_json with
+            (match Rpc.verify_compilation ~slots:false ~main ~meta:(Some meta) ~source:body ~files_json with
             | Error _ -> true
             | Ok rows -> not (List.exists (fun (_, compiled) ->
                 compiled.Compile.bytecode = result.bytecode) rows));
-          begin match Rpc.compile_record ~main ~meta:(Some meta) ~source:body
+          begin match Rpc.compile_record ~slots:false ~main ~meta:(Some meta) ~source:body
               ~files_json ~stored:image with
           | Error reason -> expect ("RPC refused before byte comparison: " ^ reason)
               (String.starts_with ~prefix:"bytecode mismatch:" reason)
@@ -106,7 +106,7 @@ let test_formats () =
     let safe = { (inputs "source" true) with R.main = main;
       files = [Octra_vm.Program_package.{path = main; body}]} in
     let stored, _ = R.compile safe |> ok in
-    ignore (Rpc.compile_record ~main ~meta:None ~source:body
+    ignore (Rpc.compile_record ~slots:false ~main ~meta:None ~source:body
       ~files_json:(if main = "main.aml" then None else Some []) ~stored |> ok))
     ["main.aml"; "entry.aml"]) [source; program];
   expect "compiler coverage missing" (!count = 24)
@@ -131,7 +131,7 @@ let test_saved () =
         Fun.protect ~finally:(fun () -> run (S.close store); C.close cache) (fun () ->
           run (S.set_meta store "last_epoch" "0");
           let hash = Digestif.SHA256.(digest_string image |> to_hex) in
-          run (S.deploy_contract store ~address ~owner ~code_hash:hash ~version:result.Compile.version
+          run (S.deploy_program store ~address ~owner ~code_hash:hash ~version:result.Compile.version
             ~ctype:"CUSTOM" ~check:"binary" ~bytecode_b64:(Base64.encode_exn image));
           let files = [Octra_vm.Program_package.{path = main; body}] in
           let text = if main = "main.aml" && mode = 0 then body
@@ -173,7 +173,7 @@ let test_publication ?(body = source) ?(compiler = "source") () =
     Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
       run (S.set_meta store "last_epoch" "0");
       let code_hash = Digestif.SHA256.(digest_string stored |> to_hex) in
-      run (S.deploy_contract store ~address ~owner ~code_hash ~version:result.version
+      run (S.deploy_program store ~address ~owner ~code_hash ~version:result.version
         ~ctype:"CUSTOM" ~check:"binary" ~bytecode_b64:(Base64.encode_exn stored));
       let ledger = Octra_core.Ledger.create store in
       List.iter (fun addr -> Octra_core.Ledger.add_account ledger addr (Z.of_int 10_000_000)
@@ -186,7 +186,7 @@ let test_publication ?(body = source) ?(compiler = "source") () =
       let tx = T.{from = owner; to_ = address; amount = Z.zero; nonce = 1;
         ou = Z.of_int 1_000_000; timestamp = 170.; signature = ""; public_key = None;
         message = Some (Octra_vm.Program_upgrade.source_message ~expected_code_hash:code_hash);
-        op_type = ContractUpgrade;
+        op_type = LegacyUpgrade;
         encrypted_data = Some (Base64.encode_exn (R.encode_sources inputs))} in
       let secret = Base64.encode_exn (String.make 32 's') in
       let public_key = Mirage_crypto_ec.Ed25519.priv_of_octets (Base64.decode_exn secret)
@@ -221,13 +221,13 @@ let test_for () =
     expect "old for did not expose limit reuse" (output old = Some (Vm.VInt (Z.of_int expected)));
     expect "scoped for changed total" (output scoped = Some (Vm.VInt (Z.of_int 3)));
     expect "for RPC accepted reused limit"
-      (Result.is_error (Rpc.compile_record ~main:"main.aml" ~meta:None ~source:body
+      (Result.is_error (Rpc.compile_record ~slots:false ~main:"main.aml" ~meta:None ~source:body
         ~files_json:None ~stored:old_code));
     expect "for publication accepted reused limit"
       (Result.is_error (R.verify (inputs ~body "protocol" false) ~exact:false ~stored:old_code));
     expect "saved for accepted reused limit"
       (Result.is_error (R.record_scope ~stored:old_code (R.make ~source:body ~code:old_code old)));
-    ignore (Rpc.compile_record ~main:"main.aml" ~meta:None ~source:body
+    ignore (Rpc.compile_record ~slots:false ~main:"main.aml" ~meta:None ~source:body
       ~files_json:None ~stored:scoped.bytecode |> ok);
     test_publication ~body ~compiler:"package" ())
     ["let step = 100", 100; "", 1]

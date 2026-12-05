@@ -112,8 +112,8 @@ let validate_unique (entries : entry list) =
   in
   loop entries
 
-let eligible ~(parameters : parameters) ~source_epoch (entry : entry) =
-  Z.geq entry.bond parameters.min_bond
+let eligible ?floor ~(parameters : parameters) ~source_epoch (entry : entry) =
+  Z.geq entry.bond (Option.fold ~none:parameters.min_bond ~some:(fun floor -> floor entry.bonded_epoch) floor)
   && Int64.compare entry.bonded_epoch source_epoch <= 0
   && Option.fold
        ~none:false
@@ -154,11 +154,11 @@ let source_epoch (parameters : parameters) activate_epoch =
   else
     Ok (Int64.sub activate_epoch parameters.activation_delay)
 
-let select_members ?(incumbents = []) (parameters : parameters) ~source_epoch entries =
+let select_members ?floor ?(incumbents = []) (parameters : parameters) ~source_epoch entries =
   let incumbents = List.fold_left
     (fun set address -> String_set.add address set) String_set.empty incumbents in
   entries
-  |> List.filter (eligible ~parameters ~source_epoch)
+  |> List.filter (eligible ?floor ~parameters ~source_epoch)
   |> List.sort (compare_selected incumbents)
   |> take parameters.max_validators
   |> List.map (fun (entry : entry) -> {
@@ -182,7 +182,7 @@ let check_weight_change ~before ~after =
     if List.exists increased after then Error "validator change increases blocking weight"
     else Ok ()
 
-let snapshot ?(incumbents=[]) (parameters : parameters) ~activate_epoch
+let snapshot ?floor ?(incumbents=[]) (parameters : parameters) ~activate_epoch
     (entries : entry list) =
   match validate_parameters parameters with
   | Error _ as error -> error
@@ -209,7 +209,7 @@ let snapshot ?(incumbents=[]) (parameters : parameters) ~activate_epoch
               | Error _ as error -> error
               | Ok () ->
                 let validators =
-                  select_members ~incumbents parameters ~source_epoch entries
+                  select_members ?floor ~incumbents parameters ~source_epoch entries
                 in
                 if List.length validators < 4 then
                   Error "validator snapshot has fewer than four eligible members"

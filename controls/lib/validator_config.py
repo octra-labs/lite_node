@@ -16,6 +16,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlunsplit
 
 from validator_common import ENDPOINT
 from validator_common import NAME
@@ -24,6 +25,7 @@ from validator_common import ValidatorError
 from validator_common import copy_private
 from validator_common import ensure_wallet
 from validator_common import exporter_entries
+from validator_common import has_vote_journal
 from validator_common import load_wallet
 from validator_common import load_network
 from validator_common import parse_env
@@ -37,12 +39,13 @@ from validator_common import validate_network_binding
 from validator_common import validator_entries
 from validator_common import write_env
 from validator_common import write_private_json
-from validator_enroll import membership
+from validator_enroll import local_rpc, membership
 from validator_exit import ControlMismatch, restore_control, sync_directory
 from sync_need import snapshot_lag
 from sync_tip import head_routes, sync_head, sync_issue
 
 SOURCE = Path(__file__).resolve()
+POINT_FILE_SHA256 = "ec9923ec134151b1335dcbdae782490ea2244ff2e23d07a259b8b5a34c792fd0"
 ROOT = SOURCE.parents[2] if SOURCE.parents[1].name == "controls" else SOURCE.parents[3]
 ARTIFACT_BINARY = ROOT / "artifacts/octra_node.exe"
 ARTIFACT_WORKER = ROOT / "artifacts/octra_pvac_worker.exe"
@@ -468,6 +471,17 @@ def bind_build_toolchains(environment, switch):
 def switch_exists(switch, listed):
     return switch in listed or (Path(switch) / "_opam").is_dir()
 
+def check_point_file(directory):
+    path = directory / "proof_points.img"
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        raise ValidatorError("proof point file missing") from None
+    if not stat.S_ISREG(mode):
+        raise ValidatorError("proof point file is not regular")
+    if sha256_file(path) != POINT_FILE_SHA256:
+        raise ValidatorError("proof point file digest differs")
+
 def build_node():
     if sys.platform != "linux" or os.uname().machine not in {"amd64", "x86_64", "aarch64", "arm64"}:
         raise ValidatorError("source build requires a supported Linux architecture")
@@ -541,6 +555,8 @@ def build_node():
         "MCL_FR_BIT=256",
         "lib/libmcl.a",
     ], env=environment)
+    programs = ("octra_node.exe", "octra_pvac_worker.exe", "octra_state_sync_client.exe",
+        "octra_state_sync_manifest.exe", "bft_control_tx.exe", "vote_floor.exe", "check_store.exe")
     run([
         "opam",
         "exec",
@@ -556,23 +572,13 @@ def build_node():
         str(ROOT),
         "--profile",
         "release",
-        "bin/octra_node.exe",
-        "bin/octra_pvac_worker.exe",
-        "bin/octra_state_sync_client.exe",
-        "bin/octra_state_sync_manifest.exe",
-        "bin/bft_control_tx.exe",
-        "bin/vote_floor.exe",
+        *("bin/" + name for name in programs),
+        "bin/proof_points.img",
     ], env=environment)
-    for name in [
-        "octra_node.exe",
-        "octra_pvac_worker.exe",
-        "octra_state_sync_client.exe",
-        "octra_state_sync_manifest.exe",
-        "bft_control_tx.exe",
-        "vote_floor.exe",
-    ]:
+    for name in programs:
         if not (ROOT / "_build/default/bin" / name).is_file():
             raise ValidatorError(f"source build artifact is missing: {name}")
+    check_point_file(ROOT / "_build/default/bin")
 
 def memory_bytes():
     path = Path("/proc/meminfo")
@@ -695,6 +701,8 @@ def validate_sync_layout(stage, data_dir):
 
 def install_verified_snapshot(snapshot, data_dir, guard = None, prior = None, identity = None):
     source = snapshot / "data"
+    if has_vote_journal(source):
+        raise ValidatorError("snapshot contains a vote journal")
     target = Path(data_dir)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
@@ -774,6 +782,8 @@ def prune_sync(stage):
             child = path.lstat()
             if not stat.S_ISDIR(child.st_mode) or child.st_uid != os.getuid() or child.st_mode & 0o022:
                 continue
+            if has_vote_journal(path / "data"):
+                raise ValidatorError("snapshot contains a vote journal")
             for parent, dirs, _ in os.walk(path, followlinks=False):
                 for entry in [Path(parent), *(Path(parent) / name for name in dirs)]:
                     info = entry.lstat()
@@ -796,6 +806,7 @@ def sync_snapshot(
     guard = None,
     prior = None,
     identity = None,
+    stage_only = False,
 ):
     if guard is not None and guard.chain != values["OCTRA_CHAIN_ID"]:
         raise ValidatorError("recovery guard chain differs")
@@ -818,6 +829,12 @@ def sync_snapshot(
         head = validate_checkpoint(snapshot / "data", values, allow_progress=True)
         if head["epoch"] < floor:
             raise ValidatorError("signed snapshot is below required epoch")
+        if stage_only:
+            if has_vote_journal(snapshot / "data"):
+                raise ValidatorError("snapshot contains a vote journal")
+            if any(os.path.lexists(snapshot / "data" / name) for name in ("wallet.json", "validator-control")):
+                raise ValidatorError("staged snapshot contains local operator state")
+            return snapshot
         install_verified_snapshot(snapshot, data_path, guard = guard, prior = prior, identity = identity)
         if not state_ready(data_path):
             raise ValidatorError("state sync completed without a valid checkpoint")
@@ -833,8 +850,8 @@ def sync_client_command(
     source_concurrency,
     min_epoch=None,
 ):
-    validators = validator_entries(values["OCTRA_VALIDATORS"])
-    exporters = exporter_entries(values["OCTRA_STATE_SYNC_EXPORTERS"])
+    validators = validator_entries(values["OCTRA_VALIDATORS"], values["OCTRA_CHAIN_ID"])
+    exporters = exporter_entries(values["OCTRA_STATE_SYNC_EXPORTERS"], values["OCTRA_CHAIN_ID"])
     command = [
         str(sync_binary),
         "--stage",
@@ -989,7 +1006,7 @@ def parser():
     value.add_argument("--p2p-port", default="9000")
     value.add_argument("--role", choices=["observer", "validator"])
     value.add_argument("--rebind-runtime", action="store_true")
-    value.add_argument("--rpc", default="https://devnet.octrascan.io/rpc")
+    value.add_argument("--rpc")
     value.add_argument("--sync", action="store_true")
     value.add_argument("--sync-binary", default=str(DEFAULT_SYNC_BINARY))
     value.add_argument("--sync-concurrency", type=int, default=4)
@@ -1128,6 +1145,12 @@ def main():
     advertise = validate_advertise(advertise, consensus_port)
     key_dir = ROOT / ".keys/validator"
     bundle_copy = copy_network(bundle, key_dir)
+    if args.rpc is not None:
+        operator_rpc = rpc_url(args.rpc)
+    elif values["OCTRA_CHAIN_ID"] == "octra-devnet-9871-cluster":
+        operator_rpc = urlunsplit(("https", "devnet.octrascan.io", "/rpc", "", ""))
+    else:
+        operator_rpc = local_rpc({"OCTRA_API_PORT": api_port})
     local = {
         "NO_COLOR": "1",
         "OCTRA_ADVERTISE_ENDPOINT": advertise,
@@ -1148,7 +1171,7 @@ def main():
         "OCTRA_OPERATOR_NETWORK_SHA256": bundle_hash,
         "OCTRA_OPERATOR_PM2_NAME": operator_pm2_name(name),
         "OCTRA_OPERATOR_ROLE": role,
-        "OCTRA_OPERATOR_RPC_URL": rpc_url(args.rpc),
+        "OCTRA_OPERATOR_RPC_URL": operator_rpc,
         "OCTRA_OPERATOR_SYNC_BINARY": str(sync_binary),
         "OCTRA_OPERATOR_SYNC_BINARY_HASH": sync_hash,
         "OCTRA_OPERATOR_SYNC_CONCURRENCY": str(args.sync_concurrency),
@@ -1158,7 +1181,6 @@ def main():
         "OCTRA_PVAC_VERIFY_WORKER": str(worker),
         "OCTRA_PVAC_VERIFY_WORKER_HASH": worker_hash,
         "OCTRA_PROOF_POOL_WORKERS": "2",
-        "OCTRA_PVAC_VERIFY_WORKERS": "1",
     }
     write_env(args.config, {**values, **local})
     emit(event="configured", role=role, address=wallet["address"])

@@ -87,12 +87,12 @@ let handle_rpc_post ~process req body =
       process meta body_str >>= fun result ->
       respond_json result
 
-let route_rpc_or_fallback ~rpc_handler ~fallback_handler _conn req body =
+let route_rpc_or_default ~rpc_handler ~default_handler _conn req body =
   match Request.meth req, Uri.path (Request.uri req) with
   | `POST, "/rpc" ->
     rpc_handler req body
   | _ ->
-    fallback_handler req body
+    default_handler req body
 
 let with_connection_close ~timeout_s callback conn req body =
   let timeout =

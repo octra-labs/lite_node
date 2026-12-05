@@ -150,7 +150,7 @@ let amount ~op entry (key : key) =
 let cell (key : key) ~cipher ~ciphertext_commitment ~proof ~amount_commitment =
   let* pubkey = key_blob key in
   V.verify_circle_cell_sync ~keyed:key.keyed ~math:key.math ~strict:true ~pubkey ~cipher
-    ~ciphertext_commitment ~proof_kind:P.Circle_bound_zero ~proof ~amount_commitment
+    ~ciphertext_commitment ~proof_kind:P.Circle_keyed_zero ~proof ~amount_commitment
 
 let send_proof sender_key (transfer : PT.t) =
   let* () = cell sender_key ~cipher:transfer.delta_cipher

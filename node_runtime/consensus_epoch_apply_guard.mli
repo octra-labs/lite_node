@@ -154,7 +154,7 @@ type post_root_context_input = {
   validators_sha : string;
   tx_count : int;
   plan : Octra_core.Epoch_exec.reward_plan;
-  prev_supply : Z.t;
+  prev_supply : Z.t option;
   emission_remaining : Z.t;
   confirmed_fees : Z.t;
   replay_subtrees : (string * string) list;

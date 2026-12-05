@@ -27,7 +27,7 @@ type fatal =
 type deps = {
   rules : Octra_core.Rule_graph.t;
   find_finalized : int -> C_types.finalize option;
-  cached_bundle : string -> cached_bundle option;
+  cached_bundle : C_types.epoch_header -> cached_bundle option;
   receipt_root_matches : C_types.epoch_header -> string list -> bool;
   header_has_empty_bundle : C_types.epoch_header -> bool;
   staging_txs : unit -> Transaction.t list;
@@ -36,7 +36,7 @@ type deps = {
 type node_deps = {
   rules : Octra_core.Rule_graph.t;
   find_finalized : int -> C_types.finalize option;
-  cached_bundle : string -> cached_bundle option;
+  cached_bundle : C_types.epoch_header -> cached_bundle option;
   receipt_root_matches : C_types.epoch_header -> string list -> bool;
   header_has_empty_bundle : C_types.epoch_header -> bool;
   staging_txs : unit -> Transaction.t list;

@@ -163,8 +163,7 @@ type node_deps = {
   fetch_json : string -> Yojson.Safe.t Lwt.t;
   current_epoch : unit -> int;
   local_root : unit -> string;
-  base_eic_root : unit -> string;
-  next_txid : unit -> int64;
+  cursor : from_epoch:int64 -> cursor;
   put_proposer : int -> Octra_core.Epochlog.proposer_info -> unit;
   put_root : int -> string -> unit;
   stage_finality : prepared -> prepared;
@@ -190,6 +189,7 @@ type node_runtime_deps = {
   next_txid : unit -> int64;
   put_proposer : int -> Octra_core.Epochlog.proposer_info -> unit;
   put_root_raw : int -> string -> unit;
+  put_final : epoch:int -> validator_set:Octra_consensus.C_types.validator_set -> Octra_consensus.C_types.finalize -> unit;
   write_entry : Octra_consensus.Finality_log.entry -> unit;
   apply : apply;
   sleep : float -> unit Lwt.t;
@@ -343,7 +343,7 @@ let http_get_json ?(timeout = 20.0) url =
           (Fetch_retry
              (Printf.sprintf "GET %s failed HTTP %d: %s" url code body_s))
       else
-        try Lwt.return (Yojson.Safe.from_string body_s)
+        try Lwt.return (Octra_net.Json_depth.read body_s)
         with exn ->
           Lwt.fail
             (Fetch_retry
@@ -532,7 +532,7 @@ let sync_plan ~local_next ~local_root (head : head) =
     Fetch_range local_next
 
 let parse_tx tx_json =
-  match Yojson.Safe.from_string tx_json |> Octra_core.Tx_payload.decode_final with
+  match Octra_net.Json_depth.read tx_json |> Octra_core.Tx_payload.decode_final with
   | Ok tx -> tx
   | Error e -> failwith ("join bad tx_json: " ^ e)
 
@@ -657,34 +657,34 @@ let http_range ?(health = source_health) ?(fetch_json = fun url -> http_get_json
   in
   next paused ready)
 
-let proved_head ~chain_id ~validator_hash (head : head) (record : record) =
+let proved_head ?policy ~chain_id ~validator_hash (head : head) (record : record) =
   if record.epoch_id <> head.epoch || record.state_root <> head.root then
     false
   else
     let txid = record.finality.finalize.header.txid_hi in
     Int64.compare txid Int64.max_int < 0
     && Result.is_ok
-         (Octra_consensus.C_catchup.verify_record_finality
+         (Octra_consensus.C_catchup.verify_record_finality ?policy
             ~chain_id
             ~expected_validator_set_hash:(validator_hash head.epoch)
             ~expected_txid:(Int64.succ txid)
-            ~record:(wire_record record))
+            (wire_record record))
 
-let prefix_head ~chain_id ~validator_hash ~after records =
+let prefix_head ?policy ~chain_id ~validator_hash ~after records =
   let rec next epoch root best = function
     | [] -> best
     | (record : record) :: rest ->
       let head = { epoch = record.epoch_id; root = record.state_root } in
       if record.epoch_id <> epoch
          || (match root with Some value -> record.prev_state_root <> value | None -> false)
-         || not (proved_head ~chain_id ~validator_hash head record) then
+         || not (proved_head ?policy ~chain_id ~validator_hash head record) then
         best
       else
         next (Int64.succ epoch) (Some record.state_root) (Some epoch) rest
   in
   next (Int64.succ after) None None records
 
-let http_head ?(health = source_health) ?(fetch_json = fun url -> http_get_json url) ?(timeout = 20.0)
+let http_head ?policy ?(health = source_health) ?(fetch_json = fun url -> http_get_json url) ?(timeout = 20.0)
     ?(budget = 25.0)
     env ~chain_id ~validator_hash ~after =
   let open Lwt.Syntax in
@@ -716,7 +716,7 @@ let http_head ?(health = source_health) ?(fetch_json = fun url -> http_get_json 
         else
           let* proof = range source ~from_epoch:head.epoch ~max_epochs:1 in
           match proof with
-          | Ok (Records [record]) when proved_head ~chain_id ~validator_hash head record ->
+          | Ok (Records [record]) when proved_head ?policy ~chain_id ~validator_hash head record ->
             Lwt.return_some head.epoch
           | Ok _ | Error _ ->
             let max_epochs = Int64.min 16L (Int64.sub head.epoch after) |> Int64.to_int in
@@ -724,7 +724,7 @@ let http_head ?(health = source_health) ?(fetch_json = fun url -> http_get_json 
             let epoch =
               match prefix with
               | Ok (Records records) when List.length records <= max_epochs ->
-                prefix_head ~chain_id ~validator_hash ~after records
+                prefix_head ?policy ~chain_id ~validator_hash ~after records
               | Ok _ | Error _ -> None
             in
             Lwt.return epoch))
@@ -754,7 +754,7 @@ let http_head ?(health = source_health) ?(fetch_json = fun url -> http_get_json 
   Lwt.return !best) in
   Lwt.return !best
 
-let prepare_record ~chain_id ~expected_validator_set_hash ~cursor record =
+let prepare_record ?rules ~chain_id ~expected_validator_set_hash ~cursor record =
   if record.epoch_id < 0L || record.epoch_id >= Int64.of_int max_int then
     failwith "join epoch is out of range";
   if record.epoch_id <> cursor.epoch then
@@ -771,7 +771,9 @@ let prepare_record ~chain_id ~expected_validator_set_hash ~cursor record =
          cursor.prev_root
          record.prev_state_root);
   let txs = List.map parse_tx record.txs_json in
-  begin match Octra_core.Tx_envelope.check_outcome ~chain_id
+  let policy = match Octra_core.Tx_envelope.quorum_at ?rules ~chain_id record.epoch_id with
+    | Ok value -> value | Error error -> failwith error in
+  begin match Octra_core.Tx_envelope.check_outcome ?rules ~chain_id
                 ~epoch:record.epoch_id ~receipts:record.receipts_json txs with
   | Ok () -> ()
   | Error error -> failwith ("join transaction envelope: " ^ error)
@@ -788,7 +790,7 @@ let prepare_record ~chain_id ~expected_validator_set_hash ~cursor record =
     | Error error -> failwith ("join reward source: " ^ error)
     | Ok reward ->
       match
-        Consensus_reward_attribution.prove_finality
+        Consensus_reward_attribution.prove_finality ?rules ?policy
           ~validator_set:record.finality.validator_set
           record.finality.finalize
           reward
@@ -810,7 +812,7 @@ let prepare_record ~chain_id ~expected_validator_set_hash ~cursor record =
            record.epoch_id
            e)
   in
-  (match Octra_core.Preverify_receipt_policy.check
+  (match Octra_core.Preverify_receipt_policy.check ?rules ~chain_id
            ~rejections:partition.rejections
            ~epoch_id:(Int64.to_int record.epoch_id)
            ~receipts:partition.preverify
@@ -837,11 +839,11 @@ let prepare_record ~chain_id ~expected_validator_set_hash ~cursor record =
   } in
   begin
     match
-      Octra_consensus.C_catchup.verify_record_finality
+      Octra_consensus.C_catchup.verify_record_finality ?policy
         ~chain_id
         ~expected_validator_set_hash
         ~expected_txid:next_cursor.txid
-        ~record:(wire_record record)
+        (wire_record record)
     with
     | Error error -> failwith ("join " ^ error)
     | Ok _ -> ()
@@ -909,7 +911,7 @@ let apply_prepared (deps : apply_deps) prepared =
   deps.promote_finality ();
   Lwt.return_unit
 
-let apply_records (deps : apply_deps) ~cursor records =
+let apply_records ?rules (deps : apply_deps) ~cursor records =
   let open Lwt.Syntax in
   Lwt_list.fold_left_s
     (fun (cursor, count) record ->
@@ -919,7 +921,7 @@ let apply_records (deps : apply_deps) ~cursor records =
         | Error error -> failwith error
       in
       let prepared =
-        prepare_record
+        prepare_record ?rules
           ~chain_id:deps.chain_id
           ~expected_validator_set_hash
           ~cursor
@@ -1031,14 +1033,6 @@ let run_catchup (deps : run_deps) base =
   in
   loop ~records_verified:0 ~failures:0
 
-let node_cursor (deps : node_deps) ~from_epoch =
-  {
-    epoch = from_epoch;
-    prev_root = deps.local_root ();
-    eic = deps.base_eic_root ();
-    txid = deps.next_txid ();
-  }
-
 let node_apply_deps (deps : node_deps) =
   ({
     chain_id = deps.chain_id;
@@ -1053,7 +1047,7 @@ let node_apply_deps (deps : node_deps) =
     eic = deps.local_eic;
   } : apply_deps)
 
-let run_node_catchup ?(budget = 25.0) (deps : node_deps) base =
+let run_node_catchup ?rules ?(budget = 25.0) (deps : node_deps) base =
   let open Lwt.Syntax in
   let apply_deps = node_apply_deps deps in
   let request use =
@@ -1069,9 +1063,9 @@ let run_node_catchup ?(budget = 25.0) (deps : node_deps) base =
       request (fun get -> fetch_range_json get base ~from_epoch ~max_epochs));
     local_next = (fun () -> Int64.of_int (deps.current_epoch ()));
     local_root = deps.local_root;
-    cursor = node_cursor deps;
+    cursor = deps.cursor;
     apply_range = (fun ~cursor records ->
-      apply_records apply_deps ~cursor records);
+      apply_records ?rules apply_deps ~cursor records);
     write_ready = deps.write_ready;
     sleep = deps.sleep;
     log_start = (fun ~base ->
@@ -1215,7 +1209,7 @@ let write_ready_marker
     }
     marker
 
-let node_deps_of_runtime (deps : node_runtime_deps) =
+let node_deps_of_runtime ?rules (deps : node_runtime_deps) =
   let journal action =
     try
       begin match Sync_mark.read ~data_dir:deps.data_dir ~chain:deps.chain_id with
@@ -1242,8 +1236,12 @@ let node_deps_of_runtime (deps : node_runtime_deps) =
     fetch_json = deps.fetch_json;
     current_epoch = deps.current_epoch;
     local_root = (fun () -> local_root_from_head (deps.head ()));
-    base_eic_root = (fun () -> base_eic_root_from_head (deps.head ()));
-    next_txid = deps.next_txid;
+    cursor = (fun ~from_epoch ->
+      let head = deps.head () in
+      match Octra_core.Opening_successor.range_base rules ~epoch:from_epoch ~head:(fun () -> head)
+        ~physical:root_hex64 ~wire:Runtime_text.raw_to_hex (local_root_from_head head) with
+      | Error reason -> failwith reason
+      | Ok prev_root -> {epoch = from_epoch; prev_root; eic = base_eic_root_from_head head; txid = deps.next_txid ()});
     put_proposer = deps.put_proposer;
     put_root = (fun epoch root ->
       deps.put_root_raw epoch (Runtime_text.hex_to_raw32_lossy root));
@@ -1251,11 +1249,11 @@ let node_deps_of_runtime (deps : node_runtime_deps) =
       let finality = prepared.record.finality in
       journal (fun () ->
       Consensus_finality_journal.guard deps.data_dir finality.finalize (fun () ->
-      let saved = Consensus_finality_journal.stage deps.data_dir
+      let saved = Consensus_finality_journal.stage ?rules deps.data_dir
         ~chain_id:deps.chain_id ~validator_set:finality.validator_set
         ~bundle:Consensus_finality_journal.{
           tx_hashes = prepared.record.tx_hashes;
-          txs = prepared.txs;
+          txs = List.map (fun tx -> Octra_core.Transaction.Exact tx) prepared.txs;
           receipts_json = prepared.record.receipts_json;
         } finality.finalize in
       let prepared = { prepared with
@@ -1267,9 +1265,11 @@ let node_deps_of_runtime (deps : node_runtime_deps) =
       let entry = finality_entry ~chain_id:deps.chain_id prepared in
       Octra_consensus.Finality_log.check_write deps.data_dir entry;
       deps.write_entry entry;
+      if Option.is_some (Octra_core.Rule_graph.first_parent rules ~epoch:saved.epoch_id) then
+        deps.put_final ~epoch:prepared.epoch_int ~validator_set:finality.validator_set saved;
       prepared)));
     promote_finality = (fun () ->
-      journal (fun () -> Consensus_finality_journal.promote deps.data_dir));
+      journal (fun () -> Consensus_finality_journal.promote ?rules deps.data_dir));
     apply = deps.apply;
     local_eic = (fun () -> local_eic_from_head (deps.head ()));
     write_ready = write_ready_marker ready_marker_config;
@@ -1286,6 +1286,7 @@ let node_runtime_deps (deps : node_runtime_wiring) =
     head = deps.head;
     next_txid = deps.next_txid;
     put_proposer = deps.finality.store_proposer;
+    put_final = deps.finality.store_finalized_with_set;
     put_root_raw = (fun epoch root ->
       deps.finality.store_expected_root ~epoch ~root);
     write_entry = deps.write_entry;
@@ -1300,7 +1301,7 @@ let node_runtime_deps (deps : node_runtime_wiring) =
     priv_b64 = deps.priv_b64;
   }
 
-let run_configured_node_catchup (deps : node_runtime_deps) =
+let run_configured_node_catchup ?rules (deps : node_runtime_deps) =
   let open Lwt.Syntax in
   let network = Startup_process_shell.network_config ~env:deps.env in
   let sources = configured_sources deps.env in
@@ -1310,7 +1311,7 @@ let run_configured_node_catchup (deps : node_runtime_deps) =
     | Some head when deps.current_epoch () <> head.epoch_id + 1 ->
       Lwt.fail_with "join recovery head differs from runtime"
     | Some head ->
-      Consensus_finality_journal.resume_join
+      Consensus_finality_journal.resume_join ?rules
         ~chain_id:deps.chain_id ~set_hash:deps.expected_validator_set_hash
         ~head:head.epoch_id
         ~root:(Runtime_text.hex_to_raw32_lossy head.state_root)
@@ -1325,7 +1326,7 @@ let run_configured_node_catchup (deps : node_runtime_deps) =
         "event = join_sources_unavailable action = continue_unattested";
       Lwt.return_none
     | base :: rest ->
-      let* outcome = run_node_catchup (node_deps_of_runtime deps) base in
+      let* outcome = run_node_catchup ?rules (node_deps_of_runtime ?rules deps) base in
       match outcome with
       | Synced _ when Consensus_finality_journal.pending deps.data_dir -> run rest
       | Synced _ as synced -> Lwt.return_some synced
@@ -1353,5 +1354,5 @@ let run_configured_node_catchup (deps : node_runtime_deps) =
   | [] -> Lwt.return_none
   | sources -> run sources
 
-let run_configured_node_wiring deps =
-  run_configured_node_catchup (node_runtime_deps deps)
+let run_configured_node_wiring ?rules deps =
+  run_configured_node_catchup ?rules (node_runtime_deps deps)

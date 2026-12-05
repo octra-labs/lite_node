@@ -2,11 +2,12 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 module Commit_journal = Octra_core.Commit_journal
-module Epoch_boundary = Octra_core.Epoch_boundary
+module Epoch_parent = Octra_core.Epoch_parent
 module Epoch_exec = Octra_core.Epoch_exec
 module Epoch_index_commitment = Octra_core.Epoch_index_commitment
 module Epochlog = Octra_core.Epochlog
 module Head_manifest = Octra_core.Head_manifest
+module Recovery_cut = Octra_core.Recovery_cut
 module Store_irmin = Octra_core.Store_irmin
 module Store_chaindata = Octra_core.Store_chaindata
 module Transaction = Octra_core.Transaction
@@ -42,7 +43,7 @@ let index_plan ~next_txid ~confirmed_count ~confirmed_txs ~epoch_id head =
     List.mapi (fun i tx ->
       Epoch_index_commitment.item
         ~txid:(Int64.add start_txid (Int64.of_int i))
-        ~hash:(Transaction.hash tx)
+        ~hash:(Transaction.request_id tx)
     ) confirmed_txs
   in
   let epoch_index_hash, epoch_index_root =
@@ -92,15 +93,15 @@ let wal_entry ~epoch_id ~pre_state_root ~post_state_root ~parent_commit
     irmin_last_epoch_before;
   }
 
-type boundary_log = {
+type parent_log = {
   level : [ `Info | `Warn ];
   line : string;
 }
 
-type commit_boundary = {
-  boundary : Epoch_boundary.plan;
+type parent_check = {
+  parent : Epoch_parent.plan;
   irmin_last_before : int;
-  log : boundary_log option;
+  log : parent_log option;
 }
 
 type rollback_head = Head_manifest.t
@@ -135,14 +136,14 @@ type prepare_input = {
   finalized_at : float;
   pre_state_hash : string;
   confirmed_count : int;
-  confirmed_txs : Transaction.t list;
+  confirmed_txs : Transaction.request list;
 }
 
 type prepared_commit = {
   head_before_commit : Head_manifest.t option;
-  boundary : Epoch_boundary.plan;
+  parent : Epoch_parent.plan;
   irmin_last_before : int;
-  log : boundary_log option;
+  log : parent_log option;
   finalized_at : float;
   commit_id : string;
   index : index_plan;
@@ -233,6 +234,7 @@ type commit_request = {
   epoch_receipts_json : string list;
   commit_id : string;
   prev_generation : int;
+  prior_epoch : int;
   planned_txid_hi : int64;
   epoch_index_hash : string;
   epoch_index_root : string;
@@ -245,13 +247,13 @@ let short16 value =
 let head_ledger_root h =
   short16 (Head_manifest.ledger_state_root h)
 
-let boundary_log ~pre_state_hash ~irmin_last_before_meta
-    ~head_before_commit boundary =
+let parent_log ~pre_state_hash ~irmin_last_before_meta
+    ~head_before_commit parent =
   let pre_state = short16 pre_state_hash in
-  match boundary.Epoch_boundary.kind, head_before_commit with
-  | Epoch_boundary.Aligned, _ ->
+  match parent.Epoch_parent.kind, head_before_commit with
+  | Epoch_parent.Aligned, _ ->
     None
-  | Epoch_boundary.Root_mismatch, Some h ->
+  | Epoch_parent.Root_mismatch, Some h ->
     Some {
       level = `Warn;
       line =
@@ -262,7 +264,7 @@ let boundary_log ~pre_state_hash ~irmin_last_before_meta
           pre_state
           irmin_last_before_meta;
     }
-  | Epoch_boundary.Unexpected_head, Some h ->
+  | Epoch_parent.Unexpected_head, Some h ->
     Some {
       level = `Warn;
       line =
@@ -273,7 +275,7 @@ let boundary_log ~pre_state_hash ~irmin_last_before_meta
           pre_state
           irmin_last_before_meta;
     }
-  | Epoch_boundary.Missing_head, _ ->
+  | Epoch_parent.Missing_head, _ ->
     Some {
       level = `Warn;
       line =
@@ -285,39 +287,39 @@ let boundary_log ~pre_state_hash ~irmin_last_before_meta
   | _, None ->
     None
 
-let commit_boundary ~commit_epoch ~pre_state_hash ~irmin_last_before_meta
+let parent_check ~commit_epoch ~pre_state_hash ~irmin_last_before_meta
     ~head_before_commit =
-  let boundary_head =
+  let prior =
     match head_before_commit with
     | Some h ->
       Some {
-        Epoch_boundary.epoch_id = h.Head_manifest.epoch_id;
+        Epoch_parent.epoch_id = h.Head_manifest.epoch_id;
         ledger_root = Head_manifest.ledger_state_root h;
       }
     | None ->
       None
   in
-  let boundary =
-    Epoch_boundary.plan
+  let parent =
+    Epoch_parent.plan
       ~commit_epoch
       ~pre_root:pre_state_hash
       ~meta_epoch:irmin_last_before_meta
-      boundary_head
+      prior
   in
   {
-    boundary;
-    irmin_last_before = boundary.irmin_last_before;
+    parent;
+    irmin_last_before = parent.irmin_last_before;
     log =
-      boundary_log
+      parent_log
         ~pre_state_hash
         ~irmin_last_before_meta
         ~head_before_commit
-        boundary;
+        parent;
   }
 
-let rollback_plan ~commit_epoch ~(boundary : Epoch_boundary.plan) = function
+let rollback_plan ~commit_epoch ~(parent : Epoch_parent.plan) = function
   | Some h when h.Head_manifest.epoch_id = commit_epoch - 1
-                && boundary.rollback_to_head ->
+                && parent.rollback_to_head ->
     (match h.Head_manifest.txlog_seg,
            h.Head_manifest.txlog_off,
            h.Head_manifest.epochlog_off with
@@ -334,8 +336,8 @@ let rollback_plan ~commit_epoch ~(boundary : Epoch_boundary.plan) = function
 let prepare_commit (effects : prepare_effects) (input : prepare_input) =
   let head_before_commit = effects.head () in
   let irmin_last_before_meta = effects.irmin_last_epoch () in
-  let boundary =
-    commit_boundary
+  let checked =
+    parent_check
       ~commit_epoch:input.epoch_id
       ~pre_state_hash:input.pre_state_hash
       ~irmin_last_before_meta
@@ -351,16 +353,16 @@ let prepare_commit (effects : prepare_effects) (input : prepare_input) =
   in
   {
     head_before_commit;
-    boundary = boundary.boundary;
-    irmin_last_before = boundary.irmin_last_before;
-    log = boundary.log;
+    parent = checked.parent;
+    irmin_last_before = checked.irmin_last_before;
+    log = checked.log;
     finalized_at = input.finalized_at;
     commit_id = effects.commit_id input.epoch_id;
     index;
     rollback =
       rollback_plan
         ~commit_epoch:input.epoch_id
-        ~boundary:boundary.boundary
+        ~parent:checked.parent
         head_before_commit;
   }
 
@@ -465,8 +467,8 @@ let run_rollback ~(effects : rollback_effects) = function
     (try
       let tx_loc, epoch_meta, addr_tx, txid_loc = effects.rollback_to_head r in
       effects.log (rollback_ok_log { tx_loc; epoch_meta; addr_tx; txid_loc });
-      effects.delete_wal ();
       effects.clear_marker ();
+      effects.delete_wal ();
       true
     with ex ->
       effects.log (rollback_failed_log (Printexc.to_string ex));
@@ -484,11 +486,32 @@ let run_rollback ~(effects : rollback_effects) = function
 let live_rollback_effects deps ~commit_epoch ~start_txid ~tx_count =
   {
     rollback_to_head = (fun r ->
-      Store_chaindata.rollback_to_head deps.chaindata
+      let before_write () =
+        match List.find_opt (fun (entry : Wal.entry) -> entry.epoch_id = commit_epoch)
+          (Wal.read_pending deps.data_dir) with
+        | Some entry when entry.start_txid = start_txid && entry.tx_count = tx_count ->
+          Recovery_cut.start deps.data_dir r entry
+            (Store_chaindata.txlog_position deps.chaindata)
+            (Store_chaindata.epochlog_offset deps.chaindata)
+            (Store_chaindata.get_meta deps.chaindata Octra_core.Aux_index.pending_key)
+        | Some _ -> failwith "rollback WAL transaction range differs"
+        | None ->
+          let tx = Option.bind r.Head_manifest.txlog_seg (fun segment ->
+            Option.map (fun offset -> segment, offset) r.txlog_off) in
+          if tx <> Some (Store_chaindata.txlog_position deps.chaindata)
+            || r.epochlog_off <> Some (Store_chaindata.epochlog_offset deps.chaindata)
+            || Store_chaindata.get_epoch_index_commitment deps.chaindata commit_epoch <> (None, None)
+            || Octra_core.Chaindata_index.get_epoch_raw deps.chaindata.index commit_epoch <> None
+          then failwith "rollback successor WAL is missing" in
+      Store_chaindata.rollback_to_head ~before_write deps.chaindata
         ~head:r
         ~inflight_start_txid:start_txid
         ~inflight_tx_count:tx_count);
-    delete_wal = (fun () -> Wal.delete deps.data_dir commit_epoch);
+    delete_wal = (fun () ->
+      Wal.delete deps.data_dir commit_epoch;
+      (match Recovery_cut.read deps.data_dir with
+       | None -> ()
+       | Some _ -> Recovery_cut.clear deps.data_dir));
     clear_marker = (fun () ->
       Octra_core.Epoch_commit_marker.clear_marker deps.data_dir);
     log = deps.log;
@@ -497,7 +520,7 @@ let live_rollback_effects deps ~commit_epoch ~start_txid ~tx_count =
 let live_commit_effects deps =
   {
     append_journal = Commit_journal.append deps.data_dir;
-    chaos = Octra_core.Chaos.inject;
+    chaos = Commit_step.reach;
     write_marker = Octra_core.Epoch_commit_marker.write_marker deps.data_dir;
     write_wal = Wal.write deps.data_dir;
     write_receipts = Octra_core.Preverify_receipt_store.write deps.data_dir;
@@ -620,7 +643,7 @@ let run_commit_effects (effects : commit_effects) (request : commit_request) =
       ~tx_count:request.tx_count
       ~finalized_by:request.finalized_by
       ~finalized_at:request.finalized_at
-      ~irmin_last_epoch_before:request.prev_generation
+      ~irmin_last_epoch_before:request.prior_epoch
   in
   effects.append_journal
     (prepare_record
@@ -715,6 +738,7 @@ let run_commit_effects (effects : commit_effects) (request : commit_request) =
   effects.write_head new_head;
   effects.cache_head new_head;
   mark_head_committed request.progress;
+  Octra_core.Metrics.record_committed_fees request.confirmed_fees;
   effects.chaos "after_head_write";
   effects.append_journal
     (commit_record

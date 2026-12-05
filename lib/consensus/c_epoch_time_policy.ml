@@ -24,11 +24,14 @@ let activation_for_chain chain_id =
   |> List.find_map (fun (entry, activation) ->
        if String.equal chain_id entry then Some activation else None)
 
-let rule_for_epoch ~chain_id ~epoch_id =
-  match activation_for_chain chain_id with
+let select ~chain_id ~activation ~epoch_id =
+  match activation with
   | None when String.equal chain_id mainnet_chain_id -> Epoch_time.Historical
   | None -> Epoch_time.Uniform
   | Some activation ->
     if Int64.compare epoch_id (Int64.of_int activation.activation_epoch) >= 0
-    then Epoch_time.Uniform
+    then if String.equal chain_id mainnet_chain_id then Epoch_time.Ready else Epoch_time.Uniform
     else Epoch_time.Historical
+
+let rule_for_epoch ~chain_id ~epoch_id =
+  select ~chain_id ~activation:(activation_for_chain chain_id) ~epoch_id

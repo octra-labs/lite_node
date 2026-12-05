@@ -16,6 +16,7 @@ type entry = {
   mutable conn_count : int;
   mutable ban_until : float;
   mutable last_seen : float;
+  mutable dial_peer : string option;
   mutable last_reason : string;
   mutable held_start : float;
   mutable held_s : float;
@@ -75,6 +76,7 @@ let make_entry now = {
   conn_count = 0;
   ban_until = 0.0;
   last_seen = now;
+  dial_peer = None;
   last_reason = "";
   held_start = now;
   held_s = 0.;
@@ -207,6 +209,18 @@ let holding (t : t) ~now ~key =
   match Hashtbl.find_opt t key with
   | Some e -> e.pause_until > now
   | None -> false
+
+let pause t ~now ~key seconds =
+  let e = entry t key now in
+  e.pause_until <- max e.pause_until (now +. seconds)
+
+let remember_dial t ~now ~addr id =
+  (entry t ("dial:" ^ addr) now).dial_peer <- Some id
+
+let dial_cooling (t : t) ~now addr =
+  match Hashtbl.find_opt t ("dial:" ^ addr) with
+  | Some {dial_peer = Some id; _} -> holding t ~now ~key:(identity_key id)
+  | _ -> false
 
 let admit_conn ?(cfg = default) ?(known = false) t ~now ~key =
   let e = entry t key now in

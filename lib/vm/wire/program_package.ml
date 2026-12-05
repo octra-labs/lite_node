@@ -273,20 +273,21 @@ let compile_sources_with compile package =
   in
   result, used
 
-let compile_sources ~metered ~loops ~compiler ~point_ops package =
+let compile_sources ~slots ~metered ~loops ~compiler ~point_ops package =
   let compile =
     match compiler with
-    | Source -> Oct_compile.compile_program_source ~metered ~loops
-    | Preview -> Oct_compile.compile_program_preview ~metered ~loops
-    | Protocol when point_ops -> Oct_compile.compile_program_multi_first ~metered ~loops
+    | Source | Preview ->
+      let version = if compiler = Source then Oct_compile.lang_version else Oct_compile.source_version in
+      Oct_compile.compile_source_version ~slots ~metered ~loops ~version
+    | Protocol when point_ops -> Oct_compile.compile_program_multi_first ~slots ~metered ~loops
     | Protocol -> Prior_compile.compile_program_multi_first
   in
   compile_sources_with compile package
 
-let compile_sources_checked ~metered ~loops package =
-  compile_sources_with (Oct_compile.compile_program_described ~metered ~loops) package
+let compile_sources_checked ~slots ~metered ~loops package =
+  compile_sources_with (Oct_compile.compile_program_described ~slots ~metered ~loops) package
 
-let build_with ?(view = false) ~point_ops compile package =
+let build_with ~slots ?(view = false) ~point_ops compile package =
   let result, used = compile package in
   match result.Oct_compile.error, result.program_envelope with
   | Some reason, _ -> Error (Compile_failed reason)
@@ -300,7 +301,7 @@ let build_with ?(view = false) ~point_ops compile package =
     | Some source -> Error (Unused_source source.path)
     | None ->
       bind
-        (match Code_check.decode_program_source ~view ~point_ops envelope with
+        (match Code_check.decode_program_source ~slots ~view ~point_ops envelope with
          | Ok admitted -> Ok admitted
          | Error error ->
            Error (Check_failed (Code_check.error_message error)))
@@ -308,7 +309,7 @@ let build_with ?(view = false) ~point_ops compile package =
           bind (encode { package with envelope }) (fun encoded ->
             Ok { package = encoded; envelope; result }))
 
-let build ?(metered = false) ?(consts = false) ~loops ~compiler ~point_ops package =
+let build ~slots ?(metered = false) ?(consts = false) ~loops ~compiler ~point_ops package =
   let checked = if not consts then Ok () else
     List.fold_left (fun result source ->
       Result.bind result (fun () ->
@@ -317,25 +318,26 @@ let build ?(metered = false) ?(consts = false) ~loops ~compiler ~point_ops packa
           Error (Printf.sprintf "line %d: %s" line reason))) (Ok ()) package.sources
     |> Result.map_error (fun reason -> Compile_failed reason) in
   bind checked (fun () ->
-    build_with ~point_ops (compile_sources ~metered ~loops ~compiler ~point_ops) package)
+    build_with ~slots ~point_ops (compile_sources ~slots ~metered ~loops ~compiler ~point_ops) package)
 
-let compile_sources_in ~view ~metered ~loops ~compiler ~point_ops ~main ~sources =
-  if compiler <> Protocol && not point_ops then Error Bad_compiler_profile
+let compile_source_fields ~slots ~view ~metered ~loops ~compiler ~point_ops ~main ~sources =
+  if (slots || compiler <> Protocol) && not point_ops then Error Bad_compiler_profile
   else
   bind (normalize ~main sources) (fun sources ->
     let compile =
       match compiler with
-      | Source -> compile_sources_with (Oct_compile.compile_program_source ~metered ~loops)
-      | Preview -> compile_sources_with (Oct_compile.compile_program_preview ~metered ~loops)
-      | Protocol when point_ops -> compile_sources_checked ~metered ~loops
+      | Source | Preview -> compile_sources ~slots ~metered ~loops ~compiler ~point_ops
+      | Protocol when point_ops -> compile_sources_checked ~slots ~metered ~loops
       | Protocol -> compile_sources_with Prior_compile.compile_program_multi
     in
-    build_with ~view ~point_ops compile {
+    build_with ~slots ~view ~point_ops compile {
       compiler_profile;
       main;
       sources;
       envelope = "";
     })
+
+let compile_sources_in = compile_source_fields ~slots:false
 
 let compile_sources_at = compile_sources_in ~view:false
 
@@ -367,22 +369,22 @@ let scalar_check ~limit encoded =
   if Z.gt load limit then false else
   Option.fold ~none:false ~some:(fun cost -> Z.leq cost limit) (scalar_cost encoded)
 
-let admit_base64 ?(metered = false) ?(compiler = Protocol) ?(point_ops = false) ?(loops = false)
+let admit_base64 ?(slots = false) ?(metered = false) ?(compiler = Protocol) ?(point_ops = false) ?(loops = false)
     ?(consts = false) encoded =
-  if compiler <> Protocol && not point_ops then Error Bad_compiler_profile
+  if (slots || compiler <> Protocol) && not point_ops then Error Bad_compiler_profile
   else
   bind (decode_base64 encoded) (fun package ->
-    let built = build ~metered ~consts ~loops ~compiler ~point_ops { package with envelope = "" } in
+    let built = build ~slots ~metered ~consts ~loops ~compiler ~point_ops { package with envelope = "" } in
     let built = match compiler, built with
       | Preview, Ok compiled when String.equal compiled.envelope package.envelope -> built
-      | Preview, _ -> build ~metered ~consts ~loops ~compiler:Source ~point_ops { package with envelope = "" }
+      | Preview, _ -> build ~slots ~metered ~consts ~loops ~compiler:Source ~point_ops { package with envelope = "" }
       | Protocol, _ | Source, _ -> built
     in
     bind built (fun compiled ->
       if not (String.equal compiled.envelope package.envelope) then
         Error Envelope_mismatch
       else
-        match Code_check.decode_program_source ~point_ops package.envelope with
+        match Code_check.decode_program_source ~slots ~point_ops package.envelope with
         | Error error ->
           Error (Check_failed (Code_check.error_message error))
         | Ok admitted ->
@@ -394,11 +396,11 @@ let admit_base64 ?(metered = false) ?(compiler = Protocol) ?(point_ops = false) 
             result = compiled.result;
           }))
 
-let admit_transition ?(metered = false) ?(loops = false) ?(consts = false) ~point_ops encoded =
+let admit_transition ?(slots = false) ?(metered = false) ?(loops = false) ?(consts = false) ~point_ops encoded =
   if not point_ops then Error Bad_compiler_profile else
-  match admit_base64 ~metered ~compiler:Source ~point_ops ~loops ~consts encoded with
+  match admit_base64 ~slots ~metered ~compiler:Source ~point_ops ~loops ~consts encoded with
   | Ok admitted -> Ok admitted
   | Error source_error ->
-    match admit_base64 ~metered ~compiler:Protocol ~point_ops ~loops ~consts encoded with
+    match admit_base64 ~slots ~metered ~compiler:Protocol ~point_ops ~loops ~consts encoded with
     | Ok admitted -> Ok admitted
     | Error _ -> Error source_error

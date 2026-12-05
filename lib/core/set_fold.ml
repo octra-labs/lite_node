@@ -63,6 +63,7 @@ type evidence = Pulse | Commit of proof | Marks of mark_claim list
 
 type parent_view = {
   chain : string;
+  policy : Octra_consensus.C_quorum_policy.t option;
   with_marks : bool;
   source : C_types.parent_commit;
   decoded : final * string list * string list;
@@ -543,7 +544,11 @@ let verify_vote ~chain_id ~address (commit : C_types.parent_commit)
       if Octra_consensus.C_hash.verify_vote ~pubkey_raw:pubkey vote then Ok ()
       else Error "validator duty vote signature is invalid"
 
-let verify_commit ~chain_id commit =
+let parent_policy rules ~chain_id (commit : C_types.parent_commit) =
+  Result.bind (Opening_successor.parent rules commit) (fun () ->
+    Rule_graph.quorum_at ?rules ~chain_id commit.certificate.epoch_id)
+
+let verify_commit ?policy ~chain_id commit =
   let verify_vote (vote : C_types.vote) =
     match C_types.pubkey_of_addr commit.C_types.validator_set vote.C_types.validator with
     | None -> false
@@ -551,6 +556,7 @@ let verify_commit ~chain_id commit =
   in
   match
     Octra_consensus.C_qc.validate_certificate
+      ?policy
       ~chain_id
       ~validator_set:commit.validator_set
       ~verify_vote
@@ -560,8 +566,8 @@ let verify_commit ~chain_id commit =
   | Octra_consensus.C_qc.Invalid reason ->
     Error ("validator duty commit is invalid: " ^ reason)
 
-let read_parent ?(marks = false) ~chain_id (commit : C_types.parent_commit) =
-  match verify_commit ~chain_id commit with
+let decode_parent policy ~marks ~chain_id (commit : C_types.parent_commit) =
+  match verify_commit ?policy ~chain_id commit with
   | Error _ as error -> error
   | Ok () ->
     let cert = commit.certificate in
@@ -583,11 +589,28 @@ let read_parent ?(marks = false) ~chain_id (commit : C_types.parent_commit) =
     in
     Ok (final, signers, active)
 
-let prepare_parent ~marks ~chain_id source =
-  read_parent ~marks ~chain_id source
-  |> Result.map (fun decoded -> {chain = chain_id; with_marks = marks; source; decoded})
+let prepare_parent ?rules ~marks ~chain_id source =
+  let ( let* ) = Result.bind in
+  let* policy = parent_policy rules ~chain_id source in
+  let* decoded = decode_parent policy ~marks ~chain_id source in
+  Ok {chain = chain_id; policy; with_marks = marks; source; decoded}
 
-let advance ?prepared ?(cap_mode=Reject) ?(marks = false) cfg ~chain_id ~start ~at ~parent state =
+let read_parent ?rules ?prepared ?(marks = false) ~chain_id source =
+  let ( let* ) = Result.bind in
+  let* policy = parent_policy rules ~chain_id source in
+  match prepared with
+  | None -> decode_parent policy ~marks ~chain_id source
+  | Some view when view.chain = chain_id && view.with_marks = marks
+      && view.policy = policy && view.source = source -> Ok view.decoded
+  | Some _ -> Error "validator duty prepared parent differs"
+
+let advance ?rules ?prepared ?(cap_mode = Reject) ?(marks = false) cfg ~chain_id ~start ~at ~parent state =
+  let ( let* ) = Result.bind in
+  let* source = Opening_successor.duty rules ~at parent in
+  let* () = match source with
+    | Opening _ when Some chain_id <> Option.map Rule_graph.chain_id rules || start <> at || Option.is_some prepared ->
+      Error "opening duty predecessor differs"
+    | _ -> Ok () in
   match state.applied with
   | Some epoch when Int64.equal epoch at -> Ok (state, None, false)
   | Some epoch when Int64.compare epoch at > 0 ->
@@ -605,15 +628,14 @@ let advance ?prepared ?(cap_mode=Reject) ?(marks = false) cfg ~chain_id ~start ~
         | Some epoch -> Int64.compare at (Int64.succ epoch) > 0
       in
       let evidence =
-        match parent with
-        | None -> Error "validator duty parent commit missing"
-        | Some parent ->
+        match source with
+        | Opening s when state = empty ->
+          Result.map (fun state -> state, None) (note_set cfg ~epoch:at ~active:(Opening_successor.members s) state)
+        | Opening _ -> Error "opening duty state differs"
+        | Missing -> Error "validator duty parent commit missing"
+        | Signed parent ->
           begin
-            let decoded = match prepared with
-              | None -> read_parent ~marks ~chain_id parent
-              | Some view when view.chain = chain_id && view.with_marks = marks
-                  && view.source = parent -> Ok view.decoded
-              | Some _ -> Error "validator duty prepared parent differs" in
+            let decoded = read_parent ?rules ?prepared ~marks ~chain_id parent in
             match decoded with
             | Error _ as error -> error
             | Ok (final, signers, active) ->
@@ -645,7 +667,7 @@ let advance ?prepared ?(cap_mode=Reject) ?(marks = false) cfg ~chain_id ~start ~
       end
     end
 
-let verify_proof cfg ~chain_id ~epoch ~address proof state =
+let verify_proof rules cfg ~chain_id ~epoch ~address proof state =
   let vote = proof.vote in
   let commit = proof.commit in
   if Int64.compare vote.epoch_id epoch > 0 then
@@ -665,10 +687,10 @@ let verify_proof cfg ~chain_id ~epoch ~address proof state =
       else
         match verify_vote ~chain_id ~address commit vote with
         | Error _ as error -> error
-        | Ok () -> verify_commit ~chain_id commit
+        | Ok () -> Result.bind (parent_policy rules ~chain_id commit) (fun policy -> verify_commit ?policy ~chain_id commit)
 
-let apply_proof ?(cap_mode=Reject) cfg ~chain_id ~epoch ~active ~address proof state =
-  match verify_proof cfg ~chain_id ~epoch ~address proof state with
+let apply_proof ?rules ?(cap_mode = Reject) cfg ~chain_id ~epoch ~active ~address proof state =
+  match verify_proof rules cfg ~chain_id ~epoch ~address proof state with
   | Error _ as error -> error
   | Ok () ->
     let table = table_of_members state.members in

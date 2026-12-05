@@ -15,6 +15,7 @@ from pathlib import Path
 import validator_config
 
 from validator_common import ValidatorError
+from validator_common import has_vote_journal
 from validator_common import load_wallet
 from validator_common import parse_env
 from validator_common import validate_checkpoint
@@ -282,6 +283,8 @@ def prior_check(path, identity, entries):
     owners = active_data_owners(entries, str(path))
     if owners or data_pids(path):
         return None, "active"
+    if has_vote_journal(path):
+        return None, "local vote journal"
     if not any(path.iterdir()):
         return 0, None
     try:

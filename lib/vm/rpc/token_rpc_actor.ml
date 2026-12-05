@@ -183,33 +183,33 @@ let take count values =
 
 let read_meta store address =
   let open Lwt.Syntax in
-  let* symbol = Store.read_contract_storage_key store address "symbol" in
+  let* symbol = Store.read_program_storage_key store address "symbol" in
   match symbol with
   | None -> Lwt.return_none
   | Some symbol ->
     let symbol =
       if String.length symbol <= 32 then symbol else String.sub symbol 0 32
     in
-    let* name = Store.read_contract_storage_key store address "name" in
+    let* name = Store.read_program_storage_key store address "name" in
     let name =
       Option.map
         (fun value ->
           if String.length value <= 64 then value else String.sub value 0 64)
         name
     in
-    let* decimals = Store.read_contract_storage_key store address "decimals" in
+    let* decimals = Store.read_program_storage_key store address "decimals" in
     begin
       match decimals with
       | Some value when String.length value > 2 -> Lwt.return_none
       | _ ->
         let* total_supply =
-          Store.read_contract_storage_key store address "total_supply"
+          Store.read_program_storage_key store address "total_supply"
         in
         begin
           match total_supply with
           | Some value when String.length value > 39 -> Lwt.return_none
           | _ ->
-            let* info = Store.get_contract_info store address in
+            let* info = Store.get_program_info store address in
             let owner =
               match info with
               | Some (_, _, _, owner) -> owner
@@ -228,7 +228,7 @@ let read_meta store address =
 
 let refresh_meta t now =
   let open Lwt.Syntax in
-  let* addresses = Store.list_contracts t.store in
+  let* addresses = Store.list_programs t.store in
   let addresses = List.sort_uniq String.compare addresses in
   let limited = List.length addresses > Policy.max_scan_programs in
   let addresses = take Policy.max_scan_programs addresses in
@@ -252,7 +252,7 @@ let rec collect_rows t holder page programs =
   | [] -> Lwt.return (page, false)
   | token :: rest ->
     let* balance =
-      Store.read_contract_storage_key
+      Store.read_program_storage_key
         t.store
         (Policy.address token)
         ("balances:" ^ holder)

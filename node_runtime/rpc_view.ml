@@ -286,8 +286,15 @@ let head_fields = function
       "irmin_commit", opt_hex h.Octra_core.Head_manifest.irmin_commit;
     ]
 
-let node_status ~epoch ~validator ~roots ~timestamp ~head =
+let node_status ~wallet_duty ~epoch ~validator ~roots ~timestamp ~head =
+  let duty = match wallet_duty with
+    | None -> "absent"
+    | Some Ready_actor.Handling -> "working"
+    | Some Waiting -> "waiting"
+    | Some Retrying -> "retrying"
+    | Some Halted -> "stopped" in
   `Assoc ([
+    "wallet_duty", `String duty;
     "epoch", `Int epoch;
     "current_epoch", `Int epoch;
     "validator", `String validator;
@@ -369,7 +376,7 @@ let epoch_tags ~count ~min_epoch ~max_epoch ~keep_epochs ~split_epoch
     "count", `Int count;
     "min_epoch", `Int min_epoch;
     "max_epoch", `Int max_epoch;
-    "keep_epochs", `Int keep_epochs;
+    "keep_epochs", (match keep_epochs with Some value -> `Int value | None -> `Null);
     "split_epoch", (match split_epoch with Some epoch -> `Int epoch | None -> `Null);
     "pack_gc_enabled", `Bool gc_enabled;
     "pack_gc_running", `Bool gc_running;
@@ -519,19 +526,23 @@ let pvac_already_registered ~addr =
     "registration", `String "canonical_key_switch";
   ]
 
-let pvac_status ~addr (status : Pvac_registry.status) =
+let pvac_status ~payments ~addr (status : Pvac_registry.status) =
   `Assoc [
     "address", `String addr;
     "has_pvac_pubkey", `Bool status.has_pvac_pubkey;
     "pubkey_size", opt_int status.pubkey_size;
     "deserializable", `Null;
-    "canonical_binding", `Bool status.canonical_binding;
+    "canonical_binding", `Bool status.key_linked;
     "pubkey_format", opt_string status.pubkey_format;
+    "payment_rules", payments;
   ]
 
-let pvac_migration_status ~keyed ~addr ~cipher ~epoch ~math ~owner_migration_mode ~cipher_mode ~proof_mode
+let pvac_migration_status ?entry ~bft_rules ~keyed ~addr ~cipher ~epoch ~math ~owner_migration_mode ~cipher_mode ~proof_mode
     (status : Pvac_migration.status) records =
   let module Records = Octra_core.Pvac_migration_check in
+  let admitted = Option.fold ~none:true ~some:(fun rules ->
+    Octra_core.Tx_envelope.permits ~rules ~chain_id:(Rule_graph.chain_id rules)
+      ~epoch:(Int64.of_int epoch) Octra_core.Transaction.KeySwitch) bft_rules in
   let history = Pvac_migration.history_route
     ~active:(cipher_mode = Rule_graph.Active && proof_mode = Rule_graph.Active) status in
   let record =
@@ -550,17 +561,17 @@ let pvac_migration_status ~keyed ~addr ~cipher ~epoch ~math ~owner_migration_mod
     | Rule_graph.Active, Pvac_migration.V3, Pvac_migration.Historical,
       Some (Ok entry)
       when
-        entry.Octra_core.Pvac_migration_check.decision.audit_class
+        admitted && entry.Octra_core.Pvac_migration_check.decision.audit_class
         <> Pvac_legacy_public_replay.Poisoned
         && Option.is_some entry.decision.commitment_net ->
       true
     | _ -> false
   in
   let can_cipher_proof_migrate =
-    cipher_mode = Rule_graph.Active
+    admitted && cipher_mode = Rule_graph.Active
     && proof_mode = Rule_graph.Active
     && status.cipher_class = Pvac_migration.V3
-    && status.key_class = Pvac_migration.Historical in
+    && status.source_commitment && status.source_shape in
   let replay_json =
     match record with
     | None -> `Null
@@ -600,7 +611,7 @@ let pvac_migration_status ~keyed ~addr ~cipher ~epoch ~math ~owner_migration_mod
             `String
               (Pvac_legacy_public_replay.string_of_audit_class
                  decision.audit_class);
-          "can_public_migrate", `Bool decision.can_public_migrate;
+          "can_public_migrate", `Bool (admitted && decision.can_public_migrate);
           "public_net",
             (match decision.public_net with
              | None -> `Null
@@ -624,9 +635,13 @@ let pvac_migration_status ~keyed ~addr ~cipher ~epoch ~math ~owner_migration_mod
     "key_class", `String (Pvac_migration.key_class_to_string status.key_class);
     "target_key_class", `String "current";
     "migration_route", `String (Pvac_migration.route_to_string status.route);
-    "can_key_switch", `Bool (Pvac_migration.can_key_switch status);
-    "can_v3_migrate", `Bool (Pvac_migration.can_bound_migrate status);
+    "key_switch_admitted", `Bool admitted;
+    "wallet_entry", (match entry with None -> `Null | Some (chain_id, domain) ->
+      `Assoc ["chain_id", `String chain_id; "domain", `String domain]);
+    "can_key_switch", `Bool (admitted && Pvac_migration.can_key_switch status);
+    "can_v3_migrate", `Bool (admitted && Pvac_migration.can_keyed_migrate status);
     "can_owner_proof_migrate", `Bool can_owner_proof_migrate;
+    "historical_source_commitment", `Bool status.source_commitment;
     "can_cipher_proof_migrate", `Bool can_cipher_proof_migrate;
     "cipher_proof_rule", `String (match cipher_mode with
       | Rule_graph.Active -> "active"
@@ -809,13 +824,13 @@ let total_transactions ~confirmed ~staging =
     "total", `Int (confirmed + staging);
   ]
 
-let submit_accepted ~tx_hash ~nonce ~ou_cost =
-  `Assoc [
+let submit_accepted ~tx_hash ~nonce ~ou_cost ~parent =
+  `Assoc ([
     "tx_hash", `String tx_hash;
     "status", `String "accepted";
     "nonce", `Int nonce;
-    "ou_cost", `String (Z.to_string ou_cost);
-  ]
+    "ou_cost", Option.fold ~none:`Null ~some:(fun cost -> `String (Z.to_string cost)) ou_cost;
+  ] @ Option.fold ~none:[] ~some:(fun epoch -> ["parent_epoch", `Int epoch]) parent)
 
 let private_transfer_pending ~tx_hash =
   `Assoc [

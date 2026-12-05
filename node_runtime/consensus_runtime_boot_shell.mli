@@ -51,5 +51,6 @@ val driver_round :
   int
 
 val create :
+  rules:Octra_core.Rule_graph.t ->
   deps ->
   t

@@ -140,7 +140,7 @@ let certificate ?(config_hash = digest "claim-history-config") ?(weighted = fals
 let chain_read ?(first_epoch = 0) ?(max_epochs = 2)
     ?(config_hash = digest "claim-history-config") ?(weighted = false)
     wallet certificate read_finality =
-  Chain.read ~chain_id ~config_hash
+  Chain.read ~rules:None ~chain_id ~config_hash
     ~validator_set:(members ~encoded:true ~weighted wallet)
     ~exporter_set:(members ~encoded:true ~weighted wallet)
     ~certificate ~first_epoch ~max_epochs ~read_finality
@@ -258,9 +258,9 @@ let material () =
     version = 5;
     delta_cipher = FB.encode_cipher delta;
     commitment = b64 (P.commit_ct pk delta);
-    range_proof_delta = FB.encode_bound_range_proof
+    range_proof_delta = FB.encode_keyed_range_proof
       (P.make_zero_proof_bound_range ~keyed:false pk sk delta 7L (bytes '\007'));
-    range_proof_balance = FB.encode_bound_range_proof
+    range_proof_balance = FB.encode_keyed_range_proof
       (P.make_zero_proof_bound_range ~keyed:false pk sk balance 93L (bytes '\015'));
     eph_pub = b64 (bytes '\010');
     stealth_tag = String.make 32 'a';
@@ -293,7 +293,7 @@ let material () =
   let _, deposit = public pk sk 100L '\022' in
   let delta, withdraw = public rpk rsk 4L '\023' in
   let remaining = P.ct_sub rpk cipher delta in
-  let withdraw = set "range_proof_balance" (`String (FB.encode_bound_range_proof
+  let withdraw = set "range_proof_balance" (`String (FB.encode_keyed_range_proof
     (P.make_zero_proof_bound_range ~keyed:false rpk rsk remaining 3L (bytes '\025')))) withdraw in
   key pk, key rpk, transfer, receipt, deposit, withdraw
 
@@ -739,7 +739,7 @@ let persist_journal ?(last = 2) ?(transactions = fun _ -> []) ?(receipts = fun _
   Array.iteri (fun index record ->
     if index <= last then begin
       let txs = transactions index in
-      let bundle = Journal.{tx_hashes = List.map T.hash txs; txs; receipts_json = receipts index} in
+      let bundle = Journal.{tx_hashes = List.map T.hash txs; txs = List.map (fun tx -> T.Exact tx) txs; receipts_json = receipts index} in
       ignore (Journal.validate_bundle record bundle |> unwrap);
       Journal.persist_certificate dir ~validator_set:(members sender_wallet) record;
       Journal.persist_bundle dir record bundle;
@@ -904,7 +904,7 @@ let execution_case sender_key receiver_key transfer receipt deposit withdraw =
           | W.Defer reason | W.Skip reason -> failwith reason) txs.(epoch) in
         receipts.(epoch) <- W.json_of_receipts checked;
         let preverify = Octra_core.Preverify_commit.create checked in
-        let transition = Private.create ~registered:false ~keyed:false ~math:false ~preverify:(Some preverify) ~ledger
+        let transition = Private.create ~rules:None ~registered:false ~keyed:false ~math:false ~preverify:(Some preverify) ~ledger
           ~epoch_id:epoch ~owner_migration_mode:G.Prior ~proof_mode:G.Active
           ~cipher_mode:G.Prior
           ~field_policy:Octra_core.Private_ledger.Unique_fields
@@ -968,7 +968,7 @@ let execution_case sender_key receiver_key transfer receipt deposit withdraw =
         certificate = cert; validator_set = members ~encoded:true sender_wallet;
         exporter_set = members ~encoded:true sender_wallet; first_epoch = 0;
         activation_epoch = 5; addresses = [receiver]; max_epochs = 5; max_txs = 1; max_records = 4} in
-      let artifact = Build.read request |> unwrap in
+      let artifact = Build.read ~rules:None request |> unwrap in
       let decision = Records.decision artifact ~epoch:5 ~address:receiver ~cipher in
       check "execution record point" (decision.commitment_net = Some expected);
       check "execution record no public mint"

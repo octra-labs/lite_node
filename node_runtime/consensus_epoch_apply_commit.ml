@@ -14,7 +14,7 @@ type effects = {
   failure :
     rollback:(unit -> bool) ->
     Consensus_epoch_commit.failure_effects;
-  log_boundary : Consensus_epoch_commit.boundary_log -> unit;
+  log_parent : Consensus_epoch_commit.parent_log -> unit;
   refuse : epoch_id:int -> head_epoch:int -> unit Lwt.t;
 }
 
@@ -36,11 +36,11 @@ type input = {
   validators : int;
   validators_sha : string;
   ordered_txs_count : int;
-  confirmed_txs : Octra_core.Transaction.t list;
+  confirmed_txs : Octra_core.Transaction.request list;
   confirmed_count : int;
   confirmed_fees : Z.t;
   plan : Octra_core.Epoch_exec.reward_plan;
-  prev_supply : Z.t;
+  prev_supply : Z.t option;
   emission_remaining : Z.t;
   reward_recipients : Octra_core.Epochlog.reward_recipient list;
   reward_source : Octra_consensus.C_types.reward_source;
@@ -116,7 +116,7 @@ let node_effects (deps : node_effects) =
         ~start_txid
         ~tx_count);
     failure = Consensus_epoch_commit.live_failure_effects commit_live;
-    log_boundary = (fun (entry : Consensus_epoch_commit.boundary_log) ->
+    log_parent = (fun (entry : Consensus_epoch_commit.parent_log) ->
       match entry.level with
       | `Info -> Log.info "epoch" "%s" entry.line
       | `Warn -> Log.warn "epoch" "%s" entry.line);
@@ -143,10 +143,10 @@ let run effects input =
         confirmed_txs = input.confirmed_txs;
       }
   in
-  Option.iter effects.log_boundary prepared.log;
+  Option.iter effects.log_parent prepared.log;
   let* () =
-    match prepared.boundary.Octra_core.Epoch_boundary.kind with
-    | Octra_core.Epoch_boundary.Root_mismatch ->
+    match prepared.parent.Octra_core.Epoch_parent.kind with
+    | Octra_core.Epoch_parent.Root_mismatch ->
       effects.refuse
         ~epoch_id:input.epoch_id
         ~head_epoch:prepared.irmin_last_before
@@ -228,7 +228,10 @@ let run effects input =
         reward_source = input.reward_source;
         epoch_receipts_json = input.epoch_receipts_json;
         commit_id = prepared.commit_id;
-        prev_generation = prepared.irmin_last_before;
+        prev_generation = (match prepared.head_before_commit with
+          | Some head when head.epoch_id = input.epoch_id - 1 -> head.generation
+          | _ -> prepared.irmin_last_before);
+        prior_epoch = prepared.irmin_last_before;
         planned_txid_hi = index.planned_txid_hi;
         epoch_index_hash = index.epoch_index_hash;
         epoch_index_root = index.epoch_index_root;

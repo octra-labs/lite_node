@@ -6,6 +6,8 @@ type active = {
   parameters : Validator_entry.parameters;
   snapshot_interval : int64;
   evidence_epochs : int64;
+  exit_wait : int64;
+  exit_window : int64;
 }
 
 type t =
@@ -27,10 +29,23 @@ val exit_parameters :
   Rule_graph.mode -> Validator_entry.parameters -> Validator_entry.parameters
 val evidence_age : Rule_graph.mode -> int64 -> int64
 val exit_id : string
+val exit_id_of : t -> string
+val terms : Set_terms.t
+val withdraw_parameters : Rule_graph.mode -> active -> Validator_entry.parameters
+val evidence_window : Rule_graph.mode -> active -> int64
+val opening_at : Rule_graph.t -> epoch:int -> (t, string) result
+val min_bond_at : Rule_graph.t -> int64 -> Z.t
 val withdraw_epoch :
-  chain_id:string -> epoch:int -> Validator_entry.entry -> (int64, string) result
+  rules:Rule_graph.t option -> chain_id:string -> epoch:int -> Validator_entry.entry -> (int64, string) result
 val of_env : (string -> string option) -> (t, string) result
+val assignment : Rule_graph.t option -> t option
+val voting : Rule_graph.t option -> chain_id:string -> Octra_consensus.C_quorum_policy.t option
+val seatless : Rule_graph.t option -> chain_id:string -> epoch:int -> Rule_graph.mode
+val opening : Rule_graph.t -> t
+val at : Rule_graph.t option -> chain_id:string -> epoch:int -> t -> (t, string) result
 val of_env_exn : (string -> string option) -> t
+val configured : t option -> (string -> string option) -> (t, string) result
+val historical : Rule_graph.t option -> (string -> string option) -> t
 val activation_epoch : t -> int option
 val consensus_id : t -> string
 val lifecycle_enabled : t -> bool

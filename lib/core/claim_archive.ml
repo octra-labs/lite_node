@@ -75,7 +75,7 @@ let read store archive ~before ~after ~max_txs =
       "history checkpoints are not consecutive" in
     let* initial = snapshot store before in
     let* final = snapshot store after in
-    let* header = C.get_bound_epoch_header archive after.epoch in
+    let* header = C.checked_epoch_header archive after.epoch in
     let* () = require
       (max_txs >= 0 && header.tx_count >= 0 && header.tx_count <= max_txs)
       "history epoch exceeds transaction limit" in

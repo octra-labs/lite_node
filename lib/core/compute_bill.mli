@@ -48,4 +48,5 @@ val resources : Certificate.request -> (unit, string) result
 val consensus_id : string
 val encode_request : fuel:int -> string list -> string
 val decode_request : string -> (int * string list, string) result
+val quote : string -> (Z.t, string) result
 val fee : string -> Z.t

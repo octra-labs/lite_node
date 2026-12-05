@@ -26,7 +26,8 @@ let rec mkdir_p path =
   if not (Sys.file_exists path) then begin
     let parent = Filename.dirname path in
     if not (String.equal parent path) then mkdir_p parent;
-    Unix.mkdir path 0o755
+    try Unix.mkdir path 0o755 with
+    | Unix.Unix_error (Unix.EEXIST, _, _) when Sys.is_directory path -> ()
   end
 
 let with_store f =
@@ -92,6 +93,36 @@ let save_circle ?(runtime = Circles.Octb) store circle_id owner code_b64 =
   Lwt_main.run (Store.save_circle_program_code_b64 store circle_id code_b64);
   Lwt_main.run (Store.set_circle_asset_usage_bytes store circle_id 0L)
 
+let test_update_auth () =
+  with_store (fun store ->
+    let owner = "oct11111111111111111111111111111111111111111111" in
+    let circle = "octMESSAGE_AUTH" in
+    let installed, signer = compile_signed () in
+    save_circle store circle owner (Base64.encode_exn installed);
+    let build = Vm.Oct_compile.compile_program
+      "program Mail { view fn version(): int { return 2 } }" in
+    let raw result = match result.Vm.Oct_compile.error, result.program_envelope with
+      | None, Some code -> Base64.encode_exn code
+      | _ -> fail "replacement compilation failed" in
+    let trust k = Vm.Program_trust.of_env (fun _ -> Some
+      (k.Vm.Program_attestation.id ^ "=" ^ Base64.encode_exn k.public_key)) |> Result.get_ok in
+    let check trust code_b64 =
+      let message = Circles.yojson_of_program_update_payload {code_b64} |> Yojson.Safe.to_string in
+      let tx = Octra_core.Transaction.{from = owner; to_ = circle; amount = Z.zero; nonce = 2;
+        ou = Z.of_int 1_000_000; timestamp = 0.; signature = ""; public_key = None;
+        op_type = CircleProgramUpdate; message = Some message; encrypted_data = None} in
+      Lwt_main.run (Octra_node_runtime.Consensus_circle_code_check.admit ~scalar_work:true
+        ~point_ops:true ~store ~program_trust:trust tx) in
+    let signed = raw (Vm.Oct_compile.attest_program ~key_id:signer.id
+      ~private_key:(String.make 32 '\042') build) in
+    let refusal why = Error ("circle_program_invalid", "program compiler attestation: " ^ why) in
+    require (check (trust signer) signed = Ok ()) "trusted replacement refused";
+    require (check (trust signer) (raw build) = refusal "program compiler attestation missing")
+      "unsigned replacement refusal differs";
+    let other = key (String.make 32 '\043') in
+    require (check (trust other) signed = refusal "program compiler attestation signature invalid")
+      "replacement accepted a different compiler key")
+
 let test_inputs () =
   with_store (fun store ->
     let owner = "oct11111111111111111111111111111111111111111111" in
@@ -147,7 +178,7 @@ let test_inputs () =
     in
     require good.receipt.success "valid Circle Program call rejected";
     match good.receipt.return_value with
-    | Some (Vm.Contract_vm.VInt value) ->
+    | Some (Vm.Program_vm.VInt value) ->
       require (Z.equal value (Z.of_int 7))
         ("Circle Program result mismatch: " ^ Z.to_string value)
     | _ -> fail "Circle Program result type mismatch")
@@ -181,7 +212,7 @@ let test_owner () =
     save_circle store circle_id owner (Base64.encode_exn compiled.bytecode);
     let thread = Thread.id (Thread.self ()) in
     let threads = ref [] in
-    let ctx = {Vm.Contract_vm.default_ctx with
+    let ctx = {Vm.Program_vm.default_ctx with
       get_balance = (fun _ -> threads := Thread.id (Thread.self ()) :: !threads; Z.of_int 7);
     } in
     let update = Lwt_main.run
@@ -202,7 +233,7 @@ let test_owner () =
     check (Circle_exec.execute_view_call ~ctx store circle_id "echo" [] owner))
 
 let test_async_policy () =
-  let module VM = Vm.Contract_vm in
+  let module VM = Vm.Program_vm in
   let reached = ref 0 in
   List.iter (fun mode ->
     let module R = Octra_core.Rule_graph in
@@ -300,7 +331,7 @@ let test_async_policy () =
 
 let test_wasm_keys () =
   let module P = Pvac_ffi in
-  let module VM = Vm.Contract_vm in
+  let module VM = Vm.Program_vm in
   let module Policy = Octra_core.Circle_hfhe_policy in
   let module Memory = Vm.Fhe_memory in
   let open Lwt.Syntax in
@@ -452,7 +483,7 @@ let test_preview_trust () =
     let refused = read [other] "1" in
     require (not refused.success) "preview cache accepted a different key";
     let info = Option.get (Lwt_main.run (Store.get_circle_info store circle_id)) in
-    let scope = Circle_exec.preview_scope Vm.Contract_vm.default_ctx info in
+    let scope = Circle_exec.preview_scope Vm.Program_vm.default_ctx info in
     let key = Circle_exec.preview_cache_key ~keyed:false ~scope ~trusted ~math:false circle_id owner "1,2" in
     let rec drain () =
       if Hashtbl.mem Circle_exec.preview_session_inflight key then
@@ -571,7 +602,7 @@ let test_wasm_table () =
     require (describe Rule.Active large = Error (Host.Rejected reason))
       "code shape refusal text differs") reason;
   require (Result.is_ok (describe Rule.Prior large)) "prior table changed";
-  let payload code = Circles.{runtime = Wasm_v1; privacy_class = Public;
+  let payload code = Circles.{runtime = Wasm; privacy_class = Public;
     browser_mode = Native_sealed; resource_mode = Public_resources;
     code_b64 = Some code; policy_hash = None; members_root = None;
     export_policy = None; limits = default_limits} in
@@ -582,12 +613,12 @@ let test_wasm_table () =
   with_store (fun store ->
     let owner = "octTABLE_OWNER" in
     let circle_id = "octTABLE" in
-    save_circle ~runtime:Circles.Wasm_v1 store circle_id owner large;
+    save_circle ~runtime:Circles.Wasm store circle_id owner large;
     let load mode = Lwt_main.run (Circle_program.load ~table_mode:mode store circle_id) in
     require (Result.is_ok (load Rule.Prior)) "prior program refused";
     require (Result.is_error (load Rule.Active)) "large program cache accepted";
     require (Result.is_ok (load Rule.Prior)) "prior cache changed";
-    let ctx = {Vm.Contract_vm.default_ctx with proof_key = Rule.Active} in
+    let ctx = {Vm.Program_vm.default_ctx with proof_key = Rule.Active} in
     let view = Lwt_main.run (Circle_exec.execute_view_call_direct
       ~ctx store circle_id "query" [] owner) in
     require (not view.success) "large table view accepted";
@@ -604,7 +635,7 @@ let test_wasm_table () =
       storage_tbl = storage; baseline_storage_tbl = Hashtbl.copy storage;
       spawns = [Host.{circle_id = child; spawn_nonce = 0;
         owner_mode = Circles.Spawn_owner_caller; payload_json}]} in
-    let committed = Lwt_main.run (Circle_exec.commit_call_result
+    let committed = Lwt_main.run (Circle_exec.commit_call_result ~at:None
       ~table_mode:Rule.Active ~proof_mode:Rule.Active store circle_id result) in
     require (Result.is_error committed)
       "large table spawn accepted";
@@ -631,7 +662,7 @@ let test_table_tx () =
     Lwt_main.run (backend.begin_batch Rule.Prior);
     let code = Base64.encode_exn (read_module ~table_elements:65_537
       "{\"methods\":[]}" "OCWS1\000\000\000\000\000") in
-    let data = Circles.{runtime = Wasm_v1; privacy_class = Public;
+    let data = Circles.{runtime = Wasm; privacy_class = Public;
       browser_mode = Native_sealed; resource_mode = Public_resources;
       code_b64 = Some code; policy_hash = None; members_root = None;
       export_policy = None; limits = default_limits} in
@@ -667,7 +698,7 @@ let test_table_tx () =
     Lwt_main.run (backend.commit_batch ()))
 
 let test_wasm_events () =
-  let module VM = Vm.Contract_vm in
+  let module VM = Vm.Program_vm in
   let module B = Vm.Byte_work in
   with_store (fun store ->
     let owner = "oct11111111111111111111111111111111111111111111" in
@@ -675,7 +706,7 @@ let test_wasm_events () =
     let manifest = "{\"methods\":[{\"name\":\"update\",\"view\":false}]}" in
     let response = "OCWS1\003\000\000\000\0017" in
     let code = read_module ~event:("log", "\000\n\"\\") manifest response in
-    save_circle ~runtime:Circles.Wasm_v1 store circle owner (Base64.encode_exn code);
+    save_circle ~runtime:Circles.Wasm store circle owner (Base64.encode_exn code);
     let run budget = Lwt_main.run (Circle_exec.execute_call
       ~ctx:{VM.default_ctx with byte_work = budget}
       store circle "update" [] owner Z.zero) |> fun result -> result.Circle_exec.receipt in
@@ -729,7 +760,7 @@ let test_wasm_inspect () =
     List.iter (fun stage ->
       let circle_id = "octINSPECT" ^ string_of_int stage in
       let code_b64 = Base64.encode_exn (read_module ~inspect_stage:stage manifest response) in
-      save_circle ~runtime:Circles.Wasm_v1 store circle_id owner code_b64;
+      save_circle ~runtime:Circles.Wasm store circle_id owner code_b64;
       let read mode = Lwt_main.run (Circle_program.load ~table_mode:Rule.Prior ~inspect_mode:mode store circle_id) in
       refused (Lwt_main.run (Host.describe ~table_mode:Rule.Prior ~inspect_mode:Rule.Active code_b64));
       if stage = 0 then begin
@@ -751,7 +782,7 @@ let test_wasm_inspect () =
     ) [0; 1; 2];
     let code_b64 = Base64.encode_exn (read_module ~inspect_stage:3 manifest response) in
     let circle_id = "octINSPECT_UNUSED" in
-    save_circle ~runtime:Circles.Wasm_v1 store circle_id owner code_b64;
+    save_circle ~runtime:Circles.Wasm store circle_id owner code_b64;
     require (Result.is_ok (Lwt_main.run (Host.describe ~table_mode:Rule.Prior ~inspect_mode:Rule.Active code_b64)))
       "unused session import rejected";
     let strict = Lwt_main.run (Circle_program.load ~table_mode:Rule.Prior ~inspect_mode:Rule.Active store circle_id) in
@@ -763,7 +794,7 @@ let test_wasm_inspect () =
     let repeated = Lwt_main.run (Circle_program.load ~table_mode:Rule.Prior ~inspect_mode:Rule.Active store circle_id) in
     require (Result.is_ok repeated && (Result.get_ok strict).code == (Result.get_ok repeated).code)
       "strict descriptor cache lost its identity";
-    let ctx = {Vm.Contract_vm.default_ctx with proof_exec = Rule.Prior} in
+    let ctx = {Vm.Program_vm.default_ctx with proof_exec = Rule.Prior} in
     let view = Lwt_main.run (Circle_exec.execute_view_call_direct
       ~ctx ~inspect_mode:Rule.Active store circle_id "query" [] owner) in
     require view.success "strict query control rejected");
@@ -788,7 +819,7 @@ let test_inspect_tx () =
       message = Some (Yojson.Safe.to_string message); op_type; encrypted_data = None;
     } in
     let payload code = Circles.{
-      runtime = Wasm_v1; privacy_class = Public; browser_mode = Native_sealed;
+      runtime = Wasm; privacy_class = Public; browser_mode = Native_sealed;
       resource_mode = Public_resources; code_b64 = Some code;
       policy_hash = None; members_root = None; export_policy = None;
       limits = default_limits;
@@ -803,7 +834,7 @@ let test_inspect_tx () =
       | Ok _ -> fail "transaction accepted session inspection" in
     let good = Base64.encode_exn (read_module "{\"methods\":[]}" "OCWS1\000\000\000\000\000") in
     let circle_id = "octINSPECT_UPDATE" in
-    save_circle ~runtime:Circles.Wasm_v1 store circle_id owner good;
+    save_circle ~runtime:Circles.Wasm store circle_id owner good;
     List.iter (fun stage ->
       let code = Base64.encode_exn (read_module ~inspect_stage:stage
         "{\"methods\":[]}" "OCWS1\000\000\000\000\000") in
@@ -869,15 +900,15 @@ let test_inspect_epoch () =
           ?inspect_stage:(if session then Some 0 else None)
           "{\"methods\":[{\"name\":\"update\",\"view\":false}]}"
           "OCWS1\003\000\000\000\0017") in
-        let data = Circles.{runtime = Wasm_v1; privacy_class = Public;
+        let data = Circles.{runtime = Wasm; privacy_class = Public;
           browser_mode = Native_sealed; resource_mode = Public_resources;
           code_b64 = Some code; policy_hash = None; members_root = None;
           export_policy = None; limits = default_limits} in
         let target = Circles.circle_id_of_deploy ~deployer:owner ~nonce:1 data in
         let initial = Base64.encode_exn (read_module
           "{\"methods\":[]}" "OCWS1\000\000\000\000\000") in
-        if update then save_circle ~runtime:Circles.Wasm_v1 store target owner initial;
-        if call then save_circle ~runtime:Circles.Wasm_v1 store target owner code;
+        if update then save_circle ~runtime:Circles.Wasm store target owner initial;
+        if call then save_circle ~runtime:Circles.Wasm store target owner code;
         let op_type, message = if call then Tx.CircleCall, `List [] else if update then
           Tx.CircleProgramUpdate,
           Circles.yojson_of_program_update_payload {Circles.code_b64 = code}
@@ -920,7 +951,7 @@ let test_inspect_epoch () =
                 max_fhe_per_epoch = 10; max_stealth_per_epoch = 10; max_stealth_defer = 1;
                 stealth_inline_verify_allowed = false; fhe_in_epoch_counter = ref 0;
                 stealth_in_epoch_counter = ref 0; stealth_defer_count = Hashtbl.create 1;
-                deferred_stealth_txs = ref []; confirmed_fees = ref Z.zero;
+                deferred_stealth_txs = ref []; confirmed_fees = ref Z.zero; paid_fees = ref [];
                 short_addr = Fun.id; log_rejected = (fun _ kind reason -> refused := kind, reason);
                 confirm_tx = (fun _ -> accepted := true);
                 notify_new_account = (fun _ -> ()); notify_confirmed = (fun _ _ -> ());
@@ -968,7 +999,7 @@ let test_tx_code_reads () =
       "OCWS1\000\000\000\000\000") in
     List.iteri (fun index privacy_class ->
       let nonce = index * 2 + 1 in
-      let data = Circles.{runtime = Wasm_v1; privacy_class; browser_mode = Native_sealed;
+      let data = Circles.{runtime = Wasm; privacy_class; browser_mode = Native_sealed;
         resource_mode = Public_resources; code_b64 = Some code; policy_hash = None;
         members_root = None; export_policy = None; limits = default_limits} in
       let circle_id = Circles.circle_id_of_deploy ~deployer:owner ~nonce data in
@@ -1032,22 +1063,22 @@ let test_inspect_rpc () =
     (Mirage_crypto_ec.Ed25519.pub_of_priv secret)) in
   let owner = Octra_core.Crypto.Address.address_from_pubkey public_key in
   let view action params store =
-    let running, stop = Vm.Contract_rpc.view_clock () in
-    action store params ~view_ctx:Vm.Contract_vm.default_ctx ~running ~stop in
+    let running, stop = Vm.Program_rpc.view_clock () in
+    action store params ~view_ctx:Vm.Program_vm.default_ctx ~running ~stop in
   let routes = Read.dispatch Read.{
     store_read = (fun action params store -> action store params);
     program_read = (fun action params store ->
-      action ~profile:(fun ~epoch -> Ok Vm.Contract_rpc.{
-        epoch; point_ops = false; math = false; object_cost = false;
+      action ~profile:(fun ~epoch -> Ok (Vm.Program_rpc.{
+        epoch; slots = false; archived_image = None; program_bytes = false; program_xcalls = false; wallet_keys = false; point_ops = false; math = false; object_cost = false;
         int_work = Vm.Int_work.Prior; fhe_work = Rule.Prior;
         proof_exec = Rule.Prior;
         proof_key = Octra_core.Rule_graph.Prior; wasm_float = Rule.Prior;
-      }) store params);
+      }, None)) store params);
     epoch_read = (fun action params store -> action store params ~current_epoch:0);
     public_asset_read = (fun action params store ->
       action store params ~current_epoch:0 ~reveal_sensitive_fields:false);
-    circle_view = view (Read.view_call_public_params ?snapshot:None ~trusted:[]);
-    circle_view_auth = view (Read.view_call_auth ?snapshot:None ~trusted:[]);
+    circle_view = view (Read.view_call_public_params ?origin:None ?snapshot:None ~trusted:[]);
+    circle_view_auth = view (Read.view_call_auth ?origin:None ?snapshot:None ~trusted:[]);
   } in
   with_store (fun store ->
     let circle_id = "octINSPECT_RPC" in
@@ -1080,7 +1111,7 @@ let test_inspect_rpc () =
         `List [method_info "query" true execution]]) in
       let raw = read_module ?inspect_stage ~compute:(execution = "compute") manifest
         "OCWS1\000\000\000\000\000" in
-      save_circle ~runtime:Circles.Wasm_v1 store circle_id owner (Base64.encode_exn raw) in
+      save_circle ~runtime:Circles.Wasm store circle_id owner (Base64.encode_exn raw) in
     List.iter (fun stage ->
       save ~inspect_stage:stage ();
       require (Result.is_ok (Lwt_main.run (Circle_program.load ~table_mode:Octra_core.Rule_graph.Prior store circle_id)))
@@ -1110,7 +1141,7 @@ let test_inspect_rpc () =
       | Ok _ -> fail "RPC enabled compute method")
       ["circle_view", query; "circle_view_auth", query_auth false];
     let compute = Lwt_main.run (Circle_exec.execute_compute_view_call
-      ~inspect_mode:Rule.Active ~ctx:{Vm.Contract_vm.default_ctx with math = true}
+      ~inspect_mode:Rule.Active ~ctx:{Vm.Program_vm.default_ctx with math = true}
       store circle_id "query" [] owner) in
     require compute.success ("strict compute executor error = "
       ^ Option.value ~default:"none" compute.error);
@@ -1162,19 +1193,19 @@ let test_preview_code () =
     let manifest = "{\"methods\":[]}" in
     let code ?inspect_stage value = Base64.encode_exn
       (read_module ?inspect_stage manifest ("OCWS1\004\000\000\000\001" ^ value)) in
-    let save code_b64 = save_circle ~runtime:Circles.Wasm_v1 store circle_id owner code_b64 in
+    let save code_b64 = save_circle ~runtime:Circles.Wasm store circle_id owner code_b64 in
     let read () = Lwt_main.run (Circle_exec.execute_view_call
       ~running:(fun () -> true) ~inspect_mode:Rule.Active
       store circle_id "complete_preview" [`String "1"; `Int 1] owner) in
     save (code "2");
     let first = read () in
-    require (first.success && first.return_value = Some (Vm.Contract_vm.VString "2"))
+    require (first.success && first.return_value = Some (Vm.Program_vm.VString "2"))
       "preview code control failed";
     let cached = read () in
     require (cached.success && cached.effort_used = 0) "preview code control not cached";
     save (code "3");
     let replaced = read () in
-    require (replaced.success && replaced.return_value = Some (Vm.Contract_vm.VString "3")
+    require (replaced.success && replaced.return_value = Some (Vm.Program_vm.VString "3")
       && replaced.effort_used > 0) "preview reused replaced code";
     save (code ~inspect_stage:2 "4");
     let refused = read () in
@@ -1200,7 +1231,7 @@ let test_preview_root () =
       Lwt_main.run (Store.set_meta store "last_epoch" (string_of_int epoch));
       let code = read_module manifest
         ("OCWS1\004\000\000\000\001" ^ value) in
-      save_circle ~runtime:Circles.Wasm_v1 store circle_id owner (Base64.encode_exn code);
+      save_circle ~runtime:Circles.Wasm store circle_id owner (Base64.encode_exn code);
       let cells = Hashtbl.create 2 in
       Hashtbl.add cells "value" value;
       Hashtbl.add cells Policy.cipher_arithmetic_mode_key access;
@@ -1224,7 +1255,7 @@ let test_preview_root () =
     Lwt_main.run (Store.commit_epoch_batch store "preview next");
     let second = Lwt_main.run (Store.capture_read_snapshot store) |> Result.get_ok in
     put 90 "4" "deny";
-    let ctx (snapshot : Store.read_snapshot) = {Vm.Contract_vm.default_ctx with
+    let ctx (snapshot : Store.read_snapshot) = {Vm.Program_vm.default_ctx with
       tree_hash = snapshot.Store.state_root;
       current_epoch = Int64.to_int snapshot.epoch_id + 1} in
     let read snapshot = Lwt_main.run (Circle_exec.execute_view_call ~snapshot
@@ -1232,7 +1263,7 @@ let test_preview_root () =
       store circle_id "complete_preview" [`String "1"; `Int 1] owner) in
     let check snapshot value =
       let result = read snapshot in
-      require (result.success && result.return_value = Some (Vm.Contract_vm.VString value))
+      require (result.success && result.return_value = Some (Vm.Program_vm.VString value))
         ("preview read another root error = " ^ Option.value ~default:"none" result.error) in
     check first "2";
     let cached = read first in
@@ -1253,7 +1284,7 @@ let test_preview_root () =
     List.iter (fun (snapshot, access) ->
       let runtime = Lwt_main.run (Circle_exec.load_runtime_hfhe_ctx ~snapshot
         (ctx snapshot) store circle_id owner) |> Result.get_ok in
-      require (runtime.exec_ctx.allow_fhe_capability Vm.Contract_vm.Fhe_cipher_arithmetic_cap = access)
+      require (runtime.exec_ctx.allow_fhe_capability Vm.Program_vm.Fhe_cipher_arithmetic_cap = access)
         "preview FHE policy used another root") [first, false; second, true];
     require (Lwt_main.run (Store.read_circle_stable_inline_value store circle_id "value") = Some "4")
       "preview changed pending storage";
@@ -1471,7 +1502,7 @@ let test_wasm_inputs () =
   Printf.printf "event = wasm_inputs status = passed\n%!"
 
 let test_wasm_effort () =
-  let module VM = Vm.Contract_vm in
+  let module VM = Vm.Program_vm in
   let module Read = Octra_core.Circle_wasm_public_read in
   let native, _ = Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (Bytes.make 32 '\041') in
   let raw = Pvac_ffi.serialize_pubkey native |> Bytes.to_string in
@@ -1492,7 +1523,7 @@ let test_wasm_effort () =
     let install value =
       let response = "OCWS1\003\000\000\000\001" ^ value in
       let code = read_module manifest response in
-      save_circle ~runtime:Circles.Wasm_v1 store circle owner (Base64.encode_exn code) in
+      save_circle ~runtime:Circles.Wasm store circle owner (Base64.encode_exn code) in
     install "7";
     let storage = Hashtbl.create 1 in
     Hashtbl.add storage Octra_core.Circle_hfhe_policy.require_live_key_policy_key "false";
@@ -1562,7 +1593,7 @@ let number_frame value =
   "OCWS1\003" ^ Bytes.to_string length ^ value
 
 let test_wasm_scalar () =
-  let module VM = Vm.Contract_vm in
+  let module VM = Vm.Program_vm in
   with_store (fun store ->
     let owner = "octNUMBER_OWNER" in
     let circle = "octNUMBER" in
@@ -1572,7 +1603,7 @@ let test_wasm_scalar () =
     let install value =
       let response = number_frame value in
       let code = Base64.encode_exn (read_module manifest response) in
-      save_circle ~runtime:Circles.Wasm_v1 store circle owner code in
+      save_circle ~runtime:Circles.Wasm store circle owner code in
     let run scalar_work view =
       let ctx = {VM.default_ctx with current_epoch = 2_000_000; scalar_work} in
       if view then Lwt_main.run (Circle_exec.execute_view_call ~ctx ~limit:20_000_000
@@ -1613,7 +1644,7 @@ let test_wasm_number_tx () =
     let circle = "oct22222222222222222222222222222222222222222" in
     let manifest = "{\"methods\":[{\"name\":\"write\",\"view\":false}]}" in
     let code = read_module ~write:("number", "saved") manifest (number_frame value) in
-    save_circle ~runtime:Circles.Wasm_v1 store circle owner (Base64.encode_exn code);
+    save_circle ~runtime:Circles.Wasm store circle owner (Base64.encode_exn code);
     let ledger = Ledger.create store in
     Ledger.add_account ledger owner (Z.of_int 40_000_000) |> Result.get_ok;
     Lwt_main.run (Ledger.flush_dirty_lwt ledger);
@@ -1705,7 +1736,7 @@ let test_compute_manifest () =
 let test_cache_program_identity () =
   let info stable_root version code_hash = {
     Circles.circle_id = "octCACHE";
-    runtime = Circles.Wasm_v1;
+    runtime = Circles.Wasm;
     version;
     owner = "octOWNER";
     code_hash;
@@ -1728,8 +1759,13 @@ let test_cache_program_identity () =
   require (not (String.equal first upgraded))
     "program upgrade reused prior manifest cache"
 
+let test_image_origin () =
+  with_store (fun store -> Circle_image_case.check store (fun runtime -> save_circle ~runtime store))
+
 let () =
-  if Array.exists (String.equal "--number-tx") Sys.argv then test_wasm_number_tx ()
+  if Array.exists (String.equal "--code-auth") Sys.argv then test_update_auth ()
+  else if Array.exists (String.equal "--image-origin") Sys.argv then test_image_origin ()
+  else if Array.exists (String.equal "--number-tx") Sys.argv then test_wasm_number_tx ()
   else if Array.exists (String.equal "--numbers") Sys.argv then test_wasm_scalar ()
   else if Array.exists (String.equal "--slice") Sys.argv then test_wasm_slice ()
   else if Array.exists (String.equal "--code-seed") Sys.argv then test_code_seed ()
@@ -1749,6 +1785,8 @@ let () =
   end
   else begin
   test_inputs ();
+  test_image_origin ();
+  test_update_auth ();
   test_view_stop ();
   test_owner ();
   test_async_policy ();

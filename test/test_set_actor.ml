@@ -94,6 +94,25 @@ let check_flow () =
   expect "stopped actor refuses notice"
     (Actor.notify actor ~epoch:105L None = Actor.Stopped)
 
+let check_first_ready () =
+  let sample = ref Actor.{epoch = 100L; active = true; bonded = Ok true} in
+  let first = ref false and sent = ref [] in
+  let actor = Actor.create ~first_ready:(fun _ -> !first) Actor.{
+    sample = (fun () -> !sample); read = unread; peers = (fun () -> 1);
+    send = (fun ~epoch action -> sent := (epoch, action) :: !sent; Lwt.return_ok ());
+    warn = (fun _ _ -> ())} in
+  let step epoch =
+    sample := {!sample with epoch};
+    ignore (Actor.notify actor ~epoch None);
+    Lwt_main.run (settle ()) in
+  Fun.protect ~finally:(fun () -> Lwt_main.run (Actor.shutdown actor)) (fun () ->
+    step 100L;
+    first := true;
+    step 101L;
+    first := false;
+    step 102L;
+    expect "founder sends one first ready" (!sent = [101L, Actor.Pulse]))
+
 let check_overload () =
   let wait, wake = Lwt.wait () in
   let events = ref [] in
@@ -394,6 +413,12 @@ let check_last_receipt result =
   raises := result = `Raised;
   sample := {!sample with bonded = Ok false};
   notify 117L None;
+  if result = `Moved then begin
+    expect "unconfirmed receipt did not consume the proof"
+      ((Lwt_main.run (Actor.stats actor)).appeals = 1 && count Actor.Marked = 0);
+    move := false;
+    notify 118L None
+  end;
   expect "final window receipt is credited when observed"
     (count Actor.Marked = if result = `Marked || result = `Moved then 1 else 0);
   expect "only unavailable reads remain unknown"
@@ -404,7 +429,7 @@ let check_last_receipt result =
     ((Lwt_main.run (Actor.stats actor)).appeals = 0);
   Lwt_main.run (Actor.shutdown actor)
 
-let check_read_rollover (first, next, result, expected) =
+let check_read_rollover (first, next, result, fresh, expected) =
   let start = Int64.min first 116L in
   let sample = ref Actor.{epoch = start; active = true; bonded = Ok true} in
   let reading = ref false in
@@ -438,7 +463,12 @@ let check_read_rollover (first, next, result, expected) =
     match event.stage with
     | Actor.Marked | Actor.Expired | Actor.Unread | Actor.Capacity -> Some event.stage
     | _ -> None) !events in
-  expect "post-read receipt clears the queue" ((Lwt_main.run (Actor.stats actor)).appeals = 0);
+  expect "moved head keeps the proof for a fresh read"
+    ((Lwt_main.run (Actor.stats actor)).appeals = 1 && outcomes () = [] && !sends = 1);
+  reply := fresh;
+  ignore (Actor.notify actor ~epoch:next None);
+  Lwt_main.run (settle ());
+  expect "current receipt clears the queue" ((Lwt_main.run (Actor.stats actor)).appeals = 0);
   expect "receipt epoch determines the expiry outcome" (outcomes () = [expected]);
   expect "epoch rollover cannot send another duty" (!sends = 1);
   reply := `Error;
@@ -1169,14 +1199,14 @@ let check_delivery_load loss =
 let () =
   check_report_failure ();
   List.iter check_read_rollover [
-    110L, 111L, `Marked, Actor.Marked;
-    116L, 117L, `Error, Actor.Unread;
-    116L, 117L, `Raised, Actor.Unread;
-    116L, 117L, `Marked, Actor.Marked;
-    117L, 118L, `Marked, Actor.Marked;
-    116L, 117L, `Empty, Actor.Unread;
-    116L, 120L, `Empty, Actor.Unread;
-    117L, 118L, `Empty, Actor.Expired;
+    110L, 111L, `Empty, `Marked, Actor.Marked;
+    116L, 117L, `Error, `Error, Actor.Unread;
+    116L, 117L, `Marked, `Raised, Actor.Unread;
+    116L, 117L, `Marked, `Marked, Actor.Marked;
+    117L, 118L, `Marked, `Empty, Actor.Expired;
+    116L, 117L, `Empty, `Error, Actor.Unread;
+    116L, 120L, `Raised, `Marked, Actor.Marked;
+    117L, 118L, `Empty, `Empty, Actor.Expired;
   ];
   check_expiry_queue ();
   List.iter check_last_receipt [`Marked; `Unread; `Moved; `Raised];
@@ -1200,6 +1230,7 @@ let () =
   check_phase ();
   check_send_resume ();
   check_flow ();
+  check_first_ready ();
   check_effect_failure ();
   check_overload ();
   check_wake_merge ();

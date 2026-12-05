@@ -141,8 +141,7 @@ struct RangeDecoder {
 
     int decode_bit() {
         uint32_t p = pred.predict();
-        uint32_t mid = lo + ((hi - lo) >> 16) * p
-                     + (((hi - lo) & 0xffff) * p >> 16);
+        uint32_t mid = lo + uint32_t((uint64_t(hi - lo) * p) >> 16);
         int bit = 0;
         if (code <= mid) {
             bit = 1;

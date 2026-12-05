@@ -401,6 +401,7 @@ let parse_certificate_json = function
 let parse_limited parse raw =
   if String.length raw > manifest_limit then Error "manifest exceeds size limit"
   else
+    let* () = Octra_net.Json_depth.check raw in
     let* json = protect (fun () -> Yojson.Safe.from_string raw) in
     parse json
 
@@ -501,6 +502,7 @@ let reference_file path =
   path = "HEAD.json"
   || path = "state_root"
   || path = Root_win.name
+  || path = Root_win.opening_name
   || path = "ledger.dat"
   || path = Octra_core.Pvac_migration_check.state_relative_path
   || pvac_file path
@@ -588,7 +590,7 @@ let verify_exporters ~exporter_set ~required ~message signatures =
         signature
     ) (Ok ()) signatures
 
-let certificate_message ~validator_set ~exporter_set certificate =
+let certificate_message ?rules ~validator_set ~exporter_set certificate =
   let* () = validate_validator_set validator_set in
   let* () = validate_validator_set exporter_set in
   let draft = {
@@ -599,47 +601,58 @@ let certificate_message ~validator_set ~exporter_set certificate =
   } in
   let* _ = verify_draft draft in
   let* () = validate_body certificate.manifest in
-  Ok (manifest_hash_raw certificate.manifest)
+  let cp = certificate.checkpoint in
+  let* policy = Octra_core.Tx_envelope.quorum_at ?rules ~chain_id:cp.chain_id cp.epoch in
+  let opening = List.find_opt (fun file -> file.path = Root_win.opening_name) certificate.manifest.files in
+  let count = match certificate.authority, policy, Option.bind rules Octra_core.Rule_graph.validator_quorum_activation with
+    | Finalized _, Some _, Some plan when cp.epoch >= Int64.of_int plan.activation_epoch ->
+      Root_win.opening_count plan cp.epoch
+    | _ -> 0L in
+  let* () = match opening with
+    | None when count = 0L -> Ok ()
+    | Some file when Root_win.opening_size ~count file.size -> Ok ()
+    | _ -> Error "snapshot opening file differs" in
+  Ok (manifest_hash_raw certificate.manifest, policy)
 
-let verify_authority ~validator_set certificate =
+let verify_authority ?policy ~validator_set certificate =
   match certificate.authority with
   | Checkpoint_quorum signatures ->
       if certificate.checkpoint.validator_set_hash <> set_hash validator_set then
         Error "checkpoint validator set hash mismatch"
       else
-        Checkpoint.verify_quorum ~validator_set certificate.checkpoint signatures
+        Checkpoint.verify_quorum ?policy ~validator_set certificate.checkpoint signatures
   | Finalized finality ->
       let* () = validate_reference_body certificate.manifest in
       Result.map (fun _ -> ())
-        (Sync_anchor.verify ~validator_set certificate.checkpoint finality)
+        (Sync_anchor.verify ?policy ~validator_set certificate.checkpoint finality)
 
 let certificate_exporters ~exporter_set ~message certificate =
   let* () = verify_exporters ~exporter_set ~required:1 ~message certificate.exporter_signatures in
   Ok certificate
 
-let verify_certificate ~validator_set ~exporter_set certificate =
-  let* message = certificate_message ~validator_set ~exporter_set certificate in
-  let* () = verify_authority ~validator_set certificate in
+let verify_certificate ?rules ~validator_set ~exporter_set certificate =
+  let* message, policy = certificate_message ?rules ~validator_set ~exporter_set certificate in
+  let* () = verify_authority ?policy ~validator_set certificate in
   certificate_exporters ~exporter_set ~message certificate
 
-let verify_certificate_lwt ?(cancelled = fun () -> false) ~validator_set ~exporter_set certificate =
+let verify_certificate_lwt ?rules ?(cancelled = fun () -> false) ~validator_set ~exporter_set certificate =
   let open Lwt.Syntax in
   let* () = Lwt.pause () in
   if cancelled () then Lwt.return_error "state sync verification cancelled" else
   let* message = Lwt_preemptive.detach
-    (certificate_message ~validator_set ~exporter_set) certificate in
+    (certificate_message ?rules ~validator_set ~exporter_set) certificate in
   match message with
   | Error reason -> Lwt.return_error reason
-  | Ok message ->
+  | Ok (message, policy) ->
     if cancelled () then Lwt.return_error "state sync verification cancelled" else
     let* authority = match certificate.authority with
-      | Checkpoint_quorum _ -> Lwt_preemptive.detach (verify_authority ~validator_set) certificate
+      | Checkpoint_quorum _ -> Lwt_preemptive.detach (verify_authority ?policy ~validator_set) certificate
       | Finalized finality ->
         let* reference = Lwt_preemptive.detach validate_reference_body certificate.manifest in
         match reference with
         | Error reason -> Lwt.return_error reason
         | Ok () ->
-          let* checked = Sync_anchor.verify_lwt ~cancelled ~validator_set certificate.checkpoint finality in
+          let* checked = Sync_anchor.verify_lwt ?policy ~cancelled ~validator_set certificate.checkpoint finality in
           Lwt.return (Result.map (fun _ -> ()) checked)
     in
     match authority with
@@ -649,10 +662,10 @@ let verify_certificate_lwt ?(cancelled = fun () -> false) ~validator_set ~export
       if cancelled () then Lwt.return_error "state sync verification cancelled"
       else Lwt_preemptive.detach (certificate_exporters ~exporter_set ~message) certificate
 
-let verify_reference_certificate ~validator_set ~exporter_set certificate =
+let verify_reference_certificate ?rules ~validator_set ~exporter_set certificate =
   match certificate.authority with
   | Checkpoint_quorum _ -> Error "reference checkpoint finality is required"
-  | Finalized _ -> verify_certificate ~validator_set ~exporter_set certificate
+  | Finalized _ -> verify_certificate ?rules ~validator_set ~exporter_set certificate
 
 let is_reference certificate =
   match certificate.authority with
@@ -806,11 +819,14 @@ let find_chunk manifest ~path ~index ~sha256 =
 let load_limited parse path =
   let* raw =
     protect (fun () ->
-      let channel = open_in_bin path in
+      let fd = Unix.openfile path [Unix.O_RDONLY; Unix.O_NONBLOCK; Unix.O_CLOEXEC] 0 in
+      let channel = Unix.in_channel_of_descr fd in
       Fun.protect
         ~finally:(fun () -> close_in_noerr channel)
         (fun () ->
-          let size = in_channel_length channel in
+          let stat = Unix.fstat fd in
+          if stat.st_kind <> Unix.S_REG then failwith "manifest is not a regular file";
+          let size = stat.st_size in
           if size > manifest_limit then failwith "manifest exceeds size limit";
           really_input_string channel size))
   in

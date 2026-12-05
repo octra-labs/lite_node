@@ -37,14 +37,16 @@ type request = {
   consensus_mode : bool;
   override_proposer_info : Octra_core.Epochlog.proposer_info option;
   override_reward : Consensus_reward_attribution.t option;
+  voting_set : (int * Octra_consensus.C_types.validator_set) option;
   epoch_env : Env.node_env;
   tree_ref : Octra_core.Tree.t ref;
   epoch_start : float;
   validator_addr : string;
   ready_state_root_at : int -> string option Lwt.t;
   ready_max_lag : int;
-  pending_tx_saves : (Transaction.t * int) list ref;
+  pending_tx_saves : Transaction.request list ref;
   confirmed_fees : Z.t ref;
+  paid_fees : Z.t list ref;
   processed_hashes : string list ref;
   pre_state_hash : string;
   pre_consensus_root : string;
@@ -88,18 +90,30 @@ type node_deps = {
   set_profile : string -> unit;
 }
 
+val voting_pubkeys :
+  epoch_id:int ->
+  (int * Octra_consensus.C_types.validator_set) option ->
+  (string * string) list
+
 val cutover :
+  Octra_core.Rule_graph.t option ->
   switch:(int -> unit Lwt.t) ->
   chain_id:string ->
   applied_epoch:int ->
   unit Lwt.t
 
 val switch_profile :
+  Octra_core.Rule_graph.t option ->
   swarm:Octra_net.P2p_swarm.t option ->
   chain_id:string ->
   epoch:int ->
   env:(string -> string option) ->
   (string, string) Stdlib.result Lwt.t
 
-val run : deps -> request -> result Lwt.t
-val run_node : node_deps -> request -> result Lwt.t
+val finalized_reward :
+  ?rules:Octra_core.Rule_graph.t -> Consensus_finality_state.t ->
+  chain_id:string -> consensus_mode:bool -> epoch_id:int -> proposer_addr:string ->
+  validator_pubkeys:(string * string) list -> (Consensus_reward_attribution.t, string) Stdlib.result
+
+val run : ?rules:Octra_core.Rule_graph.t -> deps -> request -> result Lwt.t
+val run_node : ?rules:Octra_core.Rule_graph.t -> ?closing:Octra_core.Epoch_exec.closing -> node_deps -> request -> result Lwt.t

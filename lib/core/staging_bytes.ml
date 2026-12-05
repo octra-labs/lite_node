@@ -39,7 +39,7 @@ let of_env get =
   let* duty_sender = read "OCTRA_STAGING_DUTY_SENDER_BYTES" (64 * 1_024) in
   limits ~regular ~sender ~duty ~duty_sender
 
-let measure tx =
+let measure_with price tx =
   let {Transaction.from; to_; amount; nonce; ou; timestamp = _;
     signature; public_key; message; op_type = _; encrypted_data} = tx in
   let word = Sys.word_size / 8 in
@@ -56,12 +56,19 @@ let measure tx =
   let key_length = Z.add (Z.of_int (String.length from))
     (Z.of_int (String.length (string_of_int nonce))) in
   let size = List.fold_left Z.add (Z.of_int (64 * word)) [
-    text from; text to_; integer amount; integer ou; text signature;
+    text from; text to_; integer amount; price integer word ou; text signature;
     optional public_key; optional message; optional encrypted_data;
     string_size key_length; string_size (Z.of_int 64);
   ] in
   if Z.fits_int size then Ok (Z.to_int size)
   else Error "transaction staging bytes exceed integer range"
+
+let measure tx = measure_with (fun integer _ fee -> integer fee) tx
+
+let measure_order ~held (tx : Transaction.fee_order) =
+  measure_with (fun integer word (limits : Transaction.limits) ->
+    List.fold_left Z.add (Z.of_int (7 * word + Digestif.SHA256.digest_size))
+      [integer held; integer limits.max_fee; integer limits.vm_budget]) tx
 
 let of_tx tx bytes =
   if bytes <= 0 then invalid_arg "staging entry bytes must be positive";

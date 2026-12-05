@@ -600,7 +600,7 @@ let seed_compute store code value =
   let open Lwt.Syntax in
   let info = Circle.{
     circle_id = address;
-    runtime = Wasm_v1;
+    runtime = Wasm;
     version = 1L;
     owner = address;
     code_hash = sha256_hex code;
@@ -1312,11 +1312,35 @@ let owner_acquire state request =
   | Error reason -> fail reason
   | Ok (token, _) -> state, token
 
+let test_owner_memory () =
+  let state = owner_prepare (Owner.create ~memory_bytes:10L 4) request in
+  let call id bytes = Rpc.{execute_request with request_id = hash id; memory_bytes = bytes} in
+  let refused state request reason =
+    let after, reply = Owner.delta state (Owner.Acquire request) in
+    if after <> state || reply <> Error reason then fail "wrong memory reservation" in
+  List.iter (fun bytes -> refused state (call 'b' bytes) "resource compute memory refused")
+    [-1; 0; 11];
+  let state, first = owner_acquire state (call 'a' 4) in
+  let state, second = owner_acquire state (call 'b' 3) in
+  let over = call 'c' 4 in
+  let busy = "resource compute provider busy" in
+  refused state over busy;
+  let state, last = owner_acquire state (call 'd' 3) in
+  refused state (call 'e' 1) busy;
+  let release state token = fst (Owner.delta state (Owner.Release (token, false))) in
+  let state = release (release state second) second in
+  refused state over busy;
+  let state, newer = owner_acquire state (call 'b' 3) in
+  let state = release state second in
+  refused state (call 'e' 1) busy;
+  let state = release (release (release state last) newer) first in
+  ignore (owner_acquire state (call 'e' 10))
+
 let test_model_owner () =
   let second = Rpc.{request with graph_root = hash 'c'} in
   let third = Rpc.{request with graph_root = hash 'd'} in
   let alias = Rpc.{request with program_root = hash 'a'; model_epoch = 9L} in
-  let state = Owner.create 2 |> fun state -> owner_prepare state request
+  let state = Owner.create ~memory_bytes:limits.memory_bytes 2 |> fun state -> owner_prepare state request
     |> fun state -> owner_prepare state alias |> fun state -> owner_prepare state second in
   if List.length state.Owner.models <> 3 then fail "shared model binding was lost";
   let state, lease = owner_acquire state execute_request in
@@ -1418,6 +1442,46 @@ let test_model_cancel () =
     (fun () ->
       if Lwt.is_sleeping pause then Lwt.wakeup_later release ();
       Lwt.return_unit))
+
+let test_working_memory () =
+  let open Lwt.Syntax in
+  let entered, enter = Lwt.wait () in
+  let held, release = Lwt.wait () in
+  let done_work, finish = Lwt.wait () in
+  let base = deps (ref []) in
+  let deps = Engine.{base with execute = (fun ~model ~program ~storage call ->
+    if call.Rpc.request_id <> execute_request.request_id then
+      base.execute ~model ~program ~storage call
+    else
+      let () = Lwt.wakeup_later enter () in
+      let* () = held in
+      let* reply = base.execute ~model ~program ~storage call in
+      Lwt.wakeup_later finish ();
+      Lwt.return reply)} in
+  let size = execute_request.memory_bytes in
+  let limits = Config.{limits with lanes = 2; memory_bytes = Int64.of_int (2 * size)} in
+  let engine = Engine.create ~limits ~deps in
+  let exact = Rpc.{execute_request with request_id = hash 'a'} in
+  let over = Rpc.{exact with request_id = hash 'c'; memory_bytes = size + 1} in
+  Lwt_main.run (Lwt.finalize (fun () ->
+    let* prepared = Engine.prepare engine request in
+    if Result.is_error prepared then fail "memory model not prepared";
+    let running = Engine.execute engine execute_request in
+    let* () = entered in
+    let* result = Engine.execute engine exact in
+    if Result.is_error result then fail "exact working memory refused";
+    Lwt.cancel running;
+    let* result = Engine.execute engine over in
+    if result <> Error "resource compute provider busy" then
+      fail "pending work did not retain its memory";
+    Lwt.wakeup_later release ();
+    let* () = done_work in
+    let* result = Engine.execute engine over in
+    if Result.is_error result then fail "finished work did not release its memory";
+    Lwt.return_unit)
+    (fun () ->
+      if Lwt.is_sleeping held then Lwt.wakeup_later release ();
+      Engine.stop engine))
 
 let test_model_failure () =
   let open Lwt.Syntax in
@@ -2014,7 +2078,7 @@ let release_cache key =
     | Error reason -> fail ("native cache release failed: " ^ reason) in
   Lwt_main.run (loop ())
 
-let test_payment_flow () =
+let payment_flow ?(route = Compute_provider_case.Local) ?tensor ?(assigned = false) ?(block = false) ?(history = false) ?(timed = false) self =
   let module C = Octra_consensus.C_types in
   let module H = Octra_consensus.C_hash in
   let module P = Octra_consensus.Resource_compute_protocol in
@@ -2028,13 +2092,21 @@ let test_payment_flow () =
   let run = Lwt_main.run in
   let get = function Ok value -> value | Error reason -> fail reason in
   let key = String.make 32 '\123' in
-  let private_key = Mirage_crypto_ec.Ed25519.priv_of_octets key |> Result.get_ok in
-  let public_key = Mirage_crypto_ec.Ed25519.(pub_to_octets (pub_of_priv private_key)) in
+  let public raw = Mirage_crypto_ec.Ed25519.(pub_to_octets (pub_of_priv (Result.get_ok (priv_of_octets raw)))) in
+  let public_key = public key in
+  let payer_key = if self then key else String.make 32 '\097' in
+  let payer_pub = public payer_key in
+  let payer = Octra_core.Crypto.Address.address_from_pubkey (Base64.encode_exn payer_pub) in
+  let pay_sign msg = H.sign_ed25519 ~priv_raw:payer_key ~msg in
   let wallet = Octra_core.Crypto.Address.address_from_pubkey (Base64.encode_exn public_key) in
   let sign msg = H.sign_ed25519 ~priv_raw:key ~msg in
-  let trusted = C.make_validator_set [C.{address = wallet; pubkey = Base64.encode_exn public_key}] in
-  let validators = Anchor.raw_validator_set trusted |> get in
-  let chain_id = "compute-flow-test" in
+  let member = C.{address = wallet; pubkey = public_key} in
+  let voters = if history then Work_history.signers () else [] in
+  let validators = if history then
+    C.make_weighted_validator_set (List.map (fun m -> m, Z.one) (member :: List.map fst voters)) |> get
+    else C.make_validator_set [member] in
+  let trusted = Anchor.encoded_validator_set validators |> get in
+  let chain_id = if assigned then "octra-mainnet" else "compute-flow-test" in
   let byte value = String.make 1 (Char.chr value) in
   let rec leb value = if value < 128 then byte value
     else byte ((value land 127) lor 128) ^ leb (value lsr 7) in
@@ -2050,6 +2122,9 @@ let test_payment_flow () =
     ^ section 10 ("\002" ^ text "\000\065\000\011"
       ^ text "\000\065\128\004\065\001\016\001\026\065\128\002\065\010\016\000\026\065\000\011")
     ^ section 11 ("\001\000\065\128\002\011" ^ text "OCWS1\000\000\000\000\000") in
+  let code, output_json = match tensor with
+    | None -> code, "null"
+    | Some json -> Compute_tensor_case.program, json in
   let graph, _, fetch, _ = cache_sample "abcdefgh" [4; 4] [3; 5] 0 in
   Test_workspace.with_dir "compute-flow" (fun directory ->
     let store = run (Store.open_store ~fresh:true (Filename.concat directory "irmin")) in
@@ -2057,7 +2132,7 @@ let test_payment_flow () =
       let module Ledger = Octra_core.Ledger in
       let ledger = Ledger.create_from_store store in
       let initial = Z.of_int 20_000_000 in
-      Ledger.add_account ledger wallet initial |> get;
+      Ledger.add_account ledger payer initial |> get;
       run (Ledger.flush_dirty_lwt ledger);
       run (seed_compute store code "weights");
       run (Store.begin_epoch_batch store);
@@ -2076,24 +2151,35 @@ let test_payment_flow () =
         run (Store.save_circle_asset_body_b64 store address path_key (Base64.encode_exn asset.body))) paths;
       let info = run (Store.get_circle_info store address) |> Option.get in
       run (Store.deploy_circle store {info with browser_mode = Circle.Gateway_allowed});
+      if history then List.iter (fun (name, value) -> run (Store.set_meta store name value))
+        ["total_supply", Z.to_string initial; "current_epoch", "8"];
+      if timed then Work_money.bond ~store ~ledger ~initial ~validators
+        ((member, Mirage_crypto_ec.Ed25519.priv_of_octets key |> Result.get_ok) :: voters);
       run (Store.commit_epoch_batch store "compute model");
+      if timed then begin
+        let prior = run (Store.Store.Head.get store.store) in
+        let info = Store.Store.Info.v ~author:"opening" ~message:"work origin" 7L in
+        let fixed = run (Store.Store.Commit.v store.repo ~info ~parents:[] (Store.Store.Commit.tree prior)) in
+        run (Store.Store.Head.set store.store fixed)
+      end;
       run (Store.tag_epoch store 7);
       let snapshot = run (Store.capture_read_snapshot store) |> get in
-      let index = hash 'e' in
+      let index = if history then snd Work_history.opening_index else hash 'e' in
       let root = Octra_core.Epoch_index_commitment.folded_state_root
         ~ledger_state_root:snapshot.state_root ~epoch_index_root:index in
       let root_raw = Octra_node_runtime.Text.hex_to_string root in
+      let creator = match voters with [] -> wallet | (m, _) :: _ -> m.address in
       let header = C.{proto_version = proto_version_current; chain_id; epoch_id = 7L;
         prev_state_root = String.make 32 'p'; tx_list_hash = H.tx_list_hash [];
         receipt_root = H.receipt_root []; proposed_state_root = root_raw;
-        parent_commit_hash = Octra_net.Hash_domain.nil_hash; creator_addr = wallet;
+        parent_commit_hash = Octra_net.Hash_domain.nil_hash; creator_addr = creator;
         txid_hi = 0L; ts = 7.} in
       let proposal_id = H.proposal_id header in
       let vote = C.{chain_id; epoch_id = 7L; round = 0; vote_type = Precommit;
         proposal_id; validator = wallet; signature = ""} in
       let vote = {vote with signature = sign (H.vote_sign_bytes vote)} in
-      let finalize = C.{chain_id; epoch_id = 7L; commit_round = 0; header;
-        proposal_id; precommits = [vote]; parent_commit = None} in
+      let finalize = if history then Compute_paid_block.finalize voters None header
+        else C.{chain_id; epoch_id = 7L; commit_round = 0; header; proposal_id; precommits = [vote]; parent_commit = None} in
       let encoded = Anchor.make ~steps:[] ~finalize ~validator_set:validators |> Anchor.encode in
       let origin = Anchor.verify_origin ~max_bytes:65536 ~trusted ~chain_id
         ~epoch_id:7L ~state_root:root_raw ~set_root:(Octra_consensus.C_config.validator_set_hash validators)
@@ -2101,7 +2187,7 @@ let test_payment_flow () =
       let state_root_at epoch = if epoch = 7L then Some root_raw else None in
       let index_root_at epoch = if epoch = 7L then Some index else None in
       let limits = {limits with memory_bytes = Bill.model_limit} in
-      let deps = Engine.native_deps ~chain_id:"octra-devnet-9871-cluster" ~limits ~store ~state_root_at ~index_root_at in
+      let deps = Engine.native_deps ~chain_id ~limits ~store ~state_root_at ~index_root_at in
       let executor = run (deps.self_test ()) |> get in
       let offer = P.{chain_id; offered_epoch = 4L; expires_epoch = 15L;
         coordinator = wallet; validator_set_root = Octra_consensus.C_config.validator_set_hash validators;
@@ -2117,7 +2203,8 @@ let test_payment_flow () =
         validator_set_root = offer.validator_set_root; node_id = wallet; circle_id = address;
         model_epoch = 7L; model_state_root = root_raw; graph_root = offer.graph_root;
         model_root = offer.model_root; program_root = offer.program_root; executor_root = offer.executor_root;
-        evidence_root = String.make 32 'e'; accelerator = Cpu; lanes = 1; memory_bytes = Bill.model_limit;
+        evidence_root = Octra_node_runtime.Text.hex_to_string executor.evidence_root;
+        accelerator = Cpu; lanes = 1; memory_bytes = Bill.model_limit;
         max_request_bytes = 65536; max_response_bytes = 256; signature = String.make 64 '\000'} in
       let capability = {capability with signature = sign (Cap.sign_bytes capability)} in
       let commitment = Sel.{chain_id; offer_id = P.offer_id offer; commit_epoch = 5L;
@@ -2130,24 +2217,28 @@ let test_payment_flow () =
         model_root = offer.model_root; program_root = offer.program_root; executor_root = offer.executor_root;
         nonce = "nonce"; evidence_root = capability.evidence_root; signature = String.make 64 '\000'} in
       let reveal = {reveal with signature = sign (Sel.reveal_sign_bytes commitment reveal)} in
+      let capabilities, commitments, reveals = Work_history.evidence voters capability commitment reveal in
       let selected = Sel.select ~chain_id ~offer_id:commitment.offer_id ~target_epoch:7L
         ~challenge:(Sel.challenge ~chain_id ~source_epoch:7L ~finality_hash:root_raw)
-        ~minimum_delay:P.reveal_delay ~committee_size:1
-        ~verify_commitment_signature:(fun _ -> true) ~verify_reveal_signature:(fun _ _ -> true)
-        ~verify_evidence:(fun _ -> true) ~commitments:[commitment] ~reveals:[reveal] in
+        ~minimum_delay:P.reveal_delay ~committee_size:(min P.max_members validators.n)
+        ~verify_commitment_signature:(fun c -> Record.verify_node validators c.node_id (Sel.commitment_sign_bytes c) c.signature)
+        ~verify_reveal_signature:(fun c r -> Record.verify_node validators r.node_id (Sel.reveal_sign_bytes c r) r.signature)
+        ~verify_evidence:(fun r -> List.exists (fun (c : Cap.t) -> r.node_id = c.node_id && r.evidence_root = c.evidence_root
+          && Record.verify_node validators c.node_id (Cap.sign_bytes c) c.signature) capabilities)
+        ~commitments ~reveals in
       let request = Cert.{unit_price = Some 2L; fee_cap = Some 200000L;
         memory_bytes = Some 1048576; guest_bytes = Some 65536; fuel_limit = Some 100000;
         chain_id; epoch_id = 7L; expires_epoch = 15L; validator_set_root = offer.validator_set_root;
         selection_root = selected.root; circle_id = address; state_root = root_raw;
         model_epoch = 7L; model_state_root = root_raw; graph_root = offer.graph_root;
         model_root = offer.model_root; program_root = offer.program_root; executor_root = offer.executor_root;
-        caller = wallet; session_id = String.make 32 's'; sequence = 1L;
+        caller = payer; session_id = String.make 32 's'; sequence = 1L;
         input_hash = P.input_hash ~method_name:"predict" ~params_json:"[]";
         input_bytes = 2; max_output_bytes = 256} in
       let call = P.{request; valid_until = Some 500L; method_name = "predict"; params_json = "[]";
-        caller_public_key = public_key; caller_signature = String.make 64 '\000';
+        caller_public_key = payer_pub; caller_signature = String.make 64 '\000';
         coordinator = wallet; signature = String.make 64 '\000'} in
-      let call = {call with caller_signature = sign (P.intent_sign_bytes call)} in
+      let call = {call with caller_signature = pay_sign (P.intent_sign_bytes call)} in
       let call = {call with signature = sign (P.call_sign_bytes call)} in
       let program_at = Engine.program_checked state_root_at index_root_at store in
       let load_model = Engine.model_checked limits state_root_at index_root_at store in
@@ -2169,18 +2260,29 @@ let test_payment_flow () =
       let cold = load damaged in
       if hot <> cold || hot <> Error (Octra_core.Circle_wasm_host.Rejected "resource segment differs") then
         fail "payment cache bypassed snapshot resources";
+      if history then
+        Work_job.run ~timed ~directory ~store ~initial ~index ~origin ~trusted ~finalize ~validators ~members:voters
+          ~offer ~capabilities ~commitments ~reveals ~call ~key:payer_key ~provider:wallet ~sign
+          ~deps ~limits ~program_at ~load_model ~output:output_json
+      else (
+      let result = match route with
+        | Compute_provider_case.Receive result -> result
+        | Withdraw late -> Compute_provider_case.deliver ~cancel:late ~deps ~limits ~call ~node:wallet ~sign None
+        | Send -> Compute_provider_case.deliver ~deps ~limits ~call ~node:wallet ~sign None
+          |> Compute_provider_case.send
+        | Cells json -> Compute_provider_case.deliver ~deps ~limits ~call ~node:wallet ~sign (Some json)
+        | Local | Refuse _ ->
+          let reply = Compute_provider_case.deliver ~deps ~limits ~call ~node:wallet ~sign None in
+          if reply.output_json <> output_json then fail "provider output differs from expected cells";
+          reply in
+      let vote = result.vote and output_json = result.output_json in
       let measured = run (Engine.replay_loaded ~limits ~deps ~program_at ~load_model
         [call, Settle.request call]) |> function
         | Ok [value] -> value | Ok _ -> fail "payment replay count"
         | Error reason -> fail (Octra_core.Circle_wasm_host.error_message reason) in
-      let vote = Cert.{request_id = measured.request_id; node_id = wallet; output_hash = measured.output_hash;
-        output_bytes = measured.output_bytes; trace_root = measured.trace_root; steps = measured.steps;
-        operations = measured.operations; signature = String.make 64 '\000'} in
-      let vote = {vote with signature = sign (Cert.vote_sign_bytes vote)} in
-      let record = Record.{offer; capabilities = [capability]; commitments = [commitment];
-        reveals = [reveal]; call; results = [P.{vote; output_json = "null"}]; validators = Some validators} in
+      let record = Record.{offer; capabilities; commitments; reveals; call; results = [result]; validators = Some validators} in
       let raw = Bill.encode_request ~fuel:100000 [Record.encode record] in
-      let tx = Octra_core.Transaction.{from = wallet; to_ = Octra_core.Compute_funding.escrow;
+      let tx = Octra_core.Transaction.{from = payer; to_ = Octra_core.Compute_funding.escrow;
         amount = Z.zero; nonce = 1; ou = Bill.fee raw; timestamp = 8.; signature = "";
         public_key = None; message = Some raw; encrypted_data = None; op_type = ComputeSettle} in
       let lane = Octra_core.Resource_lanes.of_op tx.op_type in
@@ -2202,29 +2304,40 @@ let test_payment_flow () =
       let module Ledger = Octra_core.Ledger in
       let module Epoch = Octra_core.Epoch_exec in
       let anchor = ref None in
-      let fold epoch = Result.map (fun context ->
-        Epoch.{context with vm_bytes = Octra_core.Rule_graph.Active; parent = !anchor}) (Epoch.prior_fold epoch) in
+      let table = Compute_table_case.rules ~chain_id ~root in
+      let rules = if assigned then Some (table true) else None in
+      let closed = if assigned then Some (table false) else None in
+      let fold epoch = match rules with
+        | Some graph -> Octra_node_runtime.Set_rule.resolve graph ~chain_id ~parent:!anchor epoch
+        | None -> Result.map (fun context ->
+          Epoch.{context with vm_bytes = Octra_core.Rule_graph.Active; parent = !anchor}) (Epoch.prior_fold epoch) in
       let compute = Settle.make () in
-      let backend = Epoch.make_live_backend ~fold ~compute store ledger in
+      let backend = Epoch.make_live_backend ?rules ~fold ~compute store ledger in
+      let effect = if assigned then Epoch.process_compute_effect else Epoch.apply_compute_effect in
+      let view_effect = if assigned then Epoch.confirmed_process Epoch.process_standard_tx else effect in
+      let custody (backend : Epoch.backend) = match closed with
+        | None -> backend
+        | Some graph -> {backend with rules = closed; fold = Octra_node_runtime.Set_rule.resolve
+            graph ~chain_id ~parent:!anchor} in
       let env = Epoch.{chain_id; epoch_id = 8; epoch_ts = 8.; proposer_addr = wallet;
         validator_addrs = [wallet]; validator_pubkeys = [wallet, Base64.encode_exn public_key];
         prev_state_root = root; ready_state_root_at = None; ready_max_lag = 0} in
       let terms = Funding.prepare_until ~expires_epoch:500L ~call ~target:Funding.escrow ~nonce:1L |> get in
-      let permission = Funding.authorize terms ~signature:(sign (Funding.sign_bytes terms)) |> get in
+      let permission = Funding.authorize terms ~signature:(pay_sign (Funding.sign_bytes terms)) |> get in
       let header = P.header call |> get in
-      let signed tx = Octra_core.Transaction.sign_with_privkey tx (Base64.encode_exn key) in
+      let signed tx = Octra_core.Transaction.sign_with_privkey tx (Base64.encode_exn payer_key) in
       let fund = signed {tx with nonce = 1; op_type = ComputeFund; amount = Z.of_int64 terms.amount;
-        ou = Z.of_int 1_000_000; public_key = Some (Base64.encode_exn public_key);
+        ou = Z.of_int 1_000_000; public_key = Some (Base64.encode_exn payer_pub);
         message = Some (Funding.encode_request ~header permission)} in
       let next = {call with request = {call.request with sequence = 2L}} in
-      let next = {next with caller_signature = sign (P.intent_sign_bytes next)} in
+      let next = {next with caller_signature = pay_sign (P.intent_sign_bytes next)} in
       let next = {next with signature = sign (P.call_sign_bytes next)} in
       let next_header = P.header next |> get in
       let next_terms = Funding.prepare_until ~expires_epoch:500L ~call:next ~target:Funding.escrow ~nonce:2L |> get in
-      let next_auth = Funding.authorize next_terms ~signature:(sign (Funding.sign_bytes next_terms)) |> get in
+      let next_auth = Funding.authorize next_terms ~signature:(pay_sign (Funding.sign_bytes next_terms)) |> get in
       let next_fund = signed {fund with nonce = 2;
         message = Some (Funding.encode_request ~header:next_header next_auth)} in
-      let pay = signed {tx with nonce = 3; public_key = Some (Base64.encode_exn public_key)} in
+      let pay = signed {tx with nonce = 3; public_key = Some (Base64.encode_exn payer_pub)} in
       run (Store.begin_epoch_batch store);
       Ledger.begin_journal ledger |> get;
       let parent = C.{certificate = {chain_id; epoch_id = 7L; commit_round = 0;
@@ -2239,11 +2352,19 @@ let test_payment_flow () =
         fail "payment pinning accepted invalid coordinator";
       if Result.is_ok (pin (P.header {call with request = {call.request with state_root = String.make 32 'x'}} |> get) fund.ou) then
         fail "payment pinning accepted another root";
-      if run (Epoch.apply_compute_tx ~inputs:true ~backend ~env fund) <> Ok fund.ou then
+      let reserve = if assigned then Epoch.process_compute_tx else Epoch.apply_compute_tx ~inputs:true in
+      if run (reserve ~backend:(custody backend) ~env fund) <> Ok fund.ou then
         fail "payment funding transaction failed";
+      let check_hold held fees nonce =
+        let account = Ledger.find ledger payer in
+        if (Ledger.find ledger Funding.escrow).balance <> held || account.nonce <> nonce
+            || account.balance <> Z.sub (Z.sub initial held) fees
+            || Ledger.get_total_supply ledger <> Z.sub initial fees then fail "payment funding balances differ" in
+      check_hold fund.amount fund.ou 1;
       if Result.is_ok (pin header fund.ou) then fail "payment pinning accepted repeated request";
-      if run (Epoch.apply_compute_tx ~inputs:true ~backend ~env next_fund) <> Ok next_fund.ou then
+      if run (reserve ~backend:(custody backend) ~env next_fund) <> Ok next_fund.ou then
         fail "payment continuation funding failed";
+      check_hold (Z.add fund.amount next_fund.amount) (Z.add fund.ou next_fund.ou) 2;
       run (Ledger.flush_dirty_lwt ledger);
       run (Store.commit_epoch_batch store "compute pinned inputs");
       Ledger.commit_journal ledger |> get;
@@ -2252,98 +2373,237 @@ let test_payment_flow () =
       run (Store.remove_path store ["circles"]);
       run (Store.remove_path store ["compute"; "roots"]);
       run (Store.commit_epoch_batch store "compute archived state removed");
-      let compact = Filename.concat directory "restored" in
       let head = run (Store.get_commit_hash store) |> Option.get in
-      ignore (run (Store.create_compact_store store ~expected_commit:head ~target:compact) |> get);
-      let copied = run (Store.open_store compact) in
-      Fun.protect ~finally:(fun () -> run (Store.close copied)) (fun () ->
-      let store = copied in
-      let ledger = Ledger.create_from_store store in
-      let backend = Epoch.make_live_backend ~fold ~compute store ledger in
-      if Result.is_ok (run (Store.capture_read_snapshot_epoch store ~epoch_id:7L)) then
-        fail "payment history branch retained";
-      ignore (run (Cache.native_drop cached.cache.key) |> get);
       let late = Epoch.{env with epoch_id = 200; epoch_ts = 200.} in
-      let before_root = run (Store.state_hash store) in
-      let before_account = Ledger.find ledger wallet in
-      let preview_root = run (Octra_core.State_preview.with_preview
-        ~compute ~base_store:store ~base_ledger:ledger ~proof_mode:Octra_core.Rule_graph.Prior
-        ~fold ~epoch_id:200 ~proposal_id:"compute-payment" (fun view ->
+      let charged = Z.mul (Z.of_int 2) (Z.of_int64 measured.steps) in
+      let cost = if self then Z.zero else charged in
+      let balance ledger who = match Ledger.find_opt ledger who with
+        | None -> Z.zero | Some account -> account.balance in
+      let check_money ledger fees held nonce =
+        let supply = Z.sub initial fees in
+        let funds = Z.sub (Z.sub supply held) cost in
+        let account = Ledger.find ledger payer in
+        if account.balance <> funds || account.nonce <> nonce then fail "payment payer accounting differs";
+        if balance ledger wallet <> (if self then funds else charged) then fail "payment provider accounting differs";
+        if balance ledger Funding.escrow <> held then fail "payment escrow accounting differs";
+        if Ledger.get_total_supply ledger <> supply then fail "payment supply accounting differs" in
+      let applied_fees = Z.add pay.ou (Z.add fund.ou next_fund.ou) in
+      let accept store ledger backend =
+        if Result.is_ok (run (Store.capture_read_snapshot_epoch store ~epoch_id:7L)) then
+          fail "payment history branch retained";
+        ignore (run (Cache.native_drop cached.cache.key) |> get);
+        let before_root = run (Store.state_hash store) in
+        let before_account = Ledger.find ledger payer in
+        let before_provider = balance ledger wallet in
+        let before_escrow = balance ledger Funding.escrow in
+        let before_supply = Ledger.get_total_supply ledger in
+        let preview proposal_id apply = run (Octra_core.State_preview.with_preview
+          ?rules ~compute ~base_store:store ~base_ledger:ledger ~proof_mode:Octra_core.Rule_graph.Prior
+          ~fold ~epoch_id:200 ~proposal_id (fun view ->
+            let open Lwt.Syntax in
+            let* () = view.Epoch.begin_batch Octra_core.Rule_graph.Prior in
+            Ledger.begin_journal view.ledger |> get;
+            let* () = apply view in
+            let* () = view.flush_dirty () in
+            let* root = Store.get_batch_tree_hash view.store in
+            let* () = view.commit_batch () in
+            Ledger.commit_journal view.ledger |> get;
+            Lwt.return_ok root)) |> get in
+        if assigned then begin
+          let check chain_id graph epoch reason =
+            let env = Epoch.{late with chain_id; epoch_id = epoch} in
+            let gate = Octra_core.Tx_envelope.check_epoch ~rules:graph ~chain_id ~epoch:(Int64.of_int epoch) [pay] in
+            if gate <> Error reason then fail "work envelope refusal differs";
+            ignore (preview "work-closed" (fun view ->
+              let backend = Epoch.{view with rules = Some graph;
+                fold = Octra_node_runtime.Set_rule.resolve graph ~chain_id ~parent:None} in
+              let open Lwt.Syntax in
+              let* before = Store.get_batch_tree_hash backend.store in
+              let error = Error ("compute_request_refused", reason) in
+              let* result = Epoch.process_compute_tx ~backend ~env pay in
+              if result <> error then fail "work execution refusal differs";
+              let* result = Epoch.process_compute_effect ~backend ~env pay in
+              let* after = Store.get_batch_tree_hash backend.store in
+              if result <> error || after <> before || backend.ops.find_opt payer <> Some before_account
+                || backend.ops.total_supply () <> before_supply then fail "closed work changed funds";
+              Lwt.return_unit)) in
+          check chain_id (Option.get closed) 200 "compute settlement not active";
+          check chain_id (Option.get rules) 7 "compute transfers not active";
+          check "other" (Option.get rules) 200 "transaction rule network differs";
+          if Octra_core.Tx_envelope.check_epoch ?rules ~chain_id ~epoch:200L [pay] <> Ok () then
+            fail "assigned work envelope refused"
+        end;
+        let preview_root = preview "compute-paid" (fun view ->
           let open Lwt.Syntax in
-          let* () = view.Epoch.begin_batch Octra_core.Rule_graph.Prior in
-          Ledger.begin_journal view.ledger |> get;
-          let* result = Epoch.apply_compute_effect ~backend:view ~env:late pay in
-          if result <> Ok (Epoch.Confirmed pay.ou) then fail "payment preview refused";
-          let* () = view.flush_dirty () in
-          let* root = Store.get_batch_tree_hash view.store in
-          let* () = view.commit_batch () in
-          Ledger.commit_journal view.ledger |> get;
-          Lwt.return_ok root)) |> get in
-      if run (Store.state_hash store) <> before_root || Ledger.find ledger wallet <> before_account then
-        fail "payment preview changed live state";
-      run (Store.begin_epoch_batch store);
-      Ledger.begin_journal ledger |> get;
-      if run (Epoch.apply_compute_effect ~backend ~env:late pay) <> Ok (Epoch.Confirmed pay.ou) then
-        fail "payment native settlement transaction failed";
-      run (Ledger.flush_dirty_lwt ledger);
-      if run (Store.get_batch_tree_hash store) <> preview_root then
-        fail "payment preview and apply roots differ";
-      let paid = run (Funding.read store ~id:measured.request_id) |> get |> Option.get in
-      if paid.paid <> Some (200L, (List.hd bills).root) then fail "payment durable root differs";
-      if (Ledger.find ledger Funding.escrow).balance <> next_fund.amount then fail "payment escrow differs";
-      let account = Ledger.find ledger wallet in
-      if account.balance <> Z.sub initial (Z.add next_fund.amount (Z.add next_fund.ou (Z.add fund.ou pay.ou)))
-          || account.nonce <> 3 then
-        fail "payment native balances differ";
-      let repeated = signed {pay with nonce = 4} in
-      (match run (Epoch.apply_compute_effect ~backend ~env:late repeated) with
-      | Ok (Epoch.Rejected_after_fee rejected) when Z.equal rejected.fee repeated.ou -> ()
-      | _ -> fail "payment repeated proof not charged");
-      let after = Ledger.find ledger wallet in
-      if after.balance <> Z.sub account.balance repeated.ou || after.nonce <> 4
-          || (Ledger.find ledger Funding.escrow).balance <> next_fund.amount then
-        fail "payment repeated proof changed reserve";
-      let returned = signed {next_fund with op_type = ComputeReturn; amount = Z.zero;
-        nonce = 5; ou = Z.of_int 1000;
-        message = Some Digestif.SHA256.(to_hex (of_raw_string (Cert.request_id next.request)))} in
-      let expired = Epoch.{late with epoch_id = 501; epoch_ts = 501.} in
-      if run (Epoch.apply_compute_effect ~backend ~env:expired returned) <> Ok (Epoch.Confirmed returned.ou) then
-        fail "payment unused continuation refund failed";
-      if run (Store.read_tree store (Octra_core.Compute_input.input_path (Cert.request_id next.request))) <> None then
-        fail "payment refund retained input";
-      if Result.is_error (run (Octra_core.Compute_input.read store ~header)) then
-        fail "payment refund removed another request input";
-      if run (Store.read_tree store (Octra_core.Compute_input.session_path request)) = None then
-        fail "payment refund removed shared model";
-      if (Ledger.find ledger Funding.escrow).balance <> Z.zero then fail "payment refund kept reserve";
-      run (Store.commit_epoch_batch store "compute payment");
-      Ledger.commit_journal ledger |> get;
-      let refused raw = match run (compute ~store ~epoch:200L ~funded raw) with Error (Bill.Rejected _) -> ()
-        | _ -> fail "payment invalid record accepted" in
-      refused (Bill.encode_request ~fuel:99999 [Record.encode record]);
-      refused (Bill.encode_request ~fuel:100000 [Record.encode {record with results = []}]);
-      refused (Bill.encode_request ~fuel:100000 [Record.encode {record with
-        call = {call with signature = String.make 64 '\000'}}]);
-      let malformed = Bill.encode_request ~fuel:100000 [Record.encode {record with
-        call = {call with signature = String.make 64 '\000'}}] in
-      if (match verify ~lookup:(fun _ -> fail "malformed payment reached history") malformed with
-          Error (Bill.Rejected _) -> false | _ -> true) then fail "malformed payment was not rejected";
-      refused (Bill.encode_request ~fuel:100000 [Record.encode {record with validators = None}]);
-      if (match verify ~funded:(fun _ -> Lwt.return_ok (Bill.Paid 8L)) raw with
-          Error (Bill.Rejected _) -> false | _ -> true) then fail "paid replay ran";
-      if (match verify ~lookup:(fun _ -> Lwt.return_error "missing") raw with
-          Error (Bill.Unavailable _) -> false | _ -> true) then fail "missing history accepted";
-      let program_at ~epoch_id:_ ~state_root:_ ~circle_id = Lwt.return_ok Engine.{circle_id;
-        code_b64 = Base64.encode_exn code; code_hash = Digestif.SHA256.(to_hex (digest_string code));
-        runtime = "wasm_v1"} in
-      let engine _ = deps, program_at,
-        (fun ~cancel:_ _ -> Lwt.return_error (Octra_core.Circle_wasm_host.Unavailable "local pool")) in
-      if (match verify ~engine raw with Error (Bill.Unavailable _) -> false | _ -> true) then
-        fail "local failure became payment refusal";
-      let engine _ = deps, program_at,
-        (fun ~cancel:_ _ -> Lwt.return_error (Octra_core.Circle_wasm_host.Rejected "model hash")) in
-      if (match verify ~engine raw with Error (Bill.Rejected _) -> false | _ -> true) then
-        fail "model failure became local failure")))
+          let* result = view_effect ~backend:view ~env:late pay in
+          (match result with
+          | Ok (Epoch.Confirmed fee) when fee = pay.ou -> ()
+          | Error (_, reason) -> fail ("payment preview refused: " ^ reason)
+          | _ -> fail "payment preview fee differs");
+          Lwt.return_unit) in
+        if assigned then begin
+          let root = preview "work-payment" (fun view ->
+            let open Lwt.Syntax in
+            let* result = Epoch.process_compute_tx ~backend:view ~env:late pay in
+            if result <> Ok pay.ou then fail "work transaction refused";
+            Lwt.return_unit) in
+          if root <> preview_root then fail "work execution roots differ"
+        end;
+        let altered = if tensor = None then "true" else
+          String.mapi (fun i c -> if i = 1 then (if c = '9' then '0' else '9') else c) output_json in
+        let refused name result =
+          let message = Bill.encode_request ~fuel:100000 [Record.encode {record with results = [result]}] in
+          let invalid = signed {pay with ou = Bill.fee message; message = Some message} in
+          ignore (preview name (fun view ->
+            let open Lwt.Syntax in
+            let* denied = view_effect ~backend:view ~env:late invalid in
+            (match denied with
+            | Ok (Epoch.Rejected_after_fee r) when r.reason = "compute bill execution differs" && r.fee = invalid.ou -> ()
+            | _ -> fail "incorrect measured work not refused");
+            let* saved = Funding.read view.store ~id:measured.request_id in
+            let lookup who = Option.fold ~none:Z.zero ~some:(fun (a : Ledger.account) -> a.balance)
+              (view.ops.find_opt who) in
+            if (get saved |> Option.get).paid <> None || lookup Funding.escrow <> before_escrow
+                || lookup payer <> Z.sub before_account.balance invalid.ou
+                || lookup wallet <> (if self then Z.sub before_provider invalid.ou else before_provider)
+                || view.ops.total_supply () <> Z.sub before_supply invalid.ou then
+              fail "incorrect work changed payment";
+            Lwt.return_unit)) in
+        (match route with Refuse result -> refused "compute-device-refusal" result | _ -> ());
+        List.iter (fun (name, (bad : Cert.vote), output_json) ->
+          refused name P.{vote = {bad with signature = sign (Cert.vote_sign_bytes bad)}; output_json}) [
+          "compute-refused", {vote with steps = Int64.succ vote.steps}, output_json;
+          "compute-output", {vote with output_hash = P.output_hash altered}, altered;
+          "compute-trace", {vote with trace_root = Digestif.SHA256.(to_raw_string (digest_string vote.trace_root))}, output_json;
+          "compute-ops", {vote with operations = Int64.succ vote.operations}, output_json];
+        if run (Store.state_hash store) <> before_root || Ledger.find ledger payer <> before_account then
+          fail "payment preview changed live state";
+        run (Store.begin_epoch_batch store);
+        Ledger.begin_journal ledger |> get;
+        if run (effect ~backend ~env:late pay) <> Ok (Epoch.Confirmed pay.ou) then
+          fail "payment native settlement transaction failed";
+        run (Ledger.flush_dirty_lwt ledger);
+        if run (Store.get_batch_tree_hash store) <> preview_root then
+          fail "payment preview and apply roots differ";
+        let paid = run (Funding.read store ~id:measured.request_id) |> get |> Option.get in
+        if paid.paid <> Some (200L, (List.hd bills).root) then fail "payment durable root differs";
+        if (Ledger.find ledger Funding.escrow).balance <> next_fund.amount then fail "payment escrow differs";
+        check_money ledger applied_fees next_fund.amount 3;
+        run (Store.commit_epoch_batch store "compute accepted");
+        Ledger.commit_journal ledger |> get;
+        Option.get preview_root in
+      let repeat accepted store ledger backend =
+        if run (Store.state_hash store) <> accepted then fail "payment restart root differs";
+        check_money ledger applied_fees next_fund.amount 3;
+        run (Store.begin_epoch_batch store);
+        Ledger.begin_journal ledger |> get;
+        let repeated = signed {pay with nonce = 4} in
+        let next_epoch = Epoch.{late with epoch_id = 201; epoch_ts = 201.} in
+        (match run (effect ~backend ~env:next_epoch repeated) with
+        | Ok (Epoch.Rejected_after_fee r) when r.fee = repeated.ou ->
+          if r.reason <> "compute payment has no unpaid work" then fail "payment repeat refusal differs"
+        | _ -> fail "payment repeated proof not charged");
+        let fees = Z.add applied_fees repeated.ou in
+        check_money ledger fees next_fund.amount 4;
+        run (Ledger.flush_dirty_lwt ledger);
+        run (Store.commit_epoch_batch store "compute repeat");
+        Ledger.commit_journal ledger |> get;
+        run (Store.state_hash store), fees in
+      let finish active (at, fees) store ledger backend =
+        if run (Store.state_hash store) <> at then fail "payment refusal root differs";
+        check_money ledger fees next_fund.amount 4;
+        let returned = signed {next_fund with op_type = ComputeReturn; amount = Z.zero;
+          nonce = 5; ou = Z.of_int 1000;
+          message = Some Digestif.SHA256.(to_hex (of_raw_string (Cert.request_id next.request)))} in
+        let expired = Epoch.{late with epoch_id = 501; epoch_ts = 501.} in
+        if block then begin
+          Compute_paid_block.scope ~anchor:root returned;
+          let exe = Sys.executable_name in
+          let args = [|exe; "--return-scope"; root; Yojson.Safe.to_string (Octra_core.Transaction.to_yojson returned)|] in
+          if run (Lwt_process.exec ~env:(Compute_paid_block.operator_env ()) (exe, args)) <> Unix.WEXITED 0 then
+            fail "work return follows local profile"
+        end;
+        let backend = if active then backend else custody backend in
+        if assigned then begin
+          let due = {expired with epoch_id = 500; epoch_ts = 500.} in
+          run (Compute_table_case.return_at_expiry ~backend ~env:due ~tx:returned ~id:(Cert.request_id next.request)) |> get;
+          check_money ledger fees next_fund.amount 4
+        end;
+        run (Store.begin_epoch_batch store);
+        Ledger.begin_journal ledger |> get;
+        if run (effect ~backend ~env:expired returned) <> Ok (Epoch.Confirmed returned.ou) then
+          fail "payment unused continuation refund failed";
+        if run (Store.read_tree store (Octra_core.Compute_input.input_path (Cert.request_id next.request))) <> None then
+          fail "payment refund retained input";
+        if Result.is_error (run (Octra_core.Compute_input.read store ~header)) then
+          fail "payment refund removed another request input";
+        if run (Store.read_tree store (Octra_core.Compute_input.session_path request)) = None then
+          fail "payment refund removed shared model";
+        if (Ledger.find ledger Funding.escrow).balance <> Z.zero then fail "payment refund kept reserve";
+        let fees = Z.add fees returned.ou in
+        check_money ledger fees Z.zero 5;
+        run (Ledger.flush_dirty_lwt ledger);
+        run (Store.commit_epoch_batch store "compute payment");
+        Ledger.commit_journal ledger |> get;
+        let refused raw = match run (compute ~store ~epoch:200L ~funded raw) with Error (Bill.Rejected _) -> ()
+          | _ -> fail "payment invalid record accepted" in
+        refused (Bill.encode_request ~fuel:99999 [Record.encode record]);
+        refused (Bill.encode_request ~fuel:100000 [Record.encode {record with results = []}]);
+        refused (Bill.encode_request ~fuel:100000 [Record.encode {record with
+          call = {call with signature = String.make 64 '\000'}}]);
+        let malformed = Bill.encode_request ~fuel:100000 [Record.encode {record with
+          call = {call with signature = String.make 64 '\000'}}] in
+        if (match verify ~lookup:(fun _ -> fail "malformed payment reached history") malformed with
+            Error (Bill.Rejected _) -> false | _ -> true) then fail "malformed payment was not rejected";
+        refused (Bill.encode_request ~fuel:100000 [Record.encode {record with validators = None}]);
+        if (match verify ~funded:(fun _ -> Lwt.return_ok (Bill.Paid 8L)) raw with
+            Error (Bill.Rejected _) -> false | _ -> true) then fail "paid replay ran";
+        if (match verify ~lookup:(fun _ -> Lwt.return_error "missing") raw with
+            Error (Bill.Unavailable _) -> false | _ -> true) then fail "missing history accepted";
+        let program_at ~epoch_id:_ ~state_root:_ ~circle_id = Lwt.return_ok Engine.{circle_id;
+          code_b64 = Base64.encode_exn code; code_hash = Digestif.SHA256.(to_hex (digest_string code));
+          runtime = "wasm_v1"} in
+        let engine _ = deps, program_at,
+          (fun ~cancel:_ _ -> Lwt.return_error (Octra_core.Circle_wasm_host.Unavailable "local pool")) in
+        if (match verify ~engine raw with Error (Bill.Unavailable _) -> false | _ -> true) then
+          fail "local failure became payment refusal";
+        let engine _ = deps, program_at,
+          (fun ~cancel:_ _ -> Lwt.return_error (Octra_core.Circle_wasm_host.Rejected "model hash")) in
+        if (match verify ~engine raw with Error (Bill.Rejected _) -> false | _ -> true) then
+          fail "model failure became local failure";
+        run (Store.state_hash store), fees in
+      let complete active compact =
+        ignore (run (Store.create_compact_store store ~expected_commit:head ~target:compact) |> get);
+        let opened action =
+          let copy = run (Store.open_store compact) in
+          Fun.protect ~finally:(fun () -> run (Store.close copy)) (fun () ->
+            let ledger = Ledger.create_from_store copy in
+            action copy ledger (Epoch.make_live_backend ?rules ~fold ~compute copy ledger)) in
+        let accepted = opened accept in
+        let denied = opened (repeat accepted) in
+        let closed, fees = opened (finish active denied) in
+        opened (fun store ledger _ ->
+          check_money ledger fees Z.zero 5;
+          let deposit id = run (Funding.read store ~id) |> get |> Option.get in
+          if (deposit measured.request_id).paid <> Some (200L, (List.hd bills).root)
+              || (deposit (Cert.request_id next.request)).returned_epoch <> Some 501L
+              || run (Store.state_hash store) <> closed then fail "payment records differ on restart");
+        accepted, fst denied, closed in
+      let live = complete false (Filename.concat directory "restored") in
+      if complete true (Filename.concat directory "replay") <> live then fail "payment replay roots differ";
+      let leader_key = if self then key else String.make 32 '\098' in
+      let leader_pub = Base64.encode_exn (public leader_key) in
+      let leader = Octra_core.Crypto.Address.address_from_pubkey leader_pub in
+      let fee_env = Epoch.{late with proposer_addr = leader; validator_addrs = [leader];
+        validator_pubkeys = [leader, leader_pub]} in
+      if block || not assigned then Compute_fee_case.check ~block:(if block then Some root else None)
+        ~store ~ledger ~fold ~compute ~env:fee_env ~leader_key ~provider:wallet
+        ~pay ~signed ~held:fund.amount ~charged ~bill:(measured.request_id, (List.hd bills).root) ~directory;
+      Printf.printf "test = payment_replay self = %b steps = %Ld charge = %s refund = %s\n%!"
+        self measured.steps (Z.to_string charged) (Z.to_string (Z.sub fund.amount charged)))))
+
+let test_payment_flow () =
+  List.iter (fun self -> payment_flow self; payment_flow ~tensor:Compute_tensor_case.expected self) [false; true]
 
 let test_cache_stream () =
   let body = String.init 37 (fun index -> Char.chr index) in
@@ -2652,6 +2912,90 @@ let test_cache_alloc () =
   if allocated > limit then fail "stream allocated a full shard"
 
 let () =
+  if Array.length Sys.argv = 4 && Sys.argv.(1) = "--return-scope" then begin
+    let tx = Yojson.Safe.from_string Sys.argv.(3) |> Octra_core.Tx_payload.decode_final |> Compute_paid_block.ok in
+    if tx.op_type <> ComputeReturn || not (Octra_core.Transaction.bft_consensus_admits_op tx.op_type) then
+      fail "wide profile did not admit return";
+    Compute_paid_block.scope ~anchor:Sys.argv.(2) tx;
+    exit 0
+  end;
+  if Array.length Sys.argv = 6 && Sys.argv.(1) = "--work-permits" then begin
+    let module Block = Compute_paid_block in
+    let record = Block.read Sys.argv.(3) in
+    let pay = List.hd record.txs_json |> Yojson.Safe.from_string |> Octra_core.Tx_payload.decode_final |> Block.ok in
+    Octra_core.Tx_signature.check Historical pay |> Block.ok;
+    Block.need "wide profile did not admit work" (pay.op_type = ComputeSettle && Octra_core.Transaction.bft_consensus_admits_op pay.op_type);
+    Block.scope ~anchor:Sys.argv.(4) pay;
+    exit 0
+  end;
+  if Array.length Sys.argv = 6 && List.mem Sys.argv.(1) ["--read-work"; "--read-closed"] then begin
+    let settle = Sys.argv.(1) = "--read-work" in
+    (try Compute_paid_block.replay ~settle Sys.argv.(2) Sys.argv.(3) Sys.argv.(4) Sys.argv.(5)
+    with Failure why ->
+      if why = "finality state root mismatch" then exit 3;
+      if why = "finality qc is invalid at epoch = 200 reason = quorum" then exit 5;
+      if why = "catchup transaction envelope: compute settlement not active" then exit 4;
+      failwith why);
+    exit 0
+  end;
+  if Array.length Sys.argv = 4 && Sys.argv.(1) = "--fund-scope" then begin
+    let block = Compute_paid_block.read (Filename.concat Sys.argv.(2) "fund.block") in
+    let tx = List.hd block.txs_json |> Yojson.Safe.from_string |> Octra_core.Tx_payload.decode_final |> Compute_paid_block.ok in
+    Compute_paid_block.need "wide profile did not admit deposit" (Octra_core.Transaction.bft_consensus_admits_op tx.op_type);
+    Work_history.funding_scope ~anchor:Sys.argv.(3) tx;
+    exit 0
+  end;
+  if Array.length Sys.argv = 7 && Sys.argv.(1) = "--resume-order" then begin
+    (try Work_history.resumed ~packet:Sys.argv.(6) ~directory:Sys.argv.(2) ~anchor:Sys.argv.(3) ~origin:Sys.argv.(4) Sys.argv.(5)
+     with Failure why when why = "opening file digest differs" -> exit 6);
+    exit 0
+  end;
+  if Array.length Sys.argv = 9 && Sys.argv.(1) = "--read-deposit" then begin
+    (try Work_history.replay ~packet:Sys.argv.(8) ~directory:Sys.argv.(2) ~index:Sys.argv.(3) ~anchor:Sys.argv.(4)
+      ~pin:Sys.argv.(5) Sys.argv.(6) Sys.argv.(7) with Failure why ->
+      if why = "epoch_id chain break at 9: expected = 8 got = 9" then exit 4;
+      if String.starts_with ~prefix:"tx hash mismatch at epoch = 8:" why then exit 5;
+      failwith why);
+    exit 0
+  end;
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--work-history" then begin
+    List.iter (fun timed -> List.iter (payment_flow ~timed ~assigned:true ~history:true ~tensor:Compute_tensor_case.expected)
+      [false; true]) [false; true];
+    print_endline "status = pass test = work_history";
+    exit 0
+  end;
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--work-block" then begin
+    List.iter (payment_flow ~assigned:true ~block:true ~tensor:Compute_tensor_case.expected) [false; true];
+    print_endline "status = pass test = work_block";
+    exit 0
+  end;
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--work-table" then begin
+    List.iter (payment_flow ~assigned:true ~tensor:Compute_tensor_case.expected) [false; true];
+    print_endline "status = pass test = work_table";
+    exit 0
+  end;
+  if Array.length Sys.argv = 3 && List.mem Sys.argv.(1)
+    ["--tensor-provide"; "--tensor-verify"; "--tensor-refusal"; "--tensor-withdraw"; "--tensor-late"] then begin
+    let self = match Sys.argv.(2) with "self" -> true | "separate" -> false | _ -> fail "unknown payment roles" in
+    let route = match Sys.argv.(1) with
+      | "--tensor-provide" -> Compute_provider_case.Send
+      | "--tensor-withdraw" -> Withdraw false
+      | "--tensor-late" -> Withdraw true
+      | "--tensor-refusal" -> Refuse (Compute_provider_case.read (read_line ()))
+      | _ -> Receive (Compute_provider_case.read (read_line ())) in
+    (try payment_flow ~route ~tensor:Compute_tensor_case.expected self with Compute_provider_case.Sent -> ());
+    exit 0
+  end;
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--tensor-input" then begin
+    print_endline (Yojson.Safe.to_string Compute_tensor_case.input);
+    exit 0
+  end;
+  if Array.length Sys.argv = 3 && Sys.argv.(1) = "--tensor-payment" then begin
+    let cells = Compute_tensor_case.read Sys.argv.(2) in
+    List.iter (payment_flow ~route:(Cells cells) ~tensor:Compute_tensor_case.expected) [false; true];
+    print_endline "status = pass test = tensor_payment";
+    exit 0
+  end;
   if Array.length Sys.argv = 2 && Sys.argv.(1) = "--graph" then begin
     test_cache_roots ();
     print_endline "status = pass test = graph_stack";
@@ -2674,12 +3018,14 @@ let () =
     exit 0
   end;
   test_model_owner ();
+  test_owner_memory ();
   test_model_handle ();
   test_build_handle ();
   test_prepare_hold ();
   test_model_eviction ();
   test_two_active_models ();
   test_model_cancel ();
+  test_working_memory ();
   test_model_failure ();
   test_model_timeout ();
   test_model_pressure ();

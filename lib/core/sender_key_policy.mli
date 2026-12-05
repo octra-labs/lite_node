@@ -21,3 +21,6 @@ val decide :
   stored:string option ->
   carried:string option ->
   decision
+
+val resolve : ?activation_epoch:int -> (int -> Private_result_policy.t) option -> int -> Private_result_policy.t
+val for_result : mode:Private_result_policy.t -> stored:string option -> carried:string option -> decision

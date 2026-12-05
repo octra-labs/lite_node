@@ -15,6 +15,39 @@ module H = Octra_consensus.C_hash
 
 let expect label ok = if not ok then failwith label
 let unwrap = function Ok value -> value | Error error -> failwith error
+let callback_code () =
+  let request = Core.Circle_wasm_codec.encode_request ~method_name:"call_value" [] |> unwrap in
+  let byte value = String.make 1 (Char.chr value) in
+  let rec number limit value =
+    if value < limit then byte value
+    else byte ((value land 127) lor 128) ^ number limit (value lsr 7) in
+  let size = number 128 in
+  let string value = size (String.length value) ^ value in
+  let vector values = size (List.length values) ^ String.concat "" values in
+  let section tag value = byte tag ^ string value in
+  let const value = "\065" ^ number 64 value in
+  let export name kind index = string name ^ byte kind ^ size index in
+  let data = request ^ "paid" in
+  let update = const 0 ^ const (String.length request) ^ const 1024 ^ const 64
+    ^ "\016\000\033\002"
+    ^ const (String.length request) ^ const 4 ^ const 1024 ^ "\032\002\016\001\026"
+    ^ const 1024 ^ "\032\002\016\002\026" ^ const 0 in
+  String.concat "" [
+    "\000asm\001\000\000\000";
+    section 1 (vector ["\096\004\127\127\127\127\001\127";
+      "\096\002\127\127\001\127"; "\096\001\127\001\127"]);
+    section 2 (vector [string "octra" ^ string "host_circle_invoke" ^ "\000\000";
+      string "octra" ^ string "host_kv_put" ^ "\000\000";
+      string "octra" ^ string "host_response_write" ^ "\000\001"]);
+    section 3 (vector [size 2; size 1]);
+    section 5 (vector ["\001\001\001"]);
+    section 7 (vector [export "memory" 2 0; export "octra_alloc" 0 3;
+      export "octra_update" 0 4]);
+    section 10 (vector [string ("\000" ^ const 4096 ^ "\011");
+      string ("\001\001\127" ^ update ^ "\011")]);
+    section 11 (vector ["\000\065\000\011" ^ string data]);
+  ]
+
 let chain = "octra-devnet-9871-cluster"
 let config = String.make 64 'c'
 
@@ -40,11 +73,11 @@ let identity index =
   let address = Core.Crypto.Address.address_from_pubkey (Base64.encode_exn public) in
   {address; secret; public}
 
-let make_parent ?(txs = []) ?(state_root = String.make 32 'b') epoch identities =
+let make_parent ?(chain_id = chain) ?(txs = []) ?(state_root = String.make 32 'b') epoch identities =
   let validator_set = CT.make_validator_set (List.map (fun (item : identity) ->
     CT.{address = item.address; pubkey = item.public}) identities) in
   let header = CT.{
-    proto_version = proto_version_current; chain_id = chain; epoch_id = epoch;
+    proto_version = proto_version_current; chain_id; epoch_id = epoch;
     prev_state_root = String.make 32 'a'; tx_list_hash = C.tx_list_hash (List.map T.hash txs);
     receipt_root = H.receipt_root []; proposed_state_root = state_root;
     parent_commit_hash = Octra_net.Hash_domain.nil_hash;
@@ -52,11 +85,11 @@ let make_parent ?(txs = []) ?(state_root = String.make 32 'b') epoch identities 
   } in
   let proposal_id = H.proposal_id header in
   let precommits = List.map (fun (item : identity) ->
-    let vote = CT.{chain_id = chain; epoch_id = epoch; round = 0; vote_type = Precommit;
+    let vote = CT.{chain_id; epoch_id = epoch; round = 0; vote_type = Precommit;
       proposal_id; validator = item.address; signature = ""} in
     {vote with signature = Mirage_crypto_ec.Ed25519.sign ~key:item.secret
       (H.vote_sign_bytes vote)}) identities in
-  CT.{validator_set; certificate = {chain_id = chain; epoch_id = epoch;
+  CT.{validator_set; certificate = {chain_id; epoch_id = epoch;
     commit_round = 0; header; proposal_id; precommits}}
 
 let signed ?(ou = 100_000) identity ~op_type ~to_ ~nonce ~message ~method_ =
@@ -126,13 +159,37 @@ Program CircleRetry {
   Option.iter failwith compiled.error;
   install store owner ("oct" ^ String.make 44 '2') Core.Circles.Octb compiled.bytecode
 
-let host_inputs request =
+let range_inputs input =
+  let raw = In_channel.with_open_bin input In_channel.input_all in
+  expect "range input digest differs" (Digestif.SHA256.(to_hex (digest_string raw))
+    = "57fa6b9809d67f78c3414ac4f24807616951ef0e6b6b506ec9573a20485d35de");
+  In_channel.with_open_bin input (fun stream ->
+    let fields = List.map (fun name ->
+      let size = input_binary_int stream in
+      expect "range input too large" (size > 0 && size <= 8 * 1024 * 1024);
+      name, really_input_string stream size) ["key"; "cipher"; "proof"; "point"; "digest"] in
+    expect "range input has extra bytes" (match input_char stream with
+      | _ -> false | exception End_of_file -> true);
+    fields)
+
+let change_inner proof =
+  expect "range proof encoding differs" (String.length proof >= 366
+    && String.sub proof 0 6 = "PVAC\003\007");
+  let rounds = String.get_int64_le proof 358 in
+  expect "range proof rounds differ" (rounds = 19L);
+  let offset = 366 + (64 * Int64.to_int rounds) in
+  expect "range proof scalar missing" (String.length proof >= offset + 32);
+  let zero = String.make 32 '\000' in
+  let scalar = if String.sub proof offset 32 = zero then "\001" ^ String.sub zero 1 31 else zero in
+  String.sub proof 0 offset ^ scalar ^ String.sub proof (offset + 32) (String.length proof - offset - 32)
+
+let host_inputs ?(prefix = "input_") request =
   List.init ((String.length request + 65_535) / 65_536) (fun index ->
     let offset = index * 65_536 in
-    "input_" ^ string_of_int index,
+    prefix ^ string_of_int index,
     String.sub request offset (min 65_536 (String.length request - offset)))
 
-let host_code ?request ?(checked = false) ?(stored = false) ?(following = []) () =
+let host_code ?request ?later ?(checked = false) ?(stored = false) ?(following = []) () =
   let request = match request with Some request -> request | None ->
     let key, _ = Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (Bytes.make 32 '\071') in
     Core.Circle_wasm_codec.encode_request ~method_name:"fhe_verify_zero"
@@ -150,24 +207,29 @@ let host_code ?request ?(checked = false) ?(stored = false) ?(following = []) ()
   let export name kind index = string name ^ byte kind ^ size index in
   let body instructions = string ("\000" ^ instructions ^ "\011") in
   let requests = request :: following in
+  if Option.is_some later && (not checked || not stored || following <> []) then invalid_arg "stored request pair required";
   if List.length requests > 8 then invalid_arg "host calls";
   let request = String.concat "" requests in
   let length = String.length request in
   let key_pos = if stored then 0 else length in
   let key = if checked then "paid" else "counter" in
   let inputs = if stored then host_inputs request else [] in
+  let second = Option.fold ~none:[] ~some:(host_inputs ~prefix:"next_") later in
   let data = (if stored then "" else request) ^ key ^ "1"
-    ^ String.concat "" (List.map fst inputs) in
+    ^ String.concat "" (List.map fst (inputs @ second)) in
   let data_end = String.length data in
   let request_pos = if stored then data_end + 32 else 0 in
-  let result_pos = if stored then request_pos + length + 32 else data_end + 32 in
-  let _, _, loads = List.fold_left (fun (key_offset, output_offset, loads) (name, value) ->
-    let count = String.length value in
-    let load = const key_offset ^ const (String.length name) ^ const output_offset ^ const count
-      ^ "\016\002" ^ const count ^ "\071\004\064\000\011" in
-    key_offset + String.length name, output_offset + count, load :: loads)
-    (String.length key + 1, request_pos, []) inputs in
-  let load = String.concat "" (List.rev loads) in
+  let size_max = Option.fold ~none:length ~some:(fun raw -> max length (String.length raw)) later in
+  let result_pos = if stored then request_pos + size_max + 32 else data_end + 32 in
+  let loads start fields =
+    let last, _, seq = List.fold_left (fun (key_offset, output_offset, loads) (name, value) ->
+      let count = String.length value in
+      let load = const key_offset ^ const (String.length name) ^ const output_offset ^ const count
+        ^ "\016\002" ^ const count ^ "\071\004\064\000\011" in
+      key_offset + String.length name, output_offset + count, load :: loads)
+      (start, request_pos, []) fields in
+    last, String.concat "" (List.rev seq) in
+  let next, load = loads (String.length key + 1) inputs in
   let put pointer length = const key_pos ^ const (String.length key)
     ^ const pointer ^ const length ^ "\016\001\026" in
   let invoke offset length = if checked then
@@ -179,6 +241,13 @@ let host_code ?request ?(checked = false) ?(stored = false) ?(following = []) ()
   let _, calls = List.fold_left (fun (offset, calls) request ->
     let length = String.length request in
     offset + length, invoke offset length :: calls) (request_pos, []) requests in
+  let execute = match later with
+    | None -> put (key_pos + String.length key) 1 ^ load ^ String.concat "" (List.rev calls)
+    | Some other ->
+      let _, read = loads next second in
+      const key_pos ^ const (String.length key) ^ const result_pos ^ const 10 ^ "\016\002"
+      ^ const 10 ^ "\070\004\064" ^ read ^ invoke request_pos (String.length other)
+      ^ "\005" ^ load ^ invoke request_pos length ^ "\011" in
   String.concat "" [
     "\000asm\001\000\000\000";
     section 1 (vector ["\096\002\127\127\001\127"; "\096\001\127\001\127";
@@ -193,8 +262,7 @@ let host_code ?request ?(checked = false) ?(stored = false) ?(following = []) ()
     section 7 (vector [export "memory" 2 0; export "octra_alloc" 0 (if stored then 3 else 2);
       export "octra_update" 0 (if stored then 4 else 3)]);
     section 10 (vector [body (const data_end);
-      body (put (key_pos + String.length key) 1 ^ load
-        ^ String.concat "" (List.rev calls) ^ const 0)]);
+      body (execute ^ const 0)]);
     section 11 (vector ["\000" ^ const 0 ^ "\011" ^ string data]);
   ]
 
@@ -217,25 +285,90 @@ let test_host_reason () =
      "secret\nreason = injected", "native_other"];
   let tx = signed (identity 1) ~op_type:T.CircleCall ~to_:(identity 8).address
     ~nonce:1 ~message:"[]" ~method_:(Some "accept") in
-  let invoke action = Lwt_main.run (Shell.circle_work ~epoch:123 ~tx action) in
+  let invoke action = Lwt_main.run (Shell.tx_work ~epoch:123 ~tx ~capture:true
+    ~circle:action (fun () -> failwith "expected circle capture")) in
   expect "host wrapper changed success" (invoke (fun () -> Lwt.return 7) = 7);
-  List.iter (fun error ->
+  List.iter (fun resource ->
     expect "host wrapper changed resource" (try
+      ignore (invoke (fun () -> Lwt.fail (Core.Exec_resource.Unavailable resource)));
+      false
+    with Core.Exec_resource.Exhausted (hash, cause) -> hash = T.hash tx && cause = resource))
+    Core.Exec_resource.[Memory; Stack; Time];
+  List.iter (fun error ->
+    expect "host wrapper changed error" (try
       ignore (invoke (fun () -> Lwt.fail error)); false
     with caught -> caught = error))
-    [Core.Exec_resource.Unavailable Memory; Core.Exec_resource.Unavailable Stack;
-     Core.Exec_resource.Unavailable Time; Lwt.Canceled; Failure "test"];
+    [Lwt.Canceled; Failure "test"];
   List.iter (fun reason ->
     expect "host refusal became transaction result" (try
       ignore (invoke (fun () -> Lwt.fail
         (Octra_circle_runtime.Circle_exec.Execution_unavailable reason)));
       false
-    with Core.Exec_resource.Unavailable Host -> true))
-    ["hfhe verifier busy"; "secret\nreason = injected"]
+    with Core.Exec_resource.Exhausted (hash, Host) -> hash = T.hash tx))
+    ["hfhe verifier busy"; "secret\nreason = injected"];
+  List.iter (fun op_type ->
+    let item = {tx with T.op_type} in
+    List.iter (fun capture ->
+      let route () = Lwt.return (Error "ordinary refusal") in
+      let direct = capture && op_type = T.CircleCall in
+      let other () = failwith "unexpected execution route" in
+      let run action = Lwt_main.run (Shell.tx_work ~epoch:123 ~tx:item ~capture
+        ~circle:(if direct then action else other) (if direct then other else action)) in
+      let later error () =
+        let open Lwt.Syntax in
+        let* () = Lwt.pause () in
+        Lwt.fail error in
+      List.iter (fun error ->
+        expect "worker reply changed error" (match run (later error) with
+          | _ -> false
+          | exception caught -> caught = error))
+        [Lwt.Canceled; Failure "worker reply"];
+      expect "worker reply lost its transaction" (match run (later
+        (Octra_circle_runtime.Circle_exec.Execution_unavailable "circle session busy")) with
+        | exception Core.Exec_resource.Exhausted (hash, Host) -> hash = T.hash item
+        | exception _ -> false
+        | _ -> false);
+      expect "changed execution result" (run route = Error "ordinary refusal");
+      expect "unavailable work lost its transaction" (try
+        ignore (run (fun () -> raise (Octra_circle_runtime.Circle_exec.Execution_unavailable
+          "circle session busy"))); false
+      with
+      | Core.Exec_resource.Exhausted (hash, cause) -> hash = T.hash item && cause = Host
+      | Octra_circle_runtime.Circle_exec.Execution_unavailable _ -> false)) [false; true])
+    [T.LegacyCall; T.ProgramExec; T.CircleCall]
 
 let root_raw root =
   let root = Core.Epoch_index_commitment.root_hex root in
   String.init 32 (fun i -> Char.chr (int_of_string ("0x" ^ String.sub root (2 * i) 2)))
+
+let check_host_debit ~store ~ledger ~env item dependent payment =
+  let module Work = Core.Exec_resource in
+  let module Shell = Node.Consensus_proposal_preview_shell in
+  let env = {env with X.chain_id = "octra-test"; epoch_id = 12} in
+  let execute txs = Core.State_preview.with_preview ~base_store:store ~base_ledger:ledger
+    ~proof_mode:G.Prior ~fold:X.prior_fold ~epoch_id:env.epoch_id ~proposal_id:"host-debit"
+    (fun backend -> X.run_core ~reward:None ~preverify:None ~backend ~env ~txs
+      ~process_tx:(fun ~backend ~env:_ tx -> Shell.tx_work ~epoch:env.epoch_id ~tx
+        ~capture:true ~circle:(fun () -> failwith "unexpected capture") (fun () ->
+          let open Lwt.Syntax in
+          expect "dependent was executed" (tx <> dependent);
+          expect "preview debit failed" (L.debit backend.X.ledger tx.from tx.ou tx.nonce = Ok ());
+          let* () = S.set_meta backend.store tx.from (string_of_int tx.nonce) in
+          if tx = item then
+            let* () = Lwt.pause () in
+            Lwt.fail (Octra_circle_runtime.Circle_exec.Execution_unavailable "circle session busy")
+          else Lwt.return_ok (X.Confirmed tx.ou)))) in
+  let inputs = [item; dependent; payment] in
+  let held = ref [] in
+  let selected, partial = Lwt_main.run (Work.preview ~accept:(fun () -> true)
+    ~defer:(fun hash cause -> held := (hash, cause) :: !held) (fun () -> execute inputs)) in
+  expect "host hold differs" (partial && !held = [T.hash item, Work.Host]);
+  let selected = unwrap selected in
+  expect "host debit not restored" (Ok selected = Lwt_main.run (execute [payment]));
+  expect "host refusal charged" (selected.X.artifacts.confirmed = [payment, 0]
+    && selected.artifacts.rejected = [] && Z.equal selected.artifacts.confirmed_fees payment.ou);
+  expect "incomplete execution verified" (try ignore (Lwt_main.run (execute inputs)); false
+    with Work.Exhausted (hash, Host) -> hash = T.hash item)
 
 let test_work () =
   let module Lane = Core.Resource_lanes in
@@ -247,7 +380,7 @@ let test_work () =
   expect "empty usage loses lane consumption"
     (consume Gate.check_work [tx; {tx with nonce = 2}]
      = Error "lane_budget:circle_compute:tx_count");
-  let state = Octra_vm.Contract_vm.create_state ~caller:tx.from ~origin:tx.from
+  let state = Octra_vm.Program_vm.create_state ~caller:tx.from ~origin:tx.from
     ~address:tx.to_ ~value:Z.zero ~storage:(Hashtbl.create 1) () in
   let floor = state.effort_limit in
   expect "constructor allowance differs" (floor = Lane.vm_floor);
@@ -431,8 +564,8 @@ let test_turn () =
     [-1L; 8L; 10L; 11L; 12L; Int64.max_int];
   let previous txs = make_parent ~txs 11L [who] in
   let prior = previous [circle] in
-  let lookup pid =
-    expect "parent lookup identity differs" (pid = prior.certificate.proposal_id);
+  let lookup header =
+    expect "parent lookup identity differs" (header = prior.certificate.header);
     Some [circle] in
   expect "parent circle not recognized"
     (Turn.previous ~chain_id:chain ~epoch:12L ~lookup (Some prior) = Some true);
@@ -505,12 +638,12 @@ program WorkCase {
 }
 |} in
       expect "work program failed compilation" (code.error = None);
-      Lwt_main.run (S.deploy_contract store ~address:program ~owner:caller.address
+      Lwt_main.run (S.deploy_program store ~address:program ~owner:caller.address
         ~ctype:"CUSTOM" ~version:"1" ~check:"binary"
         ~code_hash:(Core.Circles.sha256_hex code.bytecode)
         ~bytecode_b64:(Base64.encode_exn code.bytecode));
       let wasm = install store caller.address ("oct" ^ String.make 44 '3')
-        Core.Circles.Wasm_v1 (host_code ()) in
+        Core.Circles.Wasm (host_code ()) in
       let root = Lwt_main.run (L.hash ledger) in
       let commit = Lwt_main.run (S.get_commit_hash store) in
       let parent = make_parent ~state_root:(root_raw root) (Int64.of_int (epoch - 1)) validators in
@@ -541,7 +674,7 @@ program WorkCase {
         ~private_result_policy:(fun _ -> Core.Private_result_policy.Recoverable)
         ~max_fhe:1 ~max_stealth:1 store ledger in
       let preview_runtime = Node.Consensus_proposal_preview_shell.{
-        chain_id = chain; program_trust = Octra_vm.Program_trust.empty; backend;
+        chain_id = chain; rules; backend;
         ready_state_root_at = (fun _ -> failwith "preview read local history");
         ready_max_lag = 0; warn = (fun error -> failwith error)} in
       let execute = Node.Consensus_proposal_preview_shell.run preview_runtime in
@@ -763,7 +896,7 @@ program WorkCase {
         } in
         let sign_fn = Mirage_crypto_ec.Ed25519.sign ~key:proposer.secret in
         let driver_read_deps = Node.Consensus_driver_read.{
-          chain_id = chain; get_epoch_json = (fun _ -> None);
+          chain_id = chain; get_epoch_json = (fun _ -> None); root_at = (fun _ -> None);
           epoch_time = (fun _ -> Some 1.); get_tx_by_txid = (fun _ -> None);
           read_receipts = (fun _ -> []); root_to_raw32 = root_raw;
           reward_source = (fun _ _ -> Error "not stored");
@@ -771,7 +904,8 @@ program WorkCase {
           lookup_bundle = Cache.peek_raw bundles;
         } in
         let config = Node.Consensus_driver_wiring.node_driver_config {
-          prepare_at; standard; chain_id = chain; my_addr = proposer.address;
+          method_preview = Node.Consensus_proposal_preview_shell.members preview_runtime ~capture:true ~catch_exn:true;
+          proposal_fees = Octra_core.Fee_state.block store; rules = None; prepare_at; standard; chain_id = chain; my_addr = proposer.address;
           sign_fn; validator_set; gates; proposal_limits = limits;
           read_local_root_raw = (fun () -> Lwt.return (root_raw root));
           read_local_ledger_root_raw = (fun () -> Lwt.return root);
@@ -856,7 +990,8 @@ program WorkCase {
       let check_work () =
         expect "proposal exceeded preview credits" (List.length !captures <= 6)
       in
-      let run ?next ?fault ?(live = false) ?(starved = []) ?(after_refusal = false)
+      let missing_work tx = Lwt.fail (Core.Exec_resource.Exhausted (T.hash tx, Memory)) in
+      let run ?next ?fault ?(live = false) ?(starved = []) ?(missing_work = missing_work) ?(after_refusal = false)
           ?(after_preview = false) ?(held = []) ?(resume = false) ?(cut = false)
           ?(busy = false) ?(local_failure = false) ?(ordered = false) ?(cached = true) ?(rejects = 0)
           ?(removed = []) ?(drain = false)
@@ -894,8 +1029,8 @@ program WorkCase {
               if circles then txs else Node.Circle_refill.without txs)
             | Some _ -> adapters.staging_epoch_txs);
           parent_commit = (fun ~epoch_id:_ -> Ok (Some parent));
-          parent_txs = (fun pid ->
-            expect "proposal used another parent bundle" (pid = parent.certificate.proposal_id);
+          parent_txs = (fun header ->
+            expect "proposal used another parent bundle" (header = parent.certificate.header);
             if missing then None else Some history);
           proposer = (fun () -> proposer.address); validator_pubkeys = (fun _ -> pubkeys);
           build_preverify_once = (fun ~state_root ~tx_hashes inputs ->
@@ -905,8 +1040,7 @@ program WorkCase {
           preview;
           frozen_bundle = (fun _ -> !frozen);
           freeze = (fun _ bundle -> frozen := Some bundle);
-          store_bundle = (fun ~proposal_id:_ ~tx_hashes ~txs ~receipts_json ->
-            bundles := Some (tx_hashes, txs, receipts_json));
+          publish_bundle = (fun block -> bundles := Some (block.tx_hashes, block.txs, block.receipts_json); Ok ());
         } in
         let unavailable = ref true in
         let checking = ref true in
@@ -920,7 +1054,7 @@ program WorkCase {
             && (not after_refusal || !drops <> [])) request.C.txs with
           | Some tx ->
             captures := request :: !captures;
-            Lwt.fail (Core.Exec_resource.Exhausted (T.hash tx, Memory))
+            missing_work tx
           | None ->
             Lwt.map (Result.map (fun result ->
               match fault with
@@ -984,7 +1118,7 @@ program WorkCase {
             | Some value -> Core.Set_fold.read_parent ~chain_id:chain value
               |> Result.map (fun _ -> ())
             | None -> Error "missing parent");
-          cached_bundle = (fun ~proposal_id:_ ->
+          cached_bundle = (fun ~header:_ ->
             if not cached then None else Some Node.Consensus_bundle_fetch.{
               txs = confirmed; receipts_json = receipts; rejections = prepared.rejections});
         } in
@@ -1156,6 +1290,15 @@ program WorkCase {
         end;
         Core.Tx_staging.clear ()
       in
+      if epoch = 1_663_000 then List.iter (fun op_type ->
+        let item = signed caller ~op_type ~to_:program ~nonce:1
+          ~message:"[]" ~method_:(Some "accept") in
+        check_host_debit ~store ~ledger ~env item dependent payment;
+        let missing_work tx = Node.Consensus_proposal_preview_shell.tx_work ~epoch ~tx
+          ~capture:true ~circle:(fun () -> failwith "unexpected circle capture") (fun () ->
+            Lwt.fail (Octra_circle_runtime.Circle_exec.Execution_unavailable "circle session busy")) in
+        run ~ordered:true ~live:true ~starved:[item] ~held:[item] ~missing_work
+          [item; dependent; payment] [payment]) [T.LegacyCall; T.ProgramExec];
       if focus then begin
         let host_call = signed ~ou:19_000_000 caller ~op_type:T.CircleCall ~to_:wasm ~nonce:1
           ~message:"[]" ~method_:(Some "fhe_verify_zero") in

@@ -39,12 +39,12 @@ inline ExtPoint prover_add(const ExtPoint& point, const ProverPoint& added) {
     return {fe_mul(e, f), fe_mul(g, h), fe_mul(f, g), fe_mul(e, h)};
 }
 
-inline size_t prover_window(size_t count) {
+inline size_t msm_window(size_t count, size_t max_bytes = std::numeric_limits<size_t>::max()) {
     size_t width = 1;
     size_t score = std::numeric_limits<size_t>::max();
     for (size_t bits = 1; bits <= 16; ++bits) {
         const size_t buckets = (size_t{1} << bits) - 1;
-        if (buckets > (256 * 1024) / sizeof(ExtPoint)) break;
+        if (buckets > max_bytes / sizeof(ExtPoint)) break;
         const size_t windows = (256 + bits - 1) / bits;
         if (count > std::numeric_limits<size_t>::max() / windows - 2 * buckets)
             continue;
@@ -55,6 +55,10 @@ inline size_t prover_window(size_t count) {
         }
     }
     return width;
+}
+
+inline size_t prover_window(size_t count) {
+    return msm_window(count, 256 * 1024);
 }
 
 inline std::array<int8_t, 257> prover_digits(const Scalar& scalar) {

@@ -42,12 +42,13 @@ let position (value : T.finalize) =
     "history finality position invalid" in
   Ok (Int64.to_int value.epoch_id)
 
-let read ~chain_id ~config_hash ~validator_set ~exporter_set ~certificate
+let read ~rules ~chain_id ~config_hash ~validator_set ~exporter_set ~certificate
     ~first_epoch ~max_epochs ~read_finality =
   try
     let checkpoint = certificate.M.checkpoint in
     let* () = require
-      (checkpoint.chain_id = chain_id && checkpoint.config_hash = config_hash)
+      (checkpoint.chain_id = chain_id && checkpoint.config_hash = config_hash
+       && Option.fold ~none:true ~some:(fun graph -> R.chain_id graph = chain_id) rules)
       "history certificate network differs" in
     let* () = require
       (first_epoch >= 0 && max_epochs > 0
@@ -55,7 +56,8 @@ let read ~chain_id ~config_hash ~validator_set ~exporter_set ~certificate
        && Int64.sub checkpoint.epoch (Int64.of_int first_epoch)
           < Int64.of_int max_epochs)
       "history range exceeds epoch limit" in
-    let* certificate = M.verify_reference_certificate
+    let policy = Option.bind rules R.table_quorum in
+    let* certificate = M.verify_reference_certificate ?rules
       ~validator_set ~exporter_set certificate in
     let* encoded = match M.finality certificate with
       | Some value -> Ok value
@@ -72,8 +74,8 @@ let read ~chain_id ~config_hash ~validator_set ~exporter_set ~certificate
           | Some value -> Ok value
           | None -> Error "history parent commit missing" in
         let* prior = read_finality (Int64.pred current.epoch_id) in
-        let* prior = Root_win.bind ~current ~validator_set:parent.validator_set prior in
-        let* _ = Root_win.verify ~anchor:current [prior] in
+        let* prior = Root_win.bind ?policy ~current ~validator_set:parent.validator_set prior in
+        let* _ = Root_win.verify ?policy ~anchor:current [prior] in
         let* () = require (prior.header.txid_hi <= current.header.txid_hi)
           "history transaction position decreases" in
         collect prior headers
@@ -83,7 +85,8 @@ let read ~chain_id ~config_hash ~validator_set ~exporter_set ~certificate
       | None -> R.Missing
       | Some header -> R.Root
           (State_sync_checkpoint.raw_to_hex header.T.proposed_state_root) in
-    Ok {chain_id; config_hash; headers; rules = R.create ~chain_id ~root_at}
+    let rules = match rules with Some graph -> graph | None -> R.create ~chain_id ~root_at in
+    Ok {chain_id; config_hash; headers; rules}
   with exn -> Error ("history finality read failed: " ^ Printexc.to_string exn)
 
 let math value ~epoch =
@@ -183,8 +186,8 @@ let total value store archive ~address ~first_epoch ~last_epoch ~max_txs ~max_re
       | Tx.KeySwitch | Tx.RecryptOp | Tx.PrivateOp ->
         Error ("history account effect unresolved: " ^ Tx.op_type_to_string tx.op_type)
       | Tx.Standard | Tx.Op01Burn
-      | Tx.ContractDeploy | Tx.ProgramDeploy | Tx.ContractCall | Tx.ProgramExec
-      | Tx.MultiExec | Tx.ContractUpgrade | Tx.CircleDeploy | Tx.CircleProgramUpdate
+      | Tx.LegacyDeploy | Tx.ProgramDeploy | Tx.LegacyCall | Tx.ProgramExec
+      | Tx.MultiExec | Tx.LegacyUpgrade | Tx.CircleDeploy | Tx.CircleProgramUpdate
       | Tx.CircleAssetPut | Tx.CircleAssetPutEncrypted | Tx.CircleSealedSlotPut
       | Tx.CircleSlotPolicyPut | Tx.CircleStateDescriptorPut | Tx.CircleBalanceCellPut
       | Tx.CircleRegisterCellPut | Tx.CircleTransportPolicyPut | Tx.CircleHfhePolicyPut

@@ -12,9 +12,7 @@ module Verify = State_sync_verify
 module Store = Octra_core.Store_chaindata
 module Head = Octra_core.Head_manifest
 module Image = Octra_core.Ledger_image
-module Migration = Octra_core.Pvac_migration_check
 module Anchor = Sync_anchor
-module Roots = Root_win
 module Floor = Octra_core.History_floor
 module C_types = Octra_consensus.C_types
 module String_map = Map.Make (String)
@@ -58,7 +56,7 @@ let options = [
   "--chain-id", Arg.Set_string chain_id, "expected chain identifier";
   "--config-hash", Arg.Set_string config_hash, "expected consensus config hash";
   "--migration-root", Arg.String (fun value -> migration_root := Some value),
-    "expected PVAC migration admission root";
+    "expected PVAC migration accept root";
   "--concurrency", Arg.Set_int concurrency, "global concurrent chunks";
   "--source-concurrency", Arg.Set_int source_concurrency, "concurrent chunks per source";
   "--retries", Arg.Set_int retries, "chunk attempts";
@@ -155,7 +153,7 @@ let get_limited ~timeout ~limit url =
     else
       Lwt.return (response, payload))
 
-let fetch_manifest validator_set exporter_set source =
+let fetch_manifest ?rules validator_set exporter_set source =
   let url = source.Source.url ^ "/state-sync/manifest" in
   let rec loop attempt busy_deadline =
     let started = Unix.gettimeofday () in
@@ -174,7 +172,7 @@ let fetch_manifest validator_set exporter_set source =
           | Error reason -> Lwt.fail_with reason
           | Ok certificate ->
               begin
-                match Manifest.verify_reference_certificate
+                match Manifest.verify_reference_certificate ?rules
                   ~validator_set
                   ~exporter_set
                   certificate with
@@ -463,36 +461,6 @@ let write_verified_marker root certificate sources =
     "verified_at", `String (Int64.of_float (Unix.gettimeofday ()) |> Int64.to_string);
   ])
 
-let verify_migration_state checkpoint data_dir =
-  let path = Filename.concat data_dir Migration.state_relative_path in
-  match !migration_root with
-  | None ->
-      if Sys.file_exists path then Error "unexpected migration admission state"
-      else Ok ()
-  | Some expected_root ->
-      let getenv = function
-        | "OCTRA_PVAC_MIGRATION_ROOT" -> Some expected_root
-        | _ -> None
-      in
-      begin
-        match
-          Migration.load_env
-            ~chain_id:checkpoint.Checkpoint.chain_id
-            ~data_dir
-            ~getenv
-        with
-        | Error _ as error -> error
-        | Ok checks ->
-            if Int64.compare checkpoint.epoch (Int64.of_int max_int) > 0 then
-              Error "migration floor epoch exceeds platform limit"
-            else
-              Migration.bind_floor
-                checks
-                ~config_hash:checkpoint.config_hash
-                ~floor_config_hash:checkpoint.config_hash
-                ~floor_epoch:(Int64.to_int checkpoint.epoch)
-      end
-
 let finalize_one ~data_dir file =
   match Journal.prepare_file ~stage:data_dir file with
   | Error reason -> Lwt.fail_with reason
@@ -600,7 +568,7 @@ let restore_head ~root ~data_dir file =
     | Ok _ -> Error "retained HEAD hash mismatch"
     | Error reason -> Error reason
 
-let floor_of_certificate certificate =
+let floor_of_certificate ?rules certificate =
   let checkpoint = certificate.Manifest.checkpoint in
   if Int64.compare checkpoint.epoch (Int64.of_int max_int) > 0 then
     Error "checkpoint epoch exceeds platform limit"
@@ -613,7 +581,9 @@ let floor_of_certificate certificate =
           | Error _ as error -> error
           | Ok anchor ->
               begin
-                match Anchor.verify_checkpoint checkpoint anchor with
+                let ( let* ) = Result.bind in
+                let* policy = Octra_core.Rule_graph.quorum_at ?rules ~chain_id:checkpoint.chain_id checkpoint.epoch in
+                match Anchor.verify_checkpoint ?policy checkpoint anchor with
                 | Error _ as error -> error
                 | Ok () ->
                     begin
@@ -624,7 +594,7 @@ let floor_of_certificate certificate =
                             certificate = C_types.certificate_of_finalize finalize;
                             validator_set = Anchor.validator_set anchor;
                           } in
-                          Floor.create
+                          Floor.create ~rules
                             ~chain_id:checkpoint.chain_id
                             ~epoch:(Int64.to_int checkpoint.epoch)
                             ~state_root:checkpoint.state_root
@@ -640,15 +610,15 @@ let floor_of_certificate certificate =
               end
         end
 
-let seed_state certificate data_dir =
+let seed_state ?rules certificate data_dir =
   Lwt_preemptive.detach
     (fun () ->
       try
-        match floor_of_certificate certificate with
+        match floor_of_certificate ?rules certificate with
         | Error _ as error -> error
         | Ok floor ->
             let store =
-              Store.open_chaindata (Filename.concat data_dir "chaindata")
+              Store.open_chaindata ?rules (Filename.concat data_dir "chaindata")
             in
             Fun.protect
               ~finally:(fun () -> Store.close store)
@@ -691,35 +661,15 @@ let remove_ledger data_dir =
       (fun () -> Unix.fsync descriptor)
   end
 
-let verify_roots certificate data_dir =
-  match Manifest.finality certificate with
-  | None -> Error "ready root finality is missing"
-  | Some encoded ->
-      begin
-        match Anchor.decode encoded with
-        | Error _ as error -> error
-        | Ok anchor ->
-            let path = Filename.concat data_dir Roots.name in
-            begin
-              match Roots.read path with
-              | Error _ as error -> error
-              | Ok values ->
-                  let epoch = certificate.Manifest.checkpoint.epoch in
-                  let expected =
-                    if Int64.compare epoch (Int64.of_int Roots.width) < 0 then
-                      Int64.to_int epoch
-                    else Roots.width
-                  in
-                  if List.length values <> expected then
-                    Error "ready root window length differs"
-                  else Roots.verify ~anchor:(Anchor.finality anchor) values
-                    |> Result.map (fun _ -> ())
-            end
-      end
-
-let run_sync ?stage ?execution_profile ?verify_state certificate sources root =
-  let verify_state = Option.value verify_state
-    ~default:(Verify.verify ?execution_profile) in
+let run_sync ?rules ?stage ?execution_profile ?migration ?verify_state certificate sources root =
+  (match Verify.migration_file migration certificate.Manifest.manifest with Ok _ -> () | Error reason -> fail reason);
+  let verify_state = match rules, verify_state with
+    | None, Some check -> check
+    | _, None -> Verify.verify ?rules ?execution_profile
+    | Some _, Some check -> fun checkpoint directory ->
+      Verify.verify ?rules ?execution_profile checkpoint directory >>= function
+      | Error _ as error -> Lwt.return error
+      | Ok () -> check checkpoint directory in
   let donor = match stage with
     | None -> None
     | Some stage ->
@@ -737,6 +687,7 @@ let run_sync ?stage ?execution_profile ?verify_state certificate sources root =
   let certificate_file = Filename.concat root "certificate.json" in
   mkdir_p root;
   mkdir_p data_dir;
+  (match State_sync_resume.clear_verified root with Ok () -> () | Error reason -> fail reason);
   if Manifest.is_reference certificate then begin
     match head_file certificate with
     | Some file ->
@@ -755,31 +706,14 @@ let run_sync ?stage ?execution_profile ?verify_state certificate sources root =
   in
   let pending = Queue.create () in
   let completed_bytes = ref 0L in
-  List.iter (fun file ->
-    match Journal.prepare_file ~stage:data_dir file with
-    | Error reason -> fail reason
-    | Ok (destination, _, `Final) ->
-        begin
-          match Journal.hash_file destination with
-          | Ok hash when hash = file.sha256 ->
-              completed_bytes := Int64.add !completed_bytes file.size
-          | Ok _ -> fail ("existing final file hash mismatch: " ^ file.path)
-          | Error reason -> fail reason
-        end
-    | Ok (_, partial, `Partial) ->
-        List.iter (fun chunk ->
-          if Journal.is_completed journal file.path chunk then
-            match Journal.verify_completed_chunk ~partial chunk with
-            | Ok true ->
-                completed_bytes :=
-                  Int64.add !completed_bytes (Int64.of_int chunk.size)
-            | Ok false ->
-                Journal.record_invalid journal file.path chunk;
-                Queue.add { file; partial; chunk } pending
-            | Error reason -> fail reason
-          else
-            Queue.add { file; partial; chunk } pending
-        ) file.chunks
+  List.iter (fun (file : Manifest.file) ->
+    match State_sync_resume.pending ~journal ~stage:data_dir file with
+    | Error reason -> fail (file.path ^ ": " ^ reason)
+    | Ok (partial, missing) ->
+        let kept = List.fold_left (fun bytes (chunk : Manifest.chunk) ->
+          Queue.add { file; partial; chunk } pending;
+          Int64.sub bytes (Int64.of_int chunk.size)) file.size missing in
+        completed_bytes := Int64.add !completed_bytes kept
   ) body.files;
   let source_pools = source_pools sources in
   let journal_lock = Lwt_mutex.create () in
@@ -972,8 +906,8 @@ let run_sync ?stage ?execution_profile ?verify_state certificate sources root =
   begin
     if Manifest.is_reference certificate then begin
       begin
-        match verify_roots certificate data_dir with
-        | Ok () -> ()
+        match Verify.checkpoint_roots ?rules certificate data_dir with
+        | Ok _ -> ()
         | Error reason -> fail reason
       end;
       begin
@@ -1003,7 +937,7 @@ let run_sync ?stage ?execution_profile ?verify_state certificate sources root =
         "event = sync_floor_start hash = %s epoch = %Ld\n%!"
         certificate.manifest_hash
         checkpoint.epoch;
-      seed_state certificate data_dir >>= function
+      seed_state ?rules certificate data_dir >>= function
       | Error reason -> Lwt.fail_with reason
       | Ok () ->
           Printf.printf
@@ -1021,7 +955,7 @@ let run_sync ?stage ?execution_profile ?verify_state certificate sources root =
   | Error reason -> Lwt.fail_with reason
   | Ok () ->
       begin
-        match verify_migration_state checkpoint data_dir with
+        Lwt_preemptive.detach (Verify.migration migration checkpoint body) data_dir >>= function
         | Error reason -> Lwt.fail_with reason
         | Ok () ->
             if Manifest.is_reference certificate then remove_ledger data_dir;
@@ -1069,7 +1003,15 @@ let sync_manifests ~max_bytes ~stage ~check ~sync manifests =
   in
   loop manifests
 
-let run ?execution_profile () =
+type inputs = {
+  rules : Octra_core.Rule_graph.t option;
+  profile : (chain_id:string -> epoch:int -> string option) option;
+  migration : string option;
+  validators : Octra_consensus.C_types.validator_set;
+  exporters : Octra_consensus.C_types.validator_set;
+}
+
+let run ~select () =
   Arg.parse options (fun value -> fail ("unexpected argument: " ^ value)) usage;
   let stage = require "stage" !stage_dir in
   let _ = require "chain-id" !chain_id in
@@ -1088,19 +1030,13 @@ let run ?execution_profile () =
   if !timeout_seconds < 1.0 || !timeout_seconds > 300.0 then
     fail "timeout must be in 1..300 seconds";
   if Int64.compare !max_bytes 1L < 0 then fail "max bytes must be positive";
+  let inputs = match select ~migration:!migration_root ~chain:!chain_id ~config:!config_hash
+    ~validators:(List.rev !validator_entries) ~exporters:(List.rev !exporter_entries) with
+    | Ok value -> value | Error reason -> fail reason in
   let sources = prepare_sources (List.rev !source_values) in
   if sources = [] then fail "at least one source is required";
   require_transport ~tls_available:Conduit_lwt_tls.available sources;
-  let validator_set =
-    match Manifest.validator_set_of_entries (List.rev !validator_entries) with
-    | Ok validator_set -> validator_set
-    | Error reason -> fail reason
-  in
-  let exporter_set =
-    match Manifest.validator_set_of_entries (List.rev !exporter_entries) with
-    | Ok exporter_set -> exporter_set
-    | Error reason -> fail reason
-  in
+  let {rules; profile = execution_profile; migration; validators = validator_set; exporters = exporter_set} = inputs in
   mkdir_p stage;
   let lock = match Journal.stage_lock stage with
     | Ok lock -> lock
@@ -1111,7 +1047,7 @@ let run ?execution_profile () =
       (fun source ->
         Lwt.catch
           (fun () ->
-            fetch_manifest validator_set exporter_set source >|= fun result -> Some result)
+            fetch_manifest ?rules validator_set exporter_set source >|= fun result -> Some result)
           (function
             | Lwt.Canceled as exn -> Lwt.fail exn
             | exn ->
@@ -1128,12 +1064,12 @@ let run ?execution_profile () =
       ~max_bytes:!max_bytes
       ~stage
       ~check:check_manifest_chunk
-      ~sync:(run_sync ~stage ?execution_profile)
+      ~sync:(run_sync ?rules ~stage ?execution_profile ?migration)
       manifests)
     (fun () -> Unix.close lock; Lwt.return_unit)
 
-let main ?execution_profile () =
-  try Lwt_main.run (run ?execution_profile ()) with
+let main ~select () =
+  try Lwt_main.run (run ~select ()) with
   | Snapshot_expired message ->
       Printf.eprintf
         "error = state sync snapshot expired reason = %s action = restart_with_current_manifest\n%!"

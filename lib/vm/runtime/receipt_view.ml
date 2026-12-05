@@ -179,7 +179,11 @@ let receipt_save ?(program = false) (receipt : Contract.exec_result) =
     error = receipt.Contract.error;
   }
 
-let direct_receipt_json ?(program = false) ~epoch ~now ~target ~method_name
+let check_fields = function
+  | None -> []
+  | Some count -> ["checks", `Int count]
+
+let direct_receipt_json ?(program = false) ?checks ~epoch ~now ~target ~method_name
     receipt =
   let saved = receipt_save ~program receipt in
   let target_fields =
@@ -199,7 +203,7 @@ let direct_receipt_json ?(program = false) ~epoch ~now ~target ~method_name
     "error", (match saved.error with Some error -> `String error | None -> `Null);
     "epoch", `Int epoch;
     "ts", `Float now;
-  ]))
+  ] @ check_fields checks))
 
 let multi_exec_call_report ~index ~program ~method_name ~amount ~success ~effort ~error ~return_value =
   `Assoc [
@@ -248,8 +252,8 @@ let multi_exec_step_error ~index ~success ~events ~error =
   else
     Some (Printf.sprintf "call %d failed: %s" index (execution_revert_message events error))
 
-let multi_exec_receipt_json ~epoch ~now ~effort ~calls ~events ~success ~error =
-  Yojson.Safe.to_string (`Assoc [
+let multi_exec_receipt_json ~checks ~epoch ~now ~effort ~calls ~events ~success ~error =
+  Yojson.Safe.to_string (`Assoc ([
     "program", `String "multi_exec";
     "contract", `String "multi_exec";
     "method", `String "multi_exec";
@@ -260,4 +264,4 @@ let multi_exec_receipt_json ~epoch ~now ~effort ~calls ~events ~success ~error =
     "error", (match error with Some e -> `String e | None -> `Null);
     "epoch", `Int epoch;
     "ts", `Float now;
-  ])
+  ] @ check_fields checks))

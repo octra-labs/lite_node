@@ -28,6 +28,8 @@ type tx_context = {
 
 type rejected_record = {
   hash : string;
+  price : (Transaction.limits * Z.t) option;
+  charged : Z.t option;
   op_type : Transaction.op_type;
   from_addr : string;
   to_addr : string;
@@ -51,9 +53,10 @@ type confirmed_record = {
 }
 
 type tx_sink_refs = {
-  pending_tx_saves : (Transaction.t * int) list ref;
+  pending_tx_saves : Transaction.request list ref;
   total_tx_count : int ref;
   confirmed_fees : Z.t ref;
+  paid_fees : Z.t list ref;
   processed_hashes : string list ref;
 }
 
@@ -62,21 +65,26 @@ type tx_sink_effects = {
   epoch : unit -> int;
   save_rejected : rejected_record -> unit;
   save_tx : confirmed_record -> epoch_id:int -> unit;
-  record_tx : Transaction.t -> unit;
+  record_tx : Transaction.request -> unit;
   warn_rejected : string -> unit;
 }
 
 type tx_sink = {
   reject : Transaction.t -> string -> string -> unit;
+  reject_member : Transaction.request -> fee:Z.t option -> string -> string -> unit;
+  reject_charged : Transaction.t -> fee:Z.t -> string -> string -> unit;
   confirm : Transaction.t -> unit;
+  confirm_paid : Transaction.t -> fee:Z.t -> unit;
+  confirm_member : Transaction.request -> fee:Z.t -> unit;
 }
 
 type live_tx_sink_deps = {
   chaindata : Octra_core.Store_chaindata.t;
   current_epoch : unit -> int;
-  pending_tx_saves : (Transaction.t * int) list ref;
+  pending_tx_saves : Transaction.request list ref;
   total_tx_count : int ref;
   confirmed_fees : Z.t ref;
+  paid_fees : Z.t list ref;
   processed_hashes : string list ref;
 }
 
@@ -143,9 +151,12 @@ let rejected_line ~hash ~error_type ~reason =
     error_type
     reason
 
-let rejected_record ~epoch_id ~ts ~error_type ~reason (tx : Transaction.t) =
-  {
-    hash = Transaction.hash tx;
+let rejected_member ?(listed = false) ~epoch_id ~ts ~error_type ~reason request ~fee =
+  Option.iter (fun n -> if Z.sign n < 0 then invalid_arg "negative paid fee") fee;
+  let row price (tx : _ Transaction.body) = {
+    hash = Transaction.request_id request;
+    price;
+    charged = if listed then fee else None;
     op_type = tx.op_type;
     from_addr = tx.from;
     to_addr = tx.to_;
@@ -155,31 +166,62 @@ let rejected_record ~epoch_id ~ts ~error_type ~reason (tx : Transaction.t) =
     reason;
     epoch_id;
     ts;
-  }
+  } in
+  match request with
+  | Transaction.Exact tx -> row None tx
+  | Budgeted tx ->
+    let price = Option.map (fun n ->
+      if Z.gt n tx.ou.max_fee then invalid_arg "paid fee exceeds signed ceiling";
+      tx.ou, n) fee in
+    row price tx
 
-let confirmed_record (tx : Transaction.t) =
-  {
-    hash = Transaction.hash tx;
-    tx_json = Yojson.Safe.to_string (Transaction.to_yojson tx);
+let rejected_record ~epoch_id ~ts ~error_type ~reason tx =
+  rejected_member ~epoch_id ~ts ~error_type ~reason (Exact tx) ~fee:None
+
+let paid_record request ~fee =
+  if Z.sign fee < 0 then invalid_arg "negative paid fee";
+  let make (tx : _ Transaction.body) = {
+    hash = Transaction.request_id request;
+    tx_json = Yojson.Safe.to_string (Transaction.request_wire request);
     from_addr = tx.from;
     to_addr = tx.to_;
     op_type = Transaction.op_type_to_string tx.op_type;
     encrypted_data = Option.value ~default:"" tx.encrypted_data;
     message = Option.value ~default:"" tx.message;
-    fee = tx.ou;
-  }
+    fee;
+  } in
+  match request with
+  | Transaction.Exact tx -> make tx
+  | Budgeted tx when Z.gt fee tx.ou.max_fee -> invalid_arg "paid fee exceeds signed ceiling"
+  | Budgeted tx -> make tx
+
+let confirmed_record (tx : Transaction.t) = paid_record (Exact tx) ~fee:tx.ou
+
+let fee_receipt ~epoch_id (tx : Transaction.t) ~fee =
+  if Z.sign fee < 0 || Z.gt fee tx.ou then invalid_arg "charged fee exceeds signed limit";
+  Yojson.Safe.to_string (`Assoc ["fee_charged_raw", `String (Z.to_string fee);
+    "fee_limit_raw", `String (Z.to_string tx.ou); "epoch", `Int epoch_id])
+
+let fee_record prices ~epoch_id (tx : Transaction.t) ~fee =
+  if Octra_core.Fee_state.listed prices tx.op_type then Some (fee_receipt ~epoch_id tx ~fee) else None
+
+let charge ~total ~paid fee =
+  if Z.sign fee < 0 then invalid_arg "negative paid fee";
+  total := Z.add !total fee;
+  paid := fee :: !paid
 
 let make_tx_sink (refs : tx_sink_refs) (effects : tx_sink_effects) =
-  let reject tx error_type reason =
+  let reject_member ?listed request ~fee error_type reason =
     let rejected =
-      rejected_record
+      rejected_member ?listed
         ~epoch_id:(effects.epoch ())
         ~ts:(effects.now ())
         ~error_type
         ~reason
-        tx
+        request ~fee
     in
     effects.save_rejected rejected;
+    Option.iter (charge ~total:refs.confirmed_fees ~paid:refs.paid_fees) fee;
     refs.processed_hashes := rejected.hash :: !(refs.processed_hashes);
     effects.warn_rejected
       (rejected_line
@@ -187,19 +229,23 @@ let make_tx_sink (refs : tx_sink_refs) (effects : tx_sink_effects) =
          ~error_type:rejected.error_type
          ~reason:rejected.reason)
   in
-  let confirm tx =
-    let confirmed = confirmed_record tx in
+  let confirm_member request ~fee =
+    let confirmed = paid_record request ~fee in
     let epoch_id = effects.epoch () in
     effects.save_tx confirmed ~epoch_id;
-    refs.pending_tx_saves := (tx, epoch_id) :: !(refs.pending_tx_saves);
-    effects.record_tx tx;
+    refs.pending_tx_saves := request :: !(refs.pending_tx_saves);
+    effects.record_tx request;
     incr refs.total_tx_count;
-    refs.confirmed_fees := Z.add !(refs.confirmed_fees) confirmed.fee;
+    charge ~total:refs.confirmed_fees ~paid:refs.paid_fees confirmed.fee;
     refs.processed_hashes := confirmed.hash :: !(refs.processed_hashes)
   in
   {
-    reject;
-    confirm;
+    reject = (fun tx -> reject_member (Exact tx) ~fee:None);
+    reject_member = (fun request ~fee -> reject_member request ~fee);
+    reject_charged = (fun tx ~fee -> reject_member ~listed:true (Exact tx) ~fee:(Some fee));
+    confirm = (fun tx -> confirm_member (Exact tx) ~fee:tx.Transaction.ou);
+    confirm_paid = (fun tx ~fee -> confirm_member (Exact tx) ~fee);
+    confirm_member;
   }
 
 let live_tx_sink deps =
@@ -208,13 +254,14 @@ let live_tx_sink deps =
       pending_tx_saves = deps.pending_tx_saves;
       total_tx_count = deps.total_tx_count;
       confirmed_fees = deps.confirmed_fees;
+      paid_fees = deps.paid_fees;
       processed_hashes = deps.processed_hashes;
     } : tx_sink_refs)
     ({
       now = Unix.gettimeofday;
       epoch = deps.current_epoch;
       save_rejected = (fun rejected ->
-        Octra_core.Store_chaindata.save_rejected deps.chaindata
+        Octra_core.Store_chaindata.save_rejected ?price:rejected.price ?charged:rejected.charged deps.chaindata
           ~op_type:rejected.op_type
           ~hash:rejected.hash
           ~from_addr:rejected.from_addr
@@ -432,7 +479,7 @@ let run_standard_epoch_exec (deps : ('backend, 'env) epoch_exec_deps) ~process t
     ~reject:deps.reject
     ~confirm:deps.confirm
 
-let reject_contract_upgrade ~reject =
+let reject_legacy_upgrade ~reject =
   reject
     ~notify_reason:"Contract upgrade not implemented"
     "contract_upgrade_unsupported"

@@ -15,7 +15,6 @@ type store_deps = {
 type deps = {
   data_dir : string;
   store : Octra_core.Store_irmin.t;
-  ledger : Octra_core.Ledger.t;
   chaindata : Octra_core.Store_chaindata.t;
   total_tx_count : int ref;
   observer_mode : bool;
@@ -47,7 +46,7 @@ val recovery_override_error :
   consensus_mode:bool ->
   recovery_required:bool ->
   skip_recovery:bool ->
-  skip_reconcile:bool ->
+  skip_index_match:bool ->
   string option
 
 val run_s :
@@ -59,6 +58,11 @@ val run_store :
   store_deps ->
   unit
 
+val run_history : ?prefix:Octra_core.Stopped_files.proof -> ?restart:Startup_store_shell.restart -> deps -> unit
+
+val check_supply : deps -> chain:string -> Octra_core.Ledger.t -> unit
+
 val run_node :
+  ?restart:Startup_store_shell.restart ->
   deps ->
-  int * Genesis_start.t option
+  Octra_core.Ledger.t * int * Genesis_start.t option

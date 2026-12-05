@@ -35,8 +35,9 @@ type result = {
   preverify_receipts_json : string list;
   epoch_rejections : Octra_core.Tx_outcome.rejection list;
   epoch_start : float;
-  pending_tx_saves : (Transaction.t * int) list ref;
+  pending_tx_saves : Transaction.request list ref;
   confirmed_fees : Z.t ref;
+  paid_fees : Z.t list ref;
   processed_hashes : string list ref;
   pre_state_hash : string;
   pre_consensus_root : string;
@@ -57,8 +58,9 @@ let run deps request =
     ~confirmed:selected.Source.txs selected.rejections in
   let epoch_receipts_json = selected.receipts_json in
   let epoch_start = deps.now () in
-  let pending_tx_saves : (Transaction.t * int) list ref = ref [] in
+  let pending_tx_saves : Transaction.request list ref = ref [] in
   let confirmed_fees = ref Z.zero in
+  let paid_fees = ref [] in
   let processed_hashes = ref [] in
   let deferred = max 0 (deps.staging_size () - List.length ordered_txs) in
   deps.log_processing
@@ -80,6 +82,7 @@ let run deps request =
     epoch_start;
     pending_tx_saves;
     confirmed_fees;
+    paid_fees;
     processed_hashes;
     pre_state_hash = pre_state.Env.ledger_root;
     pre_consensus_root = pre_state.Env.consensus_root;

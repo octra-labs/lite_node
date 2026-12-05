@@ -161,11 +161,11 @@ let verify_record_receipts
   if expected = record.receipt_root then Ok ()
   else Error (Printf.sprintf "receipt_root mismatch at epoch = %Ld" record.epoch_id)
 
-let verify_record_finality
+let verify_record_finality ?policy
     ~chain_id
     ~expected_validator_set_hash
     ~expected_txid
-    ~(record : C_codec.catchup_epoch_record) =
+    (record : C_codec.catchup_epoch_record) =
   match record.finality with
   | None ->
     Error
@@ -194,7 +194,7 @@ let verify_record_finality
            record.epoch_id)
     else
     match
-      C_qc.validate_persisted_finalize
+      C_qc.validate_persisted_finalize ?policy
         ~chain_id
         ~validator_set:finality.validator_set
         ~verify_vote

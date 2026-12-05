@@ -357,10 +357,12 @@ val poll_loop :
   unit Lwt.t
 
 val launch :
+  ?own:((unit -> unit Lwt.t) -> unit) ->
   launch_deps ->
   unit
 
 val launch_health :
+  ?own:((unit -> unit Lwt.t) -> unit) ->
   deps ->
   hold_startup:(unit -> unit) ->
   start_driver:(unit -> unit Lwt.t) ->
@@ -376,6 +378,7 @@ val health_deps_of_driver :
   deps
 
 val launch_driver :
+  ?own:((unit -> unit Lwt.t) -> unit) ->
   'driver driver_deps ->
   'driver ->
   unit

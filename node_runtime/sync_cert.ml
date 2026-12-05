@@ -10,6 +10,7 @@ type bytes = {
 }
 
 type trust = {
+  rules : Octra_core.Rule_graph.t option;
   validators : Octra_consensus.C_types.validator_set;
   exporters : Octra_consensus.C_types.validator_set;
   chain : string;
@@ -310,10 +311,17 @@ let stats (state : state) = {
 }
 
 let trust_hash trust =
+  let module G = Octra_core.Rule_graph in
+  let table = match Option.bind trust.rules G.table_hash with
+    | None -> `Null
+    | Some hash -> match Option.fold ~none:[] ~some:G.table_changes trust.rules with
+      | [] -> `String hash
+      | rows -> `List (`String hash :: List.concat_map (fun (at, next) -> [`Int at; `String next]) rows) in
   Yojson.Safe.to_string (`List [
     `String (Manifest.set_hash trust.validators);
     `String (Manifest.set_hash trust.exporters);
     `String trust.chain; `String trust.config;
+    table;
   ]) |> fun raw -> Digestif.SHA256.(digest_string raw |> to_hex)
 
 let load t ~path trust =

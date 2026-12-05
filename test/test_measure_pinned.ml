@@ -695,17 +695,18 @@ let pending () =
         ~run_catchup_to_target:(fun () ~target_epoch:_ ~reason:_ -> Lwt.return_unit)
         ~delete_pending_commit:(fun ~epoch_id:_ ~round:_ -> ())
         ~restore_pending:(fun () _ -> W.Legacy)
-        ~validator_count:4
-        ~reached:(T.promise_at ?policy ~chain_id ~epoch_id vs)
-        ~level:(M.promise_text (T.space ?policy ~chain_id ~epoch_id vs)) in
+        ~threshold:(fun epoch_id -> Ok W.{validator_count = vs.n;
+          reached = T.promise_at ?policy ~chain_id ~epoch_id vs;
+          level = M.promise_text (T.space ?policy ~chain_id ~epoch_id vs)}) in
+      let threshold = Result.get_ok (runtime.threshold epoch_id) in
       expect (Printf.sprintf "pending peer quorum differs quorum = %d" vs.quorum)
-        (runtime.level = string_of_int peer_quorum);
+        (threshold.level = string_of_int peer_quorum);
       List.iter (fun count ->
         List.iter (fun name ->
           let matched = List.init count name in
           same ("pending promise " ^ rule_name (rule_of point))
             (fun () -> Printf.sprintf "%s matched = %s" (at vs point ()) (String.concat "," matched))
-            (runtime.reached matched) (count >= peer_quorum))
+            (threshold.reached matched) (count >= peer_quorum))
           [(fun index -> (member index).address); (fun index -> "absent" ^ string_of_int index);
             (fun _ -> (member 0).address)])
         (range 0 (vs.n + 1)))

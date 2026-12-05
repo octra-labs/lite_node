@@ -22,6 +22,15 @@ type context = {
   result_policy : int -> Octra_core.Private_result_policy.t;
 }
 
+let with_stores ?(readonly = false) path f =
+  let open Lwt.Syntax in
+  let* store = S.open_store ~readonly (Filename.concat path "irmin_store") in
+  Lwt.finalize (fun () ->
+    let chaindata = D.open_chaindata ~readonly (Filename.concat path "chaindata") in
+    Lwt.finalize (fun () -> f store chaindata)
+      (fun () -> D.close chaindata; Lwt.return_unit)
+  ) (fun () -> S.close store)
+
 let network ~getenv ~chain_id ~config_hash ~configured_hash =
   let ( let* ) = Result.bind in
   let require reason value = if value then Ok () else Error reason in
@@ -74,7 +83,7 @@ let persist_index context (cursor : R.J.cursor) (prepared : R.J.prepared)
     R.{ result; index_root }
   | _ -> failwith "replay committed epoch index differs"
 
-let deps (context : context) ~(cursor : R.J.cursor)
+let deps ?pinned (context : context) ~(cursor : R.J.cursor)
     ~(prepared : R.J.prepared) : R.deps =
   let open Lwt.Syntax in
   let record = prepared.record in
@@ -84,6 +93,15 @@ let deps (context : context) ~(cursor : R.J.cursor)
   R.require "replay chain differs"
     (record.finality.finalize.chain_id = context.chain_id);
   let parent_commit = record.finality.finalize.parent_commit in
+  let assigned = if G.has_table context.rules then Some context.rules else None in
+  let closing_parent = Option.map (fun rules ->
+    let snapshot, parent = match pinned with Some value -> value | None -> failwith "replay reward parent is missing" in
+    N.Reward_pool.replay_parent ~rules snapshot (G.table_quorum rules) ~height:(epoch - 1)
+      ~state_root:cursor.prev_root ~index_root:cursor.eic parent) assigned in
+  let voting_set ~epoch:height =
+    if height <> epoch then Error "replay voting height differs"
+    else Ok (Option.map (fun _ -> record.finality.validator_set) assigned) in
+  let execution_profile = R.get (N.Consensus_profile.execution_reader assigned Sys.getenv_opt) in
   let fold =
     R.get (N.Set_rule.bind context.rules ~chain_id:context.chain_id
       ~parent:parent_commit ~epoch)
@@ -96,6 +114,7 @@ let deps (context : context) ~(cursor : R.J.cursor)
   in
   let circle_mode = rule G.circle in
   let ordered = rule G.circle_batch = G.Active in
+  let calls = rule G.shared_calls in
   let wasm_compute_mode = rule G.wasm_compute in
   let object_cost = rule G.object_cost = G.Active in
   let owner_migration_mode = rule G.owner_migration in
@@ -103,7 +122,7 @@ let deps (context : context) ~(cursor : R.J.cursor)
     Octra_core.Private_ledger.field_policy_of_mode (rule G.private_payload)
   in
   let key_pool =
-    N.Consensus_key_switch_preverify.create ~registered:(fun () -> G.program_inputs_at ~chain_id:context.chain_id ~epoch = G.Active)
+    N.Consensus_key_switch_preverify.create ~registered:(fun () -> policy.registered)
       ~keyed:(fun () -> rule G.proof_key = G.Active)
       ~cipher_mode:(fun () -> rule G.cipher_migration)
       ~field_policy:(fun () -> field_policy)
@@ -112,7 +131,7 @@ let deps (context : context) ~(cursor : R.J.cursor)
       context.ledger
   in
   let private_pool =
-    N.Consensus_private_preverify.create ~registered:(fun () -> G.program_inputs_at ~chain_id:context.chain_id ~epoch = G.Active)
+    N.Consensus_private_preverify.create ~registered:(fun () -> policy.registered)
       ~keyed:(fun () -> rule G.proof_key = G.Active)
       ~field_policy:(fun () -> field_policy)
       ~strict:(fun () -> proof_mode = G.Active)
@@ -152,7 +171,7 @@ let deps (context : context) ~(cursor : R.J.cursor)
     | None -> Lwt.fail_with "replay store head is missing"
   in
   let preview =
-    N.Consensus_proposal_preview_shell.node_backend
+    N.Consensus_proposal_preview_shell.node_backend ?closing_parent ~voting_set
       ~private_artifacts:(N.Consensus_private_preverify.artifacts private_pool)
       ~key_artifacts:(N.Consensus_key_switch_preverify.artifacts key_pool)
       ~program_trust:context.trust
@@ -165,6 +184,7 @@ let deps (context : context) ~(cursor : R.J.cursor)
   in
   {
     head;
+    calls;
     preverify = (fun txs ->
       let* root = head () in
       let* batch =
@@ -192,8 +212,8 @@ let deps (context : context) ~(cursor : R.J.cursor)
               env = preverify_env;
             } in
             let* batch =
-              N.Consensus_proposal.precheck ~ordered ~run_many:(fun txs ->
-                R.W.run_many ~registered:(G.program_inputs_at ~chain_id:context.chain_id ~epoch = G.Active)
+              N.Consensus_proposal.precheck ~calls ~rate:Octra_core.Resource_lanes.Declared ~ordered ~run_many:(fun txs ->
+                R.W.run_many ~registered:policy.registered
                 ~keyed:(rule G.proof_key = G.Active)
                 ~math
                 ~cipher_mode:(rule G.cipher_migration)
@@ -253,14 +273,22 @@ let deps (context : context) ~(cursor : R.J.cursor)
         (Option.is_none context.chaindata.index.batch);
       R.require "replay epoch index already exists"
         (D.get_epoch_index_commitment context.chaindata epoch = (None, None));
+      R.get (Octra_core.Tx_envelope.check_payment_rules ?rules:assigned ~chain_id:context.chain_id ~epoch txs
+        |> Result.map_error (fun reason -> "transaction envelope: " ^ reason));
+      let permits tx = Octra_core.Tx_envelope.permits_tx ?rules:assigned
+        ~chain_id:context.chain_id ~epoch:record.epoch_id tx in
       List.iter (fun (tx : R.T.t) ->
-        if not (R.T.bft_consensus_admits_op tx.op_type) then
+        if not (permits tx) then
           failwith (R.T.bft_reject_reason tx.op_type)) txs;
       let backend =
-        X.make_live_backend ~proof_mode ~math ~fold context.store context.ledger
+        let closing_source = Option.map (fun read -> read ~epoch ~root:cursor.prev_root parent_commit) closing_parent in
+        let voting_set = Option.map (fun set -> epoch, set) (R.get (voting_set ~epoch)) in
+        X.make_live_backend ~private_result_policy:context.result_policy
+          ?rules:assigned ?voting_set ?closing_source ~execution_profile
+          ~proof_mode ~math ~fold context.store context.ledger
       in
       let private_transition =
-        Octra_core.Private_transition.create ~registered:false ~keyed:(policy.X.proof_key = G.Active) ~math
+        Octra_core.Private_transition.create ~rules:assigned ~registered:policy.registered ~keyed:(policy.X.proof_key = G.Active) ~math
           ~preverify:(Some preverify)
           ~legacy_replay:context.legacy_replay
           ~ledger:context.ledger
@@ -273,7 +301,7 @@ let deps (context : context) ~(cursor : R.J.cursor)
           ~limits:{ max_fhe; max_stealth }
       in
       let process_tx ~backend ~env (tx : R.T.t) =
-        if R.T.bft_crypto_active () && R.T.bft_crypto_op tx.op_type then
+        if R.T.bft_crypto_op tx.op_type && permits tx then
           let* result =
             Octra_core.Private_transition.process private_transition
               ~backend ~env tx

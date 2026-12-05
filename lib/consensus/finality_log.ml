@@ -104,7 +104,7 @@ let entry_of_json j =
     ts = j |> member "ts" |> to_float;
   }
 
-let last_entry_fast base =
+let recent_entry ~previous base =
   let p = path base in
   if not (Sys.file_exists p) then None
   else
@@ -115,7 +115,7 @@ let last_entry_fast base =
         let length = in_channel_length ic in
         if length = 0 then None
         else
-          let window = min length 16384 in
+          let window = min length (if previous then 32768 else 16384) in
           let offset = length - window in
           seek_in ic offset;
           let suffix = really_input_string ic window in
@@ -127,15 +127,18 @@ let last_entry_fast base =
               | _ :: rest -> rest
               | [] -> []
           in
-          match
+          let recent =
             complete
             |> List.filter (fun value -> String.trim value <> "")
-            |> List.rev
-          with
-          | value :: _ ->
+            |> List.rev in
+          match previous, recent with
+          | false, value :: _ | true, _ :: value :: _ ->
             Some (entry_of_json (Yojson.Safe.from_string value))
-          | [] ->
+          | true, _ when offset = 0 -> None
+          | _ ->
             failwith "finality log suffix exceeds read window")
+
+let last_entry_fast = recent_entry ~previous:false
 
 let same_commitment a b =
   a.height = b.height

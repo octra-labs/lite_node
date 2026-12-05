@@ -30,7 +30,7 @@ type mark_claim = { epoch : int64; signature : string }
 type mark_set = int64 * string * Octra_consensus.C_types.validator_set
 type evidence = Pulse | Commit of proof | Marks of mark_claim list
 type parent_view
-val prepare_parent : marks:bool -> chain_id:string ->
+val prepare_parent : ?rules:Rule_graph.t -> marks:bool -> chain_id:string ->
   Octra_consensus.C_types.parent_commit -> (parent_view, string) result
 
 val marks_id : string
@@ -106,6 +106,7 @@ val note_pulse :
   (t, string) result
 val find_final : int64 -> t -> final option
 val apply_proof :
+  ?rules:Rule_graph.t ->
   ?cap_mode:cap_mode ->
   cfg ->
   chain_id:string ->
@@ -142,11 +143,14 @@ val decode_proof :
   commit_b64:string ->
   (proof, string) result
 val read_parent :
+  ?rules:Rule_graph.t ->
+  ?prepared:parent_view ->
   ?marks:bool ->
   chain_id:string ->
   Octra_consensus.C_types.parent_commit ->
   ((final * string list * string list), string) result
 val advance :
+  ?rules:Rule_graph.t ->
   ?prepared:parent_view ->
   ?cap_mode:cap_mode ->
   ?marks:bool ->

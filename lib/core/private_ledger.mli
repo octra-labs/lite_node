@@ -22,11 +22,16 @@ val worker_retry : ?wait:(float -> unit Lwt.t) -> ?report:(float -> string -> un
 
 type failure_action = Reject | Retry
 
+type history_lookup = address:string -> cipher:string -> Pvac_legacy_public_replay.decision
+
 type field_policy =
   | First_field
   | Unique_fields
+  | Public_debit_fields
 
 val field_policy_of_mode : Rule_graph.mode -> field_policy
+val fields_at : Rule_graph.t -> epoch:int -> (field_policy, Rule_graph.fault) result
+val output_number : string option -> (int64, string) result
 
 type balance_plan = {
   current_cipher : string;
@@ -45,6 +50,8 @@ type key_switch_plan = {
 type key_switch_artifact
 
 type private_artifact
+
+val plan_bytes : private_artifact -> int option
 
 type key_switch_apply = {
   old_key_hash : string;
@@ -97,20 +104,20 @@ type private_rejection = {
 }
 
 type key_switch_binding =
-  | Key_switch_bound of prepared
+  | Key_switch_prepared of prepared
   | Key_switch_source_changed
   | Key_switch_artifact_invalid of failure
 
 type private_binding =
-  | Private_bound of prepared
+  | Private_prepared of prepared
   | Private_source_changed
   | Private_artifact_invalid of private_rejection
 
 val hash_prepared : prepared -> string
 
-val key_bound_stealth_output_marker : string
+val keyed_stealth_output_marker : string
 
-val stealth_output_is_key_bound :
+val stealth_output_is_keyed :
   Ledger_types.stealth_output ->
   bool
 
@@ -161,12 +168,14 @@ val prepare_decrypt_plan : registered:bool ->
   (balance_plan, failure) result Lwt.t
 
 val apply_encrypt_plan :
+  fee:Z.t ->
   Ledger.t ->
   Transaction.t ->
   balance_plan ->
   (balance_plan, failure) result Lwt.t
 
 val apply_decrypt_plan :
+  fee:Z.t ->
   Ledger.t ->
   Transaction.t ->
   balance_plan ->
@@ -195,7 +204,7 @@ val key_switch_plan : registered:bool ->
   ?cipher_mode:Rule_graph.mode ->
   field_policy:field_policy ->
   strict:bool ->
-  ?legacy_public_replay:Pvac_legacy_public_replay.decision ->
+  ?history:history_lookup ->
   Ledger.t ->
   Transaction.t ->
   (key_switch_plan, failure) result Lwt.t
@@ -306,16 +315,21 @@ val apply_key_switch : registered:bool ->
   ?cipher_mode:Rule_graph.mode ->
   field_policy:field_policy ->
   strict:bool ->
-  ?legacy_public_replay:Pvac_legacy_public_replay.decision ->
+  ?history:history_lookup ->
   Ledger.t ->
   Transaction.t ->
   key_switch_outcome Lwt.t
 
-val apply_key_switch_plan :
+val apply_key_switch_plan : registered:bool ->
+  fee:Z.t ->
   Ledger.t ->
   Transaction.t ->
   key_switch_plan ->
   key_switch_outcome Lwt.t
+
+val record_switch : registered:bool -> keyed:bool -> math:bool -> field_policy:field_policy ->
+  history:history_lookup -> fee:Z.t -> Ledger.t -> Transaction.t ->
+  (key_switch_plan * (unit -> key_switch_outcome Lwt.t), failure) result Lwt.t
 
 val stealth_plan : registered:bool ->
   field_policy:field_policy ->

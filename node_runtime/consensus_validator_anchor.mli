@@ -2,6 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 type source = {
+  rules : Octra_core.Rule_graph.t option;
   getenv : string -> string option;
   chain_id : string;
   current_height : unit -> int64;
@@ -11,6 +12,7 @@ type source = {
 }
 
 val expected_set :
+  ?opening:Octra_consensus.C_types.validator_set ->
   ?eviction_source:(int64 -> (Octra_consensus.C_types.validator_set, string) result) ->
   ?round:int ->
   source ->
@@ -18,6 +20,7 @@ val expected_set :
   (Octra_consensus.C_types.validator_set, string) result
 
 val stake_set :
+  ?opening:Octra_consensus.C_types.validator_set ->
   ?eviction_source:(int64 -> (Octra_consensus.C_types.validator_set, string) result) ->
   source ->
   epoch:int64 ->

@@ -58,6 +58,7 @@ module Startup_node_launch_shell = Octra_node_runtime.Startup_node_launch_shell
 module Startup_private_profile = Octra_node_runtime.Startup_private_profile
 module Startup_runtime_limits = Octra_node_runtime.Startup_runtime_limits
 module Startup_store_shell = Octra_node_runtime.Startup_store_shell
+module Snapshot_authority = Octra_node_runtime.Snapshot_authority
 module State_sync_http = Octra_node_runtime.State_sync_http
 module Status_read_rpc = Octra_node_runtime.Status_read_rpc
 module Sync_publish = Octra_node_runtime.Sync_publish
@@ -65,10 +66,6 @@ module Sync_mark = Octra_node_runtime.Sync_mark
 module Sync_need = Octra_node_runtime.Sync_need
 module Wal_start = Octra_node_runtime.Wal_start
 module Root_win = Octra_bootstrap.Root_win
-module Sync_anchor = Octra_bootstrap.Sync_anchor
-module Sync_manifest = Octra_bootstrap.State_sync_manifest
-module State_sync = Octra_bootstrap.State_sync
-module Parent_commit = Octra_consensus.C_parent_commit
 module Program_trust = Octra_vm.Program_trust
 
 let addr_short = Octra_node_runtime.Text.addr_short
@@ -93,6 +90,45 @@ let irmin_get_meta store key = Rest.run_s (Store_irmin.get_meta store key)
 let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
 
   let () =
+    let module Pipe = Octra_consensus.C_opening_pipe in
+    let signer_channel =
+      if not (cli_has_flag "--opening-session") then None else
+      match Array.to_list Sys.argv with
+      | [_; "--opening-session"; input; output; owner] ->
+        Some (Pipe.inherited ~input:(int_of_string input) ~output:(int_of_string output) ~owner:(int_of_string owner))
+      | _ -> invalid_arg "unexpected opening session arguments" in
+    if cli_has_flag "--check-archive" then begin
+      try
+        let offline ?(bond_release = false) dir file pin predecessor =
+          let raw = Octra_core.Regular_input.read "opening" Octra_bootstrap.State_sync_manifest.manifest_limit file in
+          dir, raw, pin, predecessor, bond_release in
+        let dir, raw, sha256, predecessor, bond_release = match Array.to_list Sys.argv with
+          | [_; "--check-archive"; dir] ->
+            let source = Octra_node_runtime.Opening_release.archive () |> Result.fold ~ok:Fun.id ~error:failwith in
+            dir, source.raw, source.sha256, source.predecessor, false
+          | [_; "--check-archive"; dir; "--pinned"; head; sha256; "--stopped"; signers] ->
+            let source = Octra_node_runtime.Opening_release.pinned_stopped ~head ~sha256 ~signers
+              |> Result.fold ~ok:Fun.id ~error:failwith in
+            dir, source.raw, source.sha256, source.predecessor, false
+          | [_; "--check-archive"; dir; file; sha256; signers] ->
+            offline dir file sha256 (`Certified signers)
+          | [_; "--check-archive"; dir; file; sha256; "--stopped"; signers] ->
+            offline dir file sha256 (`Stopped signers)
+          | [_; "--check-archive"; dir; file; sha256; "--stopped"; signers; "--bond-release"] ->
+            offline ~bond_release:true dir file sha256 (`Stopped signers)
+          | _ -> invalid_arg "usage: octra_node --check-archive <offline_data> [<opening> <sha256> <set_hash> | <opening> <sha256> --stopped <set_hash> [--bond-release] | --pinned <head_sha256> <sha256> --stopped <set_hash>]" in
+        let report = Octra_node_runtime.Opening_start.inspect ~bond_release ~env:env_opt ~dir ~predecessor ~sha256 raw in
+        Printf.printf "event = archive_check status = checked height = %d epoch = %d parent = %s funded = %s\n%!"
+          report.height report.epoch report.parent report.funded;
+        if bond_release then Printf.printf "event = bond_release status = checked packet = %s\n%!" sha256;
+        exit 0
+      with Unix.Unix_error ((Unix.EWOULDBLOCK | Unix.EAGAIN), "flock", _) ->
+        Printf.eprintf "event = archive_check status = refused reason = %S\n%!" "archive is in use";
+        exit 2
+      | exn ->
+        Printf.eprintf "event = archive_check status = refused reason = %S\n%!" (Printexc.to_string exn);
+        exit 2
+    end;
     Status_read_rpc.sync_reader ();
     Startup_process_shell.configure_process ~exit_fatal:exit_error;
 
@@ -103,16 +139,55 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       exit_error ()
     end;
 
-    let startup_network =
-      Startup_process_shell.network_config ~env:env_opt
-    in
-    if not (Rule_graph.live_chain ~chain_id:startup_network.chain_id) then begin
+    let refuse_inputs ?(code = 1) reason =
+      Log.fatal "init" "event = startup_inputs status = refused reason = %S" reason;
+      exit code in
+    let startup_network = try Startup_process_shell.network_config ~env:env_opt
+      with Invalid_argument reason -> refuse_inputs reason in
+    let operator_rpc = match Startup_process_shell.operator_rpc ~env:env_opt startup_network with
+      | Ok url -> url | Error reason -> refuse_inputs reason in
+    let init_mode = cli_has_flag "--init" in
+    let publisher_mode = cli_has_flag "--state-sync-publisher" in
+    let base_role = Octra_node_runtime.Consensus_mode.of_inputs
+      ~cli_observer:(cli_has_flag "--observer" || publisher_mode)
+      ~env_mode:(env_opt "OCTRA_CONSENSUS_MODE") in
+    let data_dir = Startup_process_shell.data_dir ~env:env_opt in
+    let local = if startup_network.chain_id <> "octra-mainnet" then None else
+      match Startup_process_shell.check_mainnet ~role:base_role.role ~init_mode data_dir with
+      | Ok addr -> Some addr
+      | Error reason -> refuse_inputs reason in
+    let opening = match Octra_node_runtime.Opening_release.for_chain ~chain_id:startup_network.chain_id with
+    | Ok value -> value
+    | Error reason ->
       Log.fatal "init"
-        "event = rule_plan status = rejected reason = unsupported_chain chain = %S"
-        startup_network.chain_id;
-      exit_error ()
-    end;
+        "event = rule_plan status = rejected reason = %s chain = %S"
+        reason startup_network.chain_id;
+      exit_error () in
 
+    let opening_rules = Option.bind opening (fun trust -> trust.Octra_node_runtime.Sync_cert.rules) in
+    let env_opt = match Octra_node_runtime.Consensus_profile.result_env ?rules:opening_rules
+      ~chain_id:startup_network.chain_id env_opt with
+      | Ok read -> read | Error reason -> refuse_inputs ~code:Wal_start.exit_code reason in
+    let program_trust, ready_config_hash = match Octra_node_runtime.Consensus_profile.ready_inputs
+      ?rules:opening_rules ~chain_id:startup_network.chain_id env_opt with
+      | Ok inputs -> inputs | Error reason -> refuse_inputs reason in
+    let epoch_visibility = Epoch_visibility.create () in
+    Epoch_visibility.with_term epoch_visibility (fun term ->
+    let lock_wait = env_int "OCTRA_STORE_WAIT_SECONDS" 300 in
+    if lock_wait < 0 || lock_wait > 300 then
+      invalid_arg "store ownership wait must be between zero and 300 seconds";
+    let require_wal = function
+      | Ok value -> value
+      | Error (error : Wal_start.error) ->
+        Log.fatal "init"
+          "event = wal_start status = refused path = %S reason = %S action = preserve"
+          error.path error.reason;
+        exit Wal_start.exit_code
+    in
+    let start (archive : Octra_node_runtime.Opening_start.node option) restart =
+    let borrowed = Option.is_some archive in
+    let received = Option.bind archive (fun (first : Octra_node_runtime.Opening_start.node) -> first.received) in
+    let opening_parent = Option.bind archive (fun (first : Octra_node_runtime.Opening_start.node) -> first.parent) in
     let grpc =
       match Grpc_config.of_env env_opt with
       | Ok config -> config
@@ -135,32 +210,16 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         exit_error ()
     end;
 
-    let init_mode = cli_has_flag "--init" in
     begin match Lwt_main.run (Octra_core.Circle_wasm_worker.check ()) with
     | Ok () -> Log.info "init" "event = circle_worker status = ready"
     | Error reason ->
       Log.fatal "init" "event = circle_worker status = rejected reason = %s" reason;
       exit_error ()
     end;
-    let publisher_mode = cli_has_flag "--state-sync-publisher" in
-    let base_role =
-      Octra_node_runtime.Consensus_mode.of_inputs
-        ~cli_observer:(cli_has_flag "--observer" || publisher_mode)
-        ~env_mode:(env_opt "OCTRA_CONSENSUS_MODE")
-    in
-    let data_dir = Startup_process_shell.data_dir ~env:env_opt in
     Startup_process_shell.ensure_data_dir
       ~init_mode
       ~data_dir
       ~exit_fatal:exit_error;
-    let require_wal = function
-      | Ok value -> value
-      | Error (error : Wal_start.error) ->
-        Log.fatal "init"
-          "event = wal_start status = refused path = %S reason = %S action = preserve"
-          error.path error.reason;
-        exit Wal_start.exit_code
-    in
     require_wal (Wal_start.check data_dir);
     let recovery_need =
       match
@@ -202,7 +261,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
     let voting_consensus_mode = role.voting_enabled in
     let observer_mode = role.observer_enabled in
     let permissionless_validator_lifecycle =
-      match Octra_core.Validator_policy.of_env env_opt with
+      match Octra_core.Validator_policy.configured (Octra_core.Validator_policy.assignment opening_rules) env_opt with
       | Ok policy ->
         Octra_core.Validator_policy.lifecycle_enabled policy
       | Error error ->
@@ -256,23 +315,26 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
     let wallet =
       Startup_process_shell.load_wallet
         ~path:(data_dir ^ "/wallet.json")
-        ~ensure:Wallet.ensure
+        ~ensure:(Wallet.for_chain ~chain_id:startup_network.chain_id)
         ~address:(fun wallet -> wallet.Wallet.address)
         ~exit_fatal:exit_error
-    in
-    let program_trust =
-      match Program_trust.of_env env_opt with
-      | Ok value -> value
-      | Error error ->
-        Log.fatal "init" "program_trust = invalid reason = %s"
-          (Program_trust.error_message error);
-        exit_error ()
     in
     Log.info "init" "event = consensus_mode role = %s consensus = %b voting = %b"
       role.label
       consensus_mode
       voting_consensus_mode;
-    ignore (Startup_process_shell.admit_wallet_validators
+    let opening_signer = Option.map (fun attach ->
+      let first = match archive with
+        | Some first when voting_consensus_mode -> first
+        | _ -> refuse_inputs "opening signer requires stopped validator startup" in
+      let binding, device, check = first.member_session ~address:wallet.address ~pubkey:wallet.pub in
+      let channel = attach ~preserve:(Octra_node_runtime.Opening_offer.save ?rules:opening_rules ~dir:data_dir) in
+      (match Lwt_main.run (Pipe.confirm channel ~binding ~device ~check ~height:(Int64.of_int first.epoch)
+        ~pubkey_raw:(Base64.decode_exn wallet.pub)) with
+       | Ok () -> ()
+       | Error why -> refuse_inputs why);
+      channel) signer_channel in
+    if Option.is_none opening then ignore (Startup_process_shell.admit_wallet_validators
       ~permissionless:permissionless_validator_lifecycle
       ~validator_env_present:(env_opt "OCTRA_VALIDATORS" <> None)
       ~current:(Octra_node_runtime.Validators.pubkeys_of_env_name_in_order
@@ -300,11 +362,10 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
     Startup_process_shell.start_gc_reporter ~prune:Preverify_cache.prune;
 
     let store_path = Startup_store_shell.irmin_path data_dir in
-    let lock_wait = env_int "OCTRA_STORE_WAIT_SECONDS" 300 in
-    if lock_wait < 0 || lock_wait > 300 then
-      invalid_arg "store ownership wait must be between zero and 300 seconds";
-    let chaindata, store = require_wal (Wal_start.recover ~data_dir
-      (fun () -> Startup_store_shell.open_stores ~lock_wait:(float_of_int lock_wait) data_dir)) in
+    let chaindata, store = match archive with
+      | Some first -> first.data, first.store
+      | None -> require_wal (Wal_start.recover ~data_dir
+        (fun () -> Startup_store_shell.open_stores ?restart ~lock_wait:(float_of_int lock_wait) data_dir)) in
     let exit_error = Octra_node_runtime.Startup_run_shell.exit_store store in
     let exit_refused = Octra_node_runtime.Startup_run_shell.exit_store ~code:78 store in
     let require_sync = Octra_node_runtime.Startup_run_shell.require_sync
@@ -318,8 +379,6 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         store;
         exit_fatal = exit_error;
       }));
-    let ledger = Ledger.create store in
-    Log.info "init" "event = ledger_loaded accounts = %d" (Ledger.length ledger);
     Startup_private_profile.run
       ~enabled:(Transaction.bft_crypto_active ())
       ~store
@@ -341,7 +400,9 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           exit_error ()
       | Some floor ->
           begin
-            match State_sync_http.configured_config_hash () with
+            match (match opening with
+              | Some trust -> Ok trust.config
+              | None -> Snapshot_authority.local_config ()) with
             | Ok expected when expected = History_floor.config_hash floor ->
                 Some expected
             | Ok _ ->
@@ -355,100 +416,18 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
                 exit_error ()
           end
     in
-    let ready_roots =
-      let path = Filename.concat data_dir Root_win.name in
-      if not (Sys.file_exists path) then []
-      else
-        let reject reason =
-          Log.fatal "init"
-            "event = ready_roots status = rejected reason = %s"
-            reason;
-          exit_error ()
-        in
-        match history_floor with
-        | None -> reject "history floor is missing"
-        | Some floor ->
-            begin
-              match
-                Sync_manifest.load_certificate
-                  (State_sync.anchor_path data_dir)
-              with
-              | Error reason -> reject reason
-              | Ok certificate ->
-                  begin
-                    match Sync_manifest.finality certificate with
-                    | None -> reject "finality anchor is missing"
-                    | Some encoded ->
-                        begin
-                          match Sync_anchor.decode encoded with
-                          | Error reason -> reject reason
-                          | Ok anchor ->
-                              let anchor_parent = Octra_consensus.C_types.{
-                                certificate =
-                                  certificate_of_finalize
-                                    (Sync_anchor.finality anchor);
-                                validator_set = Sync_anchor.validator_set anchor;
-                              }
-                              in
-                              if
-                                Parent_commit.encode anchor_parent
-                                <> Parent_commit.encode
-                                     (History_floor.parent_commit floor)
-                              then
-                                reject "finality anchor differs from history floor"
-                              else
-                                begin
-                                  match Root_win.read path with
-                                  | Error reason -> reject reason
-                                  | Ok values ->
-                                      begin
-                                        match
-                                          Root_win.verify
-                                            ~anchor:(Sync_anchor.finality anchor)
-                                            values
-                                        with
-                                        | Error reason -> reject reason
-                                        | Ok roots -> roots
-                                      end
-                                end
-                        end
-                  end
-            end
+    let rules, ready_roots =
+      match Startup_store_shell.startup_rules ?received ?restart ~chain_id:startup_network.chain_id ~ready_config_hash ~data_dir
+        ~floor:history_floor chaindata with
+      | Ok result -> result
+      | Error reason ->
+        Log.fatal "init" "event = startup_rules status = rejected reason = %s" reason;
+        exit_error ()
     in
-    let ready_config_hash =
-      Octra_consensus.C_config.network_hash
-        ~chain_id:startup_network.chain_id
-        ?program_trust_hash:(Program_trust.config_hash program_trust)
-        ~runtime_profile_hash:
-          (Octra_node_runtime.Consensus_profile.compat_hash env_opt)
-        ()
-      |> raw_to_hex
-    in
-    let rules =
-      Rule_graph.create_ready
-        ~ready_config_hash
-        ~chain_id:startup_network.chain_id
-        ~root_at:(fun epoch ->
-          match Store_chaindata.get_bound_epoch_header chaindata epoch with
-          | Ok header -> Rule_graph.Root header.Epochlog.state_root
-          | Error "epoch not found" ->
-              begin
-                match history_floor with
-                | Some floor ->
-                    begin
-                      match
-                        Rule_graph.root_after_floor
-                          ~chain_id:startup_network.chain_id
-                          ~floor_epoch:(History_floor.epoch floor)
-                          ~epoch
-                      with
-                      | Some root -> Rule_graph.Root root
-                      | None -> Rule_graph.Missing
-                    end
-                | None -> Rule_graph.Missing
-              end
-          | Error reason -> Rule_graph.Unreadable reason)
-    in
+    let snapshot = match Snapshot_authority.create ~chain:startup_network.chain_id ~rules:(Some rules) opening with
+      | Ok authority -> authority | Error reason -> refuse_inputs reason in
+    let opening_voters = match Snapshot_authority.opening_voters snapshot with
+      | Ok voters -> voters | Error reason -> refuse_inputs reason in
     let (startup_txlog_seg, startup_txlog_off) =
       Store_chaindata.txlog_position chaindata in
     Log.info "init" "event = txlog_open seg = %d off = %d"
@@ -467,7 +446,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           | None -> Error "migration snapshot epoch is missing"
           | Some epoch ->
               begin
-                match Store_chaindata.get_bound_epoch_header chaindata epoch with
+                match Store_chaindata.checked_epoch_header chaindata epoch with
                 | Ok header ->
                     Pvac_migration_check.bind_snapshot
                       migration_checks
@@ -502,34 +481,51 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           exit_error ()
     end;
 
-    let epoch, genesis =
-      require_wal (Wal_start.recover ~data_dir (fun () -> Startup_node_boot_shell.run_node
-        Startup_node_boot_shell.{
-          data_dir;
-          store;
-          ledger;
-          chaindata;
-          total_tx_count;
-          observer_mode;
-          wallet = { address = wallet.address; pub = wallet.pub };
-          consensus_mode;
-          voting_consensus_mode;
-          consensus_port_configured = (fun () ->
-            env_opt "OCTRA_CONSENSUS_PORT" <> None);
-          validators = (fun () ->
-            validator_pubkeys_of_env
-              ~wallet_addr:wallet.address
-              ~wallet_pub:wallet.pub);
-          int_value = env_int;
-          env = env_opt;
-          exit_fatal = exit_error;
-        }))
+    let boot = Startup_node_boot_shell.{
+      data_dir;
+      store;
+      chaindata;
+      total_tx_count;
+      observer_mode;
+      wallet = { address = wallet.address; pub = wallet.pub };
+      consensus_mode;
+      voting_consensus_mode;
+      consensus_port_configured = (fun () -> env_opt "OCTRA_CONSENSUS_PORT" <> None);
+      validators = (fun () -> validator_pubkeys_of_env ~wallet_addr:wallet.address ~wallet_pub:wallet.pub);
+      int_value = env_int;
+      env = env_opt;
+      exit_fatal = exit_error;
+    } in
+    let ledger, epoch, genesis = match archive with
+      | Some first ->
+        Startup_node_boot_shell.run_history ?prefix:first.prefix boot;
+        first.ledger, first.epoch, None
+      | None -> require_wal (Wal_start.recover ~data_dir (fun () -> Startup_node_boot_shell.run_node ?restart boot))
     in
     let current_epoch = ref epoch in
-    let execution_check = Lwt_main.run
-      (Octra_node_runtime.Consensus_profile.check_execution_parent
-        ~chain_id:startup_network.chain_id ~epoch ~store
-        ~head:(Octra_core.Head_manifest.get_cached ()) env_opt) in
+    let profile_parent = Octra_node_runtime.Consensus_profile.check_execution_parent
+      ~rules ~chain_id:startup_network.chain_id env_opt in
+    let pending = ref (Option.map (fun (first : Octra_node_runtime.Opening_start.node) -> first.epoch, first.frame) archive) in
+    let frame_at epoch = match !pending with
+      | Some (at, frame) when at = epoch -> Some frame
+      | _ -> None in
+    let opening_frame () = Option.map snd !pending in
+    let opening_fees () = Option.bind (opening_frame ()) Octra_node_runtime.Opening_frame.prices in
+    let proposal_fees book ~parent = Octra_core.Fee_state.block ?opening:(opening_fees ()) store book ~parent in
+    let fees = Octra_core.Fee_opening.hold rules |> Result.fold ~ok:Fun.id ~error:failwith in
+    let price_event = match fees with
+      | Some book when consensus_mode && not recovery_mode && Option.is_some book.work ->
+        Octra_node_runtime.Pool_prices.create ~head:Octra_core.Head_manifest.get_cached
+          ~block:(fun parent -> Lwt_result.bind (Lwt.return (Octra_core.Fee_opening.child ~book rules parent)) (proposal_fees ~parent)) ~store ~rules
+          ~changed:(fun () -> Rest.notify_staging_update ())
+          ~warn:(Log.warn "staging" "event = program_price_wait reason = %s")
+      | _ -> (fun _ -> Lwt.return_unit) in
+    let check_parent ~epoch ~store ~head = match frame_at epoch with
+      | None -> profile_parent ~epoch ~store ~head
+      | Some frame -> Octra_node_runtime.Opening_frame.inspect frame ~rules ~epoch
+        ~head:Octra_core.Head_manifest.get_cached store (fun view -> profile_parent ~epoch ~store:view ~head) in
+    let finish_epoch = Consensus_epoch_apply_finish_shell.run_node ~rules in
+    let execution_check = Lwt_main.run (check_parent ~epoch ~store ~head:(Octra_core.Head_manifest.get_cached ())) in
     begin match execution_check with
     | Ok () -> ()
     | Error reason ->
@@ -550,8 +546,8 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           reason
     in
     let private_field_policy epoch =
-      match Rule_graph.private_payload rules ~epoch with
-      | Ok mode -> Private_ledger.field_policy_of_mode mode
+      match Private_ledger.fields_at rules ~epoch with
+      | Ok fields -> fields
       | Error fault -> failwith (Rule_graph.fault_message fault)
     in
     let private_proof_strict epoch =
@@ -576,7 +572,9 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       | Error fault -> failwith (Rule_graph.fault_message fault)
     in
     let registered_at epoch =
-      Rule_graph.program_inputs_at ~chain_id:startup_network.chain_id ~epoch = Rule_graph.Active in
+      match Rule_graph.program_inputs rules ~epoch with
+      | Ok mode -> mode = Rule_graph.Active
+      | Error fault -> failwith (Rule_graph.fault_message fault) in
     let key_switch_preverify =
       Consensus_key_switch_preverify.create
         ~registered:(fun () -> registered_at !current_epoch)
@@ -640,8 +638,8 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       max 0 (env_int "OCTRA_VALIDATOR_READY_MAX_LAG_EPOCHS" 64)
     in
     let compute_verify = Octra_node_runtime.Compute_settle.make () in
-    let ready_state_root_at epoch_id =
-      if epoch_id < 0 then Lwt.return_none
+    let ready_root epoch_id =
+      if epoch_id < 0 then Ok None
       else
         let stored =
           match Store_chaindata.get_epoch_header chaindata epoch_id with
@@ -650,14 +648,16 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           | _ -> None
         in
         let signed = List.assoc_opt epoch_id ready_roots in
-        match Root_win.select ~stored ~signed with
-        | Ok root -> Lwt.return root
-        | Error reason ->
-            Log.fatal "consensus"
-              "event = ready_root status = rejected epoch = %d reason = %s"
-              epoch_id
-              reason;
-            exit_error ()
+        Root_win.select ~stored ~signed in
+    let ready_state_root_at epoch_id =
+      match ready_root epoch_id with
+      | Ok root -> Lwt.return root
+      | Error reason ->
+          Log.fatal "consensus"
+            "event = ready_root status = rejected epoch = %d reason = %s"
+            epoch_id
+            reason;
+          exit_error ()
     in
 
     let runtime_env = Startup_runtime_limits.{
@@ -692,7 +692,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       clear_quarantine;
       catchup_node_queue;
     } =
-      Consensus_runtime_boot_shell.create
+      Consensus_runtime_boot_shell.create ~rules
         Consensus_runtime_boot_shell.{
           current_epoch;
           chaindata;
@@ -701,6 +701,16 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           now = Unix.gettimeofday;
         }
     in
+    let timed_duty epoch = Octra_core.Reward_profile.active (Some rules) ~chain_id:startup_network.chain_id ~epoch
+      |> Octra_core.Reward_payout.unwrap in
+    let closing_quorum () = match Rule_graph.table_quorum rules, !driver_ref with
+      | Some plan, Some driver when plan <> driver.Octra_consensus.C_driver.policy -> None
+      | plan, _ -> plan in
+    let closing_reader = Octra_node_runtime.Reward_pool.closing_reader ~rules:(Some rules) ~store ~chain_id:startup_network.chain_id ~data_dir
+      ~policy:closing_quorum ~read_floor:(fun () -> Store_chaindata.history_floor chaindata) in
+    let closing_parent = Octra_node_runtime.Reward_pool.wallet_parent closing_reader in
+    let closing_block = Octra_node_runtime.Reward_pool.block_parent ~policy:closing_quorum closing_reader
+      ~head:Octra_core.Head_manifest.get_cached in
     let fold_wake = ref (fun ~head:_ -> ()) in
     let network_refs = Startup_network_boot_shell.create_refs () in
     let set_profile runtime_profile_hash =
@@ -721,16 +731,15 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
     in
     let set_state_attested ~head ~root =
       mark_state_attested ~head ~root;
+      ignore (price_event (Head head));
       (!fold_wake) ~head
     in
-    let epoch_visibility = Epoch_visibility.create () in
     let Startup_runtime_limits.{
       max_stealth_defer;
       max_stealth_per_epoch;
       max_fhe_per_epoch;
       stealth_inline_verify_allowed;
     } = private_limits in
-    let _peers = Octra_core.Config.read_nodes "nodes.config" in
     let Startup_runtime_limits.{
       quarantine_mismatch_threshold;
       quarantine_poll_sec;
@@ -765,30 +774,13 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
             exit = exit_error;
           };
           preflight = {
-            begin_store_batch = (fun () ->
-              match Ledger.begin_journal ledger with
-              | Error error -> Lwt.fail_with error
-              | Ok () ->
-                Lwt.catch
-                  (fun () ->
-                    match Rule_graph.account_pack rules ~epoch:!current_epoch with
-                    | Error fault ->
-                      Lwt.fail_with (Rule_graph.fault_message fault)
-                    | Ok mode -> Store_irmin.begin_epoch_batch ~mode store)
-                  (fun exn ->
-                    ignore (Ledger.abort_journal ledger);
-                    Lwt.fail exn));
+            begin_store_batch = (fun () -> Octra_node_runtime.Consensus_epoch_apply_preflight.store_batch
+              ?opening:(frame_at !current_epoch) ~rules ~epoch:!current_epoch ~head:Octra_core.Head_manifest.get_cached ledger store);
             begin_chaindata_batch = (fun () -> Store_chaindata.begin_batch chaindata);
             ledger_hash = (fun () -> Ledger.hash ledger);
             cached_head = Octra_core.Head_manifest.get_cached;
-            expected_prev_root = (fun epoch ->
-              Consensus_finality_state.find_finalized finality_state epoch
-              |> Option.map (fun finalize ->
-                let header = finalize.Octra_consensus.C_types.header in
-                header.Octra_consensus.C_types.prev_state_root));
-            check_execution = (fun epoch head ->
-              Octra_node_runtime.Consensus_profile.check_execution_parent
-                ~chain_id:startup_network.chain_id ~epoch ~store ~head env_opt);
+            expected_prev_root = Octra_node_runtime.Consensus_parent_commit.apply_parent ~rules finality_state;
+            check_execution = (fun epoch head -> check_parent ~epoch ~store ~head);
             fatal = Log.fatal "epoch" "%s";
             require_sync;
             exit = exit_error;
@@ -804,7 +796,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
                 |> Option.map (fun finalize ->
                   finalize.Octra_consensus.C_types.header.ts));
             driver = (fun () -> !driver_ref);
-            validator_fallback = (fun epoch ->
+            validator_default = (fun epoch ->
               validator_pubkeys_for_epoch
                 ~wallet_addr:wallet.address
                 ~wallet_pub:wallet.pub
@@ -839,6 +831,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       epoch_start;
       pending_tx_saves;
       confirmed_fees;
+      paid_fees;
       processed_hashes;
       pre_state_hash;
       pre_consensus_root;
@@ -871,15 +864,23 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       | Error reason ->
         failwith ("finalized preverify receipt parse failed: " ^ reason)
     in
+    let epoch_id = !current_epoch in
+    let voting_set =
+      match override_validator_set with
+      | Some set -> Some (epoch_id, set)
+      | None ->
+        Consensus_finality_state.find_finalized_with_set finality_state epoch_id
+        |> Option.map (fun (_, set) -> epoch_id, set)
+    in
+    let validator_pubkeys =
+      if Option.is_some voting_set
+        || timed_duty epoch_id then
+        Some (Consensus_epoch_apply_finish_shell.voting_pubkeys ~epoch_id voting_set)
+      else None
+    in
     let* shared_result =
-      let voting_set =
-        match override_validator_set with
-        | Some set -> Some (!current_epoch, set)
-        | None ->
-          Consensus_finality_state.find_finalized_with_set finality_state !current_epoch
-          |> Option.map (fun (_, set) -> !current_epoch, set)
-      in
       Consensus_epoch_apply_shared.run_node
+        ~closing_source:(closing_block ~epoch:epoch_id ~root:pre_consensus_root parent_commit)
         ~compute:compute_verify
         ?voting_set
         ?preverify
@@ -894,16 +895,6 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           wallet_addr = wallet.address;
           pre_state_hash;
           standard_env = (fun () ->
-            let validator_pubkeys =
-              Option.map
-                (fun set ->
-                  List.map
-                    (fun validator ->
-                      validator.Octra_consensus.C_types.address,
-                      Base64.encode_exn validator.pubkey)
-                    set.Octra_consensus.C_types.validators)
-                (Option.map snd voting_set)
-            in
             Consensus_epoch_apply_env.standard_for_proposer
               ?validator_pubkeys
               epoch_env
@@ -920,6 +911,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           pending_tx_saves;
           total_tx_count;
           confirmed_fees;
+          paid_fees;
           processed_hashes;
           log_shared = (fun ~tx_count ->
             Log.info "epoch"
@@ -965,7 +957,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       | Error error -> failwith ("finalized rejection persist failed: " ^ error)
     end;
     let* _finish =
-      Consensus_epoch_apply_finish_shell.run_node
+      finish_epoch ?closing:shared_result.closing
         Consensus_epoch_apply_finish_shell.{
           data_dir;
           store;
@@ -997,6 +989,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           consensus_mode;
           override_proposer_info;
           override_reward;
+          voting_set;
           epoch_env;
           tree_ref = tree;
           epoch_start;
@@ -1005,6 +998,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           ready_max_lag = validator_ready_max_lag;
           pending_tx_saves;
           confirmed_fees;
+          paid_fees;
           processed_hashes;
           pre_state_hash;
           pre_consensus_root;
@@ -1073,6 +1067,9 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         in
         match attempt with
         | Epoch_visibility.Applied () ->
+          (match !pending, Octra_core.Head_manifest.get_cached () with
+           | Some (at, _), Some head when head.epoch_id >= at -> pending := None
+           | _ -> ());
           Lwt.return Consensus_epoch_apply_checked.Apply_done
         | Epoch_visibility.Busy ->
           Lwt.return Consensus_epoch_apply_checked.Apply_busy)
@@ -1125,7 +1122,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       consensus_validator_set_ref;
       scheduled_validator_set_ref;
     } =
-      Startup_network_boot_shell.run
+      Startup_network_boot_shell.run ~rules ?opening:opening_voters
         Startup_network_boot_shell.{
           env = env_opt;
           refs = network_refs;
@@ -1179,7 +1176,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         ~hex_to_raw32:hex_to_raw32_lossy
     in
     let driver_roots =
-      Consensus_driver_read.node_store_root_deps
+      Consensus_driver_read.node_store_root_deps ~received
         ~chaindata
         ~store
         ~current_epoch:(fun () -> !current_epoch)
@@ -1189,9 +1186,10 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
     let preview_runtime =
       Consensus_proposal_preview_shell.{
         chain_id;
-        program_trust;
+        rules;
         backend =
-          Consensus_proposal_preview_shell.node_backend
+          Consensus_proposal_preview_shell.node_backend ~closing_parent:closing_block
+            ~opening_at:frame_at
             ~compute:compute_verify
             ~voting_set:(fun ~epoch ->
               match !driver_ref with
@@ -1348,6 +1346,10 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         | Preverify_submit.Started
         | Preverify_submit.Existing -> Ok ()
     in
+    let duty_height () = Option.map (fun h -> h.Octra_core.Head_manifest.epoch_id)
+      (Octra_core.Head_manifest.get_cached ()) in
+    let duty_parent = Octra_node_runtime.Consensus_parent_commit.create ~rules
+      ~chain_id ~data_dir ~chaindata Sys.getenv_opt in
     let rest_runtime =
       Rest.{
         swarm_ref;
@@ -1355,64 +1357,44 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           let epoch = match Octra_core.Head_manifest.get_cached () with
             | Some head -> Int64.succ (Int64.of_int head.epoch_id)
             | None -> Int64.of_int !current_epoch in
-          Octra_core.Tx_signature.at ~chain_id ~epoch);
-        compute_mode = (fun () ->
-          match Octra_core.Head_manifest.get_cached () with
-          | Some head when head.epoch_id < max_int ->
-            Rule_graph.vm_bytes_at ~chain_id ~epoch:(head.epoch_id + 1)
-          | _ -> Rule_graph.Prior);
-        settle_mode = (fun () ->
-          match Octra_core.Head_manifest.get_cached () with
-          | Some head when head.epoch_id < max_int ->
-            Rule_graph.settle_at ~chain_id ~epoch:(head.epoch_id + 1)
-          | _ -> Rule_graph.Prior);
-        marks_mode = (fun () ->
-          match Octra_core.Head_manifest.get_cached () with
-          | Some head when head.epoch_id < max_int ->
-            Rule_graph.duty_marks_at ~chain_id ~epoch:(head.epoch_id + 1)
-          | _ -> Rule_graph.Prior);
+          Octra_core.Tx_signature.at_graph rules ~epoch);
+        check_ingress = Rest.check_ingress rules ~head:(fun () ->
+          Option.map (fun head -> head.Octra_core.Head_manifest.epoch_id)
+            (Octra_core.Head_manifest.get_cached ()));
+        duty = (fun () -> Octra_node_runtime.Duty_rules.read rules
+          ~lifecycle:permissionless_validator_lifecycle (duty_height ()));
+        pin_duty = Status_read_rpc.pin_duty ~source:duty_parent ~chain_id ~head:Octra_core.Head_manifest.get_cached
+          ~history:(fun head -> Rest.run_s (Status_read_rpc.duty_state ~store ~head));
         queue_head = (fun () -> Option.map (fun head ->
           Int64.of_int head.Octra_core.Head_manifest.epoch_id)
           (Octra_core.Head_manifest.get_cached ()));
-        proof_mode = (fun () ->
-          match Octra_core.Head_manifest.get_cached () with
-          | Some head when head.epoch_id < max_int ->
-            Rule_graph.proof_exec_at ~chain_id ~epoch:(head.epoch_id + 1)
-          | _ -> Rule_graph.Prior);
-        duty_head = (fun () ->
-          match Octra_core.Head_manifest.get_cached () with
-          | Some head when permissionless_validator_lifecycle
-                           && head.epoch_id < max_int ->
-            begin
-              match Rule_graph.ready_exec rules ~epoch:(head.epoch_id + 1) with
-              | Ok Rule_graph.Active ->
-                Some (Int64.of_int head.epoch_id, Rule_graph.Active)
-              | Error _ -> None
-              | Ok Rule_graph.Prior ->
-                match Rule_graph.ready_ref rules ~epoch:(head.epoch_id + 1) with
-                | Ok Rule_graph.Active ->
-                  Some (Int64.of_int head.epoch_id, Rule_graph.Prior)
-                | Ok Rule_graph.Prior | Error _ -> None
-            end
-          | _ -> None);
+        proof_mode = Octra_core.Resource_lanes.queue_after (Some rules) ~chain_id;
+        reward_state = (fun () ->
+          let head = Octra_core.Head_manifest.get_cached in
+          Rest.run_s (match !pending with
+            | Some (_, frame) -> Octra_node_runtime.Opening_frame.reward frame ~rules ~head store
+            | None -> Octra_node_runtime.Reward_pool.read_with ~rules ~history:ready_root closing_parent ~store ~head ~chain_id));
         preverify_admit;
         save_drops;
         find_drop = Tx_drop.find drop_db;
         drops_by_addr = Tx_drop.by_addr drop_db;
       }
     in
+    let paid_marks at = Rule_graph.paid_marks (Some (rules, at)) in
+    let paid_claim at message = paid_marks at
+      && Octra_core.Tx_payload.paid_claim ~cfg:(Octra_core.Set_terms.duty (Some rules) ~epoch:(Int64.to_int at)) ~chain_id message in
     let fold_enabled epoch =
       match Rule_graph.set_fold rules ~epoch with
-      | Ok Rule_graph.Active -> true
+      | Ok Rule_graph.Active -> not (timed_duty epoch)
+        || consensus_mode && permissionless_validator_lifecycle && not (recovery_mode || publisher_mode)
       | Ok Rule_graph.Prior
       | Error _ -> false
     in
     let enrollment_ref =
-      ref (Error "committed validator enrollment unavailable")
+      let absent = Error "committed validator enrollment unavailable" in
+      ref (absent, absent)
     in
     let validator_control = Octra_core.Validator_control.create ~data_dir in
-    let duty_parent = Octra_node_runtime.Consensus_parent_commit.create
-      ~chain_id ~data_dir ~chaindata Sys.getenv_opt in
     let exit_identity (entry : Octra_core.Validator_entry.entry) =
       Octra_core.Validator_intent.{
         chain_id;
@@ -1423,6 +1405,10 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
     in
     let refresh_enrollment () =
       let head = Octra_core.Head_manifest.get_cached () in
+      let epoch = match head with
+        | Some head when head.epoch_id >= 0 && head.epoch_id < max_int -> Some (head.epoch_id + 1)
+        | _ -> None in
+      let automatic = permissionless_validator_lifecycle && Option.fold ~none:false ~some:fold_enabled epoch in
       let head_proposal_id = match head with
         | Some head when head.epoch_id < max_int
                         && Rule_graph.ready_exec rules ~epoch:(head.epoch_id + 1)
@@ -1439,21 +1425,43 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
              ~validator_address:wallet.address
              ~chain_id
              ~config_hash:ready_config_hash
-             ~automatic:(permissionless_validator_lifecycle && fold_enabled !current_epoch))
+             ~automatic)
       in
       let result =
         if Octra_core.Head_manifest.get_cached () <> head then
           Error "committed validator enrollment head changed"
-        else Result.map (fun snapshot ->
-          { snapshot with Status_read_rpc.head_proposal_id }) result
+        else Result.map (fun (snapshot : Status_read_rpc.enrollment_snapshot) ->
+          {snapshot with head_proposal_id}) result
       in
-      enrollment_ref := result;
-      result
+      let views = match result, epoch with
+        | Ok snapshot, Some epoch when automatic && timed_duty epoch ->
+          let first () = match rest_runtime.reward_state () with
+            | Ok (Some (Octra_node_runtime.Reward_pool.Unopened (_, at, lookup))) when at = Int64.of_int epoch ->
+              Result.bind (lookup ~automatic:true ~address:wallet.address ~pubkey:wallet.pub) (function
+                | None -> Ok None
+                | Some bond ->
+                  match head with
+                  | Some head ->
+                    Octra_node_runtime.First_ready.check ~rules ~store ~db:chaindata ~head
+                      ~address:wallet.address ~pubkey:wallet.pub bond
+                  | None -> Error "founder committed head unavailable")
+            | Error _ as error -> error
+            | _ -> Error "committed validator set is unavailable" in
+          Octra_node_runtime.Set_control.enrollment_views ~first
+            ~address:wallet.address ~pubkey:wallet.pub ~epoch snapshot
+        | _ -> result, result in
+      let views = if Octra_core.Head_manifest.get_cached () = head then views else
+        let error = Error "committed validator enrollment head changed" in error, error in
+      enrollment_ref := views;
+      snd views
     in
-    let fold_bonded () =
-      refresh_enrollment ()
-      |> Octra_node_runtime.Set_control.bonded
-        ~control:validator_control ~address:wallet.address ~pubkey:wallet.pub
+    let fold_bonded epoch =
+      match refresh_enrollment () with
+      | Ok snapshot when timed_duty epoch
+        && (snapshot.head_epoch <> epoch - 1 || snapshot.duty = None && not (paid_marks (Int64.of_int epoch)
+          && Octra_consensus.C_types.is_validator !consensus_validator_set_ref wallet.address)) -> Ok false
+      | result -> Octra_node_runtime.Set_control.bonded
+        ~control:validator_control ~address:wallet.address ~pubkey:wallet.pub result
     in
     ignore (refresh_enrollment ());
     let fold_message action ~head_epoch ~state_root ~head_proposal_id =
@@ -1474,6 +1482,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           Lwt.return_ok (Octra_node_runtime.Set_delivery.proof_fields proof)
         | Set_actor.Appeals proofs ->
           Octra_node_runtime.Set_delivery.mark_fields_at ~base:fields ~store
+            ~cfg:(Octra_core.Set_terms.duty (Some rules) ~epoch:(Int64.to_int (Int64.succ head_epoch)))
             ~head:Octra_core.Head_manifest.get_cached ~epoch:(Int64.succ head_epoch)
             ~state_root ~chain_id ~address:wallet.address proofs in
       Lwt.return (Result.map (fun added -> Yojson.Safe.to_string (`Assoc (fields @ added))) added)
@@ -1499,13 +1508,14 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       read 0
     in
     let post_fold tx =
-      match Sys.getenv_opt "OCTRA_OPERATOR_RPC_URL" with
+      match operator_rpc with
       | None -> Lwt.return_ok ()
       | Some url ->
+        let id = 1 in
         let body =
           `Assoc [
             "jsonrpc", `String "2.0";
-            "id", `Int 1;
+            "id", `Int id;
             "method", `String "octra_submit";
             "params", `List [Transaction.to_yojson tx];
           ]
@@ -1524,7 +1534,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
             Lwt_unix.with_timeout 5.0 (fun () ->
               let open Lwt.Syntax in
               let* response, response_body =
-                Cohttp_lwt_unix.Client.post
+                Octra_node_runtime.Duty_rpc.post
                   ~headers
                   ~body
                   (Uri.of_string url)
@@ -1537,67 +1547,43 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
                   Cohttp.Response.status response
                   |> Cohttp.Code.code_of_status
                 in
-                if code < 200 || code >= 300 then
-                  Lwt.return_error (Set_post.http_failure code)
-                else
-                  match Yojson.Safe.from_string raw with
-                  | `Assoc fields ->
-                    begin
-                      match List.assoc_opt "error" fields, List.assoc_opt "result" fields with
-                      | Some error, _ -> Lwt.return_error (Set_post.rpc_failure error)
-                      | None, Some _ -> Lwt.return_ok ()
-                      | None, None ->
-                        Lwt.return_error (Set_post.Retry "validator duty RPC result is absent")
-                    end
-                  | _ ->
-                    Lwt.return_error (Set_post.Retry "validator duty RPC response is invalid")))
+                Lwt.return (Octra_node_runtime.Set_delivery.submit_reply ~id ~status:code tx raw)))
           (fun exn -> Lwt.return_error (Set_post.Retry (Printexc.to_string exn)))
     in
     let fold_eligibility ~bonded_epoch tx =
-      match Octra_core.Head_manifest.get_cached () with
-      | None -> Set_post.Paused
-      | Some head ->
-        if head.epoch_id < 0 || head.epoch_id = max_int then Set_post.Paused
-        else if Result.is_error (Octra_core.Tx_signature.check_active
-          (rest_runtime.signing ()) [tx]) then Set_post.Expired
-        else match Rule_graph.ready_exec rules ~epoch:(head.epoch_id + 1),
-          Rule_graph.duty_marks rules ~epoch:(head.epoch_id + 1) with
-          | Error _, _ | _, Error _ -> Set_post.Paused
-          | Ok mode, Ok marks ->
-            Octra_node_runtime.Set_control.eligible ~marks:(marks = Rule_graph.Active)
-              ~mode ~head:(Int64.of_int head.epoch_id)
-              ~bonded_epoch ~snapshot:!enrollment_ref tx
+      let head = Option.map (fun h -> h.Octra_core.Head_manifest.epoch_id) (Octra_core.Head_manifest.get_cached ()) in
+      Octra_node_runtime.Set_control.delivery_at ~rules ~signing:rest_runtime.signing ~timed:timed_duty
+        ~head ~bonded_epoch ~snapshot:(snd !enrollment_ref) tx
     in
-    let fold_delivery = Octra_node_runtime.Set_delivery.{
-      post = post_fold;
-      broadcast = (fun frame ->
+    let module Enroll_delivery = Octra_node_runtime.Set_delivery.Relay in
+    let fold_delivery = Enroll_delivery.create ~post:post_fold
+      ~broadcast:(fun frame ->
         match !swarm_ref with
-        | None -> ()
-        | Some swarm ->
-          Lwt.async (fun () ->
-            Lwt.catch (fun () -> Octra_net.P2p_swarm.broadcast swarm frame)
-              (fun exn ->
-                Log.warn "validator" "event = set_post_failed reason = %s"
-                  (Printexc.to_string exn);
-                Lwt.return_unit)));
-    } in
-    let retry_fold ~bonded_epoch ~current tx =
+        | None -> Lwt.return_unit
+        | Some swarm -> Octra_net.P2p_swarm.broadcast swarm frame)
+      ~warn:(Log.warn "validator" "event = set_post_failed reason = %s") () in
+    let duty_running = ref true in
+    let retry_fold ~bonded_epoch ~current:owned tx =
       let wait reason = Lwt.return_error (Set_post.Wait reason) in
+      let head = Octra_core.Head_manifest.get_cached () in
+      let current () = !duty_running && owned () && Octra_core.Head_manifest.get_cached () = head in
       match refresh_enrollment () with
       | Error reason -> wait reason
       | Ok { entry = Some entry; head_epoch; _ }
         when entry.bonded_epoch = bonded_epoch && entry.exit_epoch = None ->
+        let ready () =
+          match Octra_core.Head_manifest.get_cached (), Ledger.find_opt ledger tx.Transaction.from with
+          | Some head, Some account -> current () && head.epoch_id = head_epoch
+              && account.Ledger.nonce < tx.nonce
+              && fold_eligibility ~bonded_epoch tx = Set_post.Eligible
+          | _ -> false in
+        let control action = Octra_core.Validator_control.guard validator_control (exit_identity entry) action in
+        let guard stage = control (fun () -> if ready () then stage () else Error "validator duty head changed") in
         begin
-          match Octra_core.Validator_control.guard
-            validator_control (exit_identity entry) (fun () ->
-              match Octra_core.Head_manifest.get_cached (), Ledger.find_opt ledger tx.Transaction.from with
-              | Some head, Some account when current () && head.epoch_id = head_epoch
-                  && account.Ledger.nonce < tx.nonce
-                  && fold_eligibility ~bonded_epoch tx = Set_post.Eligible ->
-                Ok (Octra_node_runtime.Set_delivery.retry ~bft_mode:consensus_mode
-                  rest_runtime ledger fold_delivery tx)
-              | _ -> Ok (wait "validator duty head changed")) with
-          | Ok result -> result
+          match control (fun () -> Ok (ready ())) with
+          | Ok true -> Enroll_delivery.retry ~current ~guard ?frame:(opening_frame ()) ?opening:(opening_fees ()) ?fees
+            ~bft_mode:consensus_mode rest_runtime ledger fold_delivery tx
+          | Ok false -> wait "validator duty head changed"
           | Error reason ->
             Log.warn "validator" "event = %s reason = %s"
               (Set_actor.event Set_actor.Control) reason;
@@ -1635,13 +1621,78 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         finalized = Consensus_finality_state.has_finalized finality_state epoch;
       }
     in
+    let module Wallet_duty = Octra_node_runtime.Ready_sender in
+    let sign_ready ?(marks = false) ~timed ~epoch nonce message =
+      let draft = Transaction.{from = wallet.address; to_ = wallet.address;
+        amount = Z.zero; nonce; ou = Z.zero; timestamp = Unix.gettimeofday ();
+        signature = ""; public_key = Some wallet.pub; message = Some message;
+        op_type = ValidatorReady; encrypted_data = None} in
+      Octra_node_runtime.Set_delivery.sign ~timed ~marks ?book:fees ~at:(Some (rules, epoch))
+        ~signing:(rest_runtime.signing ()) ~key:wallet.priv draft in
+    let wallet_slot ~nonce ~hash =
+      !duty_running && not (Set_post.pending fold_post) &&
+      match Ledger.find_opt ledger wallet.address with
+      | Some account when account.nonce < max_int && nonce = account.nonce + 1 ->
+        Staging.duty_nonce wallet.address account.nonce = Some nonce
+        || Option.fold ~none:false ~some:(fun hash -> Option.is_some (Staging.find_by_hash hash)) hash
+      | _ -> false in
+    let reward_sender =
+      if recovery_mode || publisher_mode || not consensus_mode || not (String.equal chain_id "octra-mainnet")
+        || observer_mode && not permissionless_validator_lifecycle then None else
+      let key = Base64.decode_exn wallet.Wallet.priv
+        |> Mirage_crypto_ec.Ed25519.priv_of_octets |> Result.get_ok in
+      let check bonded_epoch (tx : Transaction.t) =
+        match refresh_enrollment () with
+        | Error _ -> Set_post.Paused
+        | Ok {entry = Some entry; duty; head_epoch; _} when entry.bonded_epoch = bonded_epoch
+          && entry.exit_epoch = None && (Option.is_some duty || paid_claim (Int64.succ (Int64.of_int head_epoch)) tx.message) ->
+          fold_eligibility ~bonded_epoch tx
+        | Ok _ -> Set_post.Expired in
+      let post ~current bonded_epoch tx =
+        Lwt.map (function Ok () | Error (Set_post.Wait _) -> Ok ()
+          | Error (Set_post.Refused reason | Set_post.Retry reason) -> Error reason)
+          (retry_fold ~bonded_epoch ~current tx) in
+      let sign (request : Wallet_duty.request) ~nonce =
+        match refresh_enrollment () with
+        | Ok snapshot when !duty_running && (Option.is_some snapshot.duty || paid_claim request.height (Some request.message))
+            && Int64.of_int snapshot.head_epoch = Int64.pred request.height && snapshot.state_root = request.root
+            && Option.is_some request.proposal && snapshot.head_proposal_id = request.proposal
+            && Set_actor.plan ~epoch:request.height (fold_point ()) = Ok (Int64.pred request.height) ->
+          begin match snapshot.entry with
+          | Some entry when entry.bonded_epoch = request.bond && entry.exit_epoch = None ->
+            begin match Octra_core.Validator_control.guard validator_control (exit_identity entry)
+              (fun () -> Ok (if wallet_slot ~nonce ~hash:None then Result.map Option.some (sign_ready ~timed:true ~marks:(paid_marks request.height) ~epoch:request.height nonce request.message)
+                else Ok None)) with
+            | Ok result -> result | Error _ -> Ok None
+            end
+          | _ -> Ok None
+          end
+        | _ -> Ok None in
+      let control : Wallet_duty.control = {available = wallet_slot; sign; check; post; rewards = not observer_mode} in
+      Some (Wallet_duty.start_wallet_with ~rules closing_parent ~control ~chain_id ~store
+        ~head:Octra_core.Head_manifest.get_cached ~address:wallet.address ~key ~directory:data_dir
+        ~now_ms:(fun () -> Z.of_float (Unix.gettimeofday () *. 1000.))
+        ~send:(fun tx -> Lwt_result.map ignore (Rest.stage_tx ?frame:(opening_frame ()) ?opening:(opening_fees ()) ?fees
+          ~bft_mode:consensus_mode rest_runtime ledger tx))
+        ~warn:(Log.warn "validator" "event = reward_sender reason = %s"))
+    in
     let send_fold ~epoch action =
       let send ~head_epoch ~head_proposal_id state_root =
         let open Lwt.Syntax in
         let* message = match state_root with
           | None -> Lwt.return_error "validator set fold head root is unavailable"
           | Some state_root -> fold_message action ~head_epoch ~state_root ~head_proposal_id in
-        let stage () =
+        if not !duty_running then Lwt.return_error (Set_actor.Control, "wallet duty stopped")
+        else if timed_duty (Int64.to_int epoch) then
+          match reward_sender, action, state_root, message, snd !enrollment_ref with
+          | Some owner, (Set_actor.Pulse | Set_actor.Appeals _), Some root, Ok message, Ok {entry = Some entry; duty; _}
+            when (action = Set_actor.Pulse && Option.is_some duty || paid_claim epoch (Some message)) && entry.exit_epoch = None ->
+            if Wallet_duty.offer owner {height = epoch; bond = entry.bonded_epoch; root; proposal = head_proposal_id; message}
+            then Lwt.return_ok ()
+            else Lwt.return_error (Set_actor.Control, "wallet duty stopped")
+          | _ -> Lwt.return_error (Set_actor.Receipt, "timed enrollment unavailable")
+        else
+        let sign () =
           let ( let* ) = Result.bind in
           let* message = message in
           let* _ = Set_actor.plan ~epoch (fold_point ())
@@ -1650,46 +1701,32 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           match state_root, Ledger.find_opt ledger wallet.address with
           | None, _ -> Error "validator set fold head root is unavailable"
           | _, None -> Error "validator set fold account is unavailable"
-          | Some state_root, Some account ->
+          | Some _, Some account ->
             match Staging.duty_nonce wallet.address account.Ledger.nonce with
             | None -> Error "validator duty nonce is pending"
-            | Some nonce ->
-              let ( let* ) = Result.bind in
-              let draft = Transaction.{
-                from = wallet.address;
-                to_ = wallet.address;
-                amount = Z.zero;
-                nonce;
-                ou = Z.zero;
-                timestamp = Unix.gettimeofday ();
-                signature = "";
-                public_key = Some wallet.pub;
-                message = Some message;
-                op_type = ValidatorReady;
-                encrypted_data = None;
-              } in
-              let* tx = Octra_node_runtime.Set_delivery.sign
-                ~signing:(rest_runtime.signing ()) ~key:wallet.priv draft in
-              Octra_node_runtime.Set_delivery.stage ~bft_mode:consensus_mode
-                rest_runtime ledger tx
+            | Some nonce -> sign_ready ~timed:false ~epoch nonce message
         in
         if Set_post.pending fold_post then Lwt.return_ok ()
-        else match !enrollment_ref with
+        else match snd !enrollment_ref with
         | Ok { entry = Some entry; head_epoch = recorded; _ }
           when Int64.of_int recorded = head_epoch && entry.exit_epoch = None ->
-          Octra_core.Validator_control.guard
-            validator_control (exit_identity entry) (fun () -> Ok (stage ()))
-          |> (function
-            | Error error -> Error (Set_actor.Control, error)
-            | Ok result -> Result.map_error (fun error -> Set_actor.Send, error) result)
-          |> Result.map (fun staged ->
-            let retry = Set_post.{
-              eligible = fold_eligibility ~bonded_epoch:entry.bonded_epoch;
-              post = retry_fold ~bonded_epoch:entry.bonded_epoch;
-              retain = Option.is_some head_proposal_id;
-            } in
-            Octra_node_runtime.Set_delivery.put ~retry fold_post staged)
-          |> Lwt.return
+          let guard action = Octra_core.Validator_control.guard validator_control (exit_identity entry) action in
+          begin match guard (fun () -> Ok (sign ())) with
+          | Error error -> Lwt.return_error (Set_actor.Control, error)
+          | Ok signed ->
+            let+ staged = match signed with
+              | Error _ as error -> Lwt.return error
+              | Ok tx -> Octra_node_runtime.Set_delivery.stage ~guard ?frame:(opening_frame ()) ?opening:(opening_fees ())
+                ?fees ~bft_mode:consensus_mode rest_runtime ledger tx in
+            Result.map_error (fun error -> Set_actor.Send, error) staged
+            |> Result.map (fun staged ->
+              let retry = Set_post.{
+                eligible = fold_eligibility ~bonded_epoch:entry.bonded_epoch;
+                post = retry_fold ~bonded_epoch:entry.bonded_epoch;
+                retain = Option.is_some head_proposal_id;
+              } in
+              Octra_node_runtime.Set_delivery.put ~retry fold_post staged)
+          end
         | _ -> Lwt.return_error (Set_actor.Receipt, "validator duty enrollment changed")
       in
       if Set_post.pending fold_post then begin
@@ -1723,7 +1760,12 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
     in
     let fold_actor =
       Set_actor.create
-        ~batch:(fun () -> Rule_graph.duty_marks_at ~chain_id ~epoch:!current_epoch = Rule_graph.Active)
+        ~first_ready:(fun epoch -> match snd !enrollment_ref with
+          | Ok snapshot when Int64.of_int snapshot.head_epoch = Int64.pred epoch ->
+            timed_duty (snapshot.head_epoch + 1) && snapshot.sets = (None, None) && Option.is_some snapshot.duty
+          | _ -> false)
+        ~batch:(Octra_node_runtime.Duty_rules.for_epoch rules ~head:duty_height)
+        ~cfg:(fun epoch -> Octra_core.Set_terms.duty (Some rules) ~epoch:(Int64.to_int epoch))
         ~observe:(fun (entry : Set_actor.observation) ->
         let vote = entry.proof.vote in
         Log.info "validator"
@@ -1731,38 +1773,14 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           (Set_actor.stage_name entry.stage) (Set_actor.proof_key entry.proof)
           vote.chain_id vote.validator vote.epoch_id vote.round entry.epoch)
         Set_actor.{
-        read = (fun ~epoch ->
-          let open Lwt.Syntax in
-          match Octra_core.Head_manifest.get_cached () with
-          | Some head when Int64.of_int head.epoch_id = Int64.pred epoch ->
-            begin
-              match head.ledger_state_root with
-              | None -> Lwt.return_error "validator duty ledger root is unavailable"
-              | Some state_root ->
-                let* snapshot = Store_irmin.capture_read_snapshot_at
-                  store ~epoch_id:(Int64.pred epoch) ~state_root in
-                match snapshot with
-                | Error _ as error -> Lwt.return error
-                | Ok snapshot ->
-                  let* raw = Store_irmin.read_snapshot snapshot
-                    ["meta"; Octra_core.Set_fold.meta_key] in
-                  match raw with
-                  | None -> Lwt.return_error "committed validator duty is unavailable"
-                  | Some raw ->
-                    Octra_core.Set_fold.of_string raw
-                    |> Result.map (Octra_core.Set_fold.receipt ~address:wallet.address)
-                    |> Lwt.return
-            end
-          | _ -> Lwt.return_error "validator duty head is not committed");
+        read = Octra_node_runtime.Set_delivery.receipt_at ~store ~head:Octra_core.Head_manifest.get_cached
+          ~address:wallet.address;
         sample = (fun () ->
           let epoch = !current_epoch in
           {
             epoch = Int64.of_int epoch;
-            active =
-              Octra_consensus.C_types.is_validator
-                !consensus_validator_set_ref
-                wallet.address;
-            bonded = if fold_enabled epoch then fold_bonded () else Ok false;
+            active = Octra_consensus.C_types.is_validator !consensus_validator_set_ref wallet.address;
+            bonded = if fold_enabled epoch then fold_bonded epoch else Ok false;
           });
         peers = (fun () ->
           match !swarm_ref with
@@ -1776,6 +1794,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       }
     in
     fold_wake := (fun ~head ->
+      Option.iter (fun sender -> ignore (Wallet_duty.wake sender)) reward_sender;
       Rest.expire_duty rest_runtime ();
       Set_post.tick fold_post;
       match Set_actor.wake fold_actor ~head with
@@ -1790,6 +1809,9 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           head);
     let bind_fold driver =
       Octra_consensus.C_driver.set_fold_handler
+        ~collect:(fun epoch -> epoch >= 0L && epoch < Int64.of_int max_int
+          && let at = Int64.to_int epoch + 1 in
+             timed_duty at && Rule_graph.duty_marks rules ~epoch:at = Ok Rule_graph.Active)
         driver
         (fun ~next_epoch proof ->
           match Set_actor.notify fold_actor ~epoch:next_epoch proof with
@@ -1806,6 +1828,8 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
     let run_preverify prepared root txs =
       let open Lwt.Syntax in
       let epoch = !current_epoch in
+      let private_work = match Rule_graph.private_work ~rules ~chain_id (Int64.of_int epoch) with
+        | Ok work -> work | Error reason -> failwith reason in
       let math =
         match Rule_graph.math rules ~epoch with
         | Ok mode -> mode = Rule_graph.Active
@@ -1820,29 +1844,19 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
             (if !current_epoch = epoch then result
              else Octra_core.Preverify_availability.Unmanaged)
       in
-      let id =
-        txs
-        |> List.map Octra_core.Transaction.hash
-        |> String.concat ""
-        |> Digestif.SHA256.digest_string
-        |> Digestif.SHA256.to_hex
-      in
       let* result =
-        Octra_core.State_preview.with_state
-          ~base_store:store
-          ~base_ledger:ledger
-          ~epoch_id:epoch
-          ~proposal_id:("pv-" ^ String.sub id 0 12)
-          ~expected_prev_root:root
-          (fun _ ledger ->
+        Octra_core.State_preview.for_checks ~base_store:store ~base_ledger:ledger
+          ~epoch_id:epoch ~root txs (fun ledger ->
             let* batch =
               Octra_core.Preverify_worker.run_many
+                ~at:(rules, epoch)
+                ?private_work
                 ~registered:(registered_at epoch)
                 ~keyed:(proof_key_at epoch) ~math
                 ~cipher_mode:(cipher_at epoch)
                 ~field_policy:(private_field_policy epoch)
                 ~strict:(private_proof_strict epoch)
-                ~ledger
+                ?ledger
                 ~result_policy:(private_result_policy epoch)
                 ~circle_preverify:
                   (Consensus_circle_preverify.run circle_preverify)
@@ -1869,37 +1883,18 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
              "preverify_state_changed"
              txs)
     in
-    let prepared_lookup private_lookup key_switch_lookup tx =
-      let open Lwt.Syntax in
-      let* available = private_lookup tx in
-      match available with
-      | Octra_core.Preverify_availability.Unmanaged -> key_switch_lookup tx
-      | Octra_core.Preverify_availability.Pending
-      | Octra_core.Preverify_availability.Ready _
-      | Octra_core.Preverify_availability.Invalid _ -> Lwt.return available
-    in
-    let build_preverify =
-      run_preverify
-        (prepared_lookup
-           (Consensus_private_preverify.observe private_preverify)
-           (Consensus_key_switch_preverify.observe key_switch_preverify))
-      |> Consensus_preverify_role.build
-    in
-    let validate_preverify =
-      run_preverify
-        (prepared_lookup
-           (Consensus_private_preverify.await private_preverify)
-           (Consensus_key_switch_preverify.await key_switch_preverify))
-      |> Consensus_preverify_role.validate
-    in
-    Consensus_driver_boot_shell.run ?genesis
+    let build_preverify, validate_preverify = Consensus_preverify_role.for_pools
+      ~private_pool:private_preverify ~key_pool:key_switch_preverify run_preverify in
+    Consensus_driver_boot_shell.run ?genesis ?local
       Consensus_driver_boot_shell.{
         env = env_opt;
         env_int;
         data_dir;
         chain_id;
-        sync_validators = State_sync_http.configured_validator_set;
-        sync_exporters = State_sync_http.exporter_set;
+        snapshot = Snapshot_authority.certificate snapshot;
+        opening_voters;
+        opening_parent;
+        opening_signer;
         store;
         chaindata;
         consensus_mode;
@@ -1960,7 +1955,10 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         build_preverify;
         validate_preverify;
         proposal_preview;
+        rules;
+        method_preview = Consensus_proposal_preview_shell.members preview_runtime ~capture:true ~catch_exn:true;
         prepare_at;
+        proposal_fees;
         apply_catchup_record;
         catchup_base_eic = catchup_base_eic_root;
         next_txid = (fun () -> Store_chaindata.next_txid chaindata);
@@ -1996,26 +1994,28 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
     let sync_task () =
       Sync_publish.run
         Sync_publish.{
+          rules = Some rules;
+          migration = Pvac_migration_check.root migration_checks;
           data_dir;
           chain_id;
           store;
           chaindata;
           wallet;
           force_publish = publisher_mode;
-          config_hash = State_sync_http.configured_config_hash;
-          trusted_validator_set = State_sync_http.configured_validator_set;
+          config_hash = (fun () -> Snapshot_authority.config snapshot);
+          trusted_validator_set = (fun () -> Snapshot_authority.validators snapshot);
           head = Octra_core.Head_manifest.get_cached;
           read_finality = (fun epoch ->
-            Consensus_finality_journal.read_committed_epoch
+            Consensus_finality_journal.read_committed_epoch ~rules
               ~chain_id
               ~epoch
               data_dir);
           read_root = (fun epoch ->
-            Consensus_finality_journal.read_committed_epoch
+            Consensus_finality_journal.read_committed_epoch ~rules
               ~chain_id
               ~epoch
               data_dir);
-          exporter_set = State_sync_http.exporter_set;
+          exporter_set = (fun () -> Snapshot_authority.exporters snapshot);
           certificate_path = (fun () ->
             State_sync_http.certificate_path ~data_dir);
           now = Unix.gettimeofday;
@@ -2147,8 +2147,9 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         }
         ~provider:compute_provider ~history:compute_history in
 
+    let orders = Rest.program_pool rest_runtime ~opening:opening_fees ~rules ~fees ~ledger store in
     let rpc_task =
-      Rest.start_task rest_runtime
+      Rest.start_task rest_runtime ~orders ~snapshot ~opening_frame
         ~port:api_port ~grpc ~data_dir ~store ~ledger ~tree_ref:tree ~wallet
         ~chain_id ~consensus_config_hash_ref ~consensus_validator_set_ref
         ~scheduled_validator_set_ref ~current_epoch ~total_tx_count
@@ -2158,26 +2159,39 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         ~consensus_driver_ref:driver_ref
         ~epoch_visibility
         ~resource_compute
-        ~validator_enrollment:(fun () -> !enrollment_ref)
+        ~wallet_duty:(Wallet_duty.activity reward_sender)
+        ~validator_enrollment:(fun () -> fst !enrollment_ref)
     in
-    Startup_node_launch_shell.run
+    Startup_node_launch_shell.run ?orders
       ~exit_refused
       ~shutdown:(fun () ->
+        duty_running := false;
+        fold_wake := (fun ~head:_ -> ());
+        Set_post.stop fold_post;
+        let prices_done = price_event Stop in
+        let relay_done = Enroll_delivery.shutdown fold_delivery in
         Lwt.finalize
-          (fun () -> Resource_compute_service.shutdown resource_compute)
+          (fun () -> Lwt.finalize
+            (fun () -> Lwt.join [prices_done; relay_done;
+              Option.fold ~none:Lwt.return_unit ~some:Wallet_duty.shutdown reward_sender;
+              Set_actor.shutdown fold_actor])
+            (fun () -> Resource_compute_service.shutdown resource_compute))
           (fun () -> Lwt.finalize State_sync_http.shutdown (fun () ->
             Octra_node_runtime.Drop_sink.finish
               ~close:(fun () -> Tx_drop.close drop_db) drop_sink)))
-      ~duty_head:rest_runtime.duty_head
+      ~duty_head:(fun () -> match rest_runtime.duty () with Ok duty -> duty.point | Error _ -> None)
+      ~ingress:rest_runtime.check_ingress
       ~bft_mode:consensus_mode
       Startup_node_launch_shell.{
         p2p_port;
         rpc = rpc_task;
-        services = if recovery_mode then [] else [sync_task;
+        services = (fun () -> Lwt.bind (term ()) (fun () ->
+          Option.fold ~none:Lwt.return_unit ~some:Octra_consensus.C_driver.stop !driver_ref))
+          :: (if recovery_mode then [] else [sync_task;
           Octra_node_runtime.Staging_expiry.run
             ~confirmed_nonce:(fun address -> Option.map (fun (account : Ledger.account) -> account.nonce)
               (Ledger.find_opt ledger address))
-            ~save:save_drops ~notify:Rest.notify_staging_update];
+            ~save:save_drops ~notify:Rest.notify_staging_update]);
         observer = observer_mode;
         follow = consensus_mode;
         tick_loop;
@@ -2189,7 +2203,8 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           | None -> Consensus_bundle_cache.find_shared proposal_bundles hash);
         find_account = Ledger.find_opt ledger;
         add_tx = (fun tx ->
-          Rest.add_tx_to_staging
+          let frame = opening_frame () in
+          Rest.stage_tx ?frame ?fees ?opening:(Option.bind frame Octra_node_runtime.Opening_frame.prices)
             ~relay:false
             ~bft_mode:consensus_mode
             rest_runtime
@@ -2197,8 +2212,46 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
             tx);
         now = Unix.gettimeofday;
         max_drift = Rest.max_timestamp_drift;
+        timed = (fun () -> Octra_node_runtime.Reward_pool.timed (rest_runtime.reward_state ()));
         signing = rest_runtime.signing;
         driver_ref;
         resource_compute = Some resource_compute;
         exit_fatal = exit_error;
-      }
+      };
+    if Epoch_visibility.stopped epoch_visibility then begin
+      try
+        if Octra_core.Wal.read_pending data_dir <> [] then failwith "epoch journal is still pending";
+        if Option.is_some (Octra_core.Epoch_commit_marker.read_marker data_dir) then
+          failwith "epoch commit is still pending";
+        Store_chaindata.fsync chaindata;
+        if not borrowed then begin
+          Lwt_main.run (Store_irmin.close store);
+          Store_chaindata.close chaindata
+        end;
+        true
+      with error ->
+        Log.fatal "init" "event = node_stop status = refused reason = %S" (Printexc.to_string error);
+        exit_refused ()
+    end else false in
+    let closed = if cli_has_flag "--open-archive" then begin
+      (match Array.to_list Sys.argv with
+       | [_; "--open-archive"] | [_; "--open-archive"; "--observer"] | [_; "--observer"; "--open-archive"] -> ()
+       | _ -> refuse_inputs "unexpected archive startup arguments");
+      let source = match Octra_node_runtime.Opening_release.archive () with
+        | Ok value -> value | Error reason -> refuse_inputs reason in
+      require_wal (Wal_start.recover ~data_dir (fun () ->
+        Octra_node_runtime.Opening_start.with_node ~env:env_opt ~dir:data_dir source (fun first -> start (Some first) None)))
+    end else
+      match opening with
+      | None -> start None None
+      | Some trust ->
+        let wait = float_of_int lock_wait in
+        let resumed = require_wal (Wal_start.recover ~data_dir (fun () ->
+          Octra_node_runtime.Opening_start.restart ~env:env_opt ~dir:data_dir ~wait trust (fun first -> start (Some first) None))) in
+        match resumed with
+        | Some closed -> closed
+        | None ->
+          let grant = require_wal (Wal_start.recover ~data_dir (fun () ->
+            Startup_store_shell.reserve_restart ~trust ~env:env_opt ~lock_wait:wait data_dir)) in
+          start None (Some grant) in
+    if closed then Log.info "init" "event = node_stop status = closed")

@@ -36,6 +36,7 @@ depends: [
   "conf-gmp-powm-sec" {= "4"}
   "conf-libev" {= "4-13"}
   "conf-npm" {= "1" & with-test}
+  "conf-libssl" {= "4" & with-test}
   "conf-pkg-config" {= "4"}
   "coq" {= "9.0.0" & with-test}
   "coq-core" {= "9.0.0" & with-test}

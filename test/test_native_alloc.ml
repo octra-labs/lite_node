@@ -60,7 +60,7 @@ let () =
   refused "commit" 0 (fun () -> Pvac_ffi.commit_ct pk cipher);
   refused "public_cipher" 0 (fun () -> Pvac_ffi.serialize_cipher_public cipher);
   refused "legacy_key" 0 (fun () -> Pvac_ffi.serialize_pubkey_legacy_v2 pk);
-  let module VM = Octra_vm.Contract_vm in
+  let module VM = Octra_vm.Program_vm in
   List.iter (fun (label, op) ->
     let state = VM.create_state ~limit:10_000_000 ~ctx:VM.default_ctx ~is_view:true
       ~caller:"sender" ~origin:"sender" ~address:"program" ~value:Z.zero

@@ -8,6 +8,7 @@ type cipher = Octra_core.Fhe_image.cipher
 type request =
   | Load_key of string
   | Read_key of string
+  | Read_wallet of string
   | Write_key of key
   | Write_secret of string
   | Read_cipher of bool * bool * string

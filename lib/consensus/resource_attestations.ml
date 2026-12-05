@@ -318,11 +318,11 @@ let encode_attestation attestation =
 let decode_attestation data =
   Octra_net.Oce1.decode
     (fun cursor ->
-      let chain_id = Octra_net.Oce1.get_string_bounded ~max:128 cursor in
+      let chain_id = Octra_net.Oce1.get_string_limited ~max:128 cursor in
       let epoch_id = Octra_net.Oce1.get_u64 cursor in
-      let node_id = Octra_net.Oce1.get_string_bounded ~max:128 cursor in
+      let node_id = Octra_net.Oce1.get_string_limited ~max:128 cursor in
       let kind = attestation_kind_of_u8 (Octra_net.Oce1.get_u8 cursor) in
-      let commitment = Octra_net.Oce1.get_string_bounded ~max:(64 * 1024) cursor in
+      let commitment = Octra_net.Oce1.get_string_limited ~max:(64 * 1024) cursor in
       let proof_hash = Octra_net.Oce1.get_hash32 cursor in
       let weight = Octra_net.Oce1.get_u64 cursor in
       let score = Octra_net.Oce1.get_hash32 cursor in

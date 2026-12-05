@@ -3,7 +3,7 @@
 
 val previous :
   chain_id:string -> epoch:int64 ->
-  lookup:(string -> Octra_core.Transaction.t list option) ->
+  lookup:(Octra_consensus.C_types.epoch_header -> Octra_core.Transaction.t list option) ->
   Octra_consensus.C_types.parent_commit option -> bool option
 
 val allow :

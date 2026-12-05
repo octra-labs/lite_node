@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
-from sync_tip import sync_head, sync_fields, sync_issue, native_tip
+from sync_tip import agreed_head, sync_head, sync_fields, sync_issue, native_tip
 
 from release import trusted as trusted_release
 from validator_common import ValidatorError
@@ -41,7 +41,6 @@ from validator_exit import command_lock
 from validator_rejoin import place_floor
 from validator_status import rpc_method
 from validator_status import rpc_status
-from validator_status import recent_heads
 from sync_need import Need
 from sync_need import choose as choose_need
 from sync_need import make
@@ -474,9 +473,6 @@ def check_built(root, values):
         if sha256_file(selected) != digest or values.get(hash_key) != digest:
             raise ValidatorError(f"built binary differs from selected runtime: {name}; node was not stopped")
 
-def peer_head(payload):
-    return max(recent_heads(payload), default=None)
-
 def round_value(payload, key):
     if not isinstance(payload, dict):
         return None
@@ -492,8 +488,8 @@ def sync_target(state, tip):
             or type(head) is not int or head < 0):
         return None
     native = tip.get("native") if isinstance(tip, dict) else None
-    if isinstance(native, dict) and native.get("local") == head and type(native.get("head")) is int:
-        return native["head"]
+    if native is not None:
+        return agreed_head(native, head, state.get("head_root"))
     target = state.get("sync_target")
     return target if type(target) is int and target >= head else None
 
@@ -631,7 +627,8 @@ def view(values, pid, release):
     round_id = round_value(round_state, "round")
     local = status.get("head_epoch") if isinstance(status, dict) else None
     native = native_tip(values, query=rpc_method)
-    remote = native["head"] if native is not None and type(local) is int and native["local"] == local else None
+    root = status.get("state_root") if isinstance(status, dict) else None
+    remote = agreed_head(native, local, root)
     wallet = load_wallet(Path(values["OCTRA_DATA_DIR"]) / "wallet.json")
     try:
         member = membership(values, wallet)
@@ -669,7 +666,7 @@ def view(values, pid, release):
         if isinstance(version, dict) else None,
         "rpc": "ready" if isinstance(status, dict) else "unavailable",
         "head_epoch": local,
-        "head_root": status.get("state_root") if isinstance(status, dict) else None,
+        "head_root": root,
         "peer_epoch": remote,
         "sync_target": remote,
         "lag": max(0, remote - local) if isinstance(local, int) and isinstance(remote, int) else None,

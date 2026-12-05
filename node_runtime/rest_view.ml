@@ -558,24 +558,27 @@ let base_tx op_type =
 
 let base_fee op_type wire_hint tx =
   match op_type, wire_hint with
-  | (Transaction.CircleAssetPut
-    | Transaction.CircleAssetPutEncrypted
-    | Transaction.CircleSealedSlotPut
-    | Transaction.CircleBalanceCellPut
-    | Transaction.CircleRegisterCellPut), Some wire_len ->
+  | op, Some wire_len when Octra_core.Fee_policy.sized op ->
     Transaction.circle_asset_min_ou_from_wire_len wire_len
   | Transaction.ProgramDeploy, Some wire_len ->
     Transaction.program_deploy_min_ou_from_wire_len wire_len
   | _ -> Transaction.ou_cost tx
 
+let least_fee params op_type wire_hint = match op_type, params with
+  | Transaction.ComputeSettle, `List [_; `Assoc ["message", `String raw]] -> Octra_core.Compute_bill.quote raw
+  | Transaction.ComputeSettle, `List (_ :: `Assoc fields :: _) when List.mem_assoc "message" fields ->
+    Error "expected a single settlement message"
+  | _ -> Ok (base_fee op_type wire_hint (base_tx op_type))
+
+let signed_fee params op_type wire_hint = match op_type, params with
+  | Transaction.MultiExec, `List [_; (`Assoc ["message", `String raw] | `String raw)] ->
+    Ok (base_fee op_type wire_hint {(base_tx op_type) with message = Some raw})
+  | Transaction.MultiExec, _ -> Error "expected a multi_exec call message"
+  | _ -> least_fee params op_type wire_hint
+
 let usage_fee base_fee usage_pct =
   if usage_pct < 50 then base_fee
   else if usage_pct < 80 then Z.mul base_fee (Z.of_int 2)
-  else Z.mul base_fee (Z.of_int 5)
-
-let minimum_fee base_fee usage_pct =
-  if usage_pct < 80 then base_fee
-  else if usage_pct < 95 then Z.mul base_fee (Z.of_int 2)
   else Z.mul base_fee (Z.of_int 5)
 
 let recommended_fee ~stealth_class ~stealth_floor ~jitter ~usage_recommended =
@@ -597,10 +600,11 @@ let recommended_fee_response ~params ~is_heavy ~stealth_floor ~jitter ~staging_o
     ~capacity ~usage_pct ~staging_size =
   let op_type = op_type_of_params params in
   let tx = base_tx op_type in
-  let wire_hint = payload_wire_hint params in
-  let base_fee = base_fee op_type wire_hint tx in
-  let min_fee = minimum_fee base_fee usage_pct in
+  let ( let* ) = Result.bind in
+  let* base_fee = least_fee params op_type (payload_wire_hint params) in
   let stealth_class = is_heavy tx in
+  let relay = Staging.relay_floor ~usage:usage_pct base_fee in
+  let min_fee = if stealth_class then Z.max relay stealth_floor else relay in
   let usage_recommended = usage_fee base_fee usage_pct in
   let recommended =
     recommended_fee
@@ -610,7 +614,7 @@ let recommended_fee_response ~params ~is_heavy ~stealth_floor ~jitter ~staging_o
       ~usage_recommended
   in
   let fast = Z.mul recommended (Z.of_int 2) in
-  `Assoc [
+  Ok (`Assoc [
     "minimum", `String (Z.to_string min_fee);
     "base_fee", `String (Z.to_string base_fee);
     "recommended", `String (Z.to_string recommended);
@@ -620,4 +624,4 @@ let recommended_fee_response ~params ~is_heavy ~stealth_floor ~jitter ~staging_o
     "epoch_capacity", `String (Z.to_string capacity);
     "usage_pct", `Int usage_pct;
     "stealth_class", `Bool stealth_class;
-  ]
+  ])

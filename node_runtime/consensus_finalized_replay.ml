@@ -66,7 +66,7 @@ let drain (deps : deps) =
     | None -> Lwt.return_unit in
   loop ()
 
-let rec replay_while_safe (deps : deps) ~source =
+let rec replay_while_safe ~parent_root (deps : deps) ~source =
   let open Lwt.Syntax in
   if deps.catchup_active () then
     Lwt.return_unit
@@ -76,17 +76,20 @@ let rec replay_while_safe (deps : deps) ~source =
     match deps.find_finalized epoch with
     | None -> Lwt.return_unit
     | Some (finalize, validator_set) ->
-      let header = finalize.C_types.header in
       let* local_root = deps.read_local_root_raw () in
       if deps.catchup_active () || deps.committed_head_epoch () <> head then
         Lwt.return_unit
-      else if header.prev_state_root <> local_root then begin
+      else match parent_root validator_set finalize with
+      | Error why ->
+        Log.warn "consensus" "event = replay_parent_refused epoch = %d reason = %s" epoch why;
+        Lwt.return_unit
+      | Ok expected when expected <> local_root ->
         if deps.quarantine_active () then
           Log.info "consensus"
             "quarantine replay paused source = %s epoch = %d local_root = %s prev_root = %s"
-            source epoch (short_hex8 local_root) (short_hex8 header.prev_state_root);
+            source epoch (short_hex8 local_root) (short_hex8 expected);
         Lwt.return_unit
-      end else begin
+      | Ok _ ->
         if deps.quarantine_active () then
           Log.warn "consensus"
             "quarantine replay applying stashed finalized epoch = %d source = %s"
@@ -101,8 +104,7 @@ let rec replay_while_safe (deps : deps) ~source =
             epoch (deps.committed_head_epoch ()) source;
           Lwt.return_unit
         end else
-          replay_while_safe deps ~source
-      end
+          replay_while_safe ~parent_root deps ~source
 
 let node_deps (deps : node_deps) =
   {
@@ -114,11 +116,11 @@ let node_deps (deps : node_deps) =
     apply_finalized = deps.apply_finalized;
   }
 
-let node_runner (deps : node_deps) =
+let node_runner ~parent_root (deps : node_deps) =
   let deps = node_deps deps in
   {
     drain_pending = (fun () ->
       drain deps);
     replay_stashed_while_safe = (fun ~source ->
-      replay_while_safe deps ~source);
+      replay_while_safe ~parent_root deps ~source);
   }

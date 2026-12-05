@@ -41,7 +41,7 @@ let invoke ?(renew = false) ?pointer config operation expected =
 
 let configure data_dir port =
   let binary = Test_workspace.absolute
-    (Filename.concat (Filename.dirname Sys.executable_name) "../bin/bft_control_tx.exe") in
+    (Filename.concat (Filename.dirname Sys.executable_name) "prior_control.exe") in
   let config = Filename.concat data_dir "node.env" in
   let values = [
     "OCTRA_CHAIN_ID", chain_id;
@@ -112,6 +112,11 @@ let check_exit config ordinary clear_queue (node : Service.t) =
   expect "committed exit exists" ((Option.get (Service.bond_entry node.view)).exit_epoch <> None);
   Lwt.return_unit
 
+let expected_maturity epoch (entry : Octra_core.Validator_entry.entry) =
+  let gate = (Option.get (G.exit_activation rules)).activation_epoch in
+  let exited = Int64.to_int (Option.get entry.exit_epoch) in
+  if epoch < gate then exited + 172_800 else max gate (exited + 8_192)
+
 let check_withdraw config maturity clear_queue (node : Service.t) =
   let open Lwt.Syntax in
   let* () = invoke config "validator_withdraw" "unbonding period incomplete" in
@@ -120,8 +125,7 @@ let check_withdraw config maturity clear_queue (node : Service.t) =
   let outbox = Filename.concat node.data_dir
     (Printf.sprintf "validator-control/validator_withdraw-%Ld.json" entry.bonded_epoch) in
   let locked epoch =
-    let pending = P.withdraw_epoch ~chain_id ~epoch entry
-      |> get "operator deadline" |> Int64.to_int in
+    let pending = expected_maturity epoch entry in
     let remaining = pending - epoch in
     expect "withdrawal still locked" (remaining > 0);
     let* () = Service.apply node epoch [] in
@@ -188,9 +192,7 @@ let check_case ?(epoch = first_epoch) ?release ?(snapshot = false) after loss cl
       let* () = if snapshot then Exit_snapshot.restore node else Lwt.return_unit in
       let maturity = match release with
         | Some epoch -> epoch
-        | None -> P.withdraw_epoch ~chain_id ~epoch:node.head
-          (Option.get (Service.bond_entry node.view))
-          |> get "operator maturity" |> Int64.to_int
+        | None -> expected_maturity node.head (Option.get (Service.bond_entry node.view))
       in
       let* () = check_withdraw config maturity clear_queue node in
       let* () = after config node in
@@ -321,10 +323,10 @@ let check_offline () =
       "pub", `String (Base64.encode_exn owner.public);
       "priv", `String (Base64.encode_exn owner.secret)]);
     let binary = Test_workspace.absolute
-      (Filename.concat (Filename.dirname Sys.executable_name) "../bin/bft_control_tx.exe") in
+      (Filename.concat (Filename.dirname Sys.executable_name) "prior_control.exe") in
     List.iter (fun operation ->
       let args = [|binary; "--wallet"; wallet; "--rpc"; "http://127.0.0.1:1/rpc";
-        "--op"; operation; "--nonce"; "1"; "--prepare"|] in
+        "--chain-id"; chain_id; "--op"; operation; "--nonce"; "1"; "--prepare"|] in
       let open Lwt.Syntax in
       Lwt_main.run (Lwt_process.with_process_full ~timeout:120. ("", args) (fun process ->
         let* output, errors = Lwt.both (Lwt_io.read process#stdout) (Lwt_io.read process#stderr) in

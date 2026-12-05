@@ -1,7 +1,6 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-module Emission_policy = Octra_core.Emission_policy
 module Ledger = Octra_core.Ledger
 module Store_irmin = Octra_core.Store_irmin
 module Store_chaindata = Octra_core.Store_chaindata
@@ -14,11 +13,11 @@ module Wallet = Octra_core.Crypto.Wallet
 type runtime = {
   signing : unit -> Octra_core.Tx_signature.t;
   swarm_ref : Octra_net.P2p_swarm.t option ref;
-  duty_head : unit -> (int64 * Octra_core.Rule_graph.mode) option;
-  proof_mode : unit -> Octra_core.Rule_graph.mode;
-  compute_mode : unit -> Octra_core.Rule_graph.mode;
-  settle_mode : unit -> Octra_core.Rule_graph.mode;
-  marks_mode : unit -> Octra_core.Rule_graph.mode;
+  duty : unit -> (Duty_rules.t, string) result;
+  pin_duty : epoch:int64 -> Octra_core.Validator_registry.ready_payload -> (unit -> bool, string) result;
+  reward_state : unit -> (Reward_pool.parent option, string) result;
+  proof_mode : int64 option -> (Octra_core.Rule_graph.mode, string) result;
+  check_ingress : Octra_core.Tx_envelope.ingress;
   queue_head : unit -> int64 option;
   preverify_admit : Transaction.t -> (unit, string) result;
   save_drops : Staging.drop_record list -> unit;
@@ -33,34 +32,14 @@ type runtime = {
 let cli_has_flag name =
   Array.exists (fun a -> a = name) Sys.argv
 
-let encrypted_supply_aggregate store ledger () =
-  let public_supply = Ledger.get_total_supply ledger in
-  let total_supply =
-    match
-      Emission_policy.resolve_total
-        ~policy:(Emission_policy.of_env Sys.getenv_opt)
-        ~stored:(Ledger.run_s (Store_irmin.get_meta store "total_supply"))
-        ~legacy:(Emission_policy.legacy_total Sys.getenv_opt)
-        ~public_supply
-    with
-    | Ok value -> value
-    | Error error -> failwith error
-  in
-  match
-    Emission_policy.hidden_supply
-      ~total_supply
-      ~public_supply
-  with
-  | Ok hidden -> hidden
-  | Error error -> failwith error
 
 let notify_staging_update ?(total_txs = Staging.staging_size ())
     ?(total_ou = !Staging.total_ou) ?(max_ou = Staging.max_ou) () =
   WSServer.notify_staging_update ~total_txs ~total_ou ~max_ou
 
-let sweep_low_fee_stealth () =
+let sweep_low_fee_stealth ?at () =
   let min_ou = Rest_read_rpc.stealth_floor () in
-  let victims = Tx_view.low_fee_heavy_hashes ~min_ou (Staging.all ()) in
+  let victims = Tx_view.low_fee_heavy_hashes ?at ~min_ou (Staging.all ()) in
   List.iter (fun h ->
     ignore (Staging.remove_by_hash h);
     Preverify_cache.remove h
@@ -72,12 +51,34 @@ let sweep_low_fee_stealth () =
       (Z.to_string min_ou);
   n
 
+let check_duty ?at ~signing state ~cfg ~marks ~mode ~head tx =
+  Result.bind (Reward_pool.pending ?at ~signing state tx) (fun () ->
+    if Reward_pool.timed state && Octra_core.Tx_payload.timed_message tx then Ok ()
+    else if Staging.duty_expired ~cfg ~marks ~mode ~head tx then Error "validator ready head has expired"
+    else Ok ())
+
+let tx_duty runtime tx =
+  if tx.Transaction.op_type = Transaction.ValidatorReady then runtime.duty () else Ok Duty_rules.empty
+
 let expire_duty ?sender runtime () =
-  let point = runtime.duty_head () in
+  match runtime.duty () with
+  | Error _ -> ()
+  | Ok {cfg; point; marks} ->
   let head = Option.map fst point in
   let mode = Option.fold ~none:Octra_core.Rule_graph.Prior ~some:snd point in
-  let marks = runtime.marks_mode () = Octra_core.Rule_graph.Active in
-  let drops = Staging.expire_duty ?sender ~marks ~mode ~head () in
+  let state = runtime.reward_state () in
+  let timed = match state with
+    | Ok (Some (Reward_pool.Unopened _)) -> Some (fun tx ->
+      Octra_core.Tx_payload.timed_message tx || not (Staging.duty_expired ~cfg ~marks ~mode ~head tx))
+    | Ok (Some (Open _)) ->
+      let signing = runtime.signing () in
+      (match runtime.check_ingress [] with
+       | Error _ -> None
+       | Ok at -> Some (fun tx -> Result.is_ok (check_duty ?at ~signing state ~cfg ~marks ~mode ~head tx)))
+    | _ -> None in
+  let drops = match state with
+    | Error _ -> []
+    | Ok _ -> Staging.expire_duty ?sender ?timed ~cfg ~marks ~mode ~head () in
   if drops <> [] then begin
     runtime.save_drops drops;
     List.iter (fun drop -> Preverify_cache.remove drop.Staging.d_hash) drops;
@@ -89,52 +90,166 @@ let prepare_tx ledger tx =
   Octra_core.Tx_envelope.normalize
     ~sender_pk:(Tx_sender_key.resolve ~find_account:(Ledger.find_opt ledger) tx) tx
 
-let add_tx_to_staging ?(relay = true) ?(bft_mode = false) runtime ledger tx =
+let check_program_input rules ~epoch book txs =
+  let scalar_work = Octra_core.Rule_graph.scalar_work rules ~epoch = Ok Octra_core.Rule_graph.Active in
+  let max_calls = Consensus_epoch_vm_shell.max_multi_exec_calls ~env:Sys.getenv_opt in
+  List.fold_left (fun checked (tx : Transaction.t) -> Result.bind checked (fun () ->
+    if Octra_core.Fee_opening.pays_refusal book tx.op_type then Program_input.check ~scalar_work ~max_calls tx
+    else Ok ())) (Ok ()) txs
+
+let check_ingress rules ~head =
+  let prices = Octra_core.Fee_opening.hold rules in
+  fun txs ->
+  let module G = Octra_core.Rule_graph in
+  let module Envelope = Octra_core.Tx_envelope in
+  let chain_id = G.chain_id rules in
+  let epoch = match head () with
+    | Some height when height >= 0 && height < max_int -> Some (height + 1)
+    | _ -> None in
+  match epoch with
+  | Some at when G.has_table rules || chain_id = "octra-mainnet" ->
+    let ( let* ) = Result.bind in
+    let* () = Envelope.check_ops rules ~epoch:at txs in
+    let point = if G.has_table rules then Some (rules, Int64.of_int at) else None in
+    let* held = prices in
+    let* book = Octra_core.Fee_opening.at ?book:held rules ~epoch:at in
+    let* () = Option.fold ~none:(Ok ()) ~some:(fun book -> Octra_core.Fee_opening.floors book ~epoch:at txs) book in
+    let* () = Option.fold ~none:(Ok ()) ~some:(fun book -> check_program_input rules ~epoch:at book txs) book in
+    Ok point
+  | None when G.has_table rules -> Error "transaction rule head unavailable"
+  | _ ->
+    let mode select = Option.fold ~none:G.Prior ~some:(fun at -> select ~chain_id ~epoch:at) epoch in
+    let ( let* ) = Result.bind in
+    let* () = Envelope.check_private ~chain_id ~keyed:(fun () -> Error "private transfer head unavailable") txs in
+    Result.map (fun () -> None) (Envelope.check_compute ~settle:(mode G.settle_at) (mode G.vm_bytes_at) txs)
+
+let payment_state at state ~head tx =
+  match at with
+  | Some (graph, epoch) when Octra_core.Rule_graph.chain_id graph = "octra-mainnet"
+    && Octra_core.Tx_envelope.wallet_payment (Some graph) ~epoch:(Int64.to_int epoch) tx ->
+    let check context height =
+      if height = epoch && head () = Some (Int64.pred epoch)
+        && Octra_core.Reward_time.chain_id context.Octra_core.Reward_ready.clock = "octra-mainnet"
+      then Ok () else Error "private payment parent differs" in
+    Result.bind state (function
+      | Some (Reward_pool.Unopened (context, height, _)) -> check context height
+      | Some (Open pool) -> check pool.context pool.epoch
+      | None -> Error "private payment profile unavailable")
+  | _ -> Ok ()
+
+let entry_epoch at tx =
+  match at with
+  | Some (rules, epoch) when Transaction.enters_wallet tx && Octra_core.Rule_graph.chain_id rules = "octra-mainnet"
+    && Octra_core.Rule_graph.wallet_entry rules ~epoch:(Int64.to_int epoch) = Ok Active -> Some epoch
+  | _ -> None
+
+let founder_bond at state ~head tx =
+  let module C = Octra_core in
+  match at with
+  | Some (rules, epoch) when tx.Transaction.op_type = Transaction.ValidatorBond && C.Rule_graph.founder_entry rules
+    && C.Rule_graph.table_started rules ~epoch ->
+    if head () <> Some (Int64.pred epoch) then Error "founder bond parent differs" else
+    let member stop = Result.bind (C.Validator_registry.bond_payload_of_message tx.message)
+      (C.Reward_wait.bond_member stop.C.Rule_graph.voters tx) in
+    Result.bind state (function
+      | Some (Reward_pool.Unopened (context, height, _)) when height = epoch ->
+        (match C.Rule_graph.stopped_parent rules with
+        | Some stop when Octra_consensus.C_types.same_voting_set stop.voters context.validators ->
+          member stop
+        | _ -> Error "founder bond parent differs")
+      | Some (Open pool) when pool.epoch = epoch ->
+        if not (C.Rule_graph.roster_bonds rules ~epoch) then Ok () else
+        (match C.Rule_graph.stopped_parent rules with
+        | Some stop -> member stop
+        | None -> Error "founder bond parent differs")
+      | _ -> Error "founder bond parent differs")
+  | _ -> Ok ()
+
+let accounts (ledger : Ledger.t) addr =
+  Ledger.find_opt ledger addr |> Option.map (fun a -> (a.Ledger.balance, a.Ledger.nonce))
+
+let stage_checked ?(require_duty = false) ?(relay = true) ?(bft_mode = false) ?fees ?price ?payment ?seated ?market
+    wallet runtime ledger tx =
   let ( let* ) = Result.bind in
-  let* () = Octra_core.Tx_envelope.check_compute ~settle:(runtime.settle_mode ())
-    (runtime.compute_mode ()) [tx] in
+  let* at = runtime.check_ingress [tx] in
   let* tx = prepare_tx ledger tx |> Result.map_error snd in
-  let* () = Octra_core.Tx_signature.check_active (runtime.signing ()) [tx] in
+  let signing = runtime.signing () in
+  let* () = Octra_core.Tx_signature.check_active signing [tx] in
   let* () =
     let raw = Yojson.Safe.to_string (Transaction.to_yojson tx) in
     if String.length raw > Octra_net.P2p_tx_gossip.max_tx_json
     then Error "transaction JSON exceeds relay limit" else Ok () in
-  let* () = Octra_core.Tx_payload.admit tx in
-  let point = runtime.duty_head () in
+  let state = runtime.reward_state () in
+  let* () = payment_state at state ~head:runtime.queue_head tx in
+  let* {Duty_rules.cfg; point; marks} = tx_duty runtime tx in
   let head = Option.map fst point in
   let mode = Option.fold ~none:Octra_core.Rule_graph.Prior ~some:snd point in
-  let marks = runtime.marks_mode () = Octra_core.Rule_graph.Active in
-  if Staging.duty_expired ~marks ~mode ~head tx then
-    Error "validator ready head has expired"
-  else
-  match Tx_view.bft_op_check ~bft_mode tx with
+  let* () = Octra_core.Tx_payload.admit ~timed:(Reward_pool.timed state) ~cfg ~marks:(Octra_core.Rule_graph.paid_marks at) tx in
+  let* () = check_duty ?at ~signing state ~cfg ~marks ~mode ~head tx in
+  let* reference = match at with
+    | Some (rules, epoch) when tx.op_type = Transaction.ValidatorReady && not (Octra_core.Tx_payload.timed_message tx) ->
+      let* ready = Octra_core.Rule_graph.ready_exec rules ~epoch:(Int64.to_int epoch)
+        |> Result.map_error Octra_core.Rule_graph.fault_message in
+      begin match ready, head with
+      | Prior, _ -> Ok None
+      | Active, Some height when height = Int64.pred epoch && mode = Active ->
+        let* claim = Octra_core.Validator_registry.ready_payload_of_message tx.message in
+        Result.map Option.some (runtime.pin_duty ~epoch claim)
+      | Active, _ -> Error "validator duty head differs"
+      end
+    | _ when require_duty -> Error "validator duty reference unavailable"
+    | Some (rules, epoch) when Octra_core.Reward_roots.assigned (Some rules) (Octra_core.Rule_graph.chain_id rules) ->
+      Reward_pool.pin ~epoch state tx
+    | _ -> Reward_pool.pin state tx in
+  let* () = if require_duty && Option.is_none reference then Error "validator duty reference unavailable" else Ok () in
+  let check_parent () =
+    let* () = founder_bond at state ~head:runtime.queue_head tx in
+    let* () = match Octra_core.Fee_opening.assigned ?book:fees at tx.op_type, price with
+      | false, None -> Ok ()
+      | true, Some stable when stable at -> Ok ()
+      | _ -> Error "verification fee parent differs" in
+    if not (Option.fold ~none:true ~some:(fun stable -> stable ()) reference) then Error "validator duty head changed"
+    else match entry_epoch at tx, wallet with
+      | None, None -> Ok ()
+      | Some epoch, Some stable when stable epoch -> Ok ()
+      | _ -> Error "wallet entry parent unavailable" in
+  let* () = check_parent () in
+  match Tx_view.bft_op_check ?at ~bft_mode tx with
   | Error (_, reason) -> Error reason
   | Ok () ->
-    let* () = if bft_mode then
-      Octra_core.Resource_lanes.queue_check ~mode:(runtime.proof_mode ()) tx else Ok () in
-    match Tx_view.staging_submit_check
-            ~min_ou:(Rest_read_rpc.stealth_floor ())
-            ~min_relay_fee:(Staging.min_relay_fee tx)
-            tx with
+    let queue_head = runtime.queue_head () in
+    let* () = if not bft_mode then Ok () else
+      let* mode = runtime.proof_mode queue_head in
+      let* rate = match at with
+        | Some (rules, epoch) -> Octra_core.Fee_opening.call_rate ~rules ~chain_id:(Octra_core.Rule_graph.chain_id rules) epoch
+        | None -> Ok Octra_core.Resource_lanes.Declared in
+      Octra_core.Resource_lanes.queue_check ~mode ~rate tx in
+    let checked = match price with
+      | Some _ -> Tx_view.semantic_check tx
+      | None -> Tx_view.staging_submit_check ~min_ou:(Rest_read_rpc.stealth_floor ())
+        ~min_relay_fee:(Staging.min_relay_fee tx) tx in
+    match checked with
     | Error e -> Error e
     | Ok _ ->
       let tx_hash = Transaction.hash tx in
-      let queue_head = runtime.queue_head () in
       let* () = Staging.Preview.send (Check (queue_head, tx_hash)) in
       expire_duty ~sender:tx.from runtime ();
       if tx.Transaction.op_type = Transaction.ValidatorReady
-         && Option.is_some (Staging.find_by_hash tx_hash) then Ok tx_hash
+         && Option.is_some (Staging.find_by_hash tx_hash) then Result.map (fun () -> tx_hash) (check_parent ())
       else
-      let lookup addr =
-        Ledger.find_opt ledger addr
-        |> Option.map (fun a -> (a.Ledger.balance, a.Ledger.nonce))
-      in
+      let lookup = accounts ledger in
       let confirmed_nonce = Option.fold ~none:0 ~some:snd (lookup tx.from) in
       match Tx_view.duty_nonce_check
         ~head ~confirmed_nonce tx with
       | Error _ as error -> error
       | Ok () ->
       let accept () =
+        let check_payment () = match Wallet_pool.assigned at tx, payment with
+          | None, None -> Ok ()
+          | Some point, Some current when current point -> Ok ()
+          | _ -> Error Wallet_pool.unavailable in
+        let* () = check_payment () in
+        let* () = check_parent () in
         let check =
           try runtime.preverify_admit tx
           with exn -> Error ("pre_verify_unavailable reason = " ^ Printexc.to_string exn) in
@@ -145,8 +260,11 @@ let add_tx_to_staging ?(relay = true) ?(bft_mode = false) runtime ledger tx =
             (Text.hash_short tx_hash) reason
         | Ok () -> ()
         end;
-        check in
-      match Staging.add_smart ?head:queue_head ~accept ~lookup tx with
+        let* () = check in
+        let* () = if Option.is_none price then Ok () else check_parent () in
+        check_payment () in
+      let priced = Option.fold ~none:false ~some:Octra_core.Fee_opening.full fees && Option.is_some price in
+      match Staging.add_smart ?head:queue_head ~priced ?seated ?market ~accept ~lookup tx with
       | Error e -> Error e
       | Ok drops ->
         runtime.save_drops drops;
@@ -164,6 +282,7 @@ let add_tx_to_staging ?(relay = true) ?(bft_mode = false) runtime ledger tx =
                       tx.nonce
                       expires_at
                   | Some (Staging.Ready _)
+                  | Some (Staging.Wait_price _)
                   | Some (Staging.Wait_preview _)
                   | Some (Staging.Nonce_used _)
                   | None -> ()
@@ -206,6 +325,121 @@ let add_tx_to_staging ?(relay = true) ?(bft_mode = false) runtime ledger tx =
             Ok tx_hash
         end
 
+let add_tx_to_staging ?relay ?bft_mode runtime ledger tx =
+  stage_checked ?relay ?bft_mode None runtime ledger tx
+
+type guard = (unit -> (string, string) result) -> (string, string) result
+
+let seat runtime (ledger : Ledger.t) address =
+  let open Lwt.Syntax in
+  let+ raw = Store_irmin.get_meta ledger.Ledger.store Octra_core.Validator_registry.meta_key in
+  let registry = Option.fold ~none:(Ok Octra_core.Validator_registry.empty) ~some:Octra_core.Validator_registry.of_string raw in
+  Octra_core.Validator_registry.seated ~voters:(Reward_pool.voters (runtime.reward_state ())) ~registry address
+
+let membership tx = function
+  | Ok member -> member
+  | Error reason ->
+    Log.warn "staging" "event = seat status = unread tx = %s reason = %s" (Text.hash_short (Transaction.hash tx)) reason;
+    false
+
+let market ?opening book (ledger : Ledger.t) tx =
+  match Octra_core.Head_manifest.get_cached () with
+  | Some parent when tx.Transaction.op_type = Transaction.ValidatorReady || not (Staging.spare tx) ->
+    Lwt.map (Result.fold ~ok:(fun block -> Staging.Read (Staging.covers block)) ~error:(fun _ -> Staging.Unread))
+      (Octra_core.Fee_state.block ?opening ledger.Ledger.store book ~parent)
+  | _ -> Lwt.return Staging.Unread
+
+let rec stage_pinned_once ~entry_checked ?(require_duty = false) ?frame ?opening ?fees ?relay ?bft_mode
+    ?(guard = fun stage -> stage ()) runtime ledger tx =
+  let requested_fees = fees in
+  let ingress = runtime.check_ingress [] in
+  let selected = match ingress with
+    | Ok (Some (rules, epoch)) -> Octra_core.Fee_opening.at ?book:fees rules ~epoch:(Int64.to_int epoch)
+    | Ok None -> Ok None
+    | Error reason -> Error reason in
+  let fees = match ingress, selected with
+    | Ok (Some _), Ok book -> book
+    | _ -> fees in
+  let unpriced = match selected with
+    | Ok book when not (Option.fold ~none:false ~some:Octra_core.Fee_opening.full book) -> Some Tx_view.Unpriced
+    | Ok _ | Error _ -> None in
+  match selected with
+  | Error reason when require_duty -> Lwt.return_error reason
+  | _ when not (Transaction.enters_wallet tx || Octra_core.Wallet_material.payment tx.op_type)
+    && Option.fold ~none:true ~some:(fun book -> not (Octra_core.Fee_opening.full book)
+      && Option.is_none (Octra_core.Fee_opening.find book tx.op_type)) fees ->
+    Lwt.return (Result.map (fun hash -> hash, unpriced)
+      (guard (fun () -> stage_checked ~require_duty ?relay ?bft_mode ?fees None runtime ledger tx)))
+  | _ ->
+  let open Lwt_result.Syntax in
+  let* at = Lwt.return (runtime.check_ingress [tx]) in
+  let head = Octra_core.Head_manifest.get_cached in
+  let* pin = Octra_core.Fee_state.pin ?opening ledger.Ledger.store fees ~head ~at tx in
+  let price = Option.map (fun (pin : Octra_core.Fee_state.pin) -> pin.stable) pin in
+  let quote = Option.fold ~none:unpriced ~some:(fun pin -> Some (Tx_view.pinned pin)) pin in
+  let full = Option.bind fees (fun book -> if Octra_core.Fee_opening.full book then Some book else None) in
+  let* seated = match full with
+    | Some _ when tx.op_type = Transaction.ValidatorReady ->
+      Lwt_result.ok (Lwt.map (fun seat -> Some (membership tx seat)) (seat runtime ledger tx.from))
+    | _ -> Lwt.return_ok None in
+  let* market = match full with
+    | Some book -> Lwt_result.ok (Lwt.map Option.some (market ?opening book ledger tx))
+    | None -> Lwt.return_ok None in
+  let* payment = match Wallet_pool.assigned at tx with
+    | None -> Lwt.return_ok None
+    | Some (rules, epoch) ->
+      let* () = Lwt.return (payment_state at (runtime.reward_state ()) ~head:runtime.queue_head tx) in
+      let* current = Wallet_pool.pin ?frame ledger.store ~head ~rules ~epoch tx.from in
+      Lwt.return_ok (Some current) in
+  let* wallet = match entry_epoch at tx with
+    | None when entry_checked -> Lwt.return_error "wallet entry parent unavailable"
+    | None -> Lwt.return_ok None
+    | Some epoch ->
+      let* stable = Octra_core.Wallet_entry.pin ledger.store ~head ~epoch tx.from in
+      Lwt.return_ok (Some stable) in
+  if Option.is_some wallet && not entry_checked then
+    let* () = Octra_core.Wallet_entry.admit ~signing:(runtime.signing ()) tx in
+    stage_pinned_once ~entry_checked:true ~require_duty ?frame ?opening ?fees:requested_fees ?relay ?bft_mode ~guard runtime ledger tx
+  else Lwt.return (Result.map (fun hash -> hash, quote)
+    (guard (fun () -> stage_checked ~require_duty ?relay ?bft_mode ?fees ?price ?payment ?seated ?market wallet runtime ledger tx)))
+
+let stage_with_retry ?(again = fun () -> Ok ()) ?frame ?opening ?fees ?relay ?bft_mode ?guard runtime ledger tx =
+  let first () = stage_pinned_once ~entry_checked:false ?frame ?opening ?fees ?relay ?bft_mode ?guard runtime ledger tx in
+  if tx.Transaction.op_type <> Transaction.ValidatorReady then first () else
+  Ready_publication.stage ~hash:(fun () -> Transaction.hash tx) (function
+    | None -> first ()
+    | Some parent ->
+      let guarded insert =
+        let insert () = Result.bind (parent.verify ()) (fun () -> Result.bind (again ()) insert) in
+        match guard with None -> insert () | Some current -> current insert in
+      let pin_duty ~epoch claim = Result.map (fun valid () -> parent.current () && valid ())
+        (runtime.pin_duty ~epoch claim) in
+      let retry = stage_pinned_once ~entry_checked:false ~require_duty:true ?relay ?bft_mode ~guard:guarded in
+      if parent.same then retry ?frame ?opening ?fees {runtime with pin_duty} ledger tx
+      else retry {runtime with pin_duty} ledger tx)
+
+let stage_pinned ?frame ?opening ?fees ?relay ?bft_mode ?guard runtime ledger tx =
+  stage_with_retry ?frame ?opening ?fees ?relay ?bft_mode ?guard runtime ledger tx
+
+let stage_tx ?frame ?opening ?fees ?relay ?bft_mode ?guard runtime ledger tx =
+  Lwt_result.map fst (stage_pinned ?frame ?opening ?fees ?relay ?bft_mode ?guard runtime ledger tx)
+
+let owed ?opening ?fees runtime (ledger : Ledger.t) tx =
+  match runtime.check_ingress [] with
+  | Ok None -> Lwt.return Tx_view.Unpriced
+  | Error _ -> Lwt.return Tx_view.Unread
+  | Ok (Some (rules, epoch)) ->
+    begin match Octra_core.Fee_opening.at ?book:fees rules ~epoch:(Int64.to_int epoch), Octra_core.Head_manifest.get_cached () with
+    | Ok (Some book), Some parent when Octra_core.Fee_opening.full book && Int64.pred epoch = Int64.of_int parent.epoch_id ->
+      let open Lwt.Syntax in
+      let+ block = Octra_core.Fee_state.block ?opening ledger.Ledger.store book ~parent in
+      Result.fold ~ok:(fun required -> Tx_view.Required {required; parent = parent.epoch_id}) ~error:(fun _ -> Tx_view.Unread)
+        (Result.bind block (fun block -> Octra_core.Fee_state.required block tx))
+    | Ok (Some book), _ when Octra_core.Fee_opening.full book -> Lwt.return Tx_view.Unread
+    | Ok _, _ -> Lwt.return Tx_view.Unpriced
+    | Error _, _ -> Lwt.return Tx_view.Unread
+    end
+
 let max_timestamp_drift = 300.0
 
 let consensus_mode_flags () =
@@ -223,15 +457,53 @@ let observer_rejects_submissions () =
 let bft_pending_nonce_window () =
   max 1 (Env.int_value "OCTRA_BFT_PENDING_NONCE_WINDOW" 32)
 
-let validate_and_submit_tx runtime ledger (tx : Transaction.t) =
+let program_intake ?accounts ?(now = Unix.gettimeofday) ~mode ~window ~opening ~head ~rules ~fees ~saved store =
+  let module K = Octra_core in
+  match fees with
+  | Some (book : K.Fee_opening.t) when Option.is_some book.work -> Some (fun (order : Transaction.fee_order) ->
+    let open Lwt_result.Syntax in
+    let access () =
+      let role = mode () in
+      Result.bind (Tx_view.submit_clock ~now:(now ()) ~max_timestamp_drift
+        ~observer_rpc_mode:role.Consensus_mode.observer_enabled ~retry:(fun () -> false) order.timestamp) (fun () ->
+        if role.consensus_enabled then Ok () else Error ("unsupported_operation", "Program work requires consensus")) in
+    let* () = Lwt.return (access ()) in
+    let* () = Lwt.return (Tx_view.address_route_check order) in
+    let wire = Transaction.request_wire (Budgeted order) in
+    let* () = Lwt.return (if String.length (Yojson.Safe.to_string wire) <= Octra_net.P2p_tx_gossip.max_tx_json
+      then Ok () else Error ("malformed_transaction", "transaction JSON exceeds relay limit")) in
+    let* parent = Lwt.return (Option.to_result ~none:(Tx_view.staging_error "Program check parent differs") (head ())) in
+    let stage f = Lwt_result.map_error Tx_view.staging_error f in
+    let* book = stage (Lwt.return (K.Fee_opening.child ~book rules parent)) in
+    let* block = stage (K.Fee_state.block ?opening:(opening ()) store book ~parent) in
+    let inspect ~held tx = Lwt_result.map_error snd (Tx_view.order_contents ~held tx) in
+    let accept () = Result.map_error snd (access ()) in
+    let* hash, dropped = stage (Staging.stage_program ?accounts ~window:(window ()) ~inspect ~accept ~store ~rules ~block ~head
+      wire) in
+    saved dropped;
+    Lwt.return_ok hash)
+  | _ -> None
+
+let program_pool runtime ~opening ~rules ~fees ~ledger store =
+  let find hash = match Staging.find_member hash with Some (Budgeted order) -> Some order | _ -> None in
+  Option.map (fun stage -> P2p_tx_handler.{find; stage})
+    (program_intake ~accounts:(accounts ledger) ~mode:consensus_mode_flags ~window:bft_pending_nonce_window ~opening
+      ~head:Octra_core.Head_manifest.get_cached ~rules ~fees ~saved:(fun drops ->
+        runtime.save_drops drops; notify_staging_update ()) store)
+
+let submit_pinned ?frame ?opening ?fees ?(now = Unix.gettimeofday) runtime ledger (tx : Transaction.t) =
   let prepare () =
     let ( let* ) = Result.bind in
-    let* () = Octra_core.Tx_envelope.check_compute ~settle:(runtime.settle_mode ())
-      (runtime.compute_mode ()) [tx]
-      |> Result.map_error (fun reason -> "malformed_transaction", reason) in
-    let* () = Tx_view.submit_pre_signature_check
-          ~duty:(runtime.duty_head ())
-          ~now:(Unix.gettimeofday ())
+    let* at = runtime.check_ingress [tx] |> Result.map_error (function
+      | "verification fee is insufficient" as reason -> Tx_view.staging_error reason
+      | reason -> "malformed_transaction", reason) in
+    let state = runtime.reward_state () in
+    let* () = payment_state at state ~head:runtime.queue_head tx |> Result.map_error (fun reason -> "malformed_transaction", reason) in
+    let* duty = tx_duty runtime tx |> Result.map_error (fun reason -> "malformed_transaction", reason) in
+    let* () = Tx_view.submit_pre_signature_check ?at
+          ~timed:(Reward_pool.timed state)
+          ~duty:duty.point
+          ~now:(now ())
           ~max_timestamp_drift
           ~observer_rpc_mode:(observer_rejects_submissions ())
           ~bft_mode:(bft_mode ())
@@ -239,22 +511,29 @@ let validate_and_submit_tx runtime ledger (tx : Transaction.t) =
           ~sender_exists:(Ledger.mem ledger tx.from)
           tx in
     let* prepared = prepare_tx ledger tx in
-    let* () = Tx_view.payload_account_check ~bft_mode:(bft_mode ())
+    let* () = Tx_view.payload_account_check ?at ~bft_mode:(bft_mode ())
       ~bft_window:(bft_pending_nonce_window ()) ~min_ou:(Rest_read_rpc.stealth_floor ())
       ~min_relay_fee:(Staging.min_relay_fee prepared)
       ~account:(Ledger.find_opt ledger tx.from) prepared in
-    Ok prepared in
+    Ok (at, prepared) in
   match prepare () with
   | Error e -> Lwt.return_error e
-  | Ok prepared ->
+  | Ok (at, prepared) ->
     let open Lwt.Syntax in
-    let* checked = Tx_view.submit_signature_check
+    let linked = prepared.Transaction.op_type = Transaction.ProgramDeploy &&
+      Option.fold ~none:false ~some:Program_link_input.json_payload prepared.encrypted_data in
+    let selected point = Option.bind point (fun (graph, height) ->
+      Octra_core.Rule_graph.table_hash_at graph ~epoch:(Int64.to_int height)) in
+    let* checked = Tx_view.submit_signature_check ?at:(if linked then at else None)
       ~signing:(runtime.signing ())
       ~account_public_key:(Ledger.find ledger tx.from).Ledger.public_key
       prepared in
-    Lwt.return (let ( let* ) = Result.bind in
+    let validate () =
+      let ( let* ) = Result.bind in
       let* () = checked in
-      let* tx = prepare () in
+      let* current, tx = prepare () in
+      let* () = if linked && selected current <> selected at
+        then Error ("pre_verify_busy", "Program submission rules changed") else Ok () in
       let acc = Ledger.find ledger tx.from in
       let* () = Tx_view.signature_check ~signing:(runtime.signing ())
         ~account_public_key:acc.Ledger.public_key tx in
@@ -266,11 +545,16 @@ let validate_and_submit_tx runtime ledger (tx : Transaction.t) =
             ~confirmed_nonce:acc.Ledger.nonce
             ~bft_window:(bft_pending_nonce_window ())
             tx in
-      match add_tx_to_staging ~bft_mode:(bft_mode ()) runtime ledger tx with
-      | Error msg ->
-        let (t, r) = Tx_view.staging_error msg in
-        Error (t, r)
-      | Ok tx_hash -> Ok tx_hash)
+      Ok tx in
+    match validate () with
+    | Error err -> Lwt.return_error err
+    | Ok tx ->
+      let again () = validate () |> Result.map ignore |> Result.map_error snd in
+      let+ result = stage_with_retry ~again ?frame ?opening ?fees ~bft_mode:(bft_mode ()) runtime ledger tx in
+      Result.map_error Tx_view.staging_error result
+
+let validate_and_submit_tx ?frame ?opening ?fees ?now runtime ledger tx =
+  Lwt_result.map fst (submit_pinned ?frame ?opening ?fees ?now runtime ledger tx)
 
 let run_s = Node_rpc_server.run_s
 
@@ -279,25 +563,36 @@ let list_saved_epochs chaindata =
   |> List.sort_uniq compare
   |> List.rev
 
-let start runtime ~port ~grpc ~data_dir ~store ~ledger ~tree_ref ~wallet ~chain_id
+let start (runtime : runtime) ~orders ~snapshot ~opening_frame ~port ~grpc ~data_dir ~store ~ledger ~tree_ref ~wallet ~chain_id
     ~consensus_config_hash_ref ~consensus_validator_set_ref
     ~scheduled_validator_set_ref
     ~current_epoch ~total_tx_count ~validator_view_sk ~validator_view_pub
     ~program_trust ~migration_checks ~rules ~chaindata
     ~consensus_driver_ref
-    ~epoch_visibility ~resource_compute ~validator_enrollment =
+    ~epoch_visibility ~resource_compute ~wallet_duty ~validator_enrollment =
+  let fees = Octra_core.Fee_opening.read rules |> Result.fold ~ok:Fun.id ~error:failwith in
+  let announce payload = Option.iter (fun swarm ->
+    Lwt.async (fun () -> Octra_net.P2p_swarm.broadcast swarm Octra_net.P2p_frame.{msg_type = msg_tx_gossip; payload}))
+    !(runtime.swarm_ref) in
   let deps = Node_rpc_server.{
-    validate = validate_and_submit_tx runtime ledger;
-    encrypted_supply = encrypted_supply_aggregate store ledger;
+    signing = runtime.signing;
+    program = Option.map (P2p_tx_handler.submit_order announce) orders;
+    accept = (fun tx -> let frame = opening_frame () in
+      submit_pinned ?frame ?opening:(Option.bind frame Opening_frame.prices) ?fees runtime ledger tx);
+    required = (fun tx -> let frame = opening_frame () in
+      owed ?opening:(Option.bind frame Opening_frame.prices) ?fees runtime ledger tx);
     notify_staging_update = (fun () -> notify_staging_update ());
     bft_mode;
     account_path_profile_enabled = Env.flag "OCTRA_PROFILE_ACCOUNT_PATHS";
     swarm = (fun () -> !(runtime.swarm_ref));
     find_drop = runtime.find_drop;
     drops_by_addr = runtime.drops_by_addr;
+    wallet_duty;
     validator_enrollment;
   } in
   Node_rpc_server.start Node_rpc_server.{
+    snapshot;
+    opening_fees = (fun () -> Option.bind (opening_frame ()) Opening_frame.prices);
     port;
     grpc;
     data_dir;
@@ -323,15 +618,18 @@ let start runtime ~port ~grpc ~data_dir ~store ~ledger ~tree_ref ~wallet ~chain_
     deps;
   }
 
-let start_task runtime ~port ~grpc ~data_dir ~store ~ledger ~tree_ref ~wallet
+let start_task runtime ~orders ~snapshot ~opening_frame ~port ~grpc ~data_dir ~store ~ledger ~tree_ref ~wallet
     ~chain_id ~consensus_config_hash_ref ~consensus_validator_set_ref
     ~scheduled_validator_set_ref ~current_epoch ~total_tx_count
     ~validator_view_sk ~validator_view_pub ~program_trust
     ~migration_checks ~rules ~chaindata
     ~consensus_driver_ref ~epoch_visibility ~resource_compute
-    ~validator_enrollment () =
+    ~wallet_duty ~validator_enrollment () =
   start
     runtime
+    ~orders
+    ~snapshot
+    ~opening_frame
     ~port
     ~grpc
     ~data_dir
@@ -354,4 +652,5 @@ let start_task runtime ~port ~grpc ~data_dir ~store ~ledger ~tree_ref ~wallet
     ~consensus_driver_ref
     ~epoch_visibility
     ~resource_compute
+    ~wallet_duty
     ~validator_enrollment

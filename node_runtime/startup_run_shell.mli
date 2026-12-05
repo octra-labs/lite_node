@@ -65,9 +65,10 @@ type node_launch_runtime = {
   guard : Octra_net.P2p_tx_gossip_guard.t;
   find_tx : string -> Octra_core.Transaction.t option;
   find_account : string -> Octra_core.Ledger.account option;
-  add_tx : Octra_core.Transaction.t -> (string, string) result;
+  add_tx : Octra_core.Transaction.t -> (string, string) result Lwt.t;
   now : unit -> float;
   max_drift : float;
+  timed : unit -> bool;
   signing : unit -> Octra_core.Tx_signature.t;
   driver_ref : Octra_consensus.C_driver.t option ref;
   resource_compute : Resource_compute_service.t option;
@@ -84,9 +85,10 @@ val make_node_swarm_deps :
   guard:Octra_net.P2p_tx_gossip_guard.t ->
   find_tx:(string -> Octra_core.Transaction.t option) ->
   find_account:(string -> Octra_core.Ledger.account option) ->
-  add_tx:(Octra_core.Transaction.t -> (string, string) result) ->
+  add_tx:(Octra_core.Transaction.t -> (string, string) result Lwt.t) ->
   now:(unit -> float) ->
   max_drift:float ->
+  timed:(unit -> bool) ->
   signing:(unit -> Octra_core.Tx_signature.t) ->
   driver_ref:Octra_consensus.C_driver.t option ref ->
   resource_compute:Resource_compute_service.t option ->
@@ -114,9 +116,10 @@ val make_node_launch_deps_with_swarm :
   guard:Octra_net.P2p_tx_gossip_guard.t ->
   find_tx:(string -> Octra_core.Transaction.t option) ->
   find_account:(string -> Octra_core.Ledger.account option) ->
-  add_tx:(Octra_core.Transaction.t -> (string, string) result) ->
+  add_tx:(Octra_core.Transaction.t -> (string, string) result Lwt.t) ->
   now:(unit -> float) ->
   max_drift:float ->
+  timed:(unit -> bool) ->
   signing:(unit -> Octra_core.Tx_signature.t) ->
   driver_ref:Octra_consensus.C_driver.t option ref ->
   resource_compute:Resource_compute_service.t option ->
@@ -151,6 +154,8 @@ val p2p_listen_task :
 
 val node_launch_tasks :
   ?duty_head:(unit -> (int64 * Octra_core.Rule_graph.mode) option) ->
+  ?orders:P2p_tx_handler.orders ->
+  ?ingress:Octra_core.Tx_envelope.ingress ->
   ?bft_mode:bool ->
   node_launch_deps ->
   unit Lwt.t list
@@ -187,6 +192,8 @@ val run_launch_tasks :
 
 val run_node_launch_tasks :
   ?duty_head:(unit -> (int64 * Octra_core.Rule_graph.mode) option) ->
+  ?orders:P2p_tx_handler.orders ->
+  ?ingress:Octra_core.Tx_envelope.ingress ->
   ?bft_mode:bool ->
   ?exit_refused:(unit -> unit) ->
   node_launch_deps ->
@@ -195,6 +202,8 @@ val run_node_launch_tasks :
 
 val run_node_runtime :
   ?duty_head:(unit -> (int64 * Octra_core.Rule_graph.mode) option) ->
+  ?orders:P2p_tx_handler.orders ->
+  ?ingress:Octra_core.Tx_envelope.ingress ->
   ?bft_mode:bool ->
   ?exit_refused:(unit -> unit) ->
   node_launch_runtime ->

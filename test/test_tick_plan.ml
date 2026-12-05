@@ -123,7 +123,7 @@ let test_finalized_state () =
       ~consensus_finalized:true
       ~current_epoch:12
       ~find_finalized:(fun _ -> Some finalize)
-      ~cached_bundle_for_pid:(fun _ -> false)
+      ~has_body:(fun _ -> false)
       ~header_has_empty_bundle:(fun _ -> true)
   in
   expect "empty bundle state" (state.P.state = P.Empty_bundle);
@@ -134,7 +134,7 @@ let test_finalized_state () =
       ~consensus_finalized:true
       ~current_epoch:12
       ~find_finalized:(fun _ -> Some finalize)
-      ~cached_bundle_for_pid:(fun _ -> false)
+      ~has_body:(fun _ -> false)
       ~header_has_empty_bundle:(fun _ -> false)
   in
   expect "missing bundle state"
@@ -146,7 +146,7 @@ let test_finalized_state () =
       ~consensus_finalized:false
       ~current_epoch:12
       ~find_finalized:(fun _ -> fail "unexpected lookup")
-      ~cached_bundle_for_pid:(fun _ -> false)
+      ~has_body:(fun _ -> false)
       ~header_has_empty_bundle:(fun _ -> false)
   in
   expect "idle no lookup" (idle.P.state = P.No_trigger)

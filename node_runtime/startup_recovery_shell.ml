@@ -9,21 +9,21 @@ type atomic_deps = {
   set_total_tx_count : int -> unit;
 }
 
-type reconciliation =
-  | Reconciled of int
-  | Reconciliation_skipped of {
+type index_match =
+  | Index_matched of int
+  | Index_match_skipped of {
       irmin_last_epoch : int;
       chain_last_epoch : int;
     }
-  | Reconciliation_mismatch of {
+  | Index_mismatch of {
       irmin_last_epoch : int;
       chain_last_epoch : int;
     }
 
-type reconciliation_deps = {
+type index_match_deps = {
   irmin_last_epoch : unit -> int;
   chain_last_epoch : unit -> int;
-  skip_reconcile : unit -> bool;
+  skip_index_match : unit -> bool;
   exit_fatal : unit -> unit;
 }
 
@@ -64,16 +64,16 @@ let run_atomic_recovery deps =
     deps.set_total_tx_count (deps.tx_count ())
   end
 
-let reconciliation ~irmin_last_epoch ~chain_last_epoch ~skip_reconcile =
+let index_match ~irmin_last_epoch ~chain_last_epoch ~skip_index_match =
   if irmin_last_epoch = chain_last_epoch then
-    Reconciled irmin_last_epoch
-  else if skip_reconcile then
-    Reconciliation_skipped {
+    Index_matched irmin_last_epoch
+  else if skip_index_match then
+    Index_match_skipped {
       irmin_last_epoch;
       chain_last_epoch;
     }
   else
-    Reconciliation_mismatch {
+    Index_mismatch {
       irmin_last_epoch;
       chain_last_epoch;
     }
@@ -84,17 +84,17 @@ let log_mismatch ~irmin_last_epoch ~chain_last_epoch =
     irmin_last_epoch
     chain_last_epoch
 
-let run_reconciliation deps =
-  match reconciliation
+let run_index_match deps =
+  match index_match
           ~irmin_last_epoch:(deps.irmin_last_epoch ())
           ~chain_last_epoch:(deps.chain_last_epoch ())
-          ~skip_reconcile:(deps.skip_reconcile ()) with
-  | Reconciled epoch ->
+          ~skip_index_match:(deps.skip_index_match ()) with
+  | Index_matched epoch ->
     Octra_log.info "init" "event = reconciliation status = ok epoch = %d" epoch
-  | Reconciliation_skipped { irmin_last_epoch; chain_last_epoch } ->
+  | Index_match_skipped { irmin_last_epoch; chain_last_epoch } ->
     Octra_log.warn "init"
       "event = reconciliation status = skipped irmin_last = %d chain_last = %d env = OCTRA_SKIP_RECONCILE"
       irmin_last_epoch chain_last_epoch
-  | Reconciliation_mismatch { irmin_last_epoch; chain_last_epoch } ->
+  | Index_mismatch { irmin_last_epoch; chain_last_epoch } ->
     log_mismatch ~irmin_last_epoch ~chain_last_epoch;
     deps.exit_fatal ()

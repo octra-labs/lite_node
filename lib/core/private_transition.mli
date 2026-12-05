@@ -12,7 +12,10 @@ val consensus_id : string
 
 val checkpoint : t -> (unit -> unit)
 
+val take : t -> Resource_lanes.lane -> bool
+
 val create :
+  rules:Rule_graph.t option ->
   registered:bool ->
   preverify:Preverify_commit.t option ->
   legacy_replay:

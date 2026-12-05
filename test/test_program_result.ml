@@ -39,7 +39,7 @@ let charge_cases () =
        "circle_call_exception"; "circle_call_commit_failed"; "malformed_transaction";
        "nonce_error"; "host_unavailable"; "memory"; "time"])
       [T.ComputeFund; ComputeReturn; ComputeSettle; ProgramExec; ProgramDeploy;
-       ContractCall; CircleCall; MultiExec; Standard]) [R.Prior; R.Active]) [R.Prior; R.Active]
+       LegacyCall; CircleCall; MultiExec; Standard]) [R.Prior; R.Active]) [R.Prior; R.Active]
 
 let policy enabled =
   let mode = if enabled then R.Active else R.Prior in
@@ -94,7 +94,7 @@ let flow ?(circle = false) output enabled =
     code_b64 = Some (Base64.encode_exn circle_code); policy_hash = None;
     members_root = None; export_policy = None; limits = default_limits} in
   let address = if circle then C.Circles.circle_id_of_deploy ~deployer:owner ~nonce:1 payload
-    else V.Contract.addr_from_code package.envelope owner 1 in
+    else V.Program.addr_from_code package.envelope owner 1 in
   let now = Unix.gettimeofday () in
   let env = { (environment now leader) with E.epoch_id = epoch } in
   let state store = if circle then run (S.load_circle_stable_storage store address) |> unwrap
@@ -119,12 +119,7 @@ let flow ?(circle = false) output enabled =
       let env = {env with E.epoch_id = epoch + offset; epoch_ts = now +. float_of_int (offset * 10)} in
       let txs = expected @ List.map fst paid @ List.map fst refused @ deferred in
       C.Tx_staging.clear ();
-      let queue = ref (C.Preverify_queue.create ()) in
-      let preverify_admit tx = if not (C.Preverify_queue.needs_preverify tx) then Ok ()
-        else match C.Preverify_queue.admit !queue tx with
-        | C.Preverify_queue.Queued next -> queue := next; Ok ()
-        | Duplicate -> Ok ()
-        | Rejected reason -> Error reason in
+      let preverify_admit = preverify_lane () in
       List.iter (fun tx -> match ingress ~preverify_admit ~at:env.epoch_id ledger tx with
         | Ok _ -> () | Error error -> failwith ("result RPC refused: " ^ error.C.Rpc.message)) txs;
       let request, execution, seconds = Source_proposal.check_many ~program_trust ~paid ~refused ~deferred ~progress:false

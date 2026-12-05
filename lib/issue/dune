@@ -1,0 +1,5 @@
+(library
+ (name issue_source)
+ (virtual_modules issue_source)
+ (default_implementation opening_issue)
+ (libraries zarith))

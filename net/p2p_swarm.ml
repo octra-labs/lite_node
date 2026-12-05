@@ -47,6 +47,7 @@ type validator_keys = {
 
 type t = {
   config : config;
+  local : P2p_advertise.t option;
   mutable active_hash : string;
   peers : (string, P2p_conn.t) Hashtbl.t;
   profiles : (string, peer_profile) Hashtbl.t;
@@ -60,6 +61,8 @@ type t = {
   mutable relayed_record_unchanged : int;
   mutable relayed_record_rejected : int;
   mutable membership : validator_keys option;
+  mutable planned : validator_keys;
+  mutable credit_view : string;
   mutable on_message : (P2p_conn.t -> P2p_frame.frame -> unit Lwt.t);
   mutable on_peer : (P2p_conn.t -> unit);
   mutable running : bool;
@@ -89,9 +92,14 @@ let record_dial_plan ~now ~due ~active =
 let validator_keys pubkeys =
   { pubkeys; node_ids = List.map P2p_handshake.node_id_of_pubkey pubkeys }
 
-let create config =
+let create ?local config =
+  (match local with
+   | Some addr when (P2p_advertise.endpoint addr).port <> config.listen_port ->
+     invalid_arg "advertised port differs from listener"
+   | None when config.chain_id = "octra-mainnet" -> invalid_arg "verified advertised endpoint missing"
+   | _ -> ());
   {
-    config;
+    config; local;
     active_hash = config.consensus_config_hash;
     peers = Hashtbl.create 16;
     profiles = Hashtbl.create 16;
@@ -107,6 +115,8 @@ let create config =
     membership =
       if config.allowed_pubkeys = [] then None
       else Some (validator_keys config.allowed_pubkeys);
+    planned = validator_keys [];
+    credit_view = P2p_credit.view config.allowed_pubkeys [];
     on_message = (fun _ _ -> Lwt.return_unit);
     on_peer = (fun _ -> ());
     running = false;
@@ -198,6 +208,13 @@ let local_is_validator t =
   | None -> true
   | Some keys -> List.mem t.config.pubkey_raw keys.pubkeys
 
+let set_classes t conn role =
+  let local = if local_is_validator t || List.mem t.config.pubkey_raw t.planned.pubkeys
+    then P2p_frame_budget.Validator else Observer in
+  let peer = if List.mem conn.P2p_conn.peer_id t.planned.node_ids
+    then P2p_frame_budget.Validator else frame_peer_class role in
+  P2p_conn.set_peer_class conn ~local peer
+
 let local_accepts_observers t =
   Option.is_some t.membership
   && local_is_validator t
@@ -240,22 +257,42 @@ let peer_replace ~node ~full ~role rows =
       if order = 0 then String.compare a b else order)
     |> function (id, _, _) :: _ -> Some id | [] -> None
 
-let set_validator_pubkeys t pubkeys =
+let credit_member t key =
+  match t.membership with
+  | None -> false
+  | Some active -> if t.planned.pubkeys = [] then List.mem key active.pubkeys
+    else List.mem key t.planned.pubkeys
+
+let invalidate_credit t conn =
+  Option.iter (P2p_conn.revoke_credit conn)
+    (P2p_credit.revoke conn.P2p_conn.lease ~sign:t.config.sign_fn);
+  Lwt_condition.broadcast conn.credit_changed ();
+  Lwt_condition.broadcast conn.write_changed ()
+
+let set_validator_pubkeys ?(planned = []) t pubkeys =
   if pubkeys = [] then
     Error "active validator public keys are empty"
   else if List.exists (fun pubkey -> String.length pubkey <> 32) pubkeys then
     Error "active validator public key must contain 32 bytes"
   else if List.length (List.sort_uniq String.compare pubkeys) <> List.length pubkeys then
     Error "active validator public keys contain duplicates"
-  else if Option.fold ~none:false ~some:(fun keys -> keys.pubkeys = pubkeys) t.membership then
+  else if List.exists (fun key -> String.length key <> 32) planned ||
+    List.length (List.sort_uniq String.compare planned) <> List.length planned then
+    Error "invalid scheduled validator public keys"
+  else if t.planned.pubkeys = planned &&
+    Option.fold ~none:false ~some:(fun keys -> keys.pubkeys = pubkeys) t.membership then
     Ok ()
   else begin
+    let view = P2p_credit.view pubkeys planned in
+    if view <> t.credit_view then Hashtbl.iter (fun _ c -> invalidate_credit t c) t.peers;
+    t.credit_view <- view;
     t.membership <- Some (validator_keys pubkeys);
+    t.planned <- validator_keys planned;
     let rows = Hashtbl.fold (fun id conn rows ->
       (id, peer_role t id, P2p_conn.is_connected conn) :: rows) t.peers [] in
     let kept, removed = peer_plan rows in
     List.iter (fun (id, role) ->
-      P2p_conn.set_peer_class (Hashtbl.find t.peers id) (frame_peer_class role)) kept;
+      set_classes t (Hashtbl.find t.peers id) role) kept;
     List.iter (fun id ->
       let conn = Hashtbl.find t.peers id in
       Hashtbl.remove t.peers id;
@@ -393,10 +430,29 @@ let set_profile t hello =
       offered = [];
     }
 
-let add_peer t ~generation (conn : P2p_conn.t) hello =
+let send_deadline = P2p_conn.send_deadline
+let broadcast_deadline = 2.0 *. send_deadline
+
+let cooling t ~now id =
+  P2p_peer_guard.holding t.peer_guard ~now ~key:(P2p_peer_guard.identity_key id)
+
+let add_peer ?local_hello ?dial_addr t ~generation (conn : P2p_conn.t) hello =
   let peer_id = conn.peer_id in
+  let bind () =
+    let remember now =
+      if conn.direction = Outbound then begin
+        let note addr = P2p_peer_guard.remember_dial t.peer_guard ~now ~addr peer_id in
+        note conn.addr;
+        Option.iter note dial_addr
+      end in
+    remember (Unix.gettimeofday ());
+    conn.on_slow <- (fun () ->
+      let now = Unix.gettimeofday () in
+      remember now;
+      P2p_peer_guard.pause t.peer_guard ~now ~key:(peer_key conn) send_deadline);
+    Option.iter (fun local -> P2p_credit.bind conn.lease ~local ~remote:hello) local_hello in
   if not t.running || generation != t.generation
-      || peer_id = t.config.node_id then begin
+      || peer_id = t.config.node_id || cooling t ~now:(Unix.gettimeofday ()) peer_id then begin
     Lwt.async (fun () -> P2p_conn.close conn);
     false
   end
@@ -427,9 +483,10 @@ let add_peer t ~generation (conn : P2p_conn.t) hello =
         false
       end else begin
         Lwt.async (fun () -> P2p_conn.close existing);
-        P2p_conn.set_peer_class conn (frame_peer_class role);
+        set_classes t conn role;
         Hashtbl.replace t.peers peer_id conn;
         set_profile t hello;
+        bind ();
         note_peer t conn;
         true
       end
@@ -439,9 +496,10 @@ let add_peer t ~generation (conn : P2p_conn.t) hello =
         Hashtbl.remove t.peers id;
         Hashtbl.remove t.profiles id;
         Lwt.async (fun () -> P2p_conn.close prior)) replaced;
-      P2p_conn.set_peer_class conn (frame_peer_class role);
+      set_classes t conn role;
       Hashtbl.replace t.peers peer_id conn;
       set_profile t hello;
+      bind ();
       note_peer t conn;
       true
 
@@ -453,14 +511,12 @@ let remove_peer t peer_id =
      Hashtbl.remove t.profiles peer_id
    | None -> ())
 
-let send_deadline = 2.0
-let broadcast_deadline = 2.0 *. send_deadline
-
-let enqueue_with_timeout conn frame timeout_s =
+let enqueue_with_timeout ?proof ?(route = P2p_outbox.Original) conn frame timeout_s =
+  if P2p_conn.reliable route frame then P2p_conn.enqueue ?proof ~route conn frame else
   Lwt.catch
     (fun () ->
       Lwt.pick [
-        P2p_conn.enqueue conn frame;
+        P2p_conn.enqueue ~route conn frame;
         (let open Lwt.Syntax in
          let* () = Lwt_unix.sleep timeout_s in
          Lwt.return_false)
@@ -471,6 +527,11 @@ let enqueue_with_timeout conn frame timeout_s =
 
 let send_with_timeout conn frame timeout_s =
   Lwt.map (fun _ -> ()) (enqueue_with_timeout conn frame timeout_s)
+
+let publish ?proof ~caller ?(height = -1L) ?(route = P2p_outbox.Original) conn frame =
+  if P2p_conn.reliable route frame then
+    P2p_conn.publish ?proof ~caller ~height ~route conn frame
+  else enqueue_with_timeout ~route conn frame send_deadline
 
 let connected_peers t =
   let conns = Hashtbl.fold (fun _ c acc -> c :: acc) t.peers [] in
@@ -490,27 +551,30 @@ let peer_diagnostics t =
     ~relayed_records:(relayed_record_stats t)
     ()
 
-let broadcast ?(required = false) t (frame : P2p_frame.frame) =
+let broadcast ?proof ?(required = false) ?(caller = "broadcast") ?height t (frame : P2p_frame.frame) =
   let open Lwt.Syntax in
   let* sent = connected_peers t
     |> List.filter (fun conn -> frame.msg_type <> P2p_frame.msg_epoch_broadcast
       || peer_role t conn.P2p_conn.peer_id = Observer)
-    |> Lwt_list.map_p (fun conn -> enqueue_with_timeout conn frame send_deadline) in
+    |> Lwt_list.map_p (fun conn -> publish ?proof ~caller ?height conn frame) in
   if required && not (List.exists Fun.id sent) then
     Lwt.fail_with "broadcast queues unavailable"
   else Lwt.return_unit
 
-let broadcast_except t ~except (frame : P2p_frame.frame) =
+let broadcast_except ?proof t ~except ?(origin = except) (frame : P2p_frame.frame) =
+  let forward conn = Lwt.async (fun () -> Lwt.map ignore
+    (publish ?proof ~caller:"forward" ~route:P2p_outbox.Copy conn frame)) in
   connected_peers t
-  |> List.filter (fun conn -> conn.P2p_conn.peer_id <> except)
+  |> List.filter (fun conn -> conn.P2p_conn.peer_id <> except && conn.peer_id <> origin)
   |> List.filter (fun conn -> frame.msg_type <> P2p_frame.msg_epoch_broadcast
     || peer_role t conn.P2p_conn.peer_id = Observer)
-  |> Lwt_list.iter_p (fun conn -> send_with_timeout conn frame send_deadline)
+  |> List.iter forward;
+  Lwt.return_unit
 
 let send_to t ~peer_id (frame : P2p_frame.frame) =
   match Hashtbl.find_opt t.peers peer_id with
   | Some conn when P2p_conn.is_connected conn ->
-    send_with_timeout conn frame send_deadline
+    Lwt.map ignore (publish ~caller:"direct" conn frame)
   | _ -> Lwt.return_unit
 
 let make_my_hello t =
@@ -527,7 +591,9 @@ let make_my_hello t =
     ~sign_fn:t.config.sign_fn
 
 let make_my_record t =
-  let endpoint = P2p_endpoint.advertised ~default_port:t.config.listen_port in
+  let endpoint = match t.local with
+    | Some addr -> P2p_advertise.endpoint addr
+    | None -> P2p_endpoint.advertised ~default_port:t.config.listen_port in
   P2p_peer_record.make
     ~chain_id:t.config.chain_id
     ~node_addr:t.config.node_addr
@@ -556,6 +622,8 @@ let send_peers t conn =
 
 let exchange_peers t conn =
   let open Lwt.Syntax in
+  let* () = match P2p_credit.probe conn.P2p_conn.lease ~now:(P2p_conn.monotonic_seconds ()) with
+    | Some frame -> P2p_conn.send conn frame | None -> Lwt.return_unit in
   let* () = send_peers t conn in
   send_get_peers conn
 
@@ -669,20 +737,26 @@ let host_grant t host =
 
 let known_host t host = Option.is_some (host_grant t host)
 
-let dial t host port = track t (fun () ->
+let socket_endpoint = function
+  | Unix.ADDR_INET (ip, port) -> P2p_endpoint.to_string {host = Unix.string_of_inet_addr ip; port}
+  | Unix.ADDR_UNIX path -> path
+
+let dial ?(lookup = resolve) t host port = track t (fun () ->
   let open Lwt.Syntax in
   let generation = t.generation in
-  if validator_count t >= t.config.max_peers then
+  let paused addr = P2p_peer_guard.dial_cooling t.peer_guard ~now:(Unix.gettimeofday ()) addr in
+  if validator_count t >= t.config.max_peers || paused (P2p_endpoint.to_string {host; port}) then
     Lwt.return_none
   else begin
   log_node t.config.node_addr "event = dial host = %s port = %d" host port;
   let fd_ref = ref None in
   Lwt.catch
     (fun () ->
-      let* addrs = resolve t host port in
+      let* addrs = lookup t host port in
       match addrs with
       | [] ->
         Lwt.return_none
+      | ai :: _ when paused (socket_endpoint ai.Unix.ai_addr) -> Lwt.return_none
       | ai :: _ ->
         let fd = Lwt_unix.socket Lwt_unix.PF_INET Lwt_unix.SOCK_STREAM 0 in
         fd_ref := Some fd;
@@ -712,7 +786,8 @@ let dial t host port = track t (fun () ->
               peer_id;
             let* () = P2p_conn.close conn in
             Lwt.return_none
-          end else if add_peer t ~generation conn peer_hello then begin
+          end else if add_peer ~local_hello:my_hello ~dial_addr:(socket_endpoint ai.ai_addr)
+              t ~generation conn peer_hello then begin
             log_node t.config.node_addr
               "event = connected peer = %s addr = %s"
               peer_id addr_str;
@@ -738,10 +813,11 @@ let dial t host port = track t (fun () ->
         Lwt.return_none)
   end)
 
-let maybe_dial_record_at t ~now r =
+let maybe_dial_record_at ?lookup t ~now r =
   let endpoint = P2p_peer_record.endpoint r in
   if not t.running
      || r.P2p_peer_record.node_id = t.config.node_id
+     || cooling t ~now r.node_id || P2p_peer_guard.dial_cooling t.peer_guard ~now endpoint
      || is_peer_connected t r.node_id
      || Hashtbl.mem t.dialing endpoint
      || validator_count t >= t.config.max_peers then
@@ -765,7 +841,7 @@ let maybe_dial_record_at t ~now r =
           Lwt.catch (fun () -> Lwt.finalize
             (fun () ->
               let open Lwt.Syntax in
-              let* _ = dial t host port in
+              let* _ = dial ?lookup t host port in
               Lwt.return_unit)
             (fun () ->
               Hashtbl.remove t.dialing endpoint;
@@ -853,7 +929,33 @@ let handle_profile t conn payload =
         Lwt.return_unit)
 
 let handle_frame t user_handler conn frame =
-  if frame.P2p_frame.msg_type = P2p_frame.msg_get_peers then
+  let kind = frame.P2p_frame.msg_type in
+  if (kind = P2p_frame.msg_ping || kind = P2p_frame.msg_pong) && P2p_credit.tagged frame.payload then
+    match Hashtbl.find_opt t.profiles conn.P2p_conn.peer_id, find_peer t conn.peer_id with
+    | Some peer, Some active when active == conn && conn.connected ->
+      let now = P2p_conn.monotonic_seconds () in
+      if kind = P2p_frame.msg_ping then
+        let allow = not conn.revoking && credit_member t peer.pubkey
+          && P2p_conn.peer_class conn = P2p_frame_budget.Validator in
+        (match P2p_credit.answer conn.lease ~now ~sign:t.config.sign_fn ~allow ~view:t.credit_view frame.payload with
+         | Some reply ->
+           Lwt.async (fun () -> send_with_timeout conn reply send_deadline);
+           Lwt.return_unit
+         | None -> Lwt.return_unit)
+      else begin
+        let high = now < conn.lease.deadline in
+        if P2p_credit.receive conn.lease ~now ~pubkey:peer.pubkey ~allow:(credit_member t t.config.pubkey_raw)
+          ~view:t.credit_view frame.payload then begin
+          let granted = now < conn.lease.deadline in
+          if high <> granted then log_node t.config.node_addr
+            "event = send_credit peer = %s validator = %b" conn.peer_id granted;
+          Lwt_condition.broadcast conn.credit_changed ();
+          Lwt_condition.broadcast conn.write_changed ()
+        end;
+        Lwt.return_unit
+      end
+    | _ -> Lwt.return_unit
+  else if kind = P2p_frame.msg_get_peers then
     send_peers t conn
   else if frame.msg_type = P2p_frame.msg_peers then
     handle_peers t conn frame.payload
@@ -931,7 +1033,7 @@ let accept ?(clock = P2p_conn.monotonic_seconds) t fd addr =
               peer_id;
             let* () = P2p_conn.close conn in
             Lwt.return_unit
-          end else if add_peer t ~generation conn peer_hello then begin
+          end else if add_peer ~local_hello:my_hello t ~generation conn peer_hello then begin
             owned := false;
             Lwt.async (fun () -> P2p_conn.start conn ~on_message:t.on_message);
             Lwt.async (fun () -> exchange_peers t conn);
@@ -1048,13 +1150,13 @@ let run_tasks ?(stop = fun () -> Lwt.return_unit) listener services =
       List.iter Lwt.cancel tasks;
       Lwt.join watched)
 
-let dial_bootstrap t = track t (fun () ->
+let dial_bootstrap ?lookup t = track t (fun () ->
   let open Lwt.Syntax in
   let endpoints = bootstrap_endpoints t in
   let target = List.length endpoints in
   let dial_one endpoint =
     let addr = P2p_endpoint.to_string endpoint in
-    if Hashtbl.mem t.dialing addr then
+    if Hashtbl.mem t.dialing addr || P2p_peer_guard.dial_cooling t.peer_guard ~now:(Unix.gettimeofday ()) addr then
       Lwt.return_unit
     else begin
       Hashtbl.replace t.dialing addr ();
@@ -1062,7 +1164,7 @@ let dial_bootstrap t = track t (fun () ->
         if not t.running || validator_count t >= target then begin
           Lwt.return_unit
         end else
-          let* result = dial t endpoint.host endpoint.port in
+          let* result = dial ?lookup t endpoint.host endpoint.port in
           match result with
           | Some _conn ->
             Lwt.return_unit
@@ -1154,6 +1256,10 @@ let switch_profile t ~epoch =
           []
         |> List.sort String.compare
       in
+      Hashtbl.iter (fun peer_id c ->
+        invalidate_credit t c;
+        if List.mem peer_id removed then c.P2p_conn.lease.session <- None
+        else P2p_credit.switch c.lease ~epoch ~target) t.peers;
       t.active_hash <- profile.config_hash;
       P2p_peer_registry.clear t.registry;
       Hashtbl.clear t.record_due;

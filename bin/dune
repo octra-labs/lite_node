@@ -3,6 +3,8 @@
  (modules octra_node)
  (public_name octra_node)
  (libraries
+  network_opening
+  opening_issue
   octra_core
   octra_node_runtime
   octra_bootstrap
@@ -46,6 +48,11 @@
    -strict-formats)))
 
 (executable
+ (name check_program_call)
+ (modules check_program_call)
+ (libraries octra_node_runtime octra_vm octra_core lwt.unix zarith yojson))
+
+(executable
  (name octra_pvac_worker)
  (modules octra_pvac_worker)
  (public_name octra_pvac_worker)
@@ -57,6 +64,14 @@
    -safe-string
    -strict-sequence
    -strict-formats)))
+
+(rule
+ (target proof_points.img)
+ (action (with-stdout-to %{target} (run %{exe:octra_pvac_worker.exe} --write-proof-points))))
+
+(install
+ (section bin)
+ (files proof_points.img))
 
 (executable
  (name octra_state_sync_client)
@@ -81,6 +96,11 @@
 (executable
  (name bft_control_tx)
  (modules bft_control_tx)
+ (libraries octra_core control_command octra_node_runtime))
+
+(library
+ (name control_command)
+ (modules control_command)
  (libraries octra_core lwt.unix cohttp-lwt-unix base64 yojson zarith uri mirage-crypto-ec mirage-crypto-rng.unix)
  (flags
   (:standard
@@ -100,8 +120,18 @@
 
 (executable
  (name check_store)
- (modules check_store)
- (libraries octra_core lwt.unix unix))
+ (modules check_store result_review)
+ (libraries octra_core octra_node_runtime lwt.unix unix yojson zarith base64 digestif))
+
+(executable
+ (name history_read)
+ (modules history_read)
+ (libraries octra_core lwt.unix unix yojson base64 digestif digestif.c))
+
+(executable
+ (name store_copy)
+ (modules store_copy program_inventory stopped_journal)
+ (libraries octra_core octra_consensus octra_node_runtime lwt.unix unix base64 yojson irmin zarith digestif digestif.c))
 
 (executable
  (name repair_chaindata_to_head)

@@ -5,7 +5,7 @@ module Epoch_exec = Octra_core.Epoch_exec
 
 type meta = {
   emission_remaining : Z.t;
-  prev_supply : Z.t;
+  prev_supply : Z.t option;
   supply_retired : Z.t;
 }
 
@@ -60,11 +60,6 @@ val meta :
   emission_remaining:string option ->
   total_supply:string option ->
   (meta, string) result
-val reward_plan :
-  validator_count:int ->
-  confirmed_fees:Z.t ->
-  meta ->
-  (Epoch_exec.reward_plan, string) result
 val trace : env:(string -> string option) -> trace
 val validators_sha :
   hash:(string -> string -> string) ->
@@ -108,6 +103,9 @@ val env :
   Epoch_exec.env
 
 val run_node :
+  ?rules:Octra_core.Rule_graph.t ->
+  ?timed:(Octra_core.Epoch_exec.env -> Z.t list -> Octra_core.Reward_epoch.result Lwt.t) ->
+  ?paid:Z.t list ->
   node_deps ->
   node_request ->
   node_result Lwt.t

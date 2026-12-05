@@ -109,11 +109,11 @@ let with_ledger ~known tx action =
         action ledger))
 
 let runtime checked = Rest.{
-  swarm_ref = ref None; duty_head = (fun () -> None);
-  proof_mode = (fun () -> Octra_core.Rule_graph.Prior);
-  compute_mode = (fun () -> Octra_core.Rule_graph.Prior);
-  settle_mode = (fun () -> Octra_core.Rule_graph.Prior);
-  marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
+  swarm_ref = ref None; duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false});
+  reward_state = (fun () -> Ok None);
+  proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
+  pin_duty = Test_workspace.no_duty_read;
+  check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
   signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
   preverify_admit = (fun tx -> checked := tx :: !checked; Ok ());
   save_drops = ignore; find_drop = (fun _ -> None);
@@ -199,13 +199,14 @@ let peer_io ledger tx seen sent = Handler.{
   sender_pk = Octra_node_runtime.Tx_sender_key.resolve ~find_account:(Ledger.find_opt ledger);
   find_account = Ledger.find_opt ledger;
   add_tx = (fun input -> seen := input :: !seen;
-    Rest.add_tx_to_staging ~relay:false (runtime (ref [])) ledger input);
+    Rest.stage_tx ~relay:false (runtime (ref [])) ledger input);
   send_payload = (fun payload -> sent := payload :: !sent);
   send_batch = (List.iter (fun build -> Option.iter (fun payload -> sent := payload :: !sent) (build ())));
   broadcast_payload = (fun payload -> sent := payload :: !sent);
   report_bad_peer = (fun _ -> failwith "unexpected peer penalty");
   close_peer = (fun () -> failwith "unexpected peer close");
-  now = (fun () -> tx.Tx.timestamp); signing = (fun () -> Octra_core.Tx_signature.Historical); max_drift = 300.;
+  now = (fun () -> tx.Tx.timestamp); signing = (fun () -> Octra_core.Tx_signature.Historical);
+  timed = (fun () -> false); max_drift = 300.;
 }
 
 let check_p2p legacy =
@@ -271,6 +272,17 @@ let test_rpc_routes () =
       let response = Lwt_main.run (route ()) |> Result.get_ok in
       expect "RPC route returns queued hash" (hashes response = [Tx.hash tx])) routes)
 
+let test_batch_targets () =
+  let first, _, _ = key () and second, _, _ = key () in
+  let call target = Printf.sprintf "{\"to\":\"%s\",\"method\":\"ping\",\"params\":[]}" target in
+  let list = Printf.sprintf "[%s,%s]" (call first) (call second) in
+  let named message = Octra_core.Tx_envelope.batch_targets {(signed ()) with Tx.op_type = Tx.MultiExec; message} in
+  expect "batch list targets differ" (named (Some list) = [first; second]);
+  expect "batch object targets differ" (named (Some ("{\"calls\":" ^ list ^ "}")) = [first; second]);
+  expect "unreadable batch targets differ" (named (Some "[1") = [] && named (Some "{\"calls\":7}") = [] && named None = []);
+  let rules = Octra_core.Rule_graph.create ~chain_id:"octra-test" ~root_at:(fun _ -> Octra_core.Rule_graph.Missing) in
+  expect "batch rule without a table differs" (Octra_core.Tx_envelope.batch_rule rules ~epoch:1L = Ok false)
+
 let () =
   Mirage_crypto_rng_unix.use_default ();
   let failed = ref 0 in
@@ -291,5 +303,6 @@ let () =
     "p2p_legacy", test_p2p_legacy;
     "wire_hash", test_wire_hash;
     "rpc_routes", test_rpc_routes;
+    "batch_targets", test_batch_targets;
   ];
   if !failed <> 0 then exit 1

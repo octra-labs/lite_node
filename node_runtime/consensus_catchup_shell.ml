@@ -73,6 +73,7 @@ type range_plan = {
 type query_deps = {
   sleep : float -> unit Lwt.t;
   query_range :
+    page_probe:bool ->
     from_epoch:int64 ->
     max_epochs:int ->
     timeout_seconds:float ->
@@ -87,7 +88,10 @@ type query_deps = {
     C_driver.catchup_range_response_record option Lwt.t;
 }
 
+type continuity = records:Octra_consensus.C_codec.catchup_epoch_record list -> from_epoch:int64 -> prev_root:string -> (unit, string) result
+
 type chunk_query_deps = {
+  continuity : continuity;
   env_timeout : unit -> string option;
   read_query_root : unit -> string Lwt.t;
   range_query : query_deps;
@@ -127,6 +131,8 @@ type record_apply_action =
   | Record_retry_moved_head of string
 
 type validated_record = {
+  rules : Octra_core.Rule_graph.t option;
+  policy : Octra_consensus.C_quorum_policy.t option;
   record : Octra_consensus.C_codec.catchup_epoch_record;
   parsed_txs : Octra_core.Transaction.t list;
   parsed_tx_hashes : string list;
@@ -151,6 +157,7 @@ type apply_point_source = {
 }
 
 type record_apply_deps = {
+  rules : Octra_core.Rule_graph.t option;
   chain_id : string;
   expected_validator_set_hash : int64 -> (string, string) result;
   head_before_record : unit -> int;
@@ -166,6 +173,7 @@ type record_apply_deps = {
 }
 
 type chunk_apply_deps = {
+  continuity : continuity;
   read_local_root : unit -> string Lwt.t;
   base_eic : unit -> string;
   next_txid : unit -> int64;
@@ -331,12 +339,12 @@ let range_plan ~env_timeout ~from_epoch ~target_epoch =
     log_progress = Int64.to_int from_epoch mod 100 = 0;
   }
 
-let query_range deps ~attempts ~retry_delay ~from_epoch ~max_epochs
+let query_range ?(page_probe = false) deps ~attempts ~retry_delay ~from_epoch ~max_epochs
     ~timeout_seconds ~reason ~validate ~prove =
   let open Lwt.Syntax in
   let rec loop attempts =
     let* result =
-      deps.query_range ~from_epoch ~max_epochs ~timeout_seconds ~validate ~prove
+      deps.query_range ~page_probe ~from_epoch ~max_epochs ~timeout_seconds ~validate ~prove
     in
     match result with
     | Some _ ->
@@ -394,7 +402,7 @@ let parse_record_txs record =
     Ok (
       List.map
         (fun tx_json ->
-          match Yojson.Safe.from_string tx_json
+          match Octra_net.Json_depth.read tx_json
                 |> Octra_core.Tx_payload.decode_final with
           | Ok tx -> tx
           | Error e -> failwith ("bad tx_json: " ^ e))
@@ -439,7 +447,7 @@ let response_payload_error records =
 let response_payload_valid records =
   Option.is_none (response_payload_error records)
 
-let check_qcs ~chain_id ~expected_validator_set_hash ~start_txid records =
+let check_qcs ?rules ~chain_id ~expected_validator_set_hash ~start_txid records =
   let stop checked error =
     match checked with
     | [] -> Error error
@@ -461,21 +469,21 @@ let check_qcs ~chain_id ~expected_validator_set_hash ~start_txid records =
       if Int64.compare next_txid txid < 0 then
         stop checked "catchup transaction index overflow"
       else
-        match read_hash record.epoch_id with
-        | Error error -> stop checked error
-        | Ok hash ->
-          match C_catchup.verify_record_finality
+        match read_hash record.epoch_id, Octra_core.Tx_envelope.quorum_at ?rules ~chain_id record.epoch_id with
+        | Error error, _ | _, Error error -> stop checked error
+        | Ok hash, Ok policy ->
+          match C_catchup.verify_record_finality ?policy
                   ~chain_id
                   ~expected_validator_set_hash:hash
                   ~expected_txid:next_txid
-                  ~record with
+                  record with
           | Error error -> stop checked error
           | Ok finality ->
             let reward = match record.reward_source with
               | None -> Error "catchup reward source is missing"
               | Some source ->
                 Result.bind (Consensus_reward_attribution.of_source source)
-                  (Consensus_reward_attribution.prove_finality
+                  (Consensus_reward_attribution.prove_finality ?rules ?policy
                     ~validator_set:finality.validator_set finality.finalize) in
             match reward with
             | Error error -> stop checked error
@@ -485,7 +493,7 @@ let check_qcs ~chain_id ~expected_validator_set_hash ~start_txid records =
   | [] -> Error "catchup range is empty"
   | _ -> check start_txid [] records
 
-let query_chunk (deps : chunk_query_deps) ~target_epoch ~from_epoch ~reason =
+let query_chunk ?(page_probe = false) (deps : chunk_query_deps) ~target_epoch ~from_epoch ~reason =
   let open Lwt.Syntax in
   let range_plan =
     range_plan
@@ -522,7 +530,7 @@ let query_chunk (deps : chunk_query_deps) ~target_epoch ~from_epoch ~reason =
       match response_payload_error r.records with
       | Some error -> reject r ("payload: " ^ error)
       | None ->
-        match C_catchup.verify_chain_continuity
+        match deps.continuity
                 ~records:r.records
                 ~from_epoch
                 ~prev_root:local_root with
@@ -550,7 +558,7 @@ let query_chunk (deps : chunk_query_deps) ~target_epoch ~from_epoch ~reason =
       false
   in
   let peer attempts =
-    query_range
+    query_range ~page_probe
       deps.range_query
       ~attempts
       ~retry_delay:2.0
@@ -584,6 +592,7 @@ let query_chunk (deps : chunk_query_deps) ~target_epoch ~from_epoch ~reason =
             let total = List.length response.C_driver.records in
             if count = 0 || count > total then None
             else if count = total then Some response
+            else if page_probe && count = 1 then None
             else
               match List.rev records with
               | [] -> None
@@ -694,8 +703,8 @@ let base_gate ~target_epoch ~start_head ~current_head ~from_epoch ~reason
         from_epoch reason e;
       Gate_fail ("catchup_base_gate_failed:" ^ reason)
 
-let continuity_gate ~records ~from_epoch ~prev_root ~reason =
-  match C_catchup.verify_chain_continuity ~records ~from_epoch ~prev_root with
+let continuity_gate check ~records ~from_epoch ~prev_root ~reason =
+  match check ~records ~from_epoch ~prev_root with
   | Ok () ->
     Gate_continue
   | Error e ->
@@ -766,7 +775,7 @@ let cached_apply_point (source : apply_point_source) =
     ~root:cached.cached_root
     ~eic:cached.cached_eic
 
-let validate_record ~chain_id ~expected_validator_set_hash ~prev_eic
+let validate_record ?rules ~chain_id ~expected_validator_set_hash ~prev_eic
     ~start_txid ~head_before_record record =
   if record.Octra_consensus.C_codec.epoch_id < 0L
      || record.epoch_id >= Int64.of_int max_int then
@@ -795,11 +804,11 @@ let validate_record ~chain_id ~expected_validator_set_hash ~prev_eic
               e
           )
         | Ok partition ->
-        match Octra_core.Tx_envelope.check_outcome ~chain_id
+        match Octra_core.Tx_envelope.check_outcome ?rules ~chain_id
                 ~epoch:record.epoch_id ~receipts:record.receipts_json parsed_txs with
         | Error error -> Error ("catchup transaction envelope: " ^ error)
         | Ok () ->
-        match Octra_core.Preverify_receipt_policy.check
+        match Octra_core.Preverify_receipt_policy.check ?rules ~chain_id
                 ~rejections:partition.rejections
                 ~epoch_id:(Int64.to_int record.epoch_id)
                 ~receipts:partition.preverify
@@ -836,29 +845,17 @@ let validate_record ~chain_id ~expected_validator_set_hash ~prev_eic
             Int64.add start_txid
               (Int64.of_int (List.length record.tx_hashes))
           in
-          begin
-            match
-              C_catchup.verify_record_finality
-                ~chain_id
-                ~expected_validator_set_hash
-                ~expected_txid
-                ~record
-            with
-            | Error _ as error -> error
-            | Ok _ ->
-              Ok {
-                record;
-                parsed_txs;
-                parsed_tx_hashes;
-                expected_eic;
-                expected_txid;
-                proposer = proposer_of_record record;
-                reward;
-                expected_root = expected_root_of_record record;
-                apply_action =
-                  apply_action_of_record ~head_before_record record;
-              }
-          end
+          let ( let* ) = Result.bind in
+          let* policy = Octra_core.Tx_envelope.quorum_at ?rules ~chain_id record.epoch_id in
+          let* _ = C_catchup.verify_record_finality ?policy ~chain_id ~expected_validator_set_hash
+            ~expected_txid record in
+          Ok {
+            rules; policy; record; parsed_txs; parsed_tx_hashes; expected_eic; expected_txid;
+            proposer = proposer_of_record record;
+            reward;
+            expected_root = expected_root_of_record record;
+            apply_action = apply_action_of_record ~head_before_record record;
+          }
 
 let bind_finality validated finalized =
   let record = validated.record in
@@ -888,7 +885,7 @@ let bind_finality validated finalized =
         | Some finality ->
           begin
             match
-              Consensus_reward_attribution.bind_finality
+              Consensus_reward_attribution.bind_finality ?rules:validated.rules ?policy:validated.policy
                 ~validator_set:finality.validator_set
                 finalized
                 validated.reward
@@ -1033,7 +1030,7 @@ let apply_chunk_records (deps : record_apply_deps) ~prev_eic ~start_txid chunk =
                 | Ok hash -> hash
                 | Error error -> failwith error
               in
-              match validate_record
+              match validate_record ?rules:deps.rules
                       ~chain_id:deps.chain_id
                       ~expected_validator_set_hash
                       ~prev_eic:!expected_eic
@@ -1063,7 +1060,7 @@ let apply_chunk_records (deps : record_apply_deps) ~prev_eic ~start_txid chunk =
            ~head:final_point
            chunk))
     (function
-      | Octra_core.Private_ledger.Worker_stopped _ as exn -> Lwt.fail exn
+      | Lwt.Canceled | Octra_core.Private_ledger.Worker_stopped _ as exn -> Lwt.fail exn
       | exn -> Lwt.return (Error (Printexc.to_string exn)))
 
 let apply_result_gate ~gap_active ~target_epoch ~start_head ~current_head
@@ -1119,7 +1116,7 @@ let apply_chunk_gate (deps : chunk_apply_deps) ~target_epoch ~start_head
   | Gate_fail tag ->
     Lwt.return (Chunk_fail tag)
   | Gate_continue ->
-    match continuity_gate
+    match continuity_gate deps.continuity
             ~records:chunk.C_driver.records
             ~from_epoch
             ~prev_root:local_root_before_apply
@@ -1238,19 +1235,58 @@ let probe_range query ~now ~head ~current_head ~allowed ~run_catchup =
 let next_window ~extended ~target ~next ~count =
   extended || next > target, count < range_cap
 
-let next_target ~now ~reason ~initial ~target ~epoch ~epoch_ts =
+let add_height epoch count = Int64.add epoch (Int64.min count (Int64.sub Int64.max_int epoch))
+
+let queue_proven_page ?(singleton = true) query ~head ~current_head ~queue =
+  let open Lwt.Syntax in
+  let* () = Lwt.pause () in
+  let limit = add_height head (Int64.of_int range_cap) in
+  if head <> current_head () || Int64.sub limit head < 2L then Lwt.return_unit else
+  let read () =
+    let* found = query_chunk ~page_probe:true query ~target_epoch:limit ~from_epoch:(Int64.succ head) ~reason:"verified_lag" in
+    begin match found with
+    | Query_chunk response when head = current_head () && List.length response.records <= range_cap ->
+      begin match response.records, query.verify_http response.records with
+      | [one], Ok [checked] when singleton && checked.epoch_id = Int64.succ head && one.epoch_id = checked.epoch_id ->
+        queue ~target_epoch:checked.epoch_id ~reason:"verified_singleton"
+      | _, Ok (_ :: _ :: _ as checked) ->
+        let last = List.hd (List.rev checked) in
+        if last.epoch_id > head && last.epoch_id <= limit then
+          queue ~target_epoch:last.epoch_id ~reason:"verified_lag"
+      | _ -> ()
+      end
+    | Query_chunk _ | Query_failed _ -> ()
+    end;
+    Lwt.return_unit in
+  Lwt.catch (fun () -> Lwt_unix.with_timeout 2. read)
+    (function
+    | Lwt_unix.Timeout -> Lwt.return_unit
+    | Lwt.Canceled | Out_of_memory | Stack_overflow | Sys.Break
+    | Octra_core.Private_ledger.Worker_stopped _ | Consensus_pending_commit_recovery.Store_fault _ as error -> Lwt.fail error
+    | error ->
+      Log.warn "catchup" "event = next_page_failed head = %Ld reason = %s" head (Printexc.to_string error);
+      Lwt.return_unit)
+
+let next_target ~now ~reason ~start ~initial ~target ~epoch ~epoch_ts ~cursor =
   if not (grows reason) || epoch < initial then target
-  else if epoch_ts >= now -. 60. then epoch
-  else if epoch >= target then Int64.add epoch (Int64.of_int range_cap)
+  else if epoch_ts >= now -. 60. then
+    if epoch = Int64.max_int || cursor <> Some (Int64.succ epoch) then epoch
+    else
+      let page = Int64.of_int range_cap in
+      let limit = add_height initial (Int64.max page (Int64.sub initial start)) in
+      Int64.max epoch (Int64.min limit (if epoch < target then target else add_height epoch page))
+  else if epoch >= target then add_height epoch (Int64.of_int range_cap)
   else target
 
-let run_target ?(now = Unix.gettimeofday) (deps : target_deps) ~target_epoch ~reason ~finish_success
+let run_target ?(now = Unix.gettimeofday) ?queue_page (deps : target_deps) ~target_epoch ~reason ~finish_success
     ~fail_catchup =
   let open Lwt.Syntax in
   let initial = target_epoch in
+  let start = Int64.of_int (deps.head_epoch ()) in
   let target = ref target_epoch in
   let extended = ref false in
   let short = ref false in
+  let recent = ref false in
   let verified = ref None in
   let root_checked () = !verified = Some (Int64.of_int (deps.head_epoch ())) in
   let rec run () =
@@ -1270,9 +1306,9 @@ let run_target ?(now = Unix.gettimeofday) (deps : target_deps) ~target_epoch ~re
            else finish_unverified reason)
       end else
         let* query_step =
-          if !extended && !short then
+          if !extended && (!short || !recent) then
             Lwt.catch
-              (fun () -> Lwt_unix.with_timeout 10. (fun () ->
+              (fun () -> Lwt_unix.with_timeout (if !recent then 2. else 10.) (fun () ->
                 query_or_local_apply deps ~target_epoch ~from_epoch ~reason))
               (function Lwt_unix.Timeout -> Lwt.return (Range_step (Query_failed reason))
                 | exn -> Lwt.fail exn)
@@ -1308,13 +1344,25 @@ let run_target ?(now = Unix.gettimeofday) (deps : target_deps) ~target_epoch ~re
           | Chunk_continue applied_chunk ->
             let last = List.hd (List.rev applied_chunk.C_driver.records) in
             verified := Some last.epoch_id;
-            let next = next_target ~now:(now ()) ~reason ~initial ~target:!target
-              ~epoch:last.epoch_id ~epoch_ts:last.epoch_ts in
+            let stamp = now () in
+            let next = next_target ~now:stamp ~reason ~start ~initial ~target:!target
+              ~epoch:last.epoch_id ~epoch_ts:last.epoch_ts ~cursor:applied_chunk.next_epoch in
             let more, brief = next_window ~extended:!extended ~target:!target
               ~next ~count:(List.length applied_chunk.records) in
             extended := more;
             short := brief;
+            recent := last.epoch_ts >= stamp -. 60.;
             target := next;
+            let* () = match queue_page with
+              | Some queue when reason = "verified_singleton" && last.epoch_id = initial && last.epoch_id < Int64.max_int
+                  && next = initial && !recent && applied_chunk.next_epoch = Some (Int64.succ last.epoch_id) ->
+                queue_proven_page ~singleton:false deps.query ~head:next
+                  ~current_head:(fun () -> Int64.of_int (deps.head_epoch ())) ~queue
+              | Some queue when more && !recent && grows reason && next = last.epoch_id
+                  && last.epoch_id > initial && last.epoch_id < Int64.max_int
+                  && applied_chunk.next_epoch = Some (Int64.succ last.epoch_id) ->
+                queue_proven_page deps.query ~head:next ~current_head:(fun () -> Int64.of_int (deps.head_epoch ())) ~queue
+              | _ -> Lwt.return_unit in
             loop
               ~from_epoch:(Int64.succ (last_applied_epoch applied_chunk))
               ~root_verified:true
@@ -1348,6 +1396,9 @@ let queue_active (deps : deps) ~target_epoch ~reason =
 let run (deps : deps) ~run_one ~target_epoch ~reason =
   let open Lwt.Syntax in
   let wake = ref false in
+  let release () =
+    deps.clear_queue ();
+    deps.set_catchup_active false in
   let rec finish_success finish =
     let active_reason = finish.tag in
     let next_height = Int64.succ (Int64.of_int (deps.committed_head_epoch ())) in
@@ -1387,8 +1438,7 @@ let run (deps : deps) ~run_one ~target_epoch ~reason =
         wake := not deps.observer;
         Lwt.return_unit
   and fail_catchup quarantine_tag =
-    deps.clear_queue ();
-    deps.set_catchup_active false;
+    release ();
     deps.mark_quarantine quarantine_tag;
     Lwt.return_unit
   and run_queued queued =
@@ -1401,7 +1451,7 @@ let run (deps : deps) ~run_one ~target_epoch ~reason =
           ~finish_success
           ~fail_catchup)
       (function
-       | Octra_core.Private_ledger.Worker_stopped _ as exn -> Lwt.fail exn
+       | Lwt.Canceled | Octra_core.Private_ledger.Worker_stopped _ as exn -> Lwt.fail exn
        | exn ->
         Log.error "catchup"
           "event = actor_failed target = %Ld reason = %s error = %s"
@@ -1414,7 +1464,9 @@ let run (deps : deps) ~run_one ~target_epoch ~reason =
     queue_active deps ~target_epoch ~reason
   else begin
     deps.set_catchup_active true;
-    let* () = run_queued { target_epoch; reason } in
+    let* () = Lwt.catch (fun () -> run_queued { target_epoch; reason }) (function
+      | Lwt.Canceled -> release (); Lwt.fail Lwt.Canceled
+      | exn -> Lwt.fail exn) in
     if not !wake then Lwt.return_unit else
     Lwt.catch deps.wake_ready (function
       | Lwt.Canceled -> Lwt.fail Lwt.Canceled
@@ -1428,11 +1480,18 @@ let run_with_target deps ~target ~target_epoch ~reason =
   run
     deps
     ~run_one:(fun ~target_epoch ~reason ~finish_success ~fail_catchup ->
-      run_target target ~target_epoch ~reason ~finish_success ~fail_catchup)
+      let queue_page ~target_epoch ~reason = ignore (deps.queue_target ~target_epoch ~reason) in
+      run_target ~queue_page target ~target_epoch ~reason ~finish_success ~fail_catchup)
     ~target_epoch
     ~reason
 
-let target_of_wiring (wiring : target_wiring) =
+let range_continuity ?rules head ~records ~from_epoch ~prev_root =
+  Result.bind (Octra_core.Opening_successor.range_base rules ~epoch:from_epoch ~head
+    ~physical:Text.hex_to_raw32_lossy ~wire:Fun.id prev_root)
+    (fun prev_root -> C_catchup.verify_chain_continuity ~records ~from_epoch ~prev_root)
+
+let target_of_wiring ?rules ?(head = fun () -> None) (wiring : target_wiring) =
+  let continuity = range_continuity ?rules head in
   let point_source = {
     head_epoch = wiring.head_epoch;
     read_root = wiring.read_apply_root;
@@ -1440,6 +1499,7 @@ let target_of_wiring (wiring : target_wiring) =
     next_txid = wiring.next_txid;
   } in
   let record_apply = {
+    rules;
     chain_id = wiring.chain_id;
     expected_validator_set_hash = wiring.expected_validator_set_hash;
     head_before_record = wiring.head_epoch;
@@ -1457,17 +1517,19 @@ let target_of_wiring (wiring : target_wiring) =
     normalize = wiring.normalize;
     head_epoch = wiring.head_epoch;
     query = {
+      continuity;
       env_timeout = wiring.env_timeout;
       read_query_root = wiring.read_query_root;
       range_query = wiring.range_query;
       verify_http = (fun records ->
-        check_qcs
+        check_qcs ?rules
           ~chain_id:wiring.chain_id
           ~expected_validator_set_hash:wiring.expected_validator_set_hash
           ~start_txid:(wiring.next_txid ())
           records);
     };
     apply = {
+      continuity;
       read_local_root = wiring.read_local_root;
       base_eic = wiring.base_eic;
       next_txid = wiring.next_txid;
@@ -1547,12 +1609,12 @@ let driver_io_of_driver driver =
       C_driver.process_outputs driver);
     advance_height = C_driver.catchup_height driver;
     wake_ready = (fun () ->
-      C_driver.wake_ready driver);
+      C_driver.wake_ready ~released:true driver);
     range_query = {
       sleep = Lwt_unix.sleep;
-      query_range = (fun ~from_epoch ~max_epochs ~timeout_seconds ~validate
+      query_range = (fun ~page_probe ~from_epoch ~max_epochs ~timeout_seconds ~validate
           ~prove ->
-        C_driver.query_catchup_range
+        C_driver.query_catchup_range ~page_probe
           driver
           ~from_epoch
           ~max_epochs
@@ -1635,15 +1697,15 @@ let target_wiring_of_driver_runner (wiring : driver_runner_wiring) io =
       current_head = wiring.current_head;
     }
 
-let run_driver_wired (wiring : driver_runner_wiring) io ~target_epoch ~reason =
+let run_driver_wired ?rules ?head (wiring : driver_runner_wiring) io ~target_epoch ~reason =
   run_with_target
     (node_deps_of_driver_runner wiring io)
-    ~target:(target_wiring_of_driver_runner wiring io |> target_of_wiring)
+    ~target:(target_wiring_of_driver_runner wiring io |> target_of_wiring ?rules ?head)
     ~target_epoch
     ~reason
 
-let node_driver_runner wiring driver ~target_epoch ~reason =
-  run_driver_wired
+let node_driver_runner ?rules ~head wiring driver ~target_epoch ~reason =
+  run_driver_wired ?rules ~head
     (driver_runner_wiring_of_node wiring)
     (driver_io_of_driver driver)
     ~target_epoch

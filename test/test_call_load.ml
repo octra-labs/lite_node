@@ -11,7 +11,7 @@ let run = Lwt_main.run
 
 let clear_images () =
   for index = 0 to 64 do
-    let raw = V.Bytecode.encode V.Contract_vm.[|LDI (0, VInt (Z.of_int index)); STOP|] in
+    let raw = V.Bytecode.encode V.Program_vm.[|LDI (0, VInt (Z.of_int index)); STOP|] in
     check "cache input refused" (Result.is_ok (V.Code_check.decode ~point_ops:true raw))
   done
 
@@ -29,14 +29,14 @@ let () =
     let store = run (S.open_store (Filename.concat path "store")) in
     Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
       let address = "oct" ^ String.make 44 '1' in
-      run (S.deploy_contract store ~address ~code_hash:Digestif.SHA256.(digest_string raw |> to_hex)
+      run (S.deploy_program store ~address ~code_hash:Digestif.SHA256.(digest_string raw |> to_hex)
         ~version:"1" ~owner:address ~ctype:"CUSTOM" ~check:"source" ~bytecode_b64:encoded);
       let root = run (S.state_hash store) in
-      let ctx = {V.Contract_vm.default_ctx with point_ops = true; scalar_work = true;
+      let ctx = {V.Program_vm.default_ctx with point_ops = true; scalar_work = true;
         proof_exec = C.Rule_graph.Active} in
       let journal = V.Program_journal.create () in
       let saved = V.Program_journal.snapshot journal in
-      let call () = V.Contract.execute_call_async ~ctx ~limit:10_000_000 ~journal
+      let call () = V.Program.execute_call_async ~ctx ~limit:10_000_000 ~journal
         store address "absent" [] address Z.zero in
       let cap = 16 * String.length raw + 1_000_000 in
       Gc.full_major ();
@@ -50,7 +50,7 @@ let () =
         (allocated < float_of_int cap);
       check "loading changed journal" (V.Program_journal.snapshot journal = saved);
       let first = run pending in
-      let second = V.Contract.execute_call ~ctx ~limit:10_000_000 ~journal
+      let second = V.Program.execute_call ~ctx ~limit:10_000_000 ~journal
         store address "absent" [] address Z.zero in
       check "async call result differs" (first = second && not first.success
         && first.error = Some "method not found");

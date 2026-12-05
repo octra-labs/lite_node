@@ -114,7 +114,7 @@ let check_window () =
 
 let enrollment () =
   Octra_node_runtime.Status_read_rpc.{
-    head_epoch = 100; head_proposal_id = Some (String.make 64 'a');
+    head_epoch = 100; head_proposal_id = Some (String.make 64 'a'); recent = [];
     state_root = String.make 64 'b'; chain_id = "test"; config_hash = String.make 64 'c';
     entry = Some Octra_core.Validator_entry.{
       address = "sender"; pubkey = "key"; bond = Z.one; bonded_epoch = 1L;
@@ -142,6 +142,73 @@ let check_enrollment () =
     (eligible (Ok { snapshot with head_epoch = 99; entry = None }) = Post.Eligible);
   expect "unavailable enrollment permits guarded refresh"
     (eligible (Error "enrollment unavailable") = Post.Eligible)
+
+let check_membership () =
+  let module Control = Octra_node_runtime.Set_control in
+  let module V = Octra_core.Validator_entry in
+  let module Update = Octra_core.Validator_set_update in
+  let member c =
+    let pubkey = String.make 32 c in
+    let address = Octra_core.Crypto.Address.address_from_pubkey (Base64.encode_exn pubkey) in
+    V.{address; pubkey; weight = Z.one} in
+  let owner = member 'w' and peer = member 'p' in
+  let roster at members = Some (Update.make_weighted ~source_epoch:(Int64.pred at)
+    ~activate_epoch:at members |> Result.get_ok |> Update.to_string) in
+  let previous = roster 50L [peer] and present = roster 50L [peer; owner] in
+  let pubkey = Base64.encode_exn owner.pubkey in
+  let snapshot = enrollment () in
+  let entry = {(Option.get snapshot.entry) with address = owner.address; pubkey = owner.pubkey} in
+  let snapshot = {snapshot with entry = Some entry; sets = previous, None} in
+  let check = Control.qualifying ~address:owner.address ~pubkey ~epoch:101 in
+  let result active pending = check {snapshot with sets = active, pending} in
+  expect "not selected" (check snapshot = Ok true);
+  expect "missing set" (Result.is_error (result None None));
+  expect "old head" (Result.is_error (check {snapshot with head_epoch = 99}));
+  expect "absent bond" (check {snapshot with entry = None} = Ok false);
+  expect "exit requested" (check {snapshot with entry = Some {entry with exit_epoch = Some 100L}} = Ok false);
+  expect "wrong key" (Result.is_error (check {snapshot with entry = Some {entry with pubkey = peer.pubkey}}));
+  expect "future bond" (Result.is_error (check {snapshot with entry = Some {entry with bonded_epoch = 101L}}));
+  expect "current member" (result present None = Ok false);
+  expect "removal not committed" (result present (roster 101L [peer]) = Ok false);
+  expect "joining next" (result previous (roster 101L [peer; owner]) = Ok false);
+  let later = Update.make_weighted ~source_epoch:100L ~activate_epoch:104L [peer; owner] |> Result.get_ok in
+  expect "future assignment" (result previous (Some (Update.to_string later)) = Ok true);
+  let pulse chain = {(transaction 100L) with from = owner.address; to_ = owner.address;
+    public_key = Some pubkey; message = Some (Yojson.Safe.to_string (`Assoc [
+      "consensus_pubkey", `String pubkey; "chain_id", `String chain;
+      "head_epoch", `String "100"; "catchup_head_epoch", `String "100";
+      "state_root", `String snapshot.state_root; "config_hash", `String snapshot.config_hash;
+      "head_proposal_id", `String (Option.get snapshot.head_proposal_id)]))} in
+  let eligible snapshot = Control.eligible ~pulse:true ~marks:false ~mode:Rule.Active ~head:100L
+    ~bonded_epoch:1L ~snapshot in
+  let receipt = Octra_core.Set_fold.(receipt ~address:owner.address empty) in
+  let waiting = {snapshot with duty = Some receipt} in
+  let no_set = {waiting with sets = None, None} in
+  let members = Update.of_string (Option.get present) |> Result.get_ok |> Update.validator_set |> Result.get_ok in
+  let bond entry = Control.first_bond members ~address:owner.address ~pubkey ~head:100 entry in
+  let first () = bond (Some entry) in
+  expect "confirmed ready is not resent" (bond (Some {entry with ready_epoch = Some 99L}) = Ok None);
+  expect "exit cannot send first ready" (bond (Some {entry with exit_epoch = Some 99L}) = Ok None);
+  expect "no bond cannot sign ready" (bond None = Ok None);
+  expect "wrong bond key cannot sign" (Result.is_error (bond (Some {entry with pubkey = peer.pubkey})));
+  let others = Update.of_string (Option.get previous) |> Result.get_ok |> Update.validator_set |> Result.get_ok in
+  expect "not an opening member"
+    (Control.first_bond others ~address:owner.address ~pubkey ~head:100 (Some entry) = Ok None);
+  let views first s = Control.enrollment_views ~first ~address:owner.address ~pubkey ~epoch:101 s in
+  let report, auto = views first no_set in
+  expect "first ready uses node duty" (report = Ok no_set && auto = Ok no_set);
+  let report, auto = views (fun () -> Error "no opening") no_set in
+  expect "no opening cannot sign" (report = Ok {no_set with duty = None} && Result.is_error auto);
+  let _, auto = views (fun () -> Ok (Some 0L)) no_set in
+  expect "different bond cannot sign" (Result.is_error auto);
+  let _, auto = views first {no_set with sets = Some "bad", None} in
+  expect "bad set cannot sign" (Result.is_error auto);
+  let tx = pulse snapshot.chain_id in
+  expect "waiting with receipt" (eligible (Ok waiting) tx = Post.Eligible);
+  expect "after selection" (eligible (Ok snapshot) tx = Post.Expired);
+  expect "changed chain" (eligible (Ok waiting) (pulse "another") = Post.Expired);
+  expect "wait for next view" (eligible (Ok {waiting with head_epoch = 99}) tx = Post.Paused);
+  expect "wait for missing view" (eligible (Error "unavailable") tx = Post.Paused)
 
 let check_refresh_gate () =
   let module Control = Octra_node_runtime.Set_control in
@@ -188,6 +255,66 @@ let check_refresh_gate () =
         (sample.staged && sample.calls = [wire tx] && sample.guards = 2)))
     [Error "enrollment unavailable"; Ok { snapshot with head_epoch = 99; entry = None }]
 
+let check_duty_pin dir source (head : Octra_core.Head_manifest.t) (final : Octra_consensus.C_types.finalize) =
+  let module C = Octra_consensus.C_types in
+  let module Codec = Octra_consensus.C_codec in
+  let module H = Octra_core.Head_manifest in
+  let module Status = Octra_node_runtime.Status_read_rpc in
+  let chain_id = final.chain_id and epoch = Int64.succ final.epoch_id in
+  let id = Octra_node_runtime.Text.raw_to_hex final.proposal_id in
+  let claim = Octra_core.Validator_registry.{consensus_pubkey_b64 = ""; head_epoch = final.epoch_id;
+    state_root = head.state_root; head_proposal_id = Some id; chain_id = Some chain_id;
+    binary_hash = None; config_hash = None; catchup_head_epoch = None; shadow_epochs = None} in
+  let pin = Status.pin_duty ~source ~chain_id ~head:H.get_cached
+    ~history:(fun _ -> failwith "tip read duty history") in
+  let read () = pin ~epoch claim in
+  let cached = H.get_cached () in
+  Fun.protect ~finally:(fun () -> H.cached := cached) (fun () ->
+    H.set_cached head;
+    expect "cache without disk admitted pending" (Result.is_error (read ()));
+    H.atomic_write dir head;
+    expect "durable head differs" (H.load_to_cache dir = Some head && Result.is_ok (H.checked_ledger_root head));
+    let guard = match read () with Ok guard when guard () -> guard
+      | Ok _ -> failwith "durable duty guard rejected"
+      | Error why -> failwith ("durable duty pin: " ^ why) in
+    expect "unpromoted certificate exposed to Ready"
+      (Result.is_error (Status.head_proposal_id ~source ~chain_id ~head));
+    expect "wrong duty proposal admitted"
+      (pin ~epoch {claim with head_proposal_id = Some (String.make 64 '0')} = Error "head_proposal_id mismatch");
+    List.iter (fun other -> H.atomic_write dir other;
+      expect "replaced durable head admitted pending" (not (guard ()) && Result.is_error (read ())))
+      [{head with epoch_id = head.epoch_id - 1}; {head with txid_hi = Int64.succ head.txid_hi};
+       {head with state_root = String.make 64 '0'}; {head with generation = head.generation + 1}];
+    Yojson.Safe.to_file (H.path dir) (`Assoc []);
+    expect "corrupt durable head admitted pending" (not (guard ()) && Result.is_error (read ()));
+    Unix.unlink (H.path dir);
+    expect "removed durable head admitted pending" (not (guard ()) && Result.is_error (read ()));
+    List.iter (fun other -> H.atomic_write dir other; H.set_cached other;
+      expect "certificate disagrees with durable head" (Result.is_error (read ())))
+      [{head with state_root = String.make 64 '0'}; {head with txid_hi = Int64.succ head.txid_hi}];
+    H.atomic_write dir head; H.set_cached head;
+    let path = Filename.concat dir "finality/pending_finalized.json" in
+    let original = Yojson.Safe.from_file path in
+    let fields = Yojson.Safe.Util.to_assoc original in
+    let _, pub = Mirage_crypto_ec.Ed25519.generate () in
+    let other = C.make_validator_set [C.{address = final.header.creator_addr;
+      pubkey = Mirage_crypto_ec.Ed25519.pub_to_octets pub}] in
+    let encoded f = `String (Base64.encode_exn (Codec.encode_finalize f)) in
+    Fun.protect ~finally:(fun () -> Yojson.Safe.to_file path original) (fun () ->
+      List.iter (fun (name, value) ->
+        Yojson.Safe.to_file path (`Assoc ((name, value) :: List.remove_assoc name fields));
+        expect ("invalid pending " ^ name ^ " admitted") (Result.is_error (read ())))
+        ["bundle", `Null; "validator_set", `String (Base64.encode_exn (Codec.encode_validator_set other));
+         "finalize", encoded {final with precommits = []};
+         "finalize", encoded {final with precommits = List.map (fun (v : C.vote) ->
+           {v with signature = String.make 64 '\000'}) final.precommits}]);
+    let committed = Filename.concat dir "finality/committed_finalized.json" in
+    expect "unexpected committed journal" (not (Sys.file_exists committed));
+    Fun.protect ~finally:(fun () -> Unix.unlink committed) (fun () ->
+      Yojson.Safe.to_file committed (`Assoc []);
+      expect "invalid committed journal masked by pending" (Result.is_error (read ())));
+    expect "restored full certificate refused" (Result.is_ok (read ())))
+
 let check_head_root () =
   let module C = Octra_consensus.C_types in
   let module Hash = Octra_consensus.C_hash in
@@ -230,7 +357,7 @@ let check_head_root () =
       header; proposal_id; precommits = [vote];
     };
   } in
-  let floor = Octra_core.History_floor.create ~chain_id:header.chain_id ~epoch:100
+  let floor = Octra_core.History_floor.create ~rules:None ~chain_id:header.chain_id ~epoch:100
     ~state_root ~ledger_state_root:ledger_root ~txid_hi:0L ~config_hash:(String.make 64 'd')
     ~validator_set_hash:(Text.raw_to_hex (Config.validator_set_hash validator_set))
     ~epoch_index_hash:(String.make 64 'e') ~epoch_index_root ~parent_commit
@@ -288,6 +415,8 @@ let check_head_root () =
     let next_head = { head with epoch_id = 101 } in
     expect "pending certificate cannot attest head"
       (Result.is_error (read next_head));
+    check_duty_pin data_dir source {next_head with generation = 101; epoch_index_root = Some epoch_index_root;
+      epoch_index_hash = Some (String.make 64 'e')} next;
     Journal.promote_applied data_dir ~epoch:101L
       ~state_root:next.header.proposed_state_root;
     let proof_id = Text.raw_to_hex next.proposal_id in
@@ -518,9 +647,74 @@ let check_stop_prepare () =
   flush ();
   expect "shutdown during preparation prevents dispatch" (sample.calls = [])
 
+let check_first_receipt () =
+  let module K = Octra_core in
+  let module D = K.Store_chaindata in
+  let module F = Octra_node_runtime.First_ready in
+  let pubkey = Base64.encode_exn (String.make 32 'k') and chain = "test" in
+  let base = transaction 1L in
+  let msg fields = Some (Yojson.Safe.to_string (`Assoc fields)) in
+  let bond nonce = {base with nonce; op_type = Tx.ValidatorBond; to_ = K.Validator_registry.escrow_address;
+    message = msg ["consensus_pubkey", `String pubkey; "proof", `String "proof"]} in
+  let registration nonce at = {base with nonce; message = msg ["consensus_pubkey", `String pubkey;
+    "chain_id", `String chain; "config_hash", `String (String.make 64 '2');
+    "state_root", `String (String.make 64 '3'); "head_epoch", `String at; "catchup_head_epoch", `String at]} in
+  let ready = registration 3 "2" in
+  let pay = {base with nonce = 2; op_type = Tx.Standard; to_ = "recipient"; message = None} in
+  let add db epoch txs =
+    let start = D.next_txid db in
+    D.begin_batch db;
+    List.iter (fun (tx : Tx.t) -> D.save_tx db ~hash:(Tx.hash tx) ~epoch_id:epoch
+      ~from_addr:tx.from ~to_addr:tx.to_ ~tx_json:(wire tx) ~op_type:(Tx.op_type_to_string tx.op_type)
+      ~message:(Option.value ~default:"" tx.message) ~encrypted_data:"") txs;
+    D.set_epoch db {K.Epochlog.empty_epoch_header with id = epoch; start_txid = start; tx_count = List.length txs};
+    D.commit_batch db in
+  let pending ?(unmarked = fun _ _ -> Ok false) db epoch bond nonce =
+    let head = K.Head_manifest.{schema_version; generation = epoch; epoch_id = epoch; state_root = "";
+      ledger_state_root = None; irmin_commit = None; txid_hi = Int64.pred (D.next_txid db);
+      txlog_seg = None; txlog_off = None; epochlog_off = None; commit_id = ""; ts = 0.;
+      quorum_cert_hash = None; epoch_index_hash = None; epoch_index_root = None} in
+    F.pending ~unmarked db ~head ~chain ~address:base.from ~pubkey ~bond ~nonce in
+  (try Unix.mkdir "runtime_data" 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+  let dir = test_directory 0 in
+  Fun.protect ~finally:(fun () -> remove_tree dir) (fun () ->
+    let opened f = let db = D.open_chaindata (Filename.concat dir "chain") in
+      Fun.protect ~finally:(fun () -> D.close db) (fun () -> f db) in
+    opened (fun db ->
+      add db 1 [bond 1];
+      expect "waiting bond without Ready" (pending db 1 1L 1 = Ok true);
+      expect "missing outgoing nonce refuses" (Result.is_error (pending db 1 1L 2));
+      add db 2 [pay; {ready with from = "other"}];
+      expect "payments and inbound Ready do not consume waiting bond" (pending db 2 1L 2 = Ok true);
+      add db 3 [ready];
+      expect "included Ready consumes waiting bond" (pending db 3 1L 3 = Ok false);
+      let missed at (r : K.Validator_registry.ready_payload) =
+        Ok (at = 3L && r.head_epoch = 2L && r.consensus_pubkey_b64 = pubkey) in
+      expect "unmarked inclusion can register after participation"
+        (pending ~unmarked:missed db 3 1L 3 = Ok true);
+      expect "unreadable participation does not authorize registration"
+        (Result.is_error (pending ~unmarked:(fun _ _ -> Error "no state") db 3 1L 3));
+      expect "missing spend after Ready cannot authorize registration"
+        (Result.is_error (pending ~unmarked:missed db 3 1L 4));
+      D.fsync db);
+    opened (fun db ->
+      for height = 4 to 53 do
+        add db height [];
+        expect "50 committed heads after restart do not repeat Ready" (pending db height 1L 3 = Ok false)
+      done;
+      add db 54 [registration 4 "52"];
+      expect "last included registration decides after earlier unmarked Ready"
+        (pending ~unmarked:(fun at _ -> Ok (at = 3L)) db 54 1L 4 = Ok false);
+      add db 55 [bond 5];
+      expect "previous Ready does not suppress a new bond" (pending db 55 55L 5 = Ok true)));
+  expect "all permitted inclusion heights must qualify" (not (F.delivery ~head:10L ~allowed:((<>) 13L)));
+  expect "full participation throughout delivery" (F.delivery ~head:10L ~allowed:(fun _ -> true))
+
 let () =
+  check_first_receipt ();
   check_window ();
   check_enrollment ();
+  check_membership ();
   check_refresh_gate ();
   check_head_root ();
   check_duty_state ();

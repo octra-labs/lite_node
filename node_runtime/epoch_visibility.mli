@@ -33,3 +33,6 @@ val read :
 val is_applying :
   t ->
   bool
+
+val with_term : t -> ((unit -> unit Lwt.t) -> 'a) -> 'a
+val stopped : t -> bool

@@ -24,7 +24,6 @@ type store_deps = {
 type deps = {
   data_dir : string;
   store : Store_irmin.t;
-  ledger : Ledger.t;
   chaindata : Store_chaindata.t;
   total_tx_count : int ref;
   observer_mode : bool;
@@ -58,7 +57,7 @@ let last_epoch_or ~default header =
   | None -> default
 
 let recovery_override_error ~consensus_mode ~recovery_required
-    ~skip_recovery ~skip_reconcile:skip_indexes =
+    ~skip_recovery ~skip_index_match:skip_indexes =
   if consensus_mode && skip_recovery then
     Some "consensus mode rejects OCTRA_SKIP_RECOVERY"
   else if consensus_mode && skip_indexes then
@@ -106,8 +105,8 @@ let supply_envelope deps state =
       ~stored_initial:(get_meta deps Emission_schedule.initial_key)
       ~stored_retired:(get_meta deps Emission_schedule.retired_key)
 
-let check_supply deps =
-  if Ledger.length deps.ledger = 0 then ()
+let check_historical_supply deps ledger =
+  if Ledger.length ledger = 0 then ()
   else
     let total = get_meta deps "total_supply" in
     let legacy = Emission_policy.legacy_total deps.env in
@@ -119,7 +118,7 @@ let check_supply deps =
       match
         Emission_policy.runtime_state
           ~policy:(Emission_policy.of_env deps.env)
-          ~public_supply:(Ledger.get_total_supply deps.ledger)
+          ~public_supply:(Ledger.get_total_supply ledger)
           ~emission:(get_meta deps "emission_remaining")
           ~total
           ~legacy
@@ -138,6 +137,31 @@ let check_supply deps =
             deps.exit_fatal ()
         end
 
+let check_supply deps ~chain ledger =
+  let module C = Octra_core in
+  match deps.chaindata.rules with
+  | Some rules when Option.is_some (C.Opening_funds.assigned (Some rules)) ->
+    let head = match Head_manifest.load_result deps.data_dir with
+      | Present head -> Some head.epoch_id | Missing | Corrupt _ -> None in
+    let result =
+      let open Lwt_result.Syntax in
+      let* period = Lwt.return (Supply_read.period rules ~chain_id:chain (fun () -> head)) in
+      match period with
+      | Historical | Stored -> Lwt.return_error "observed supply requires active reward rules"
+      | Timed epoch ->
+        let* raw = Lwt.return (Option.to_result ~none:"opening reward profile missing" (C.Rule_graph.opening_profile rules)) in
+        let* terms = Lwt.return (C.Reward_profile.decode_at (Some rules) ~chain_id:chain ~epoch raw) in
+        let* state = C.Reward_restart.money ~rules ~read:(Store_irmin.get_meta deps.store) ~epoch terms.policy in
+        let public = Ledger.get_total_supply ledger in
+        if Supply_read.public_within_ceiling state public then Lwt.return_ok ()
+        else Lwt.return_error "public balances exceed observed ceiling" in
+    (match run_s result with
+     | Ok () -> ()
+     | Error reason ->
+       Octra_log.fatal "init" "event = supply_guard reason = %s" reason;
+       deps.exit_fatal ())
+  | _ -> check_historical_supply deps ledger
+
 let chain_last_epoch deps () =
   match Store_chaindata.last_epoch_id deps.chaindata with
   | Ok value -> value
@@ -154,7 +178,8 @@ let irmin_stealth_counter deps () =
   |> Option.map (Startup_process_shell.parse_int64 ~default:0L)
   |> Option.value ~default:0L
 
-let run_store_integrity (deps : store_deps) =
+let run_store_integrity (deps : store_deps) (first, verify) =
+  let ledger = ref first in
   Startup_store_shell.run_integrity {
     head_state = (fun () ->
       match Head_manifest.load_result deps.data_dir with
@@ -174,11 +199,14 @@ let run_store_integrity (deps : store_deps) =
     rollback_epoch = (fun epoch ->
       run_s (Store_irmin.rollback_to_epoch deps.store epoch));
     verify_integrity = (fun () ->
-      run_s (Store_irmin.verify_integrity deps.store));
+      let report, loaded = run_s (verify ()) in
+      if report.Store_irmin.ok then ledger := loaded;
+      report);
     save_state_root = (fun () ->
       run_s (Store_irmin.save_state_root deps.store));
-    exit_fatal = deps.exit_fatal;
-  }
+    exit_fatal = (fun () -> deps.exit_fatal (); failwith "store integrity refused");
+  };
+  !ledger
 
 let run_epoch_tags (deps : store_deps) =
   Startup_store_shell.run_epoch_tags {
@@ -207,11 +235,12 @@ let run_fork_store (deps : store_deps) =
       reason;
     raise (Octra_core.Startup_recovery.Refused ("fork repair store: " ^ reason))
 
-let run_recovery deps =
+let run_recovery ?restart deps =
   Startup_recovery_shell.run_atomic_recovery {
     skip_recovery = (fun () -> deps.env "OCTRA_SKIP_RECOVERY" = Some "1");
     run_recovery = (fun () ->
-      run_s (Octra_core.Startup_recovery.recover
+      let module R = Octra_core.Startup_recovery in
+      run_s (R.recover_using ?archive:(Option.bind restart Startup_store_shell.archive) R.effects
         ~data_dir:deps.data_dir
         ~chaindata:deps.chaindata
         ~store:deps.store));
@@ -237,21 +266,27 @@ let run_fork_chain deps =
       reason;
     raise (Octra_core.Startup_recovery.Refused ("fork repair chaindata: " ^ reason))
 
-let run_reconciliation deps =
-  Startup_recovery_shell.run_reconciliation {
+let run_index_match deps =
+  Startup_recovery_shell.run_index_match {
     irmin_last_epoch = (fun () -> meta_int ~default:(-1) (get_meta deps "last_epoch"));
     chain_last_epoch = chain_last_epoch_or deps ~default:(-1);
-    skip_reconcile = (fun () -> deps.env "OCTRA_SKIP_RECONCILE" = Some "1");
+    skip_index_match = (fun () -> deps.env "OCTRA_SKIP_RECONCILE" = Some "1");
     exit_fatal = deps.exit_fatal;
   }
 
-let run_history deps =
+let run_history ?prefix ?restart deps =
   Startup_history_shell.run_startup_checks {
     int_value = deps.int_value;
     first_epoch = (fun () ->
-      match Store_chaindata.first_history_epoch deps.chaindata with
-      | Error reason -> failwith reason
-      | Ok epoch -> epoch);
+      match prefix, restart with
+      | None, _ -> (match Startup_store_shell.history_start ?restart deps.chaindata with
+        | Error reason -> failwith reason | Ok epoch -> epoch)
+      | Some proof, None ->
+        (match Option.bind deps.chaindata.rules Octra_core.Rule_graph.stopped_parent with
+         | Some stop when stop.head.epoch_id < max_int && Head_manifest.contents deps.data_dir = stop.bytes
+           && Octra_core.Stopped_files.matches proof ~dir:deps.data_dir ~head:stop.bytes -> stop.head.epoch_id + 1
+         | _ -> failwith "opening history prefix differs")
+      | Some _, Some _ -> failwith "opening history has two origins");
     last_epoch = chain_last_epoch deps;
     status_at = (fun epoch ->
       Store_chaindata.get_epoch_index_status deps.chaindata epoch);
@@ -262,22 +297,28 @@ let run_history deps =
     exit_fatal = deps.exit_fatal;
   }
 
-let run_account deps =
-  Startup_account_shell.run {
-    ledger_empty = (fun () -> Ledger.length deps.ledger = 0);
+let run_account ~chain_id deps ledger =
+  Startup_account_shell.run ~chain_id {
+    ledger_empty = (fun () -> Ledger.length ledger = 0);
     observer_mode = deps.observer_mode;
     wallet_addr = deps.wallet.address;
     wallet_pub = deps.wallet.pub;
-    wallet_present = (fun () -> Ledger.mem deps.ledger deps.wallet.address);
+    wallet_present = (fun () -> Ledger.mem ledger deps.wallet.address);
     consensus_port_configured = deps.consensus_port_configured;
     validators = deps.validators;
     add_account = (fun ~addr ~pub ~amount ->
-      Ledger.add_account_with_pubkey deps.ledger addr amount pub);
+      Ledger.add_account_with_pubkey ledger addr amount pub);
     set_meta = (fun ~key ~value -> set_meta deps ~key ~value);
-    flush_dirty = (fun () -> Lwt_main.run (Ledger.flush_dirty_lwt deps.ledger));
+    flush_dirty = (fun () -> Lwt_main.run (Ledger.flush_dirty_lwt ledger));
   }
 
-let run_epoch deps =
+let run_epoch ~chain deps =
+  if chain = "octra-mainnet" then begin
+    let head = match Head_manifest.load_result deps.data_dir with
+      | Present head -> head | Missing -> failwith "mainnet epoch requires committed HEAD" | Corrupt why -> failwith why in
+    match run_s (Startup_epoch_shell.committed head deps.store) with
+    | Ok epoch -> epoch | Error why -> failwith why
+  end else
   Startup_epoch_shell.run {
     last_epoch_meta = (fun () -> get_meta deps "last_epoch");
     saved_epochs = (fun () -> Node_rest_facade.list_saved_epochs deps.chaindata);
@@ -288,7 +329,8 @@ let run_epoch deps =
 let run_store deps =
   run_fork_store deps
 
-let run_node deps =
+let run_node ?restart deps =
+  let chain = (Startup_process_shell.network_config ~env:deps.env).chain_id in
   let skip_recovery = deps.env "OCTRA_SKIP_RECOVERY" = Some "1" in
   let skip_indexes = deps.env "OCTRA_SKIP_RECONCILE" = Some "1" in
   let recovery_required =
@@ -306,26 +348,28 @@ let run_node deps =
     ~consensus_mode:deps.consensus_mode
     ~recovery_required
     ~skip_recovery
-    ~skip_reconcile:skip_indexes with
+    ~skip_index_match:skip_indexes with
   | Some reason ->
     Octra_log.fatal "init" "event = recovery_policy reason = %s" reason;
     raise (Octra_core.Startup_recovery.Refused reason)
   | None ->
+    let ledger_read = run_s (Store_irmin.startup_accounts deps.store (Ledger.of_accounts ?rules:deps.chaindata.rules deps.store)) in
     run_fork_chain deps;
-    run_recovery deps;
+    run_recovery ?restart deps;
     let store_deps = {data_dir = deps.data_dir; store = deps.store;
       exit_fatal = deps.exit_fatal} in
-    run_store_integrity store_deps;
+    let ledger = run_store_integrity store_deps ledger_read in
+    Octra_log.info "init" "event = ledger_loaded accounts = %d" (Ledger.length ledger);
     run_epoch_tags store_deps;
-    run_reconciliation deps;
-    run_history deps;
-    check_supply deps;
+    run_index_match deps;
+    run_history ?restart deps;
+    check_supply deps ~chain ledger;
     check_emission deps;
-    let created = run_account deps in
-    let epoch = run_epoch deps in
+    let created = run_account ~chain_id:chain deps ledger in
+    let epoch = run_epoch ~chain deps in
     if not skip_recovery then
       Octra_core.Epoch_commit_marker.clear_recovery deps.data_dir;
     let genesis = Genesis_start.finish ~created ~data_dir:deps.data_dir
-      ~chain:(Startup_process_shell.network_config ~env:deps.env).chain_id
+      ~chain
       ~epoch ~store:deps.store ~chaindata:deps.chaindata in
-    epoch, genesis
+    ledger, epoch, genesis

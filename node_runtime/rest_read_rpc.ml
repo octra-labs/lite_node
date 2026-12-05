@@ -30,7 +30,7 @@ let err error =
   Lwt.return (Error error)
 
 let tx_display_fields =
-  Tx_view.tx_fields ~decode_message:Text.decode_message_if_hex
+  Tx_view.request_fields ~decode_message:Text.decode_message_if_hex
 
 let view_limit = 64
 let sample_limit = 256
@@ -46,7 +46,7 @@ let staging_fields tx =
   let decode_message value =
     if truncated then "" else Text.decode_message_if_hex value
   in
-  let fields = Tx_view.tx_fields ~decode_message tx in
+  let fields = Tx_view.request_fields ~decode_message (Staging.member tx) in
   let fields =
     if truncated then
       List.map
@@ -68,7 +68,7 @@ let search ledger chaindata ~params =
     let result =
       Rest_view.search_result_of_query
         ~pending_tx:(fun hash ->
-          Option.map tx_display_fields (Staging.find_by_hash hash))
+          Option.map tx_display_fields (Staging.find_member hash))
         ~confirmed_tx:(fun hash ->
           Option.map fst (History_read_rpc.lookup_confirmed_tx chaindata hash))
         ~account:(fun addr ->
@@ -145,7 +145,7 @@ let staging_view () =
 
 let staging_stats () =
   let txs = Staging.sample sample_limit |> List.map snd in
-  let by_sender = Staging.stats_of ~sender:Tx_view.display_from txs in
+  let by_sender = Staging.sender_totals ~sender:Tx_view.display_from ~cost:Staging.retained txs in
   ok
     (Rest_view.staging_stats_response
        ~tx_count:(Staging.staging_size ())
@@ -158,7 +158,7 @@ let staging_estimate_ou () =
   let txs = Staging.sample sample_limit |> List.map snd in
   ok
     (Rest_view.staging_ou_rpc_response_of_txs
-       ~tx_ou:(fun tx -> tx.Transaction.ou)
+       ~tx_ou:(fun tx -> match tx.Transaction.ou with Staging.Fixed fee -> fee | Reserved offer -> offer.limits.vm_budget)
        ~txs
        ~staging_size:(Staging.staging_size ())
        ~staging_ou:(Staging.staging_total_ou ())
@@ -173,16 +173,12 @@ let recommended_fee ~params ~stealth_floor =
       ~get_int:Env.int_value
       ~pick:Random.int
   in
-  ok
-    (Rest_view.recommended_fee_response
-       ~params
-       ~is_heavy:Tx_view.requires_heavy_preverify
-       ~stealth_floor
-       ~jitter
-       ~staging_ou:(Staging.staging_total_ou ())
-       ~capacity:Staging.max_ou_per_epoch
-       ~usage_pct:(Staging.staging_usage_pct ())
-       ~staging_size:(Staging.staging_size ()))
+  match Rest_view.recommended_fee_response
+    ~params ~is_heavy:Tx_view.requires_heavy_preverify ~stealth_floor ~jitter
+    ~staging_ou:(Staging.staging_total_ou ()) ~capacity:Staging.max_ou_per_epoch
+    ~usage_pct:(Staging.staging_usage_pct ()) ~staging_size:(Staging.staging_size ()) with
+  | Ok value -> ok value
+  | Error reason -> err (Octra_core.Rpc.invalid_params reason)
 
 let recommended_fee_from_env ~params =
   recommended_fee ~params ~stealth_floor:(stealth_floor ())

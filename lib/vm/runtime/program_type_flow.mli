@@ -35,6 +35,9 @@ type capability =
   | Transfer
   | Deploy
   | Fhe
+  | Emit
+  | Journal
+  | Stored_call
 
 type xcall = {
   pc : int;
@@ -58,9 +61,10 @@ val empty_facts : facts
 val kind_name : kind -> string
 val kind_of_name : string -> kind option
 val capability_name : capability -> string
-val capability_of_name : string -> capability option
+val capability_of_name : ?slots:bool -> string -> capability option
 val facts_hash : facts -> string
 val check :
+  ?slots:bool ->
   ?max_steps:int ->
   ?facts:facts ->
   Contract_vm.instr array ->

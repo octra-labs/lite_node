@@ -19,7 +19,7 @@ let transaction ~dir (seg_id, offset, len) =
     Some (hash, Store.visible_tx_json hash json)
   with _ -> None
 
-let read ~chaindata ~data_dir ~chain_id ~read_finality ~cancelled (query : Range.query) =
+let read ?rules ~chaindata ~data_dir ~chain_id ~read_finality ~cancelled (query : Range.query) =
   let index = Store.index chaindata in
   let extends_head () =
     match query.head, Octra_core.Head_manifest.get_cached () with
@@ -100,11 +100,13 @@ let read ~chaindata ~data_dir ~chain_id ~read_finality ~cancelled (query : Range
                 | None -> []
                 | Some base -> Option.value ~default:[]
                     (Octra_core.Preverify_receipt_store.read base ~epoch_id) in
-              Sync.check_range_record ~chain_id ~epoch_id ~epoch ~finality ~rows:values ~receipts
+              Sync.check_range_record ?rules ~chain_id ~epoch_id ~epoch ~finality ~rows:values receipts
                 ~reward_source:(fun _ header ->
-                  Consensus_reward_attribution.epoch_source
-                    ~validator_activation_epoch:query.activation
-                    ~validator_pubkeys:query.pubkeys header))
+                  let historical () = match query.origin with
+                    | Range.Assigned -> Error "range release table missing"
+                    | Range.Historical (validator_pubkeys, validator_activation_epoch) ->
+                      Consensus_reward_attribution.epoch_source ~validator_activation_epoch ~validator_pubkeys header in
+                  Consensus_reward_attribution.range_source ?rules ~chain_id ~epoch_id:target ~historical finality header))
   in
   let result records next = match records with
     | [] -> `NotFound
@@ -147,10 +149,10 @@ let read ~chaindata ~data_dir ~chain_id ~read_finality ~cancelled (query : Range
     | Interrupted error -> Lwt.return_error error
     | _ -> Lwt.return_error (Range.Invalid "range read failed"))
 
-let create ~chaindata ~data_dir ~chain_id =
+let create ?rules ~data_dir ~chain_id chaindata =
   let read_finality epoch =
     let* record = Lwt_preemptive.detach (fun () ->
-      let read () = Consensus_finality_journal.read_committed_epoch ~chain_id
+      let read () = Consensus_finality_journal.read_committed_epoch ?rules ~chain_id
         ~epoch:(Int64.of_int epoch) data_dir in
       match read () with
       | Consensus_finality_journal.Invalid "committed finality journal height mismatch" -> read ()
@@ -168,5 +170,5 @@ let create ~chaindata ~data_dir ~chain_id =
   in
   Range.create {
     now = (fun () -> Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) /. 1e9);
-    read = read ~chaindata ~data_dir:(Some data_dir) ~chain_id ~read_finality;
+    read = read ?rules ~chaindata ~data_dir:(Some data_dir) ~chain_id ~read_finality;
   }

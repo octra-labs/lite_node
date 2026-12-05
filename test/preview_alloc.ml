@@ -44,14 +44,14 @@ let check_workers () =
       [(fun () -> raise cause); (fun () -> Lwt.fail cause);
        (fun () -> Core.Exec_resource.detach (fun () -> raise cause) ())];
     List.iter (fun action ->
-      let result = Lwt_main.run (Octra_vm.Contract_rpc.run_view ~seconds:0.1 action) in
+      let result = Lwt_main.run (Octra_vm.Program_rpc.run_view ~seconds:0.1 action) in
       expect "view lost worker resource failure"
         (match result with
          | Error error -> error.Core.Rpc.code = -32005 &&
              error.message = "Program view resources unavailable"
          | Ok _ -> false);
       expect "view did not release failed worker"
-        (Lwt_main.run (Octra_vm.Contract_rpc.run_view (fun () -> Lwt.return 7)) = Ok 7))
+        (Lwt_main.run (Octra_vm.Program_rpc.run_view (fun () -> Lwt.return 7)) = Ok 7))
       [(fun () -> raise cause); (fun () -> Lwt.fail cause)])
     [Out_of_memory, Core.Exec_resource.Memory; Stack_overflow, Core.Exec_resource.Stack]
 

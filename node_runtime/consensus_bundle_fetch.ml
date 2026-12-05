@@ -5,15 +5,18 @@ module Bundle = Consensus_bundle_validation
 module C_driver = Octra_consensus.C_driver
 module Log = Octra_log
 
-type accepted = {
+type 'a peer = {
   responder_addr : string;
-  bundle : Bundle.accepted;
+  bundle : 'a;
 }
+
+type accepted = Bundle.accepted peer
+type certified = Consensus_finality_journal.bundle peer
 
 type finalized =
   | Finalized_missing
   | Finalized_validate_bug
-  | Finalized_accepted of accepted
+  | Finalized_accepted of certified
 
 type proposal =
   | Proposal_missing
@@ -37,11 +40,11 @@ type finalized_deps = {
   cached_bundle : unit -> bool;
   header_has_empty_bundle : unit -> bool;
   store_empty_bundle : unit -> unit;
-  validate_bundle : C_driver.bundle_response_record -> Bundle.accepted option;
+  validate_bundle : C_driver.bundle_response_record -> Consensus_finality_journal.bundle option;
   query_bundle :
     validate:(C_driver.bundle_response_record -> bool) ->
     C_driver.bundle_response_record option Lwt.t;
-  store_accepted_bundle : accepted -> unit;
+  store_accepted_bundle : certified -> unit;
 }
 
 type proposal_deps = {
@@ -117,7 +120,7 @@ let fetch_finalized (deps : finalized_deps) ~epoch_id =
     Log.info "consensus"
       "event = finalized_bundle_fetch epoch = %Ld result = success txs = %d peer = %s"
       epoch_id
-      (List.length accepted.bundle.Bundle.txs)
+      (List.length accepted.bundle.Consensus_finality_journal.txs)
       (short14 accepted.responder_addr);
     Lwt.return_unit
 

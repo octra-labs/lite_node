@@ -352,12 +352,13 @@ let read_all t =
   done with Exit -> ());
   List.rev !results
 
-let fold_strict ?end_at t ~init ~f =
+let fold_strict ?(start_at = header_size) ?end_at t ~init ~f =
   let inspect () =
     let physical = (Unix.fstat t.fd).Unix.st_size in
     let size = Option.value ~default:physical end_at in
     let header = Bytes.create header_size in
-    if size > physical then Error (Log_io "epoch cut exceeds file length")
+    if start_at < header_size || (start_at <> header_size && start_at > size) then Error (Log_io "invalid epoch start")
+    else if size > physical then Error (Log_io "epoch cut exceeds file length")
     else if size < header_size || not (read_exact_at t.fd 0 header 0 header_size) then
       Error Log_header_truncated
     else if Bytes.sub_string header 0 4 <> magic then
@@ -404,15 +405,15 @@ let fold_strict ?end_at t ~init ~f =
                         | Error reason -> Error (Log_record_rejected (offset, reason))
                         | Ok state -> records state (offset + 4 + length)
         in
-        records init header_size
+        records init start_at
   in
   try inspect () with
   | Unix.Unix_error (error, call, path) ->
       Error (Log_io (Printf.sprintf "%s: %s: %s" call path (Unix.error_message error)))
   | Sys_error reason -> Error (Log_io reason)
 
-let read_all_strict ?end_at t =
-  match fold_strict ?end_at t ~init:[] ~f:(fun items epoch -> Ok (epoch :: items)) with
+let read_all_strict ?start_at ?end_at t =
+  match fold_strict ?start_at ?end_at t ~init:[] ~f:(fun items epoch -> Ok (epoch :: items)) with
   | Error _ as error -> error
   | Ok items -> Ok (List.rev items)
 
@@ -431,11 +432,18 @@ let fsync ?(sync = Unix.fsync) t =
       [t.dir; Filename.dirname t.dir]
   end
 
-let truncate_to ?(sync = Unix.fsync) t ~offset =
+let truncate_to ?prefix ?after ?(sync = Unix.fsync) t ~offset =
   if t.readonly then failwith "epochlog: truncate on read-only log";
   if Option.fold ~none:false ~some:((<>) offset) t.cut then
     failwith "epochlog: a different cut is incomplete";
-  (match fold_strict ~end_at:offset t ~init:() ~f:(fun () _ -> Ok ()) with
+  (match prefix, after with
+   | Some _, Some _ -> invalid_arg "epochlog: two retained cursors"
+   | Some proof, None -> if not (Disk_read.Prefix.matches proof t.fd offset) then failwith "epochlog: retained prefix changed"
+   | None, inherited ->
+     let start_at = Option.map (fun (pos, proof) ->
+       if pos > offset || not (Disk_read.Prefix.matches proof t.fd pos) then failwith "epochlog: retained prefix changed";
+       pos) inherited in
+     match fold_strict ?start_at ~end_at:offset t ~init:() ~f:(fun () _ -> Ok ()) with
    | Ok () -> ()
    | Error reason -> failwith (read_error_message reason));
   t.cut <- Some offset;
@@ -446,7 +454,7 @@ let truncate_to ?(sync = Unix.fsync) t ~offset =
   t.tip <- tip;
   t.cut <- None
 
-let read_record_at ~on_error fd epoch_id off =
+let read_record_at ?expected ~on_error fd epoch_id off =
   let refuse reason = on_error reason; None in
   try
     let hdr = Bytes.create 4 in
@@ -463,6 +471,8 @@ let read_record_at ~on_error fd epoch_id off =
         else
           let payload = Bytes.sub_string record_buf 0 payload_len in
           if checksum payload <> Bytes.sub_string record_buf payload_len 4 then refuse (Log_checksum_mismatch off)
+          else if Option.fold ~none:false ~some:((<>) payload) expected then
+            refuse (Log_record_rejected (off, "epoch index bytes differ from journal"))
           else match epoch_of_json payload with
             | None -> refuse (Log_payload_invalid off)
             | Some header when header.id = epoch_id -> Some (off, record_len, header)
@@ -494,6 +504,8 @@ let read_location ~path ~epoch_id ~offset =
 
 let get ?(on_error = fun _ -> ()) t epoch_id =
   Option.map (fun (_, _, header) -> header) (read_record ~on_error t epoch_id)
+
+let contains_epoch t epoch_id = Hashtbl.mem t.offsets epoch_id
 
 let offset_after t epoch_id =
   if epoch_id < 0 then Some header_size

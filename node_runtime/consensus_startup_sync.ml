@@ -179,8 +179,8 @@ let run_replay (deps : deps) =
     ~default_chain_id:deps.chain_id
     (replay_deps deps)
 
-let run_join (deps : deps) =
-  Consensus_join_rpc.run_configured_node_wiring
+let run_join ?rules (deps : deps) =
+  Consensus_join_rpc.run_configured_node_wiring ?rules
     (join_wiring deps)
 
 let seed_epoch ~validator = function
@@ -191,12 +191,12 @@ let seed_epoch ~validator = function
   | Some (Consensus_join_rpc.Source_unavailable _)
   | None -> None
 
-let run (deps : deps) =
+let run ?rules (deps : deps) =
   let open Lwt.Syntax in
   let* () = run_replay deps in
   let* joined =
     Lwt.catch
-      (fun () -> run_join deps)
+      (fun () -> run_join ?rules deps)
       (fun exn ->
         Octra_log.fatal "join"
           "event = join_failed reason = %s"
@@ -228,5 +228,5 @@ let run (deps : deps) =
     end
   | None -> Lwt.return_unit
 
-let run_node runtime =
-  run (node_deps runtime)
+let run_node ?rules runtime =
+  run ?rules (node_deps runtime)

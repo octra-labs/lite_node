@@ -5,7 +5,9 @@ module Footer = Consensus_epoch_apply_footer
 module Tree = Consensus_epoch_apply_tree
 
 type effects = {
+  rules : Octra_core.Rule_graph.t option;
   footer : Footer.node_deps;
+  timed : Octra_core.Epoch_exec.env -> Z.t list -> Octra_core.Reward_epoch.result Lwt.t;
   tree : Tree.finalize_effects;
   hash : unit -> string Lwt.t;
 }
@@ -24,7 +26,8 @@ type input = {
   ready_state_root_at : int -> string option Lwt.t;
   ready_max_lag : int;
   confirmed_fees : Z.t;
-  confirmed_txs : Octra_core.Transaction.t list;
+  paid_fees : Z.t list;
+  confirmed_txs : Octra_core.Transaction.request list;
   deferred_count : int;
   short : string -> string;
 }
@@ -44,6 +47,9 @@ type node_effects = {
 }
 
 val node_effects :
+  ?rules:Octra_core.Rule_graph.t ->
+  ?voting_set:(int * Octra_consensus.C_types.validator_set) ->
+  ?closing:Octra_core.Epoch_exec.closing ->
   node_effects ->
   effects
 

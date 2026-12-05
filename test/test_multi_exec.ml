@@ -4,8 +4,8 @@
 module M = Octra_vm.Multi_exec
 module C = Octra_vm.Call_plan
 module R = Octra_vm.Receipt_view
-module VM = Octra_vm.Contract_vm
-module Contract = Octra_vm.Contract
+module VM = Octra_vm.Program_vm
+module Program = Octra_vm.Program
 module T = Octra_core.Transaction
 
 let fail msg =
@@ -22,7 +22,7 @@ let call ?(target = "oct7xCozDD9JEsbeVpo5C7HXp2BJbKqfmNUHmDDCCTtWcGb") ?(amount 
     amount;
   }
 
-let receipt ?(success = true) ?(effort = 1) ?error () : Contract.exec_result =
+let receipt ?(success = true) ?(effort = 1) ?error () : Program.exec_result =
   {
     success;
     return_value = Some (VM.VString "ok");

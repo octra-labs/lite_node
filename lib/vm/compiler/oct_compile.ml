@@ -651,7 +651,7 @@ let attach_xcalls code facts specs =
     in
     Ok { facts with Program_type_flow.xcalls }
 
-let emit_program_with_facts result facts =
+let emit_program_with_facts ?(slots = false) result facts =
   match result.error with
   | Some _ -> result
   | None ->
@@ -664,7 +664,7 @@ let emit_program_with_facts result facts =
           (match Program_policy.effects code facts with
            | Error error -> error_result ("Program effect policy: " ^ error)
            | Ok effects ->
-             match Code_check.of_program ~point_ops:true ~facts code with
+             match Code_check.of_program ~slots ~point_ops:true ~facts code with
              | Error error -> error_result ("Program admission: " ^ Code_check.error_message error)
              | Ok _ ->
                (match program_certificate result.certificate_json effects facts with
@@ -674,11 +674,11 @@ let emit_program_with_facts result facts =
                   | Error error -> error_result ("Program envelope: " ^ Program_envelope.error_message error)
                   | Ok envelope -> { result with certificate_json = cert; program_envelope = Some envelope }))))
 
-let emit_program result =
+let emit_program ?(slots = false) result =
   match result.error, result.program_facts with
   | Some _, _ -> result
   | None, None -> error_result "Program facts missing"
-  | None, Some facts -> emit_program_with_facts result facts
+  | None, Some facts -> emit_program_with_facts ~slots result facts
 
 let attest_program ~key_id ~private_key result =
   match result.error, result.program_envelope with
@@ -760,12 +760,12 @@ let admit_program_source source raw =
 let compile_program_multi resolver main_path =
   emit_program (compile_multi_mode ~program_only:true resolver main_path)
 
-let compile_program_described ?(metered = false) ?(loops = false) resolver main_path =
-  emit_program
+let compile_program_described ?(slots = false) ?(metered = false) ?(loops = false) resolver main_path =
+  emit_program ~slots
     (compile_multi_mode ~metered ~loops ~abi:Source_abi ~program_only:true resolver main_path)
 
-let compile_program_multi_first ?(metered = false) ?(loops = false) resolver main_path =
-  emit_program (compile_multi_first_mode ~metered ~loops ~program_only:true resolver main_path)
+let compile_program_multi_first ?(slots = false) ?(metered = false) ?(loops = false) resolver main_path =
+  emit_program ~slots (compile_multi_first_mode ~metered ~loops ~program_only:true resolver main_path)
 
 let compile_program_multi_checked resolver main_path =
   emit_program
@@ -775,7 +775,7 @@ let compile_program_multi_first_checked resolver main_path =
   emit_program
     (compile_multi_first_mode ~checked:true ~program_only:true resolver main_path)
 
-let compile_source_version ?(metered = false) ?(loops = false) ~version resolver main_path =
+let compile_source_version ~slots ?(metered = false) ?(loops = false) ~version resolver main_path =
   let sources = ref [] in
   let load path =
     match resolver path with
@@ -792,11 +792,11 @@ let compile_source_version ?(metered = false) ?(loops = false) ~version resolver
     | Ok compiled ->
       source_result ~version ~abi:Source_abi ~syntax:Oct_gen.Source ~source_mode:"multi"
         ~source_material:(ordered_sources !sources) compiled
-      |> emit_program
+      |> emit_program ~slots
   with error -> compile_exception error
 
 let compile_program_source ?(metered = false) ?(loops = false) resolver main_path =
-  compile_source_version ~metered ~loops ~version:lang_version resolver main_path
+  compile_source_version ~slots:false ~metered ~loops ~version:lang_version resolver main_path
 
 let compile_program_preview ?(metered = false) ?(loops = false) resolver main_path =
-  compile_source_version ~metered ~loops ~version:source_version resolver main_path
+  compile_source_version ~slots:false ~metered ~loops ~version:source_version resolver main_path

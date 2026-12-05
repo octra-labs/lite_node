@@ -1041,6 +1041,69 @@ let test_large_manifest () =
     if Sys.readdir root <> [|"draft.json"|] then
       fail "size refusal left staged draft")
 
+let test_restored_keys () =
+  let module S = Octra_core.Store_irmin in
+  let module P = Pvac_ffi in
+  let module F = Octra_core.Crypto.FheBalance in
+  let run = Lwt_main.run in
+  let pk, sk = P.keygen_from_seed (P.default_params ()) (Bytes.make 32 'k') in
+  let other, _ = P.keygen_from_seed (P.default_params ()) (Bytes.make 32 'j') in
+  let bytes = Bytes.to_string (P.serialize_pubkey pk) in
+  let second = Bytes.to_string (P.serialize_pubkey other) in
+  let amount = 371L in
+  let cipher = F.encode_cipher (P.enc_value_seeded pk sk amount (Bytes.make 32 'c')) in
+  let owner = wallet 17 in
+  Test_workspace.with_dir "restored_keys" (fun data ->
+    let path = Filename.concat data "irmin_store" in
+    let using readonly f =
+      let store = run (S.open_store ~readonly path) in
+      Fun.protect ~finally:(fun () -> run (S.close store)) (fun () -> f store) in
+    let root, blob = using false (fun store ->
+      run (S.begin_epoch_batch store);
+      run (S.set_pvac_pubkey store owner.address bytes);
+      run (S.set_pvac_pubkey store (wallet 19).address second);
+      run (S.set_encrypted_balance store owner.address cipher);
+      run (S.set_encrypted_balance store (wallet 18).address cipher);
+      run (S.commit_epoch_batch store "registered keys");
+      Option.get (run (S.get_head_hash store)), S.pvac_blob_path store (sha bytes)) in
+    let sample = sample_checkpoint (signer_set [owner]) in
+    let checkpoint = {sample with ledger_state_root = root} in
+    let check label wanted =
+      if run (Verify.verify_irmin checkpoint data) <> wanted then
+        fail ("restored key result differs: " ^ label) in
+    let read () = using true (fun store ->
+      let key = Option.get (run (S.get_pvac_pubkey ~registered:true store owner.address)) in
+      let opened = expect_ok (P.deserialize_pubkey_result (Bytes.of_string key)) in
+      let balance = run (S.get_encrypted_balance store owner.address) in
+      let ciphertext = expect_ok (F.decode_cipher ~strict:true balance) in
+      if P.dec_value opened sk ciphertext <> amount then fail "restored balance differs") in
+    check "registered" (Ok root);
+    read ();
+    let saved = Filename.concat data "retained.pk" in
+    Unix.rename blob saved;
+    check "missing" (Error "restored PVAC key is unavailable");
+    Out_channel.with_open_bin blob (fun out -> output_string out second);
+    check "different" (Error "restored PVAC key hash differs");
+    Unix.unlink blob;
+    Unix.symlink saved blob;
+    check "link" (Error "restored PVAC key is unavailable");
+    Unix.unlink blob;
+    Unix.rename saved blob;
+    check "recovered" (Ok root);
+    read ();
+    let extra = Filename.concat (Filename.dirname blob) (sha second ^ ".pk") in
+    Unix.rename extra saved;
+    check "other binding" (Error "restored PVAC key is unavailable");
+    Unix.rename saved extra;
+    let changed = using false (fun store ->
+      run (S.begin_epoch_batch store);
+      run (S.write store (S.pvac_hash_path owner.address) (String.uppercase_ascii (sha bytes)));
+      run (S.commit_epoch_batch store "invalid reference");
+      Option.get (run (S.get_head_hash store))) in
+    let changed = {checkpoint with ledger_state_root = changed} in
+    if run (Verify.verify_irmin changed data) <> Error "restored PVAC key reference is invalid" then
+      fail "invalid restored key reference accepted")
+
 let test_execution_import () =
   let module S = Octra_core.Store_irmin in
   let module E = Octra_core.Epoch_exec in
@@ -1148,6 +1211,7 @@ let () =
   test_chunks ();
   test_hash_slices ();
   test_execution_import ();
+  test_restored_keys ();
   test_json_size ();
   test_large_manifest ();
   print_endline "status = pass test = state_sync_manifest"

@@ -305,11 +305,12 @@ let fresh_waiter ?reservation (t : t) bytes priority kind =
   t.next_id <- t.next_id + 1;
   waiter
 
-let acquire_async ?reservation (t : t) bytes priority =
+let acquire_async ?reservation ?(wait = true) (t : t) bytes priority =
   let ready, wake = Lwt.task () in
   let waiter, accepted, wakes = locked t (fun () ->
     let waiter = fresh_waiter ?reservation t bytes priority (Async { ready; wake }) in
-    let accepted = enqueue_locked t waiter in
+    let room = t.active < t.capacity && t.required_waiters = [] && t.speculative_waiters = [] in
+    let accepted = (wait || room) && enqueue_locked t waiter in
     let wakes = if accepted then dispatch_locked t [] else [] in
     waiter, accepted, wakes) in
   if not accepted then None
@@ -332,11 +333,11 @@ let move_input (t : t) waiter memory = locked t (fun () ->
     end
   | _ -> false)
 
-let run_async ?bytes ?reservation ?running_memory (t : t) priority task =
+let run_async ?bytes ?reservation ?running_memory ?wait (t : t) priority task =
   if Option.is_some running_memory && (Option.is_none bytes || Option.is_some reservation) then
     Lwt.return_none
   else
-  match acquire_async ?reservation t bytes priority with
+  match acquire_async ?reservation ?wait t bytes priority with
   | None -> Lwt.return_none
   | Some (waiter, ready) ->
     let open Lwt.Syntax in

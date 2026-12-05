@@ -12,9 +12,10 @@ type deps = {
   guard : Octra_net.P2p_tx_gossip_guard.t;
   find_tx : string -> Octra_core.Transaction.t option;
   find_account : string -> Octra_core.Ledger.account option;
-  add_tx : Octra_core.Transaction.t -> (string, string) result;
+  add_tx : Octra_core.Transaction.t -> (string, string) result Lwt.t;
   now : unit -> float;
   max_drift : float;
+  timed : unit -> bool;
   signing : unit -> Octra_core.Tx_signature.t;
   driver_ref : Octra_consensus.C_driver.t option ref;
   resource_compute : Resource_compute_service.t option;
@@ -23,6 +24,8 @@ type deps = {
 
 val run :
   ?duty_head:(unit -> (int64 * Octra_core.Rule_graph.mode) option) ->
+  ?orders:P2p_tx_handler.orders ->
+  ?ingress:Octra_core.Tx_envelope.ingress ->
   ?bft_mode:bool ->
   ?exit_refused:(unit -> unit) ->
   ?shutdown:(unit -> unit Lwt.t) ->

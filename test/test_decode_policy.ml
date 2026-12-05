@@ -6,7 +6,7 @@ open Octra_vm
 let require condition reason = if not condition then failwith reason
 
 let check_code () =
-  let code = [|Contract_vm.LOAD_INT8_FP (0, 1, 2, 3, 4); Contract_vm.STOP|] in
+  let code = [|Program_vm.LOAD_INT8_FP (0, 1, 2, 3, 4); Program_vm.STOP|] in
   let raw = Bytecode.encode code in
   List.iter (fun point_ops ->
     List.iter (fun result ->
@@ -16,19 +16,19 @@ let check_code () =
       | _ -> failwith "float decode reached consensus")
       [Code_check.of_code ~point_ops code; Code_check.of_program ~point_ops code;
        Code_check.decode ~point_ops raw; Code_check.decode_deploy ~point_ops raw];
-    require (Contract.decode_loaded ~point_ops raw = None) "loaded float decode")
+    require (Program.decode_loaded ~point_ops raw = None) "loaded float decode")
     [false; true]
 
 let check_fixed_input () =
   let raw = String.init 32 Char.chr in
   let encoded = Base64.encode_exn raw in
   require (Program_input.parse [Program_type_flow.Bytes32] [`String encoded] =
-    Ok [Contract_vm.VBytes32 raw]) "program input bytes";
-  require (Contract_vm.worker_commitment encoded = Some encoded) "commitment bytes";
+    Ok [Program_vm.VBytes32 raw]) "program input bytes";
+  require (Program_vm.worker_commitment encoded = Some encoded) "commitment bytes";
   let input = String.make 1_000_000 'A' in
   let before = Gc.allocated_bytes () in
   let program = Program_input.parse [Program_type_flow.Bytes32] [`String input] in
-  let commitment = Contract_vm.worker_commitment input in
+  let commitment = Program_vm.worker_commitment input in
   let allocated = Gc.allocated_bytes () -. before in
   require (Result.is_error program && commitment = None && allocated < 100_000.)
     "fixed input allocated payload"
@@ -40,13 +40,13 @@ let loaded ?(point_ops = true) raw =
 
 let integer code =
   match code.(0) with
-  | Contract_vm.LDI (_, Contract_vm.VInt value) -> value
+  | Program_vm.LDI (_, Program_vm.VInt value) -> value
   | _ -> failwith "integer code differs"
 
 let number size tag =
-  Bytecode.encode [|Contract_vm.LDI (0, Contract_vm.VInt
+  Bytecode.encode [|Program_vm.LDI (0, Program_vm.VInt
     (Z.of_string ("0x" ^ String.make size 'a' ^ string_of_int tag)));
-    Contract_vm.STOP|]
+    Program_vm.STOP|]
 
 let check_decode_cache () =
   let raw = number 60_000 1 in
@@ -60,7 +60,7 @@ let check_decode_cache () =
   require (integer first == integer second) "program code decoded again";
   require (warm < cold /. 4.) "cached decode allocation differs";
   require (first != second) "instruction array shared";
-  first.(0) <- Contract_vm.REVERT;
+  first.(0) <- Program_vm.REVERT;
   require ((loaded raw).(0) = second.(0)) "caller modified cached code";
   let changed = number 60_000 2 in
   require (not (Z.equal (integer (loaded changed)) (integer second)))
@@ -69,7 +69,7 @@ let check_decode_cache () =
   Printf.printf "decode_cache = pass cold_bytes = %.0f warm_bytes = %.0f\n" cold warm
 
 let check_cache_modes () =
-  let raw = Bytecode.encode [|Contract_vm.FHE_PEDERSEN_IDENTITY 0; Contract_vm.STOP|] in
+  let raw = Bytecode.encode [|Program_vm.FHE_PEDERSEN_IDENTITY 0; Program_vm.STOP|] in
   ignore (loaded raw);
   let expected = match Bytecode.decode ~active:false raw with
     | Error reason -> Code_check.Decode_error reason
@@ -77,8 +77,8 @@ let check_cache_modes () =
   require (Code_check.decode ~point_ops:false raw = Error expected)
     "cache changed historical refusal";
   ignore (loaded raw);
-  let raw = Bytecode.encode [|Contract_vm.LDI (0, Contract_vm.VInt (Z.of_int 77));
-    Contract_vm.STOP|] in
+  let raw = Bytecode.encode [|Program_vm.LDI (0, Program_vm.VInt (Z.of_int 77));
+    Program_vm.STOP|] in
   for size = 0 to String.length raw do
     let input = String.sub raw 0 size in
     List.iter (fun point_ops ->
@@ -106,8 +106,8 @@ let check_cache_capacity () =
   let prior = (loaded large).(0) in
   require ((loaded large).(0) == prior) "large code not cached before eviction";
   for index = 1 to 32 do
-    ignore (loaded (Bytecode.encode [|Contract_vm.LDI (0,
-      Contract_vm.VString (String.make 600_000 (Char.chr index))); Contract_vm.STOP|]))
+    ignore (loaded (Bytecode.encode [|Program_vm.LDI (0,
+      Program_vm.VString (String.make 600_000 (Char.chr index))); Program_vm.STOP|]))
   done;
   require ((loaded large).(0) != prior) "cache byte limit ignored"
 
@@ -116,8 +116,8 @@ let check_large_cache () =
   let first = integer (loaded large) in
   require (Z.equal first (integer (loaded large))) "large decode value changed";
   require (integer (loaded large) == first) "large integer decoded again";
-  let source = Bytecode.encode [|Contract_vm.LDI (0, Contract_vm.VInt (Z.of_int 7));
-    Contract_vm.STOP|] in
+  let source = Bytecode.encode [|Program_vm.LDI (0, Program_vm.VInt (Z.of_int 7));
+    Program_vm.STOP|] in
   let buffer = Buffer.create (16 * 1024 * 1024) in
   Buffer.add_substring buffer source 0 13;
   Bytecode.put_u32le buffer (16 * 1024 * 1024 - 64);
@@ -128,32 +128,32 @@ let check_large_cache () =
     "integer exceeds deploy size";
   let first = integer (loaded raw) in
   require (integer (loaded raw) == first) "deploy size integer decoded again";
-  let raw = Bytecode.encode [|Contract_vm.LDI (0,
-    Contract_vm.VString (String.make (15 * 1024 * 1024) 'q'));
-    Contract_vm.STOP|] in
+  let raw = Bytecode.encode [|Program_vm.LDI (0,
+    Program_vm.VString (String.make (15 * 1024 * 1024) 'q'));
+    Program_vm.STOP|] in
   require (Result.is_ok (Program_envelope.encode ~code:raw ~cert:"{}"))
     "program exceeds deploy size";
   let text code = match code.(0) with
-    | Contract_vm.LDI (_, Contract_vm.VString value) -> value
+    | Program_vm.LDI (_, Program_vm.VString value) -> value
     | _ -> failwith "string code differs" in
   let first = text (loaded raw) in
   require (text (loaded raw) == first) "large string decoded again";
-  let raw = Bytecode.encode [|Contract_vm.LDI (0,
-    Contract_vm.VString (String.make (16 * 1024 * 1024) 'r'));
-    Contract_vm.STOP|] in
+  let raw = Bytecode.encode [|Program_vm.LDI (0,
+    Program_vm.VString (String.make (16 * 1024 * 1024) 'r'));
+    Program_vm.STOP|] in
   let first = text (loaded raw) in
   require (text (loaded raw) = first) "large string changed";
   require (text (loaded raw) != first) "cache retained more than byte limit"
 
 let check_large_mix () =
   let value = Z.of_string ("0x" ^ String.make 300_000 'b') in
-  let numbers = Array.init 65 (fun index -> Contract_vm.LDI (3, Contract_vm.VInt
+  let numbers = Array.init 65 (fun index -> Program_vm.LDI (3, Program_vm.VInt
     (Z.of_string ("0x" ^ String.make 4096 'f' ^ string_of_int index)))) in
   let code = Array.concat [
-    [|Contract_vm.LDI (0, Contract_vm.VInt value);
-      Contract_vm.STOP;
-      Contract_vm.LDI (1, Contract_vm.VString (String.make (15 * 1024 * 1024) 'm'))|]
-    ; numbers; Array.make 60_000 (Contract_vm.ADD (2, 0, 0))] in
+    [|Program_vm.LDI (0, Program_vm.VInt value);
+      Program_vm.STOP;
+      Program_vm.LDI (1, Program_vm.VString (String.make (15 * 1024 * 1024) 'm'))|]
+    ; numbers; Array.make 60_000 (Program_vm.ADD (2, 0, 0))] in
   let raw = Bytecode.encode code in
   require (Result.is_ok (Program_envelope.encode ~code:raw ~cert:"{}"))
     "mixed program exceeds deploy size";
@@ -226,7 +226,7 @@ let check_cache_threads () =
           | Ok code -> integer code | Error reason -> failwith reason in
         let code = loaded raw in
         require (Z.equal (integer code) expected) "concurrent code differs";
-        code.(0) <- Contract_vm.REVERT;
+        code.(0) <- Program_vm.REVERT;
         require (Z.equal (integer (loaded raw)) expected) "concurrent array shared"
       done
     with error -> errors.(index) <- Some error) ()) in

@@ -95,6 +95,7 @@ val head_fields :
   (string * Yojson.Safe.t) list
 
 val node_status :
+  wallet_duty:Ready_actor.activity option ->
   epoch:int ->
   validator:string ->
   roots:int ->
@@ -143,7 +144,7 @@ val epoch_tags :
   count:int ->
   min_epoch:int ->
   max_epoch:int ->
-  keep_epochs:int ->
+  keep_epochs:int option ->
   split_epoch:int option ->
   gc_enabled:bool ->
   gc_running:bool ->
@@ -238,11 +239,14 @@ val pvac_already_registered :
   Yojson.Safe.t
 
 val pvac_status :
+  payments:Yojson.Safe.t ->
   addr:string ->
   Octra_core.Pvac_registry.status ->
   Yojson.Safe.t
 
 val pvac_migration_status :
+  ?entry:(string * string) ->
+  bft_rules:Octra_core.Rule_graph.t option ->
   keyed:bool ->
   addr:string ->
   cipher:string ->
@@ -330,7 +334,8 @@ val total_transactions :
 val submit_accepted :
   tx_hash:string ->
   nonce:int ->
-  ou_cost:Z.t ->
+  ou_cost:Z.t option ->
+  parent:int option ->
   Yojson.Safe.t
 
 val private_transfer_pending :

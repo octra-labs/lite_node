@@ -108,7 +108,7 @@ let run deps ctx =
   cleanup deps ctx;
   notify deps ctx
 
-let node_deps refs =
+let node_deps ?at refs =
   {
     trace = (fun event -> Log.trace "epoch" "%s" event);
     log_deferred = (fun count ->
@@ -136,7 +136,7 @@ let node_deps refs =
       Staging.expire_old ~confirmed_nonce:refs.confirmed_nonce ());
     save_drops = refs.save_drops;
     cleanup_dropped = Staging.cleanup_dropped;
-    sweep_low_fee = (fun () -> ignore (Node_rest_facade.sweep_low_fee_stealth ()));
+    sweep_low_fee = (fun () -> ignore (Node_rest_facade.sweep_low_fee_stealth ?at ()));
     retain_live_preverify = (fun () ->
       let live hash = Option.is_some (Staging.find_by_hash hash) in
       Preverify_cache.retain live;
@@ -154,5 +154,6 @@ let node_deps refs =
       | None -> Lwt.return_unit);
   }
 
-let run_node refs ctx =
-  run (node_deps refs) ctx
+let run_node ?rules refs ctx =
+  let at = Option.map (fun graph -> graph, Int64.succ (Int64.of_int ctx.epoch_id)) rules in
+  run (node_deps ?at refs) ctx

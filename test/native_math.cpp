@@ -11,6 +11,7 @@
 #include <new>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #ifdef PVAC_C_API
 #include "pvac_c_api.h"
 #endif
@@ -144,6 +145,20 @@ void shake_case(const std::vector<uint8_t>& input, const std::string& expected) 
 }
 
 void shake_cases() {
+    const std::vector<std::pair<size_t, std::string>> cases = {
+        {87, "4aaa10abade46026e2d2b741c89c5c3937123bbfa31f95c81cdb7356cda8b7f3d94de2b6364b3af7ee85cf3b90b159828dd2d76e2e499449d9ebd7f08176b417"},
+        {135, "872c7d7192a9d1a5d23b15f25b7f5530684bb1bac638e286681b3c3953a3b97faf76182bd131dfdae1a78c6d47e4b9c9e4be1b4a48e8188c3dcdacfe14311799"},
+        {136, "ed4a017052e2d4063658818d54f2a1b8c17afe879363f50437b0592e7319fd8eede65e9de766f3bd0e51adaa2855009fc1b0e7230633290a138a66a8bf791605"},
+        {137, "afd9177d8c6dda1cebc6411cf5a693c9481401bcad12dd898b3e33128bfafd5d1a7d1cd3f807152b5b18a3db2f38594b0f9b0d4b157e2aeac4d0eda287788c90"},
+        {271, "d93d9d6c056d3f0bb4844c0032104fdaacfe7072221b23456052bfe03955466d2343455529327536b88aa2f359eca5393eb09af5b394d1ff28d994a8779efdfa"},
+        {272, "ec39656072ed77af6e2bd0f92527d1274419ff009fc345f9420a46ad5caa7ebc64926019d6e218583ad9408d88962dea1fd58596b038b1234321bf9615641ed7"},
+        {273, "f1d392a9d7ca07be684bdd9130d70c576db5af47021cac7d1ee2c4e94170d3f047b6b212fe58911e1426885d8b9688ef90ced4babd71c26546f16fa338c04c8d"}
+    };
+    for (const auto& item : cases) {
+        std::vector<uint8_t> input(item.first);
+        for (size_t i = 0; i < input.size(); ++i) input[i] = (i * 17 + 3) % 256;
+        shake_case(input, item.second);
+    }
     for (int i = 0; i < 64; ++i) {
         const auto x = uint64_t{1} << i;
         check(pvac::Shake256::rotl(x, 0) == x, "rotation zero");

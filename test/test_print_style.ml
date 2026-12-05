@@ -56,6 +56,9 @@ let wire path text =
   | "test_pvac_verify_worker.ml",
     "{\"schema\":\"octra_pvac_verify\",\"request_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"accepted\":true,\"reason\":\"\"}" -> true
   | "test_store_lock.ml", "ready" -> true
+  | "test_time_ready.ml", ("%s %d %s %s\n" | "%d %s\n")
+  | "test_output_sends.ml", "%d %s %d\n"
+  | "wallet_peers.ml", ("accepted" | "closed") -> true
   | _ -> false
 
 let name value =
@@ -81,15 +84,16 @@ let errors path tree =
      | Pexp_constant (Pconst_string (text, _, _)) when refused_word text ->
        rows := (value.pexp_loc.loc_start.pos_lnum, "literal_name") :: !rows
      | Pexp_apply ({pexp_desc = Pexp_ident name; _}, (_, arg) :: _) ->
-       let diagnostic = match name.txt with
-         | Longident.Lident ("print_endline" | "prerr_endline") -> true
-         | Longident.Ldot (Longident.Lident "Printf", ("printf" | "eprintf")) -> true
+       let invalid text = match name.txt with
+         | Longident.Lident "print_endline" | Longident.Ldot (Longident.Lident "Printf", "printf") ->
+           not (format text || wire path text)
+         | Longident.Lident "prerr_endline" | Longident.Ldot (Longident.Lident "Printf", "eprintf") ->
+           not (format text)
          | _ -> false
        in
        (match arg.pexp_desc with
-        | Pexp_constant (Pconst_string (text, _, _)) when diagnostic ->
-          if not (wire path text || format text) then
-            rows := (arg.pexp_loc.loc_start.pos_lnum, "print_format") :: !rows
+        | Pexp_constant (Pconst_string (text, _, _)) when invalid text ->
+          rows := (arg.pexp_loc.loc_start.pos_lnum, "print_format") :: !rows
         | _ -> ())
      | _ -> ());
     Ast_iterator.default_iterator.expr self value
@@ -129,6 +133,19 @@ let check_cases () =
   let ipc = ast "let () = print_endline \"ready\"" in
   if errors "test_store_lock.ml" ipc <> [] || errors "case.ml" ipc = [] then
     failwith "ipc selection differs";
+  List.iter (fun (path, source) ->
+    let row = ast source in
+    if errors path row <> [] || errors "case.ml" row <> [1, "print_format"] then
+      failwith ("wire result differs for " ^ path))
+    ["test_time_ready.ml", "let () = Printf.printf \"%s %d %s %s\\n\"";
+     "test_time_ready.ml", "let () = Printf.printf \"%d %s\\n\"";
+     "test_output_sends.ml", "let () = Printf.printf \"%d %s %d\\n\"";
+     "wallet_peers.ml", "let () = print_endline \"accepted\"";
+     "wallet_peers.ml", "let () = print_endline \"closed\""];
+  if errors "wallet_peers.ml" (ast "let () = print_endline \"opened\"") <> [1, "print_format"] then
+    failwith "unknown peer result accepted";
+  if errors "wallet_peers.ml" (ast "let () = prerr_endline \"closed\"") <> [1, "print_format"] then
+    failwith "peer diagnostic accepted as a reply";
   let literal = ast ("let case = \"fixt" ^ "\\117re\"") in
   if errors "case.ml" literal <> [1, "literal_name"] then
     failwith "escaped name accepted";
@@ -142,14 +159,19 @@ let check_cases () =
 
 let () =
   check_cases ();
+  let paths = match Array.to_list Sys.argv with
+    | _ :: "--sources" :: files -> List.filter (fun file -> Filename.check_suffix file ".ml") files
+    | _ :: files -> files
+    | [] -> [] in
+  if paths = [] then failwith "no test source selected";
   let failed = ref false in
-  Array.iteri (fun index path -> if index > 0 then
+  List.iter (fun path ->
     let channel = open_in_bin path in
     let tree = Fun.protect ~finally:(fun () -> close_in channel)
       (fun () -> parse path channel) in
     List.iter (fun (line, reason) ->
       failed := true;
       Printf.eprintf "status = fail check = print_style path = %s line = %d reason = %s\n%!" path line reason)
-      (errors path tree)) Sys.argv;
+      (errors path tree)) paths;
   if !failed then exit 1;
-  Printf.printf "status = pass test = print_style files = %d\n%!" (Array.length Sys.argv - 1)
+  Printf.printf "status = pass test = print_style files = %d\n%!" (List.length paths)

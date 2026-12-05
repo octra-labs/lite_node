@@ -160,7 +160,7 @@ let rule_store dir mode offset =
     let vote = {vote with C.signature = H.sign_ed25519 ~priv_raw:private_raw ~msg:(H.vote_sign_bytes vote)} in
     let certificate = C.{chain_id; epoch_id = header.epoch_id; commit_round = 0;
       header; proposal_id; precommits = [vote]} in
-    let floor = Octra_core.History_floor.create ~chain_id ~epoch:floor_epoch
+    let floor = Octra_core.History_floor.create ~rules:None ~chain_id ~epoch:floor_epoch
       ~state_root:floor_root ~ledger_state_root ~txid_hi:0L ~config_hash
       ~validator_set_hash:(Octra_consensus.C_config.validator_set_hash validators |> hex)
       ~epoch_index_hash:index_hash ~epoch_index_root:index_root

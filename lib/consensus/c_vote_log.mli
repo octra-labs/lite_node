@@ -69,6 +69,9 @@ val find_statement :
   proposal_id:string ->
   (C_types.vote option, string) result
 
+val read_resume : collect:bool -> t -> chain_id:string -> validator:string -> epoch_id:int64 ->
+  (int option * C_types.vote list, string) result
+
 val max_round :
   t ->
   chain_id:string ->
@@ -79,6 +82,8 @@ val max_round :
 val round_votes :
   t -> chain_id:string -> validator:string -> epoch_id:int64 -> round:int ->
   (C_types.vote list, string) result
+
+val opening_votes : data_dir:string -> chain_id:string -> epoch_id:int64 -> (C_types.vote list, string) result
 
 val prune :
   t ->

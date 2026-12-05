@@ -178,7 +178,7 @@ let check_queue_view () =
       ?queue_state
       ~decode_message:(fun text -> text)
       ~hash
-      (View.Lookup_pending value)
+      (View.Lookup_pending (Exact value))
     |> Result.get_ok
   in
   match response with

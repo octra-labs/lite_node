@@ -63,6 +63,7 @@ val notify :
   (Octra_consensus.C_types.vote * Octra_consensus.C_types.parent_commit) option ->
   check
 val wake : t -> head:int -> check
-val create : ?observe:(observation -> unit) -> ?batch:(unit -> bool) -> deps -> t
+val create : ?observe:(observation -> unit) -> ?batch:(int64 -> (bool, string) result) ->
+  ?first_ready:(int64 -> bool) -> ?cfg:(int64 -> Octra_core.Set_fold.cfg) -> deps -> t
 val stats : t -> stats Lwt.t
 val shutdown : t -> unit Lwt.t

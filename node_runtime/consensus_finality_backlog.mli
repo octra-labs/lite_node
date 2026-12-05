@@ -21,7 +21,7 @@ type deps = {
   store_bundle :
     proposal_id:string ->
     tx_hashes:string list ->
-    txs:Octra_core.Transaction.t list ->
+    txs:Octra_core.Transaction.request list ->
     receipts_json:string list ->
     unit;
   set_consensus_finalized : bool -> unit;

@@ -8,7 +8,7 @@ exception Invalid_cut of string
 
 let require label condition = if not condition then raise (Invalid_cut label)
 
-let verify ~head ~index ~txlog ~epochlog =
+let inspect ~range ~rules ~head ~index ~txlog ~epochlog =
   try
     let result = Lmdb.Txn.go Lmdb.Ro index.Index.env (fun txn ->
       let read map key =
@@ -24,7 +24,8 @@ let verify ~head ~index ~txlog ~epochlog =
               (segment >= 0 && offset >= Txlog.header_size && length >= 8
                && length <= Txlog.max_record_len && epoch >= 0
                && Index.encode_tx_loc ~seg_id:segment ~offset ~len:length ~epoch_id:epoch = bytes);
-            let total = if epoch <= head.Head.epoch_id then total + 1 else total in
+            let inherited = Option.fold ~none:false ~some:(fun r -> epoch <= r.Stopped_files.head.epoch_id) range in
+            let total = if not inherited && epoch <= head.Head.epoch_id then total + 1 else total in
             count total (try Some (Lmdb.Cursor.next cursor) with Not_found -> None) in
         count 0 (try Some (Lmdb.Cursor.first cursor) with Not_found -> None)) in
       let references = Lmdb.Cursor.go Lmdb.Ro index.txid_loc ~txn (fun cursor ->
@@ -38,7 +39,8 @@ let verify ~head ~index ~txlog ~epochlog =
               (segment >= 0 && offset >= Txlog.header_size && length >= 8
                && length <= Txlog.max_record_len
                && Index.encode_txid_loc ~seg_id:segment ~offset ~len:length = bytes);
-            let total = if txid <= head.Head.txid_hi then total + 1 else total in
+            let inherited = Option.fold ~none:false ~some:(fun r -> txid <= r.Stopped_files.head.txid_hi) range in
+            let total = if not inherited && txid <= head.Head.txid_hi then total + 1 else total in
             count total (try Some (Lmdb.Cursor.next cursor) with Not_found -> None) in
         count 0 (try Some (Lmdb.Cursor.first cursor) with Not_found -> None)) in
       require "retained transaction index counts differ" (hashes = references);
@@ -46,10 +48,12 @@ let verify ~head ~index ~txlog ~epochlog =
         read_meta = read index.meta;
         write_hash = (fun _ _ -> raise (Invalid_cut "committed transaction hash index is missing"));
         hash_count = (fun () -> hashes)} in
-      Committed_history.verify ~end_at_head:true io ~head:(Some head)
+      Committed_history.verify ?range ?rules ~end_at_head:true io ~head:(Some head)
         ~max_epoch:head.epoch_id ~txlog ~epochlog) in
     match result with
     | Some (Ok _) -> Ok ()
     | Some (Error reason) -> Error reason
     | None -> Error "index read transaction returned no result"
   with Invalid_cut reason -> Error reason
+
+let verify = inspect ~range:None

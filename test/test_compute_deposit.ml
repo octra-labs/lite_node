@@ -202,7 +202,7 @@ let test_epoch_fee () =
       proposer_addr = address coordinator; validator_addrs = []; validator_pubkeys = [];
       prev_state_root = ""; ready_state_root_at = None; ready_max_lag = 0} in
     let backend = Epoch.make_live_backend ~emission_policy:Octra_core.Emission_policy.Guard
-      ~emission_schedule:Octra_core.Emission_schedule.Inactive
+      ~emission_schedule:Octra_core.Emission_schedule.inactive
       ~validator_policy:Octra_core.Validator_policy.Inactive ~legacy_total_supply:"50000"
       store ledger in
     let result = run (Epoch.run ~backend ~env ~txs:[tx]
@@ -769,7 +769,7 @@ let test_epoch_transfer () =
     let fold height = Result.map (fun context -> Epoch.{context with
       vm_bytes = Rule.vm_bytes_at ~chain_id ~epoch:height}) (Epoch.prior_fold height) in
     let backend = Epoch.make_live_backend ~fold ~emission_policy:Octra_core.Emission_policy.Guard
-      ~emission_schedule:Octra_core.Emission_schedule.Inactive
+      ~emission_schedule:Octra_core.Emission_schedule.inactive
       ~validator_policy:Octra_core.Validator_policy.Inactive ~legacy_total_supply:"50000" store ledger in
     let env = Epoch.{chain_id; epoch_id = epoch; epoch_ts = 420.; proposer_addr = address coordinator;
       validator_addrs = []; validator_pubkeys = []; prev_state_root = "";

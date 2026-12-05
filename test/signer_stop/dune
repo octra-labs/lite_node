@@ -1,0 +1,4 @@
+(library
+ (name signer_commit_step)
+ (implements commit_step)
+ (libraries unix))

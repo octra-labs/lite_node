@@ -4,14 +4,15 @@
 module Ids = Map.Make (Int64)
 module Parts = Octra_bootstrap.Range_part
 
+type origin = Assigned | Historical of (string * string) list * int option
+
 type query = {
   from_epoch : int64;
   max_epochs : int;
   part : int option;
   hash : string option;
   head : Octra_core.Head_manifest.t option;
-  pubkeys : (string * string) list;
-  activation : int option;
+  origin : origin;
 }
 
 type loaded = {

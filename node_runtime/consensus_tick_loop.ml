@@ -9,7 +9,7 @@ type deps = {
   current_epoch : unit -> int;
   consensus_finalized : unit -> bool;
   find_finalized : int -> Octra_consensus.C_types.finalize option;
-  cached_bundle_for_pid : string -> bool;
+  has_body : Octra_consensus.C_types.epoch_header -> bool;
   header_has_empty_bundle : Octra_consensus.C_types.epoch_header -> bool;
   store_empty_bundle_for_header : Octra_consensus.C_types.epoch_header -> unit;
   queue_missing_bundle : target_epoch:int64 -> reason:string -> unit;
@@ -48,7 +48,7 @@ let tick_state (deps : deps) ~consensus_mode ~current_epoch =
     ~consensus_finalized:(deps.consensus_finalized ())
     ~current_epoch
     ~find_finalized:deps.find_finalized
-    ~cached_bundle_for_pid:deps.cached_bundle_for_pid
+    ~has_body:deps.has_body
     ~header_has_empty_bundle:deps.header_has_empty_bundle
 
 let store_empty_bundle (deps : deps) prepared =
@@ -113,8 +113,7 @@ let node_deps runtime =
     current_epoch = (fun () -> !(runtime.current_epoch));
     consensus_finalized = (fun () -> !(runtime.consensus_finalized));
     find_finalized = runtime.finality.find_finalized;
-    cached_bundle_for_pid = (fun pid ->
-      runtime.bundle.cached_bundle pid <> None);
+    has_body = (fun header -> Option.is_some (runtime.bundle.cached_bundle header));
     header_has_empty_bundle = runtime.bundle.header_has_empty_bundle;
     store_empty_bundle_for_header = runtime.bundle.store_empty_bundle;
     queue_missing_bundle = runtime.queue_missing_bundle;

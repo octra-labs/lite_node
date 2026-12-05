@@ -997,7 +997,7 @@ let trim_error msg =
   if String.length msg <= 256 then msg
   else String.sub msg 0 256
 
-let decode_image ?(view = false) ?(active = true) raw =
+let decode_image ?(view = false) ?(active = true) ?(stored = false) raw =
   try
     let s = Bytes.of_string raw in
     let len = Bytes.length s in
@@ -1056,7 +1056,7 @@ let decode_image ?(view = false) ?(active = true) raw =
         code.(pc) <- instr;
         cells.(pc) <- { pc; at; size = next - at })
       code;
-    if !pos <> len then
+    if !pos <> len && not (stored && !pos < len) then
       if active then
         failwith (Printf.sprintf "OCTB trailing bytes: %d" (len - !pos))
       else

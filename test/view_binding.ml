@@ -140,21 +140,21 @@ let run path =
           ~workflow_json:Update.yojson_of_t
       | _ -> assert false in
     let read ?snapshot name key =
-      V.Contract.run_s (load ?snapshot name key) in
+      V.Program.run_s (load ?snapshot name key) in
     let direct name key =
       let module Exec = Octra_circle_runtime.Circle_exec in
       match name with
       | "balance_binding" ->
-        V.Contract.run_s (Exec.read_balance_binding store circle_id key)
+        V.Program.run_s (Exec.read_balance_binding store circle_id key)
         |> Balance.yojson_of_t
       | "register_binding" ->
-        V.Contract.run_s (Exec.read_register_binding store circle_id key)
+        V.Program.run_s (Exec.read_register_binding store circle_id key)
         |> Register.yojson_of_t
       | "balance_workflow" ->
-        V.Contract.run_s (Exec.read_balance_workflow store circle_id key)
+        V.Program.run_s (Exec.read_balance_workflow store circle_id key)
         |> Flow.yojson_of_t
       | "register_workflow" ->
-        V.Contract.run_s (Exec.read_register_workflow store circle_id key)
+        V.Program.run_s (Exec.read_register_workflow store circle_id key)
         |> Update.yojson_of_t
       | _ -> assert false in
     let routes = Read.dispatch Read.{
@@ -168,8 +168,8 @@ let run path =
     let query route params = Lwt_main.run ((List.assoc route routes) params store) in
     List.iter (fun (name, alias, field, key) ->
       List.iter (fun route ->
-        V.Contract.run_s (put 50 first);
-        V.Contract.run_s (S.commit_epoch_batch store "binding seed");
+        V.Program.run_s (put 50 first);
+        V.Program.run_s (S.commit_epoch_batch store "binding seed");
         let saved = read name key in
         expect "binding saved read failed" (Result.is_ok saved);
         expect "binding saved RPC failed" (query route (signed first name key) = saved);
@@ -187,26 +187,26 @@ let run path =
           expect "binding RPC accepted raw reference signature" (Result.is_error
             (query route (signed first name spelling)))
         end;
-        V.Contract.run_s (put 80 first);
+        V.Program.run_s (put 80 first);
         expect "binding live control did not change data" (read name key <> saved);
         expect "binding direct batch reader changed default"
           (direct name key = Yojson.Safe.Util.member name (Result.get_ok (read name key)));
         expect "binding RPC read pending root" (query route (signed first name key) = saved);
-        let snapshot = V.Contract.run_s (S.capture_read_snapshot store) |> Result.get_ok in
+        let snapshot = V.Program.run_s (S.capture_read_snapshot store) |> Result.get_ok in
         expect "binding direct snapshot read pending data" (read ~snapshot name key = saved);
         S.abort_epoch_batch store;
-        V.Contract.run_s (put 80 second);
+        V.Program.run_s (put 80 second);
         expect "binding RPC refused saved owner" (query route (signed first name key) = saved);
         expect "binding RPC accepted pending owner" (Result.is_error (query route (signed second name key)));
-        V.Contract.run_s (S.commit_epoch_batch store "binding next");
+        V.Program.run_s (S.commit_epoch_batch store "binding next");
         let next = read name key in
-        V.Contract.run_s (put 90 first);
+        V.Program.run_s (put 90 first);
         expect "binding RPC reused old owner" (Result.is_error (query route (signed first name key)));
         expect "binding RPC missed committed data" (query route (signed second name key) = next);
         S.abort_epoch_batch store;
-        V.Contract.run_s (put 50 first);
-        V.Contract.run_s (S.commit_epoch_batch store "binding race seed");
-        let snapshot = V.Contract.run_s (S.capture_read_snapshot store) |> Result.get_ok in
+        V.Program.run_s (put 50 first);
+        V.Program.run_s (S.commit_epoch_batch store "binding race seed");
+        let snapshot = V.Program.run_s (S.capture_read_snapshot store) |> Result.get_ok in
         let changed =
           Read.with_owner_validated_subject_auth ~snapshot store (signed first name key)
             ~field ~op:("octra_circle_" ^ name)
@@ -218,7 +218,7 @@ let run path =
               let* () = S.commit_epoch_batch store "binding race commit" in
               load ~snapshot name subject) in
         expect "binding read crossed commit after owner check"
-          (V.Contract.run_s changed = saved);
+          (V.Program.run_s changed = saved);
         expect "binding race did not commit" (read name key <> saved);
         List.iter (fun public ->
           expect "public binding RPC disclosed data" (Result.is_error
@@ -226,10 +226,10 @@ let run path =
           ["circle_" ^ name; "octra_circle" ^ alias])
         ["circle_" ^ name ^ "_auth"; "octra_circle" ^ alias ^ "Auth"]) cases;
     List.iter (fun (name, alias, _, key) ->
-      V.Contract.run_s (put 50 first);
-      let _ = V.Contract.run_s
+      V.Program.run_s (put 50 first);
+      let _ = V.Program.run_s
         (S.save_circle_stable_storage store circle_id (Hashtbl.create 0)) in
-      V.Contract.run_s (S.commit_epoch_batch store "binding empty");
+      V.Program.run_s (S.commit_epoch_batch store "binding empty");
       let empty = read name key in
       let body = Result.get_ok empty in
       expect "binding absent record became materialized"
@@ -239,7 +239,7 @@ let run path =
       List.iter (fun route ->
         expect "binding RPC changed empty response" (query route (signed first name key) = empty))
         ["circle_" ^ name ^ "_auth"; "octra_circle" ^ alias ^ "Auth"];
-      V.Contract.run_s (put 80 first);
+      V.Program.run_s (put 80 first);
       expect "binding RPC exposed pending record after absent record"
         (query ("circle_" ^ name ^ "_auth") (signed first name key) = empty);
       S.abort_epoch_batch store) cases;
@@ -250,8 +250,8 @@ let run path =
       Flow.status_key workflow_ref, "ready";
       Update.status_key workflow_ref, "ready";
     ];
-    V.Contract.run_s (put ~data:partial 50 first);
-    V.Contract.run_s (S.commit_epoch_batch store "binding partial");
+    V.Program.run_s (put ~data:partial 50 first);
+    V.Program.run_s (S.commit_epoch_batch store "binding partial");
     List.iter (fun (name, _, _, key) ->
       let saved = read name key in
       let body = Result.get_ok saved in
@@ -262,11 +262,11 @@ let run path =
           (Yojson.Safe.Util.member "descriptor_materialized" body = `Bool false);
       expect "binding RPC changed partial response"
         (query ("circle_" ^ name ^ "_auth") (signed first name key) = saved)) cases;
-    V.Contract.run_s (S.set_meta store "last_epoch" (Int64.to_string Int64.max_int));
+    V.Program.run_s (S.set_meta store "last_epoch" (Int64.to_string Int64.max_int));
     List.iter (fun (name, _, _, key) ->
       expect "binding RPC limited unused epoch conversion"
         (query ("circle_" ^ name ^ "_auth") (signed first name key) = read name key)) cases;
-    V.Contract.run_s (S.set_meta store "last_epoch" "not an epoch");
+    V.Program.run_s (S.set_meta store "last_epoch" "not an epoch");
     List.iter (fun (name, _, _, key) ->
       expect "binding RPC ignored missing committed epoch" (Result.is_error
         (query ("circle_" ^ name ^ "_auth") (signed first name key)))) cases)

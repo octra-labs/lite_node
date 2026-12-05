@@ -2,7 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 type 'prepared binding =
-  | Bound of 'prepared
+  | Prepared of 'prepared
   | Source_changed
   | Source_invalid of string
 
@@ -25,6 +25,12 @@ type ('artifact, 'prepared) deps = {
 
 type ('artifact, 'prepared) t
 
+type 'artifact reserve = {
+  slots : int;
+  bytes : int;
+  size : 'artifact -> int option;
+}
+
 type stats = {
   pending : int;
   queued : int;
@@ -38,6 +44,7 @@ val create :
   ?max_running:int ->
   ?max_queued:int ->
   ?max_complete:int ->
+  ?reserve:'artifact reserve ->
   ('artifact, 'prepared) deps ->
   ('artifact, 'prepared) t
 

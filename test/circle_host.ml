@@ -21,46 +21,24 @@ let circle = "oct" ^ String.make 44 '3'
 let response = "OCWS1\003\000\000\000\0017"
 let monotonic_clock () = Int64.to_float (Mtime_clock.elapsed_ns ()) /. 1e9
 
-let code () =
-  let request = Core.Circle_wasm_codec.encode_request ~method_name:"call_value" [] |> P.unwrap in
-  let byte value = String.make 1 (Char.chr value) in
-  let rec number limit value =
-    if value < limit then byte value
-    else byte ((value land 127) lor 128) ^ number limit (value lsr 7) in
-  let size = number 128 in
-  let string value = size (String.length value) ^ value in
-  let vector values = size (List.length values) ^ String.concat "" values in
-  let section tag value = byte tag ^ string value in
-  let const value = "\065" ^ number 64 value in
-  let export name kind index = string name ^ byte kind ^ size index in
-  let data = request ^ "paid" in
-  let update = const 0 ^ const (String.length request) ^ const 1024 ^ const 64
-    ^ "\016\000\033\002"
-    ^ const (String.length request) ^ const 4 ^ const 1024 ^ "\032\002\016\001\026"
-    ^ const 1024 ^ "\032\002\016\002\026" ^ const 0 in
-  String.concat "" [
-    "\000asm\001\000\000\000";
-    section 1 (vector ["\096\004\127\127\127\127\001\127";
-      "\096\002\127\127\001\127"; "\096\001\127\001\127"]);
-    section 2 (vector [string "octra" ^ string "host_circle_invoke" ^ "\000\000";
-      string "octra" ^ string "host_kv_put" ^ "\000\000";
-      string "octra" ^ string "host_response_write" ^ "\000\001"]);
-    section 3 (vector [size 2; size 1]);
-    section 5 (vector ["\001\001\001"]);
-    section 7 (vector [export "memory" 2 0; export "octra_alloc" 0 3;
-      export "octra_update" 0 4]);
-    section 10 (vector [string ("\000" ^ const 4096 ^ "\011");
-      string ("\001\001\127" ^ update ^ "\011")]);
-    section 11 (vector ["\000\065\000\011" ^ string data]);
-  ]
+let memory_idle () =
+  Core.Compute_memory.stats Core.Compute_memory.shared =
+    Core.Compute_memory.{bytes = 0; speculative = 0; jobs = 0}
+
+let rec await_memory deadline =
+  if memory_idle () then Lwt.return_true
+  else
+    let left = deadline -. monotonic_clock () in
+    if left <= 0. then Lwt.return_false
+    else Lwt.bind (Lwt_unix.sleep (min left 0.02)) (fun () -> await_memory deadline)
 
 let measure action =
-  let before = Core.Compute_memory.stats Core.Compute_memory.shared in
+  P.expect "host block started with memory tickets" (memory_idle ());
   let started = monotonic_clock () in
   let result = action () in
   let elapsed = monotonic_clock () -. started in
   P.expect "host block retained memory tickets"
-    (Core.Compute_memory.stats Core.Compute_memory.shared = before);
+    (Lwt_main.run (await_memory (monotonic_clock () +. 15.)));
   P.expect "host block retained child"
     (List.sort compare (Core.Proof_frame.children (Unix.getpid ()))
       = List.sort compare (Core.Proof_keeper.processes ()));
@@ -143,8 +121,8 @@ let seed ?wasm ?(epoch = epoch) ?(fee = 100_000) ?(values = [])
     "total_supply", Z.to_string (L.get_total_supply ledger); "emission_remaining", "0";
   ];
   P.seed_execution store (epoch - 1);
-  ignore (P.install store caller.address circle Core.Circles.Wasm_v1
-    (Option.value wasm ~default:(code ())));
+  ignore (P.install store caller.address circle Core.Circles.Wasm
+    (Option.value wasm ~default:(P.callback_code ())));
   if Option.is_some wasm then begin
     let storage = Lwt_main.run (S.load_circle_stable_storage store circle) |> P.unwrap in
     List.iter (fun key -> Hashtbl.replace storage key "any_registered")
@@ -169,7 +147,7 @@ let seed ?wasm ?(epoch = epoch) ?(fee = 100_000) ?(values = [])
   let state_root = R.Eic.folded_state_root ~ledger_state_root:root ~epoch_index_root in
   let parent = signed_parent ~state_root:(P.root_raw state_root)
     (Int64.of_int (epoch - 1)) validators in
-  let floor = Core.History_floor.create ~chain_id:P.chain ~epoch:(epoch - 1)
+  let floor = Core.History_floor.create ~rules:None ~chain_id:P.chain ~epoch:(epoch - 1)
     ~state_root ~ledger_state_root:root ~txid_hi:0L ~config_hash:P.config
     ~validator_set_hash:(N.Text.raw_to_hex
       (Octra_consensus.C_config.validator_set_hash parent.validator_set))
@@ -210,7 +188,7 @@ let cost ~request ~accepted dir =
     let wasm = P.host_code ~request ~checked:true ~stored:true () in
     let head, env, rules, parent, ledger, txs = seed ~wasm ~epoch:2_000_000 ~fee:20_000_000
       ~values:(P.host_inputs request) ~method_name:"fhe_verify_bound"
-      ~proof_policy:Core.Circle_hfhe_policy.verify_bound_mode_key dir chaindata store in
+      ~proof_policy:Core.Circle_hfhe_policy.verify_keyed_mode_key dir chaindata store in
     let txs = List.filter (fun tx -> tx.T.op_type = T.CircleCall) txs in
     P.expect "cost call count differs" (List.length txs = 1);
     let root = R.HM.ledger_state_root head in
@@ -312,7 +290,7 @@ let prepare ?request ?resume ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut
         ~epoch:seed_epoch ~fee ~values:(P.host_inputs (String.concat "" (request :: following)))
         ~method_name:(if range then "fhe_verify_range" else "fhe_verify_bound")
         ~proof_policy:(if range then Core.Circle_hfhe_policy.verify_range_mode_key
-          else Core.Circle_hfhe_policy.verify_bound_mode_key) dir chaindata store in
+          else Core.Circle_hfhe_policy.verify_keyed_mode_key) dir chaindata store in
   let epoch = env.Core.Epoch_exec.epoch_id in
   let root = R.HM.ledger_state_root head in
   let head_epoch = Int64.of_int head.epoch_id in
@@ -325,7 +303,7 @@ let prepare ?request ?resume ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut
     |> List.map (fun tx ->
       let hash = T.hash tx in
       tx, account tx.from, Core.Tx_staging.queue_state ~confirmed:0 hash,
-        R.SC.get_tx_by_hash chaindata hash, R.SC.get_contract_receipt chaindata ~tx_hash:hash) in
+        R.SC.get_tx_by_hash chaindata hash, R.SC.get_program_receipt chaindata ~tx_hash:hash) in
   let caps = N.Startup_runtime_limits.proposal_limits
     {int_value = (fun _ value -> value); opt = (fun _ -> None)}
     ~default_max_ou:Core.Tx_staging.max_ou_per_epoch in
@@ -348,7 +326,7 @@ let prepare ?request ?resume ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut
   let backend = Preview.node_backend ~program_trust:Octra_vm.Program_trust.empty ~rules
     ~legacy_replay:Circle_store.legacy ~private_result_policy:Circle_store.result_policy
     ~max_fhe:1 ~max_stealth:1 store ledger in
-  let runtime = Preview.{chain_id = P.chain; program_trust = Octra_vm.Program_trust.empty; backend;
+  let runtime = Preview.{chain_id = P.chain; rules; backend;
     ready_state_root_at = Circle_store.ready_root; ready_max_lag = 0; warn = failwith} in
   let captures = ref [] in
   let captured_request = ref None in
@@ -391,8 +369,7 @@ let prepare ?request ?resume ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut
       if not queued then failwith "host block deferred transaction";
       P.unwrap (Core.Tx_staging.Preview.send (Hold {head = head_epoch; epoch; hash = T.hash tx}));
       held := T.hash tx :: !held);
-    store_bundle = (fun ~proposal_id:_ ~tx_hashes ~txs ~receipts_json ->
-      saved := Some (tx_hashes, txs, receipts_json))} in
+    publish_bundle = (fun block -> saved := Some (block.tx_hashes, block.txs, block.receipts_json); Ok ())} in
   let propose clock = Lwt_main.run
     (C.make_proposal ~clock ~prepare deps ~chain_id:P.chain ~root_to_raw32:P.root_raw
       ~limits:caps ~epoch_id:(Int64.of_int epoch)) in
@@ -429,7 +406,7 @@ let prepare ?request ?resume ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut
       P.expect "omitted proof changed account" (account tx.from = prior);
       P.expect "omitted proof changed history" (R.SC.get_tx_by_hash chaindata hash = history);
       P.expect "omitted proof changed receipt"
-        (R.SC.get_contract_receipt chaindata ~tx_hash:hash = receipt);
+        (R.SC.get_program_receipt chaindata ~tx_hash:hash = receipt);
       let current = Core.Tx_staging.queue_state ~confirmed:0 hash in
       if outcome = `Renew then P.expect "proof renewal changed allowance"
         (match queue, current with
@@ -470,7 +447,7 @@ let prepare ?request ?resume ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut
     previous_epoch_ts = (fun _ -> Some (env.epoch_ts -. 10.));
     validator_pubkeys = (fun _ -> env.validator_pubkeys);
     validate_preverify_once = checked; preview = Preview.run runtime;
-    cached_bundle = (fun ~proposal_id:_ -> if accepted then None else
+    cached_bundle = (fun ~header:_ -> if accepted then None else
       let outcomes = Core.Tx_outcome.split receipts |> P.unwrap in
       Some N.Consensus_bundle_fetch.{txs = confirmed; receipts_json = receipts; rejections = outcomes.rejections});
     query_bundle = (fun ~epoch_id:_ ~proposal_id:_ ~validate:_ -> failwith "host block requested remote bundle");
@@ -563,7 +540,7 @@ let inspect dir (sample : Circle_store.sample) header =
     P.expect "host block supply differs"
       (Lwt_main.run (S.get_meta store "total_supply") = Some (Z.to_string (Z.mul initial (Z.of_int 7))));
     let call = List.find (fun tx -> tx.T.op_type = T.CircleCall) sample.txs in
-    let receipt = R.SC.get_contract_receipt chaindata ~tx_hash:(T.hash call) |> Option.get in
+    let receipt = R.SC.get_program_receipt chaindata ~tx_hash:(T.hash call) |> Option.get in
     let effort = Yojson.Safe.Util.(receipt |> member "effort" |> to_int) in
     P.expect "host block receipt effort invalid" (effort > 0 && effort <= Core.Resource_lanes.vm_limit call.ou);
     P.expect "host block receipt differs" (receipt = `Assoc [
@@ -608,7 +585,7 @@ let cut ~held ~make_deps dir = R.with_stores dir (fun chaindata store ->
   let backend = Preview.node_backend ~program_trust:Octra_vm.Program_trust.empty ~rules
     ~legacy_replay:Circle_store.legacy ~private_result_policy:Circle_store.result_policy
     ~max_fhe:1 ~max_stealth:1 store ledger in
-  let runtime = Preview.{chain_id = P.chain; program_trust = Octra_vm.Program_trust.empty; backend;
+  let runtime = Preview.{chain_id = P.chain; rules; backend;
     ready_state_root_at = Circle_store.ready_root; ready_max_lag = 0; warn = failwith} in
   let captured = ref [] in
   let prepare request =
@@ -629,8 +606,7 @@ let cut ~held ~make_deps dir = R.with_stores dir (fun chaindata store ->
     hold_preview = (fun ~epoch tx -> P.unwrap (Core.Tx_staging.Preview.send
       (Hold {head = Int64.of_int head.epoch_id; epoch; hash = T.hash tx})));
     set_proposal = (fun txs hashes -> published := Some (txs, hashes));
-    store_bundle = (fun ~proposal_id:_ ~tx_hashes ~txs ~receipts_json ->
-      saved := Some (tx_hashes, txs, receipts_json))} in
+    publish_bundle = (fun block -> saved := Some (block.tx_hashes, block.txs, block.receipts_json); Ok ())} in
   let caps = N.Startup_runtime_limits.proposal_limits
     {int_value = (fun _ value -> value); opt = (fun _ -> None)}
     ~default_max_ou:Core.Tx_staging.max_ou_per_epoch in
@@ -800,35 +776,12 @@ let after_refusal ~make_deps ~verify_deps dir (sample : Circle_store.sample) =
   `Assoc ["hash", `String (T.hash payment); "epoch", `Int current.epoch_id;
     "txid_hi", `String (Int64.to_string current.txid_hi); "state_root", `String current.state_root]
 
-let range_inputs input =
-  let raw = In_channel.with_open_bin input In_channel.input_all in
-  P.expect "range input digest differs" (Digestif.SHA256.(to_hex (digest_string raw))
-    = "57fa6b9809d67f78c3414ac4f24807616951ef0e6b6b506ec9573a20485d35de");
-  In_channel.with_open_bin input (fun stream ->
-    let fields = List.map (fun name ->
-      let size = input_binary_int stream in
-      P.expect "range input too large" (size > 0 && size <= 8 * 1024 * 1024);
-      name, really_input_string stream size) ["key"; "cipher"; "proof"; "point"; "digest"] in
-    P.expect "range input has extra bytes" (match input_char stream with
-      | _ -> false | exception End_of_file -> true);
-    fields)
-
-let change_inner proof =
-  P.expect "range proof encoding differs" (String.length proof >= 366
-    && String.sub proof 0 6 = "PVAC\003\007");
-  let rounds = String.get_int64_le proof 358 in
-  P.expect "range proof rounds differ" (rounds = 19L);
-  let offset = 366 + (64 * Int64.to_int rounds) in
-  P.expect "range proof scalar missing" (String.length proof >= offset + 32);
-  let zero = String.make 32 '\000' in
-  let scalar = if String.sub proof offset 32 = zero then "\001" ^ String.sub zero 1 31 else zero in
-  String.sub proof 0 offset ^ scalar ^ String.sub proof (offset + 32) (String.length proof - offset - 32)
 
 let proof_path ?(retry = false) ?(calls = 1) ?(range = false) ?(cold = false) ?(accepted = true) ~make_deps ~verify_deps ~input ~output () =
   let open Yojson.Safe.Util in
   let controlled = retry && range && cold && accepted in
   let seed_base = if controlled then 2_000_100 else 2_000_000 in
-  let large = if range then range_inputs input else [] in
+  let large = if range then P.range_inputs input else [] in
   let samples = if range then [`Null] else begin
     let samples = Yojson.Safe.from_file input |> member "samples" |> to_list in
     P.expect "proof samples missing" (List.length samples = 16);
@@ -871,7 +824,7 @@ let proof_path ?(retry = false) ?(calls = 1) ?(range = false) ?(cold = false) ?(
   let encode sample =
     let key = read sample "key" and cipher = read sample "cipher" in
     let proof = read sample "proof" and point = read sample "point" in
-    let proof = if range && not accepted then change_inner proof else proof in
+    let proof = if range && not accepted then P.change_inner proof else proof in
     Core.Circle_wasm_codec.encode_request ~method_name:(if range then "fhe_verify_range" else "fhe_verify_bound")
       [`String (Base64.encode_exn key);
        `String (Core.Crypto.FheBalance.prefix ^ Base64.encode_exn cipher);
@@ -889,7 +842,7 @@ let proof_path ?(retry = false) ?(calls = 1) ?(range = false) ?(cold = false) ?(
     if retry then Core.Tx_staging.clear ();
     let before = Core.Proof_keeper.stats owner in
     let cut_hash = if not controlled then None else
-      let proof = Core.Pvac_verify_protocol.Range_bound {
+      let proof = Core.Pvac_verify_protocol.Range_keyed {
         pubkey = read sample "key";
         cipher = Core.Crypto.FheBalance.prefix ^ Base64.encode_exn (read sample "cipher");
         proof = Core.Crypto.FheBalance.range_proof_prefix ^ Base64.encode_exn (read sample "proof");
@@ -937,7 +890,7 @@ let proof_path ?(retry = false) ?(calls = 1) ?(range = false) ?(cold = false) ?(
         let caller = Lwt_main.run (S.get_account store call.from) |> Option.get in
         P.expect "proof cut charged caller" (caller.nonce = 0 && Z.equal caller.balance initial);
         P.expect "proof cut wrote transaction" (R.SC.get_tx_by_hash chaindata hash = None);
-        P.expect "proof cut wrote receipt" (R.SC.get_contract_receipt chaindata ~tx_hash:hash = None))
+        P.expect "proof cut wrote receipt" (R.SC.get_program_receipt chaindata ~tx_hash:hash = None))
     end;
     let (), applied = measure (fun () -> Circle_store.apply dir sample "complete" "success") in
     let head = Circle_store.inspect dir sample true in
@@ -991,7 +944,7 @@ let proof_path ?(retry = false) ?(calls = 1) ?(range = false) ?(cold = false) ?(
             P.expect "deferred proof charged caller" (account.nonce = 0 && Z.equal account.balance initial);
             P.expect "deferred proof wrote history" (R.SC.get_tx_by_hash chaindata (T.hash call) = None);
             P.expect "deferred proof wrote receipt"
-              (R.SC.get_contract_receipt chaindata ~tx_hash:(T.hash call) = None));
+              (R.SC.get_program_receipt chaindata ~tx_hash:(T.hash call) = None));
           let holds, after, windows = match outcome with
             | `Hold ->
               let holds = holds + 1 in

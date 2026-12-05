@@ -584,6 +584,20 @@ let check_credit_gap () =
   expect "gap nine loses rejoin progress"
     (not (Fold.allows cfg ~start:0L ~source:173L ~address:"octA" loss_two))
 
+let check_entry_fees () =
+  let cfg = Fold.participating in
+  let tx = Octra_core.Transaction.{from = "octA"; to_ = "octA"; amount = Z.zero; nonce = 1; ou = Z.zero;
+    timestamp = 0.; signature = ""; public_key = None; message = None; op_type = ValidatorReady; encrypted_data = None} in
+  let price = Octra_core.Transaction.ou_cost tx in
+  let series times = List.fold_left (fun state epoch -> credit_pulse epoch epoch state) Fold.empty times in
+  let first = List.init 8 (fun i -> Int64.of_int (100 + 8 * i)) in
+  let shortest = first @ [164L] in
+  let eligible source times = Fold.allows cfg ~start:0L ~source ~address:"octA" (series times) in
+  expect "nine paid marks do not fund a complete series"
+    (Z.equal (Z.mul price (Z.of_int (List.length shortest))) (Z.of_int 9000) && eligible 164L shortest);
+  expect "eight paid marks funded a complete series" (not (eligible 164L first));
+  expect "nine paid marks qualified across a gap" (not (eligible 165L (first @ [165L])))
+
 let check_credit_timely () =
   let epochs =
     List.init 17 (fun index -> Int64.of_int (100 + index * 4))
@@ -1197,6 +1211,46 @@ let check_change_epochs () =
       ("octE" :: addresses))
     [state; Fold.delay cfg ~at:190L state |> Result.get_ok]
 
+let check_seat_limit () =
+  let module E = Octra_core.Epoch_exec in
+  let module G = Octra_core.Rule_graph in
+  let module V = Octra_core.Validator_entry in
+  let cfg = {Fold.participating with max_members = 7} in
+  let terms = Octra_core.Set_terms.{min_bond = Z.one; max_validators = 4; exit_wait = 8L; exit_window = 4L; fold = cfg} in
+  let limits = V.{min_bond = terms.min_bond; max_validators = terms.max_validators; activation_delay = cfg.delay;
+    unbonding_epochs = terms.exit_wait} in
+  let policy = Octra_core.Validator_policy.{activation_epoch = 0; parameters = limits; snapshot_interval = cfg.cadence;
+    evidence_epochs = terms.exit_window; exit_wait = terms.exit_wait; exit_window = terms.exit_window} in
+  let entry index : V.entry = V.{address = Printf.sprintf "oct%d" index; pubkey = String.make 32 (Char.chr (65 + index));
+    bond = Z.of_int (10 + index); bonded_epoch = 0L; ready_epoch = Some 0L; exit_epoch = None} in
+  let first count = List.init count entry in
+  let seats count =
+    let active = List.map (fun (entry : V.entry) -> entry.address) (first count) in
+    active, Fold.lock cfg ~active Fold.empty |> Result.get_ok |> fst in
+  let base = E.prior_fold 0 |> Result.get_ok in
+  let chosen ?(standard_mode = G.Active) terms entries (mode, seat_mode, open_mode, (active, state)) =
+    let ctx = {base with E.mode; seat_mode; open_mode; standard_mode; terms} in
+    let parameters, incumbents = match mode with
+      | G.Prior -> policy.Octra_core.Validator_policy.parameters, []
+      | G.Active -> E.snapshot_parameters ctx policy ~active state in
+    V.select_members ~incumbents parameters ~source_epoch:10L entries in
+  let elected ?standard_mode terms mode = List.length (chosen ?standard_mode terms (first 5) mode) in
+  let unseated = fst (seats 4), Fold.empty in
+  let modes = [G.Prior, G.Prior, G.Prior, unseated; G.Active, G.Prior, G.Prior, unseated;
+    G.Active, G.Active, G.Prior, seats 4; G.Active, G.Active, G.Active, seats 4; G.Active, G.Active, G.Prior, seats 5] in
+  let shown counts = String.concat "," (List.map string_of_int counts) in
+  let limited = List.map (elected (Some terms)) modes and open_terms = List.map (elected None) modes in
+  let early = List.map (elected ~standard_mode:G.Prior (Some terms)) modes in
+  expect ("seat limit of set terms differs: " ^ shown limited) (limited = [4; 4; 4; 4; 4]);
+  expect ("seat limit without set terms differs: " ^ shown open_terms) (open_terms = [4; 5; 4; 5; 5]);
+  expect ("seat limit before the table differs: " ^ shown early) (early = [4; 5; 4; 5; 5]);
+  let founders = C_types.make_validator_set (List.map (fun (entry : V.entry) ->
+    {C_types.address = entry.address; pubkey = entry.pubkey}) (first 7)) in
+  let allotted max = Octra_core.Reward_wait.allot founders
+    (chosen (Some {terms with max_validators = max}) (first 7) (G.Active, G.Active, G.Prior, seats 7)) in
+  expect "founder seats under the quota allotted" (Octra_consensus.C_measure.quota founders.total_weight = Z.of_int 5
+    && allotted 4 = None && Option.map List.length (allotted 7) = Some 7)
+
 let () =
   check_prepared_parent ();
   check_weight_changes ();
@@ -1210,6 +1264,7 @@ let () =
   check_credit_first ();
   check_credit_duplicates ();
   check_credit_gap ();
+  check_entry_fees ();
   check_credit_timely ();
   check_credit_capacity ();
   check_delivery_pool ();
@@ -1218,4 +1273,5 @@ let () =
   check_slow_signer_cutoff ();
   check_removal_no_ratchet ();
   check_advance ();
+  check_seat_limit ();
   Printf.printf "status = pass test = set_fold\n%!"

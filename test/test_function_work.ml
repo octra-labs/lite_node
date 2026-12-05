@@ -7,13 +7,13 @@ let check label ok = if not ok then failwith label
 
 let measure label setup =
   let emit, generate, code = setup () in
-  for _ = 1 to 20_000 do emit Contract_vm.NOP done;
+  for _ = 1 to 20_000 do emit Program_vm.NOP done;
   Gc.full_major ();
   let before = Gc.allocated_bytes () in
   for label = 1 to 400 do generate label done;
   let allocated = Gc.allocated_bytes () -. before in
-  check (label ^ " changed first instruction") (List.hd (List.rev (code ())) = Contract_vm.NOP);
-  check (label ^ " omitted terminal instruction") (List.hd (code ()) = Contract_vm.STOP);
+  check (label ^ " changed first instruction") (List.hd (List.rev (code ())) = Program_vm.NOP);
+  check (label ^ " omitted terminal instruction") (List.hd (code ()) = Program_vm.STOP);
   Printf.printf "event = function_work compiler = %s allocated = %.0f\n%!" label allocated;
   check (label ^ " repeatedly scanned emitted code") (allocated < 8_000_000.)
 
@@ -250,8 +250,8 @@ let test_nested_infer () =
     ignore (Oct_gen.gen_expr env (EVar ("c" ^ string_of_int (count - 1))));
     let allocated = Gc.allocated_bytes () -. before in
     check "nested inference changed emission" (env.next_reg = 2 && env.code =
-      List.init (count - 1) (fun _ -> Contract_vm.ASSERT_ADDR 1)
-      @ [Contract_vm.LDI (1, Contract_vm.VString "address")]);
+      List.init (count - 1) (fun _ -> Program_vm.ASSERT_ADDR 1)
+      @ [Program_vm.LDI (1, Program_vm.VString "address")]);
     Printf.printf "event = nested_infer count = %d allocated = %.0f\n%!" count allocated;
     allocated in
   let small = measure 128 and medium = measure 256 and large = measure 512 in
@@ -373,10 +373,10 @@ let test_alias_modes () =
   let consts = [const "a" TVoid (EVar "epoch"); const "epoch" TInt (EInt Z.one)] in
   let env = Oct_emit.make_env false true ProgramDecl [] [] consts [] [] [] [] in
   ignore (Oct_emit.gen_expr env (EVar "a"));
-  check "builtin alias lost epoch" (env.code = [Contract_vm.EPOCH 1]);
+  check "builtin alias lost epoch" (env.code = [Program_vm.EPOCH 1]);
   env.locals <- ["epoch", 2, TBool]; env.code <- []; env.next_reg <- 3;
   ignore (Oct_emit.gen_expr env (EVar "a"));
-  check "alias cache crossed builtin scope" (env.code = [Contract_vm.LDI (3, Contract_vm.VInt Z.one)]);
+  check "alias cache crossed builtin scope" (env.code = [Program_vm.LDI (3, Program_vm.VInt Z.one)]);
   let symbols = Oct_symbols.create [] []
     [const "a" TVoid (EVar "b"); const "b" TBool (EVar "c"); const "c" TInt (EInt Z.one)]
     [] [] [] [] in

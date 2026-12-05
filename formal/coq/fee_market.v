@@ -1,7 +1,7 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-From Stdlib Require Import ZArith Lia Bool List.
+From Stdlib Require Import ZArith Lia Bool List Sorting.Permutation.
 Open Scope Z_scope.
 
 Module PaidSelection.
@@ -46,10 +46,12 @@ Definition clip floor ceiling price := Z.min ceiling (Z.max floor price).
 Definition change price target speed used :=
   price * Z.abs (used - target) / (target * speed).
 
+Definition decrease used amount := if used <=? 0 then Z.max 1 amount else amount.
+
 Definition step price target speed used :=
   if target <? used
   then price + Z.max 1 (change price target speed used)
-  else price - change price target speed used.
+  else price - decrease used (change price target speed used).
 
 Definition advance floor ceiling price target speed used :=
   clip floor ceiling (step price target speed used).
@@ -88,7 +90,8 @@ Theorem target_same : forall floor ceiling price target speed,
   floor <= price <= ceiling -> 0 < target -> 0 < speed ->
   advance floor ceiling price target speed target = price.
 Proof.
-  intros. unfold advance, step, change. rewrite Z.ltb_irrefl.
+  intros. unfold advance, step, change, decrease. rewrite Z.ltb_irrefl.
+  destruct (Z.leb_spec target 0); [lia|].
   replace (target - target) with 0 by lia. simpl.
   rewrite Z.mul_0_r, Z.div_0_l by nia.
   rewrite Z.sub_0_r. apply clip_same. assumption.
@@ -109,10 +112,11 @@ Proof.
     { unfold change. rewrite !Z.abs_eq by lia. apply Z.div_le_mono; nia. }
     pose proof (Z.max_le_compat 1 1 _ _ (Z.le_refl 1) cost). lia.
   - lia.
-  - pose proof (Z.le_max_l 1 (change price target speed right)). lia.
+  - pose proof (Z.le_max_l 1 (change price target speed right)).
+    unfold decrease. destruct (Z.leb_spec left 0); lia.
   - assert (cost : change price target speed right <= change price target speed left).
     { unfold change. rewrite !Z.abs_neq by lia. apply Z.div_le_mono; nia. }
-    lia.
+    unfold decrease. destruct (Z.leb_spec left 0), (Z.leb_spec right 0); lia.
 Qed.
 
 Theorem price_order : forall floor ceiling price target speed left right,
@@ -145,6 +149,115 @@ Proof.
     (Z.max floor (price + Z.max 1 (change price target speed used))))
     as [[? ->]|[? ->]]; lia.
 Qed.
+
+Theorem reachable_surcharge floor ceiling target capacity speed :
+  0 <= floor <= ceiling -> 0 < target <= capacity -> 0 < speed ->
+  ((exists used, 0 <= used <= capacity /\ floor < advance floor ceiling floor target speed used) <->
+   floor < ceiling /\ target < capacity).
+Proof.
+  intros prices load rate. split.
+  - intros [used [within raised]].
+    pose proof (clip_range floor ceiling (step floor target speed used) ltac:(lia)) as clipped.
+    unfold advance in raised. split; [lia|].
+    destruct (Z_le_gt_dec used target) as [low|high]; [|lia].
+    pose proof (proj1 (price_direction floor ceiling floor target speed used ltac:(lia) ltac:(lia) rate ltac:(lia)) low) as quiet.
+    unfold advance in quiet. lia.
+  - intros [room busy]. exists capacity. split; [lia|]. apply overload_increases; lia.
+Qed.
+
+Print Assumptions reachable_surcharge.
+
+Example idle_price_unit : advance 1 1000 2 100 8 0 = 1.
+Proof. reflexivity. Qed.
+
+Lemma idle_step floor ceiling price target speed :
+  0 < target ->
+  advance floor ceiling price target speed 0 <= Z.max floor (price - 1).
+Proof.
+  intros positive. unfold advance, clip, step, decrease.
+  destruct (Z.ltb_spec target 0); [lia|]. rewrite Z.leb_refl.
+  eapply Z.le_trans; [apply Z.le_min_r|]. apply Z.max_le_compat_l.
+  pose proof (Z.le_max_l 1 (change price target speed 0)). lia.
+Qed.
+
+Fixpoint quiet_windows (n : nat) floor ceiling price target speed :=
+  match n with
+  | O => price
+  | S m => quiet_windows m floor ceiling (advance floor ceiling price target speed 0) target speed
+  end.
+
+Theorem idle_reaches_minimum n floor ceiling price target speed :
+  0 < target -> floor <= price <= ceiling -> price - floor <= Z.of_nat n ->
+  quiet_windows n floor ceiling price target speed = floor.
+Proof.
+  revert price. induction n as [|n ih]; intros price active within room.
+  - cbn in *. lia.
+  - cbn [quiet_windows]. apply ih; try assumption.
+    + apply clip_range. lia.
+    + pose proof (idle_step floor ceiling price target speed active).
+      rewrite Nat2Z.inj_succ in room. lia.
+Qed.
+
+Print Assumptions idle_reaches_minimum.
+
+Lemma empty_price floor ceiling price target speed :
+  0 < target -> 0 < speed -> floor <= price <= ceiling ->
+  advance floor ceiling price target speed 0 = Z.max floor (price - Z.max 1 (price / speed)).
+Proof.
+  intros. unfold advance, clip, step, decrease, change.
+  destruct (Z.ltb_spec target 0); [lia|]. rewrite Z.leb_refl, Z.abs_neq by lia.
+  replace (- (0 - target)) with target by lia.
+  replace (target * speed) with (speed * target) by ring.
+  rewrite Z.div_mul_cancel_r by lia. apply Z.min_r. lia.
+Qed.
+
+Theorem quiet_band n floor ceiling price target speed k :
+  0 < target -> 0 < speed -> 1 <= k -> floor <= price <= ceiling ->
+  price < (k + 1) * speed -> (k = 1 \/ k * speed <= price - (Z.of_nat n - 1) * k) ->
+  quiet_windows n floor ceiling price target speed = Z.max floor (price - Z.of_nat n * k).
+Proof.
+  revert price. induction n as [|n ih]; intros p ht hs hk hp upper lower.
+  - cbn. lia.
+  - rewrite Nat2Z.inj_succ in *. cbn [quiet_windows]. rewrite empty_price by lia.
+    pose proof (Z.div_mod p speed ltac:(lia)). pose proof (Z.mod_pos_bound p speed hs).
+    assert (high : p / speed < k + 1) by nia.
+    assert (step : Z.max 1 (p / speed) = k).
+    { destruct lower as [->|last]; [lia|]. assert (k <= p / speed) by nia. lia. }
+    rewrite step. destruct (Z_le_dec (p - k) floor).
+    + rewrite Z.max_l by lia. rewrite idle_reaches_minimum by lia. nia.
+    + rewrite Z.max_r by lia. rewrite ih; try nia.
+Qed.
+
+Definition idle_group p s := 1 + (p mod s) / (p / s).
+
+Example group_width : idle_group 40 8 = 1 /\ idle_group 47 8 = 2.
+Proof. split; reflexivity. Qed.
+
+Lemma group_edge p s : 0 < s -> 2 <= p / s ->
+  let k := p / s in let n := idle_group p s in
+  0 < n /\ k * s <= p - (n - 1) * k /\ p - n * k < k * s.
+Proof.
+  intros hs hk. cbn zeta. unfold idle_group.
+  pose proof (Z.div_mod p s ltac:(lia)).
+  pose proof (Z.mod_pos_bound p s hs).
+  pose proof (Z.div_mod (p mod s) (p / s) ltac:(lia)).
+  pose proof (Z.mod_pos_bound (p mod s) (p / s) ltac:(lia)).
+  pose proof (Z.div_pos (p mod s) (p / s) ltac:(lia) ltac:(lia)). nia.
+Qed.
+
+Theorem grouped_price n floor ceiling p target s :
+  0 < target -> 0 < s -> floor <= p <= ceiling -> 2 <= p / s ->
+  Z.of_nat n <= idle_group p s ->
+  quiet_windows n floor ceiling p target s = Z.max floor (p - Z.of_nat n * (p / s)).
+Proof.
+  intros ht hs hp hk hn. apply quiet_band; try lia.
+  - pose proof (Z.div_mod p s ltac:(lia)). pose proof (Z.mod_pos_bound p s hs). nia.
+  - right. pose proof (group_edge p s hs hk) as edge. cbn zeta in edge. nia.
+Qed.
+
+Print Assumptions quiet_band.
+Print Assumptions group_edge.
+Print Assumptions grouped_price.
 
 Definition reserve price work cap :=
   if (0 <? price) && (0 <=? work) && (0 <=? cap) && (price * work <=? cap)
@@ -204,6 +317,59 @@ Proof.
   assert (fits : (used <=? work) = true) by (apply Z.leb_le; lia).
   rewrite positive, fits. simpl. f_equal. f_equal. ring.
 Qed.
+
+Definition program_charge minimum price units := Z.max minimum (price * units).
+
+Theorem program_fee_return minimum price work used cap :
+  0 <= minimum -> 0 < price -> 0 <= used <= work ->
+  minimum <= cap -> price * work <= cap ->
+  let held := program_charge minimum price work in
+  let paid := program_charge minimum price used in
+  minimum <= paid <= held /\ held <= cap /\
+  (forall cash, cash - held + (held - paid) = cash - paid) /\
+  (0 < held - paid <-> used < work /\ minimum < price * work).
+Proof.
+  intros floor_ok price_ok units floor_fits work_fits.
+  unfold program_charge.
+  destruct (Z.max_spec minimum (price * work)) as [[? ->]|[? ->]];
+    destruct (Z.max_spec minimum (price * used)) as [[? ->]|[? ->]];
+    cbn zeta; repeat split; intros; nia.
+Qed.
+
+Print Assumptions program_fee_return.
+
+Module CallValue.
+Definition at_account (who addr : nat) (value : Z) := if Nat.eqb who addr then value else 0.
+
+Definition stage (cash : nat -> Z) payer target value held addr :=
+  cash addr - at_account payer addr (value + held) + at_account target addr value.
+
+Definition settle_call cash payer target value held paid (success : bool) addr :=
+  if success then stage cash payer target value held addr + at_account payer addr (held - paid)
+  else cash addr - at_account payer addr paid.
+
+Theorem call_balances cash payer target value minimum price budget used cap (success : bool) :
+  (forall addr, 0 <= cash addr) -> 0 <= value -> 0 <= minimum -> 0 < price -> 0 <= used <= budget ->
+  minimum <= cap -> price * budget <= cap ->
+  value + program_charge minimum price budget <= cash payer ->
+  let held := program_charge minimum price budget in
+  let paid := program_charge minimum price used in
+  let moved := if success then value else 0 in
+  forall addr, 0 <= stage cash payer target value held addr /\
+    0 <= settle_call cash payer target value held paid success addr /\
+    settle_call cash payer target value held paid success addr =
+      cash addr - at_account payer addr (moved + paid) + at_account target addr moved.
+Proof.
+  intros nonnegative value_ok floor_ok unit_ok used_ok floor_fits budget_fits funds.
+  pose proof (program_fee_return minimum price budget used cap floor_ok unit_ok used_ok floor_fits budget_fits)
+    as [[paid_floor paid_held] _].
+  cbn zeta. intro addr. specialize (nonnegative addr).
+  unfold settle_call, stage, at_account. destruct (Nat.eqb_spec payer addr) as [->|other];
+    destruct (Nat.eqb target addr), success; cbn; repeat split; lia.
+Qed.
+
+Print Assumptions call_balances.
+End CallValue.
 
 Module Payment.
 
@@ -1388,3 +1554,242 @@ Print Assumptions refusal_cannot_repeat.
 Print Assumptions host_failure_unchanged.
 
 End PayInput.
+
+Module PoolPrices.
+
+Record quote := Quote { amount : Z; bytes : Z }.
+
+Definition cheaper a b := amount a * bytes b <? amount b * bytes a.
+Definition ordered a b := amount a * bytes b <= amount b * bytes a.
+
+Lemma later_price a b offer :
+  0 < bytes a -> 0 < bytes b -> 0 < bytes offer ->
+  ordered a b -> cheaper a offer = false -> cheaper b offer = false.
+Proof.
+  intros ap bp op order stop. unfold ordered in order. unfold cheaper in *.
+  apply Z.ltb_ge in stop. apply Z.ltb_ge.
+  pose proof (Z.mul_le_mono_nonneg_r _ _ (bytes offer) ltac:(lia) order).
+  pose proof (Z.mul_le_mono_nonneg_r _ _ (bytes b) ltac:(lia) stop).
+  apply (proj2 (Z.mul_le_mono_pos_r _ _ (bytes a) ap)). nia.
+Qed.
+
+Theorem minimum_offer a rest offer :
+  0 < bytes a -> 0 < bytes offer ->
+  Forall (fun b => 0 < bytes b /\ ordered a b) rest ->
+  find (fun b => cheaper b offer) (a :: rest) =
+  if cheaper a offer then Some a else None.
+Proof.
+  intros ap op ordered_rows. cbn [find].
+  destruct (cheaper a offer) eqn:price; [reflexivity|].
+  induction ordered_rows as [| b rest [bp order] more ih]; [reflexivity|].
+  cbn [find]. now rewrite (later_price a b offer ap bp op order price).
+Qed.
+
+Theorem eligible_order (eligible : quote -> bool) rows offer :
+  find (fun b => cheaper b offer) (filter eligible rows) =
+  find (fun b => eligible b && cheaper b offer) rows.
+Proof.
+  induction rows as [| b rows ih]; [reflexivity|].
+  cbn [find filter]. destruct (eligible b); cbn [andb find]; now rewrite ?ih.
+Qed.
+
+Print Assumptions minimum_offer.
+Print Assumptions eligible_order.
+
+End PoolPrices.
+
+Module VerificationPrice.
+
+Definition due absolute size unit price := Z.max absolute size + (price - unit).
+
+Example cell_price : due 23 10000 7 9 = 10002.
+Proof. reflexivity. Qed.
+
+Theorem offer_covers_both absolute size unit price offer :
+  due absolute size unit price <= offer <->
+  price - unit <= offer - absolute /\ price - unit <= offer - size.
+Proof. unfold due. lia. Qed.
+
+Theorem first_offer absolute size unit price :
+  0 < absolute -> unit <= price ->
+  let first := due absolute size unit price in
+  0 < first /\
+  (first - 1 - absolute < price - unit \/ first - 1 - size < price - unit) /\
+  price - unit <= first - absolute /\ price - unit <= first - size.
+Proof. cbn zeta. unfold due. lia. Qed.
+
+Theorem idle_operation n absolute size unit ceiling price target speed :
+  0 < target -> unit <= price <= ceiling -> price - unit <= Z.of_nat n ->
+  due absolute size unit (quiet_windows n unit ceiling price target speed) = Z.max absolute size.
+Proof. intros. rewrite idle_reaches_minimum by assumption. unfold due. lia. Qed.
+
+Print Assumptions offer_covers_both.
+Print Assumptions first_offer.
+Print Assumptions idle_operation.
+
+End VerificationPrice.
+
+Module ReceiptUnits.
+
+Theorem exact_units {A : Type} (lane : A -> bool) confirmed paid receipts :
+  NoDup receipts -> NoDup (confirmed ++ paid) ->
+  (forall x, In x receipts -> In x confirmed \/ In x paid) ->
+  (forall x, In x confirmed -> In x receipts) ->
+  (forall x, In x paid -> In x receipts) ->
+  length (filter lane receipts) =
+    (length (filter lane confirmed) + length (filter lane paid))%nat.
+Proof.
+  intros unique one source accepted charged.
+  rewrite <- length_app, <- filter_app.
+  apply Permutation_length, NoDup_Permutation; try now apply NoDup_filter.
+  intro x. rewrite !filter_In, in_app_iff. split.
+  - intros [member selected]. split; [now apply source|assumption].
+  - intros [[member|member] selected]; split; auto.
+Qed.
+
+Print Assumptions exact_units.
+
+End ReceiptUnits.
+
+Module WindowQuotes.
+Section Study.
+Variables floor ceiling target speed capacity : Z.
+
+Record cursor := Cursor { slot : nat; price : Z; work : Z }.
+
+Definition put (c : cursor) (at_slot : nat) (units : Z) :=
+  if Nat.ltb at_slot (slot c) then None else
+  if Nat.eqb at_slot (slot c) then Some (Cursor at_slot (price c) (work c + units)) else
+  let next := advance floor ceiling (price c) target speed (Z.min capacity (work c)) in
+  let gaps := (at_slot - S (slot c))%nat in
+  Some (Cursor at_slot (quiet_windows gaps floor ceiling next target speed) units).
+
+Theorem delayed_open n units :
+  0 < target -> floor <= ceiling -> 0 <= capacity ->
+  put (Cursor O floor 0) n units = Some (Cursor n floor units).
+Proof.
+  intros positive ordered cap. destruct n as [|n]; [reflexivity|].
+  unfold put. cbn [slot price work]. rewrite Z.min_r by lia.
+  assert (advance floor ceiling floor target speed 0 = floor) as base.
+  { pose proof (idle_step floor ceiling floor target speed positive).
+    pose proof (clip_range floor ceiling (step floor target speed 0) ordered).
+    unfold advance in *. rewrite Z.max_l in * by lia. lia. }
+  rewrite base, idle_reaches_minimum by lia. reflexivity.
+Qed.
+
+Theorem shifted_window gap start p used n units :
+  put (Cursor (gap + start)%nat p used) (gap + n)%nat units =
+  option_map (fun c => Cursor (gap + slot c)%nat (price c) (work c))
+    (put (Cursor start p used) n units).
+Proof.
+  unfold put. cbn [slot price work].
+  assert (((gap + n) <? (gap + start))%nat = (n <? start)%nat) as earlier.
+  { destruct (n <? start)%nat eqn:order.
+    - apply Nat.ltb_lt in order. apply Nat.ltb_lt. lia.
+    - apply Nat.ltb_ge in order. apply Nat.ltb_ge. lia. }
+  rewrite earlier. destruct (n <? start)%nat; [reflexivity|].
+  assert (((gap + n) =? (gap + start))%nat = (n =? start)%nat) as same.
+  { destruct (Nat.eqb_spec n start) as [-> | diff]; [apply Nat.eqb_refl|apply Nat.eqb_neq; lia]. }
+  rewrite same. destruct (n =? start)%nat; [reflexivity|].
+  replace (gap + n - S (gap + start))%nat with (n - S start)%nat by lia. reflexivity.
+Qed.
+
+Definition add_block (c : option cursor) (block : nat * Z) :=
+  match c with None => None | Some prior => put prior (fst block) (snd block) end.
+
+Definition total := fold_right Z.add 0.
+Definition blocks (n : nat) (units : list Z) := map (pair n) units.
+
+Example same_open_window : put (Cursor 4 7 2) 4 3 = Some (Cursor 4 7 5).
+Proof. reflexivity. Qed.
+
+Lemma within_slot items n p w :
+  fold_left add_block (blocks n items) (Some (Cursor n p w)) =
+  Some (Cursor n p (w + total items)).
+Proof.
+  revert w. induction items as [|x rest ih]; intro w.
+  - cbn [blocks map fold_left total fold_right]. now rewrite Z.add_0_r.
+  - change (fold_left add_block (blocks n rest) (put (Cursor n p w) n x) =
+      Some (Cursor n p (w + (x + total rest)))).
+    unfold put at 1. cbn [slot price work]. rewrite Nat.ltb_irrefl, Nat.eqb_refl, ih, Z.add_assoc.
+    reflexivity.
+Qed.
+
+Lemma one_window items n first c :
+  fold_left add_block (blocks n (first :: items)) c =
+  add_block c (n, first + total items).
+Proof.
+  destruct c as [[s p w]|].
+  - change (fold_left add_block (blocks n items) (put (Cursor s p w) n first) =
+      put (Cursor s p w) n (first + total items)).
+    unfold put. cbn [slot price work]. destruct (Nat.ltb n s).
+    + induction items; [reflexivity|exact IHitems].
+    + destruct (Nat.eqb n s).
+      * rewrite within_slot, Z.add_assoc. reflexivity.
+      * apply within_slot.
+  - induction items; [reflexivity|exact IHitems].
+Qed.
+
+Definition group := (nat * (Z * list Z))%type.
+Definition expand (g : group) := blocks (fst g) (fst (snd g) :: snd (snd g)).
+Definition volume (g : group) := (fst g, fst (snd g) + total (snd (snd g))).
+
+Theorem same_load_schedule left right c :
+  map volume left = map volume right ->
+  fold_left add_block (flat_map expand left) c = fold_left add_block (flat_map expand right) c.
+Proof.
+  assert (reduce : forall groups start,
+    fold_left add_block (flat_map expand groups) start = fold_left add_block (map volume groups) start).
+  { induction groups as [|[n [first items]] rest ih]; intro start; [reflexivity|].
+    cbn [flat_map map]. rewrite fold_left_app, ih.
+    unfold expand, volume. cbn [fst snd]. now rewrite one_window. }
+  intro same. now rewrite !reduce, same.
+Qed.
+
+End Study.
+
+Example next_window :
+  put 7 20 2 8 4 (Cursor 4 7 4) 5 0 = Some (Cursor 5 8 0) /\
+  put 7 20 2 8 4 (Cursor 4 7 4) 6 0 = Some (Cursor 6 7 0).
+Proof. split; reflexivity. Qed.
+
+Print Assumptions same_load_schedule.
+Print Assumptions delayed_open.
+Print Assumptions shifted_window.
+End WindowQuotes.
+
+Module SignedPayment.
+Definition burned fee := (fee + 4) / 5.
+Definition rest fee := fee - burned fee.
+Definition proposer fee := rest fee / 10.
+Definition pool fee := rest fee - proposer fee.
+
+Lemma split_growth lo hi d bias :
+  0 < d -> lo <= hi ->
+  0 <= (hi + bias) / d - (lo + bias) / d <= hi - lo.
+Proof.
+  intros hd order. split.
+  - assert ((lo + bias) / d <= (hi + bias) / d) by (apply Z.div_le_mono; lia). lia.
+  - pose proof (Z.div_mod (lo + bias) d ltac:(lia)).
+    pose proof (Z.div_mod (hi + bias) d ltac:(lia)).
+    pose proof (Z.mod_pos_bound (lo + bias) d hd).
+    pose proof (Z.mod_pos_bound (hi + bias) d hd).
+    destruct (Z.eq_dec lo hi) as [-> | diff]; [lia|].
+    nia.
+Qed.
+
+Theorem extra_fee lo hi :
+  0 <= lo <= hi ->
+  0 <= burned hi - burned lo /\ 0 <= proposer hi - proposer lo /\ 0 <= pool hi - pool lo /\
+  hi - lo = (burned hi - burned lo) + (proposer hi - proposer lo) + (pool hi - pool lo).
+Proof.
+  intro fees. pose proof (split_growth lo hi 5 4 ltac:(lia) ltac:(lia)) as b.
+  change (0 <= burned hi - burned lo <= hi - lo) in b.
+  assert (rest lo <= rest hi) as net by (unfold rest; lia).
+  pose proof (split_growth (rest lo) (rest hi) 10 0 ltac:(lia) net) as p.
+  rewrite !Z.add_0_r in p. change (0 <= proposer hi - proposer lo <= rest hi - rest lo) in p.
+  unfold pool. unfold rest in *. lia.
+Qed.
+
+Print Assumptions extra_fee.
+End SignedPayment.

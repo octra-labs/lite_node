@@ -24,9 +24,9 @@ val handle_rpc_post :
   Cohttp_lwt.Body.t ->
   (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t
 
-val route_rpc_or_fallback :
+val route_rpc_or_default :
   rpc_handler:(Cohttp.Request.t -> Cohttp_lwt.Body.t -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t) ->
-  fallback_handler:(Cohttp.Request.t -> Cohttp_lwt.Body.t -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t) ->
+  default_handler:(Cohttp.Request.t -> Cohttp_lwt.Body.t -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t) ->
   'conn ->
   Cohttp.Request.t ->
   Cohttp_lwt.Body.t ->

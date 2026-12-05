@@ -19,6 +19,7 @@ type deps = {
   normalize_next_epoch_for_head : source:string -> unit;
   committed_head_epoch : unit -> int;
   head_time : int -> float option;
+  time_for : epoch_id:int64 -> Octra_consensus.Epoch_time.rule;
   now : unit -> float;
   root_weights : epoch_id:int64 -> C_driver.root_weights option;
   current_epoch : unit -> int;
@@ -152,7 +153,7 @@ let peer_target_epoch (deps : deps) ~weights ~our_head responses =
     match H.peer_target ~weights ~ceiling:Int64.max_int responses with
     | Some (-1L) -> H.peer_target ~weights ~ceiling:(-1L) responses
     | Some _ | None -> None
-  else match H.target_ceiling ~head:our_head
+  else match H.target_ceiling ~time_for:deps.time_for ~head:our_head
     ~head_time:(deps.head_time (Int64.to_int our_head)) ~now:(deps.now ())
     ~allowance:2 with
   | Some ceiling ->

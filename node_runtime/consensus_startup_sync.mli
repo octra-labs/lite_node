@@ -90,13 +90,13 @@ val join_wiring : deps -> Consensus_join_rpc.node_runtime_wiring
 
 val run_replay : deps -> unit Lwt.t
 
-val run_join : deps -> Consensus_join_rpc.outcome option Lwt.t
+val run_join : ?rules:Octra_core.Rule_graph.t -> deps -> Consensus_join_rpc.outcome option Lwt.t
 
 val seed_epoch :
   validator:bool ->
   Consensus_join_rpc.outcome option ->
   int64 option
 
-val run : deps -> unit Lwt.t
+val run : ?rules:Octra_core.Rule_graph.t -> deps -> unit Lwt.t
 
-val run_node : node_deps -> unit Lwt.t
+val run_node : ?rules:Octra_core.Rule_graph.t -> node_deps -> unit Lwt.t

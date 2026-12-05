@@ -60,5 +60,7 @@ val sync :
   unit
 
 val run :
+  ?rules:Octra_core.Rule_graph.t ->
+  ?opening:Octra_consensus.C_types.validator_set ->
   deps ->
   t

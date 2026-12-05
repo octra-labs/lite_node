@@ -8,10 +8,15 @@ type action =
       hash : string;
       tx_json : string;
     }
+  | Refuse of {
+      hash : string;
+      reason : string;
+    }
   | Legacy
 
 type tx_check =
   | Decoded of Octra_core.Transaction.t
+  | Order of Octra_core.Transaction.fee_order
   | Decode_error of string
   | Hash_mismatch of {
       advertised : string;
@@ -34,16 +39,18 @@ let plan ?cfg ~has payload =
     | Octra_net.P2p_tx_gossip.Inv hashes -> Request (plan_inv ?cfg ~has hashes)
     | Octra_net.P2p_tx_gossip.Get hashes -> Serve (plan_get ?cfg ~has hashes)
     | Octra_net.P2p_tx_gossip.Tx { hash; tx_json } -> Receive { hash; tx_json }
-  with _ -> Legacy
+  with
+  | Octra_net.P2p_tx_gossip.Refused { hash; reason } -> Refuse { hash; reason }
+  | _ -> Legacy
 
-let check_tx ~hash ~tx_json =
+let check_tx ~metered ~hash ~tx_json =
   try
-    match Tx_view.decode_network_tx (Octra_core.Json_tree.read tx_json) with
+    match Tx_view.read_member ~metered (Octra_core.Json_tree.read tx_json) with
     | Error e -> Decode_error e
     | Ok tx ->
-      let actual = Octra_core.Transaction.hash tx in
+      let actual = Octra_core.Transaction.request_id tx in
       if actual <> hash then Hash_mismatch { advertised = hash; actual }
-      else Decoded tx
+      else (match tx with Exact item -> Decoded item | Budgeted order -> Order order)
   with
   | (Out_of_memory | Stack_overflow | Lwt.Canceled) as error -> raise error
   | error -> Decode_error (Printexc.to_string error)

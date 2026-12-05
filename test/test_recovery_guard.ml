@@ -239,16 +239,15 @@ let test_boot_guard () =
     ignore (prepare dir);
     let boot stop = with_stores dir (fun chaindata store ->
       let module Boot = Octra_node_runtime.Startup_node_boot_shell in
-      let ledger = Octra_core.Ledger.create store in
       Boot.run_node Boot.{
-        data_dir = dir; store; ledger; chaindata;
+        data_dir = dir; store; chaindata;
         total_tx_count = ref 0; observer_mode = true;
         wallet = {address = "observer"; pub = ""};
         consensus_mode = true; voting_consensus_mode = false;
         consensus_port_configured = (fun () -> true);
         validators = (fun () -> []);
         int_value = (fun _ value -> if stop then failwith "planned history failure" else value);
-        env = (fun _ -> None);
+        env = (fun name -> if name = "OCTRA_CHAIN_ID" then Some "octra-devnet-9871-cluster" else None);
         exit_fatal = (fun () -> failwith "unexpected startup failure");
       }) in
     for _ = 1 to 2 do
@@ -258,7 +257,8 @@ let test_boot_guard () =
          | exception Failure reason -> reason = "planned history failure");
       expect "failed boot released guard" (Marker.recovery_required dir)
     done;
-    expect "verified boot epoch differs" (fst (boot false) = 1);
+    let _, epoch, _ = boot false in
+    expect "verified boot epoch differs" (epoch = 1);
     expect "verified boot retained guard" (not (Marker.recovery_required dir));
     expect "verified boot skipped proof" (not (run dir).full_repair_skipped))
 

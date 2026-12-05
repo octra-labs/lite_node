@@ -70,10 +70,10 @@ let plan ~data_dir ~store ~chaindata ~target ~root =
     else if not (empty_after chaindata ~target ~head:old_head) then
       Lwt.return_error "non_empty_fork"
     else
-      match Store_chaindata.epoch_boundary chaindata target with
+      match Store_chaindata.epoch_position chaindata target with
       | Error reason -> Lwt.return_error ("target:" ^ reason)
-      | Ok boundary ->
-        let next_txid = Int64.succ boundary.txid_hi in
+      | Ok position ->
+        let next_txid = Int64.succ position.txid_hi in
         let* binding = Store_irmin.epoch_binding store target in
         begin
           match binding with
@@ -82,15 +82,15 @@ let plan ~data_dir ~store ~chaindata ~target ~root =
             let folded =
               Epoch_index_commitment.folded_state_root
                 ~ledger_state_root:binding.root
-                ~epoch_index_root:boundary.index_root
+                ~epoch_index_root:position.index_root
             in
             let target_root = root_hex root in
-            if Int64.equal boundary.txid_hi Int64.max_int then
+            if Int64.equal position.txid_hi Int64.max_int then
               Lwt.return_error "target_txid_overflow"
-            else if not (Int64.equal old.txid_hi boundary.txid_hi) then
+            else if not (Int64.equal old.txid_hi position.txid_hi) then
               Lwt.return_error "target_txid_mismatch"
             else if not
-              (String.equal (root_hex boundary.header.Epochlog.state_root) folded)
+              (String.equal (root_hex position.header.Epochlog.state_root) folded)
             then
               Lwt.return_error "epoch_root_mismatch"
             else if not (String.equal folded target_root) then
@@ -107,15 +107,15 @@ let plan ~data_dir ~store ~chaindata ~target ~root =
                 state_root = folded;
                 ledger_state_root = Some binding.root;
                 irmin_commit = Some binding.commit;
-                txid_hi = boundary.txid_hi;
-                txlog_seg = Some boundary.txlog_seg;
-                txlog_off = Some boundary.txlog_off;
-                epochlog_off = Some boundary.epochlog_off;
+                txid_hi = position.txid_hi;
+                txlog_seg = Some position.txlog_seg;
+                txlog_off = Some position.txlog_off;
+                epochlog_off = Some position.epochlog_off;
                 commit_id = Printf.sprintf "fork-repair-%d" target;
-                ts = boundary.header.Epochlog.finalized_at;
+                ts = position.header.Epochlog.finalized_at;
                 quorum_cert_hash = None;
-                epoch_index_hash = Some boundary.index_hash;
-                epoch_index_root = Some boundary.index_root;
+                epoch_index_hash = Some position.index_hash;
+                epoch_index_root = Some position.index_root;
               } in
               Lwt.return_ok Fork_repair_log.{
                 source = old;

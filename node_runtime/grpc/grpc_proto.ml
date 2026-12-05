@@ -56,13 +56,12 @@ let decode_submit bytes =
     Result.bind result (fun json ->
       if String.length json > limit then Error "transaction JSON exceeds limit"
       else
-        try
-          match Yojson.Safe.from_string json with
-          | `Assoc _ as transaction -> Ok transaction
-          | _ -> Error "transaction JSON must be an object"
-        with
-        | Yojson.Json_error _ -> Error "transaction JSON is invalid"
-        | Stack_overflow -> Error "transaction JSON nesting exceeds limit")
+        Result.bind (Octra_net.Json_depth.check json) (fun () ->
+          try
+            match Yojson.Safe.from_string json with
+            | `Assoc _ as transaction -> Ok transaction
+            | _ -> Error "transaction JSON must be an object"
+          with Yojson.Json_error _ -> Error "transaction JSON is invalid"))
 
 let rec epoch_field value decoder =
   match Pbrt.Decoder.key decoder with

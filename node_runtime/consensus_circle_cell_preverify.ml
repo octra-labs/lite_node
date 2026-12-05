@@ -26,6 +26,9 @@ let run runtime ~pre_state_hash ~pre_state_root tx =
     Lwt.return_error (`Invalid "circle_cell_preverify_state_hash_mismatch")
   else
     let env = runtime.env ~pre_state_root in
+    match Octra_core.Tx_envelope.circle_write (Some runtime.rules) ~epoch:env.epoch_id tx with
+    | Error (_, reason) -> Lwt.return_error (`Invalid reason)
+    | Ok () ->
     match
       Rule_graph.account_pack runtime.rules ~epoch:env.epoch_id,
       Rule_graph.standard runtime.rules ~epoch:env.epoch_id
@@ -53,7 +56,7 @@ let run runtime ~pre_state_hash ~pre_state_root tx =
           ~fold:(fun epoch ->
             Result.map
               (fun ctx -> { ctx with Epoch_exec.account_mode; proof_key = key_mode })
-              (Epoch_exec.prior_fold epoch))
+              (Set_rule.key_fold runtime.rules epoch))
           ~epoch_id:env.epoch_id
           ~proposal_id
           ~expected_prev_root:pre_state_root

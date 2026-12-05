@@ -9,14 +9,14 @@ module Checkpoint = Octra_bootstrap.State_sync_checkpoint
 module Manifest = Octra_bootstrap.State_sync_manifest
 module Capture = Octra_bootstrap.Sync_capture
 module Anchor = Octra_bootstrap.Sync_anchor
-module Client = Octra_bootstrap.State_sync_client
-module Source = Octra_bootstrap.State_sync_source
+module Verify = Octra_bootstrap.State_sync_verify
 module Sync = Octra_bootstrap.State_sync
 module Roots = Octra_bootstrap.Root_win
 module Head = Octra_core.Head_manifest
-module Http = Octra_node_runtime.State_sync_http
 
 let hash value = Digestif.SHA256.(digest_string value |> to_hex)
+
+let config_hash = hash "exit snapshot config"
 
 let local_file path =
   if Sys.file_exists path then
@@ -72,12 +72,12 @@ let capture (node : Service.t) publisher =
     node.head - Roots.width + offset)
     |> List.fold_left (fun history epoch ->
       let prior = match history with [] -> None | head :: _ -> Some head in
-      finalize ~epoch ~root ~txid prior :: history) [] in
+      let epoch_root = if epoch = node.head then root else hash (string_of_int epoch) in
+      finalize ~epoch ~root:epoch_root ~txid prior :: history) [] in
   let final = List.hd history in
   let roots = List.tl history in
   ignore (Roots.verify ~anchor:final roots |> get "snapshot root chain");
   let signers = Anchor.encoded_validator_set validator_set |> get "snapshot signer encoding" in
-  let config_hash = hash "exit snapshot config" in
   let head = Head.{
     schema_version = Head.schema_version; generation = node.head; epoch_id = node.head;
     state_root = root; ledger_state_root = Some selected.state_root;
@@ -126,84 +126,41 @@ let capture (node : Service.t) publisher =
     (Manifest.certificate_json certificate);
   Lwt.return (certificate, signers)
 
-let download publisher target certificate signers =
-  let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-  let* () = Lwt_unix.bind socket (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) in
-  Lwt_unix.listen socket 8;
-  let port = match Lwt_unix.getsockname socket with
-    | Unix.ADDR_INET (_, port) -> port
-    | _ -> failwith "snapshot listener differs" in
+let check_roots data certificate =
+  let history = Service.History.open_chaindata (Filename.concat data "chaindata") in
+  let floor = Fun.protect ~finally:(fun () -> Service.History.close history)
+    (fun () -> get "restored floor" (Service.History.history_floor history)) in
+  expect "restored floor is missing" (Option.is_some floor);
   let checkpoint = certificate.Manifest.checkpoint in
-  let config_hash = checkpoint.config_hash in
-  let entries = List.map (fun (key : key) ->
-    key.address ^ ":" ^ Base64.encode_exn key.public) peers |> String.concat "," in
-  let settings = [
-    "OCTRA_STATE_SYNC_ENABLE", "1";
-    "OCTRA_STATE_SYNC_CERT", Sync.snapshot_certificate_path
-      (Sync.snapshot_dir publisher certificate.manifest.snapshot_id);
-    "OCTRA_STATE_SYNC_EXPORTERS", entries;
-    "OCTRA_VALIDATORS", entries;
-    "OCTRA_CONSENSUS_CONFIG_HASH", config_hash;
-  ] in
-  let prior = List.map (fun (name, _) -> name, Sys.getenv_opt name) settings in
-  let old_chain = !Client.chain_id and old_config = !Client.config_hash in
-  let old_epoch = !Client.min_epoch in
-  List.iter (fun (name, value) -> Unix.putenv name value) settings;
-  Client.chain_id := chain_id;
-  Client.config_hash := config_hash;
-  Client.min_epoch := checkpoint.epoch;
-  let requests = ref 0 in
-  let corrupt = ref true in
-  let callback _ request _ =
-    let uri = Cohttp.Request.uri request in
-    match Uri.path uri with
-    | "/state-sync/manifest" ->
-      Http.handle_manifest ~data_dir:publisher ~chain_id ~config_hash
-        ~validator_set:signers ~current_epoch:(ref (Int64.to_int checkpoint.epoch))
-    | "/state-sync/chunk" ->
-      incr requests;
-      let* response, body = Http.handle_chunk ~data_dir:publisher ~chain_id ~config_hash
-        ~validator_set:signers (Uri.query uri) in
-      if not !corrupt then Lwt.return (response, body)
-      else
-        let* payload = Cohttp_lwt.Body.to_string body in
-        expect "test chunk body is empty" (payload <> "");
-        let altered = Bytes.of_string payload in
-        Bytes.set altered 0 (Char.chr (Char.code (Bytes.get altered 0) lxor 1));
-        Lwt.return (response, Cohttp_lwt.Body.of_string (Bytes.to_string altered))
-    | _ -> Cohttp_lwt_unix.Server.respond_string ~status:`Not_found ~body:"" ()
-  in
-  let server = Cohttp_lwt_unix.Server.create ~mode:(`TCP (`Socket socket))
-    (Cohttp_lwt_unix.Server.make ~callback ()) in
-  Lwt.finalize (fun () ->
-    let source = Source.create ~allow_private_http:false
-      (Printf.sprintf "http://127.0.0.1:%d" port) |> get "snapshot source URL" in
-    let* source, fetched = Client.fetch_manifest signers signers source in
-    expect "fetched certificate differs" (fetched = certificate);
-    let file = List.find (fun (file : Manifest.file) -> file.path = "ledger.dat")
-      fetched.manifest.files in
-    let task = Client.{ file; partial = ""; chunk = List.hd file.chunks } in
-    let* rejected = Lwt.catch
-      (fun () -> let* _ = Client.fetch_chunk source fetched task in Lwt.return_false)
-      (function
-        | Failure reason when reason = "chunk hash mismatch" -> Lwt.return_true
-        | exn -> Lwt.fail exn) in
-    expect "corrupt snapshot chunk accepted" rejected;
-    corrupt := false;
-    let* () = Client.run_sync fetched [source] target in
-    expect "snapshot did not download all chunks"
-      (!requests >= fetched.manifest.chunk_count);
-    expect "snapshot verification marker absent"
-      (Sys.file_exists (Filename.concat target "snapshot_verified.json"));
-    Lwt.return_unit)
-    (fun () ->
-      Lwt.cancel server;
-      Client.chain_id := old_chain;
-      Client.config_hash := old_config;
-      Client.min_epoch := old_epoch;
-      List.iter (fun (name, value) ->
-        Unix.putenv name (Option.value ~default:"" value)) prior;
-      Lwt.return_unit)
+  let height = Int64.to_int checkpoint.epoch in
+  let expected = List.init (1 + min height 64) (fun distance ->
+    let epoch = height - distance in
+    epoch, if distance = 0 then checkpoint.state_root else hash (string_of_int epoch)) in
+  expect "restored window differs" (Verify.startup_roots ~rules:None ~data_dir:data ~floor = Ok expected);
+  expect "installed window differs" (Verify.checkpoint_roots certificate data = Ok expected);
+  Test_workspace.with_dir "restored-roots" (fun directory ->
+    let start () = Verify.startup_roots ~rules:None ~data_dir:directory ~floor in
+    expect "full history requires a snapshot"
+      (Verify.startup_roots ~rules:None ~data_dir:directory ~floor:None = Ok []);
+    Manifest.write_json (Sync.anchor_path directory) (Manifest.certificate_json certificate);
+    expect "missing window accepted" (Result.is_error (start ()));
+    let file = Filename.concat directory Roots.name in
+    let values = get "installed certificates" (Roots.read (Filename.concat data Roots.name)) in
+    let count = List.length values - 1 in
+    let prefix = List.filteri (fun i _ -> i < count) values in
+    let anchor = get "checkpoint anchor" (Anchor.decode (Option.get (Manifest.finality certificate))) in
+    expect "short prefix is not an authenticated chain"
+      (Result.is_ok (Roots.verify ~anchor:(Anchor.finality anchor) prefix));
+    let write items = Out_channel.with_open_bin file (fun channel ->
+      output_string channel (Roots.encode items)) in
+    write prefix;
+    let short = Error "ready root window length differs" in
+    expect "short window installed" (Verify.checkpoint_roots certificate directory = short);
+    expect "short window accepted on restart" (start () = short);
+    write values;
+    expect "restart accepted absent floor"
+      (Result.is_error (Verify.startup_roots ~rules:None ~data_dir:directory ~floor:None));
+    expect "complete window rejected on restart" (start () = Ok expected))
 
 let restore (node : Service.t) =
   let* () = Service.stop_duty node in
@@ -219,8 +176,10 @@ let restore (node : Service.t) =
   let publisher = node.database ^ ".snapshot" in
   let target = node.database ^ ".download" in
   let* certificate, signers = capture node publisher in
-  let* () = download publisher target certificate signers in
+  let origin = Snapshot_transfer.Historical (chain_id, config_hash) in
+  let* () = Snapshot_transfer.download origin publisher target certificate signers signers in
   let data = Filename.concat target "data" in
+  check_roots data certificate;
   let database = Filename.concat data "irmin_store" in
   let* store = S.open_store ~readonly:true database in
   let* () = Lwt.finalize (fun () ->

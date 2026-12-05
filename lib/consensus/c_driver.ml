@@ -193,11 +193,6 @@ type proposal_build = {
   started_at : int64;
 }
 
-type pending_finalize = {
-  finalize : C_types.finalize;
-  validator_set_hash : string;
-}
-
 type proposal_height_status =
   | Proposal_current
   | Proposal_stale
@@ -284,11 +279,21 @@ type pace_wait = {
   wait : unit Lwt.t;
 }
 
+type health_job = {
+  task : unit Lwt.t;
+  mutable closing : bool;
+}
+
+type opening_reply = Opening_signature of string | Opening_recorded of C_types.vote | Opening_failed of string | Opening_not_sent
+
 type t = {
   mutable n_validators : int;
   policy : C_quorum_policy.t;
+  time_for : epoch_id:int64 -> Epoch_time.rule;
   config : config;
   engine : C_engine.t;
+  opening_signer : C_opening_pipe.t option;
+  mutable opening_slot : (C_engine.vote_request, opening_reply) C_work_slot.t;
   mutable stake_vs : C_types.validator_set;
   mutable finalized_set : (int64 * C_types.validator_set) option;
   mutable set_epoch : int64 option;
@@ -314,10 +319,11 @@ type t = {
   pending_votes : (string, C_types.vote) Hashtbl.t;
   future_votes : (string, C_types.vote) Hashtbl.t;
   vote_log : C_vote_log.t;
-  mutable saved_value : (C_types.validator_set * C_types.propose) option;
+  mutable saved_value : (C_types.validator_set * C_value_log.record) option;
   mutable value_restore : C_types.propose option;
   mutable proof_search : C_proof_search.t option;
   mutable proof_wake : unit Lwt.t option;
+  mutable health_task : health_job option;
   proof_clock : unit -> int64;
   mutable round_requests : C_round_request.t;
   mutable round_send : (int * unit Lwt.t) option;
@@ -331,7 +337,9 @@ type t = {
   pending_polc : (int64 * int, int) Hashtbl.t;
   mutable proof_lock : (int64 * int) option;
   mutable saved_polc : C_vote_log.polc_receipt option;
-  pending_finalizes : (int64, pending_finalize) Hashtbl.t;
+  mutable held_certificates : (int64 * (C_types.finalize * string)) list;
+  parent_pending : unit -> bool;
+  parent_pull_ready : unit -> bool;
   pending_proposals : (string, C_types.propose) Hashtbl.t;
   deferred_proposals : (string, C_types.propose) Hashtbl.t;
   round_sync_replies : (string, round_sync_reply) Hashtbl.t;
@@ -366,6 +374,9 @@ type t = {
     next_epoch:int64 ->
     (C_types.vote * C_types.parent_commit) option ->
     unit;
+  mutable collect_parent : int64 -> bool;
+  mutable parent_votes : C_parent_votes.t option;
+  saved_relay : Frame.frame C_relay.t;
   mutable output_actor : C_output_actor.t;
 }
 
@@ -562,8 +573,12 @@ let catchup_response_in_window window records =
          catchup_epoch_in_window window record.epoch_id)
        records
 
-let create_for_policy ?resolve ?set_epoch policy ~config ~validator_set ~swarm ~start_height ~sync_log ~relief_log
+let create_for_policy ?opening_height ?opening_signer ?time_for ?resolve ?set_epoch
+    ?(parent_pending = fun () -> false) ?(parent_pull_ready = fun () -> false)
+    policy ~config ~validator_set ~swarm ~start_height ~sync_log ~relief_log
     ~vote_log =
+  if Option.is_some opening_signer && opening_height <> Some start_height then
+    invalid_arg "opening signer does not match startup height";
   (match set_epoch with
    | Some epoch when epoch < 0L || epoch > start_height || Option.is_none resolve ->
      invalid_arg "validator set activation is not trusted at startup"
@@ -589,13 +604,19 @@ let create_for_policy ?resolve ?set_epoch policy ~config ~validator_set ~swarm ~
       if same_set expected actual || source_matches then actual
       else invalid_arg "startup validator set differs from trusted state"
   in
-  let engine = C_engine.create_for_policy policy
+  let engine = C_engine.create_for_policy ?opening_height policy
     ~chain_id:config.chain_id
     ~my_addr:config.my_addr
     ~validator_set
     ~start_height
     ~can_vote in
-  { n_validators = validator_set.C_types.n; policy; config; engine; stake_vs; swarm;
+  if engine.opening_height = Some start_height then log_node config.my_addr
+    "event = opening_vote_source epoch = %Ld source = signer" start_height;
+  if Option.is_some opening_signer then log_node config.my_addr
+    "event = opening_channel status = attached epoch = %Ld" start_height;
+  let time_for = Option.value time_for ~default:(C_epoch_time_policy.rule_for_epoch ~chain_id:config.chain_id) in
+  { n_validators = validator_set.C_types.n; policy; time_for; config; engine; stake_vs; swarm;
+    opening_signer; opening_slot = C_work_slot.empty;
     finalized_set = None;
     set_epoch;
     seen = C_seen.create ~capacity:10_000; running = false;
@@ -632,10 +653,13 @@ let create_for_policy ?resolve ?set_epoch policy ~config ~validator_set ~swarm ~
     value_restore = None;
     proof_search = None;
     proof_wake = None;
+    health_task = None;
     proof_clock = Mtime_clock.elapsed_ns;
     round_requests = C_round_request.create { height = start_height; generation = engine.generation };
     round_send = None;
-    pending_finalizes = Hashtbl.create 16;
+    held_certificates = [];
+    parent_pending;
+    parent_pull_ready;
     pending_proposals = Hashtbl.create 8;
     deferred_proposals = Hashtbl.create 16;
     round_sync_replies = Hashtbl.create 16;
@@ -674,6 +698,12 @@ let create_for_policy ?resolve ?set_epoch policy ~config ~validator_set ~swarm ~
     on_validator_set_relief =
       (fun _ _ -> Lwt.return_unit);
     on_fold = (fun ~next_epoch:_ _ -> ());
+    collect_parent = (fun _ -> false);
+    parent_votes = None;
+    saved_relay = C_relay.create
+      ~now:(fun () -> Int64.to_float (Mtime_clock.elapsed_ns ()) /. 1e9) ~wait:Lwt_unix.sleep
+      ~warn:(fun why -> warn_node config.my_addr "event = saved_vote_relay reason = %s" why)
+      ~send:(Octra_net.P2p_swarm.broadcast ~required:true swarm);
     output_actor = C_output_actor.idle }
 
 let create ~config ~validator_set ~swarm ~start_height ~sync_log ~relief_log ~vote_log =
@@ -691,8 +721,15 @@ let set_validator_set_activation_handler t handler =
 let set_validator_set_relief_handler t handler =
   t.on_validator_set_relief <- handler
 
-let set_fold_handler t handler =
+let set_fold_handler ?(collect = fun _ -> false) t handler =
+  t.collect_parent <- collect;
   t.on_fold <- handler
+
+let proposal_parent t ~epoch_id parent =
+  match t.parent_votes with
+  | None -> Ok parent
+  | Some votes -> C_parent_votes.choose votes parent ~check:(fun value ->
+      t.config.verify_parent_commit ~epoch_id (Some value))
 
 let set_finality_proof_handler ?resolve t ~needed ~check handler =
   t.finality_proof_needed := needed;
@@ -752,9 +789,9 @@ let query_validator t conn =
     String.equal conn.Octra_net.P2p_conn.peer_id
       (Octra_net.P2p_handshake.node_id_of_pubkey member.pubkey)) t.engine.vs.validators
 
-let serve_query t conn ~validator ~cost action =
+let serve_query ?(during_credit = false) t conn ~validator ~cost action =
   let open Lwt.Syntax in
-  let* available = Octra_net.P2p_conn.await_service conn in
+  let* available = Octra_net.P2p_conn.await_service ~during_credit conn in
   if not available then Lwt.return_unit else
   let next, permit = C_query_work.step t.query_work (C_query_work.Start {
     now = Mtime_clock.elapsed_ns (); peer = conn.Octra_net.P2p_conn.peer_id;
@@ -1043,21 +1080,6 @@ type future_vote_result =
 
 let pending_vote_count t = Hashtbl.length t.pending_votes
 
-let pending_finalize_count t = Hashtbl.length t.pending_finalizes
-
-let max_pending_finalizes = 128
-
-let pending_finalize_mem t epoch =
-  Hashtbl.mem t.pending_finalizes epoch
-
-let farthest_pending_finalize t =
-  Hashtbl.fold
-    (fun epoch _ farthest ->
-      match farthest with
-      | None -> Some epoch
-      | Some old -> Some (Int64.max epoch old))
-    t.pending_finalizes None
-
 let queue_vote t (v : C_types.vote) =
   Hashtbl.replace t.pending_votes (vote_key v) v
 
@@ -1080,26 +1102,19 @@ let defer_future_vote t (v : C_types.vote) =
       Hashtbl.add t.future_votes key v;
       Future_vote_deferred
 
-let queue_future_finalize t (f : C_types.finalize) =
-  if Int64.compare f.epoch_id t.engine.state.height <= 0 then ()
-  else begin
-    let pending = {
-      finalize = f;
-      validator_set_hash = C_config.validator_set_hash t.engine.vs;
-    } in
-    match Hashtbl.find_opt t.pending_finalizes f.epoch_id with
-    | Some old when f.commit_round < old.finalize.commit_round ->
-      Hashtbl.replace t.pending_finalizes f.epoch_id pending
-    | Some _ -> ()
-    | None when Hashtbl.length t.pending_finalizes < max_pending_finalizes ->
-      Hashtbl.add t.pending_finalizes f.epoch_id pending
-    | None ->
-      match farthest_pending_finalize t with
-      | Some epoch when Int64.compare f.epoch_id epoch < 0 ->
-        Hashtbl.remove t.pending_finalizes epoch;
-        Hashtbl.add t.pending_finalizes f.epoch_id pending
-      | _ -> ()
-  end
+let certificate_votes t validator_set final =
+  let verify_vote (vote : C_types.vote) =
+    Option.fold ~none:false ~some:(fun pubkey_raw -> C_hash.verify_vote ~pubkey_raw vote)
+      (C_types.pubkey_of_addr validator_set vote.validator) in
+  C_qc.validate_finalize ~policy:t.policy ~chain_id:t.config.chain_id ~validator_set ~verify_vote final
+
+let current_certificate t (final : C_types.finalize) =
+  match t.config.verify_parent_commit ~epoch_id:final.epoch_id final.parent_commit with
+  | Error reason -> Error (`Parent reason)
+  | Ok () ->
+    match certificate_votes t t.engine.vs final with
+    | C_qc.Invalid reason -> Error (`Votes reason)
+    | C_qc.Valid -> Ok ()
 
 let vote_still_relevant t (v : C_types.vote) =
   Int64.compare v.epoch_id t.engine.state.height = 0
@@ -1143,9 +1158,16 @@ let proposal_binds_vote (v : C_types.vote) (p : C_types.propose) =
   && Int64.equal p.header.epoch_id p.epoch_id
   && String.equal (C_hash.proposal_id p.header) v.proposal_id
 
+let stores_polc t =
+  C_quorum_policy.select t.policy t.engine.state.height = C_quorum_policy.Stake
+
+let load_polc_votes t members =
+  if not (stores_polc t) then Ok [] else
+  C_vote_log.polc_load ~policy:t.policy t.vote_log ~chain_id:t.config.chain_id
+    ~epoch_id:t.engine.state.height ~validator_set:members
+
 let keep_polc_votes t round ~required =
-  if not (C_quorum_policy.linear_weight ~chain_id:t.config.chain_id
-    ~epoch_id:t.engine.state.height) then Ok () else
+  if not (stores_polc t) then Ok () else
   if not required && (not (t.config.role_can_vote ()) || not (local_validator t))
     then Ok () else
   if not required && round <> t.engine.state.locked_round && round <> t.engine.state.valid_round
@@ -1174,21 +1196,22 @@ let keep_polc_votes t round ~required =
 
 let keep_polc t round ~required =
   Result.bind (keep_polc_votes t round ~required) (fun () ->
-    if C_quorum_policy.select t.policy t.engine.state.height <> C_quorum_policy.Stake
-      || not (t.config.role_can_vote ()) || not (local_validator t) then Ok ()
+    if not (stores_polc t) || not (t.config.role_can_vote ()) || not (local_validator t) then Ok ()
     else match Hashtbl.find_opt t.engine.polc_by_round round with
     | None -> Ok ()
     | Some pid -> match C_engine.find_proposal_message t.engine ~proposal_id:pid ~round with
       | None -> Ok ()
-      | Some proposal when t.saved_value = Some (t.engine.vs, proposal) -> Ok ()
+      | Some proposal when Option.fold ~none:false ~some:(fun (members, record) ->
+          members = t.engine.vs && record.C_value_log.proposal = proposal) t.saved_value -> Ok ()
       | Some _ when round <> t.engine.state.valid_round -> Ok ()
       | Some proposal ->
         let votes = C_engine.polc_votes_for_round t.engine round in
         if not (C_vote_log.polc_ready ~policy:t.policy ~chain_id:t.config.chain_id
           ~epoch_id:t.engine.state.height ~validator_set:t.engine.vs votes) then Ok () else
+        let record = C_value_log.{proposal; votes} in
         (match C_value_log.save t.vote_log ~policy:t.policy ~chain_id:t.config.chain_id
-            ~epoch_id:t.engine.state.height ~validator_set:t.engine.vs {proposal; votes} with
-         | Ok () -> t.saved_value <- Some (t.engine.vs, proposal); Ok ()
+            ~epoch_id:t.engine.state.height ~validator_set:t.engine.vs record with
+         | Ok () -> t.saved_value <- Some (t.engine.vs, record); Ok ()
          | Error reason ->
            warn_node t.config.my_addr "event = proposal_record_failed reason = write_failed detail = %s" reason;
            Ok ()))
@@ -1302,14 +1325,17 @@ let vote_state t =
      | _ -> true, None)
 
 let resume_local_vote t =
+  let collect = stores_polc t && C_quorum_policy.round_wait t.policy t.engine.state.height
+    && local_validator t && t.config.role_can_vote () && t.vote_log_issue = None
+    && not !(t.finality_proof_needed) in
   match
-    C_vote_log.max_round t.vote_log
+    C_vote_log.read_resume ~collect t.vote_log
       ~chain_id:t.config.chain_id
       ~validator:t.config.my_addr
       ~epoch_id:t.engine.state.height
   with
-  | Ok None -> ()
-  | Ok (Some round) when round < C_codec.max_round
+  | Ok (None, _) -> ()
+  | Ok (Some round, _) when round < C_codec.max_round
       && not (C_quorum_policy.round_wait t.policy t.engine.state.height) ->
     let target = round + 1 in
     if target > t.engine.state.round then begin
@@ -1318,7 +1344,7 @@ let resume_local_vote t =
         "event = resume_local_vote epoch = %Ld prior_round = %d next_round = %d"
         t.engine.state.height round target
     end
-  | Ok (Some round) when round < C_codec.max_round ->
+  | Ok (Some round, saved) when round < C_codec.max_round ->
     (match C_vote_log.round_votes t.vote_log ~chain_id:t.config.chain_id
       ~validator:t.config.my_addr ~epoch_id:t.engine.state.height ~round with
      | Error reason -> hold_vote_log t reason
@@ -1331,10 +1357,19 @@ let resume_local_vote t =
        match restored with
        | Error reason -> hold_vote_log t reason
        | Ok () ->
+         let state = t.engine.state in
+         let eligible (v : C_types.vote) = v.round >= max 0 state.locked_round && v.round < state.round
+           && not (Hashtbl.mem t.engine.polc_by_round v.round)
+           && Option.fold ~none:false ~some:(fun pubkey -> C_hash.verify_vote ~pubkey_raw:pubkey v)
+             (C_types.pubkey_of_addr t.engine.vs t.config.my_addr) in
+         List.find_opt eligible saved |> Option.iter (fun (v : C_types.vote) ->
+           C_engine.request_polc t.engine v.round;
+           if Hashtbl.mem t.engine.polc_requests v.round then
+             C_engine.record_historical_prevote t.engine v);
          log_node t.config.my_addr
            "event = resume_local_vote epoch = %Ld prior_round = %d next_round = %d"
            t.engine.state.height round t.engine.state.round)
-  | Ok (Some _) ->
+  | Ok (Some _, _) ->
     hold_vote_log t "vote log reached round limit"
   | Error reason ->
     hold_vote_log t reason
@@ -1392,6 +1427,19 @@ let restore_votes t wires =
            count
            t.engine.state.height)
 
+let restored_position t (position : C_opening_pipe.position) =
+  let vote = position.latest in
+  let state = t.engine.state in
+  let live = match vote.vote_type with C_types.Prevote -> t.engine.prevotes | C_types.Precommit -> t.engine.precommits in
+  vote.chain_id = t.config.chain_id && vote.validator = t.config.my_addr && vote.epoch_id = state.height
+  && (state.round > vote.round || (state.round = vote.round && Hashtbl.find_opt live.votes vote.validator = Some vote))
+  && C_vote_log.find_statement t.vote_log ~chain_id:vote.chain_id ~validator:vote.validator ~epoch_id:vote.epoch_id
+       ~round:vote.round ~vote_type:vote.vote_type ~proposal_id:vote.proposal_id = Ok (Some vote)
+  && match position.locked, state.locked_value with
+  | None, None -> state.locked_round < 0
+  | Some stored, Some header -> state.locked_round = stored.round && C_hash.proposal_id header = stored.proposal_id
+  | _ -> false
+
 let require_vote_floor t =
   match t.vote_log_issue with
   | Some _ ->
@@ -1412,6 +1460,10 @@ let require_vote_floor t =
          floor
      | Ok (Some _) ->
        hold_vote_log t vote_floor_wait
+     | Ok None when t.engine.opening_height = Some t.engine.state.height
+       && (match t.opening_signer, C_types.pubkey_of_addr t.engine.vs t.config.my_addr with
+         | Some pipe, Some pubkey_raw -> C_opening_pipe.permits pipe ~height:t.engine.state.height ~pubkey_raw ~restored:(restored_position t)
+         | _ -> false) -> ()
      | Ok None when Int64.compare t.engine.state.height 1L <= 0 ->
        (match
           C_vote_log.set_floor
@@ -1468,6 +1520,71 @@ let vote_durable t v =
   let* vote = saved_vote t v in
   Lwt.return (Option.is_some vote)
 
+let opening_step t message =
+  let slot, effects = C_work_slot.step t.opening_slot message in
+  t.opening_slot <- slot;
+  effects
+
+let opening_allowed t =
+  t.running && fst (vote_state t)
+
+let opening_work t wake =
+  let open Lwt.Syntax in
+  match t.opening_signer with
+  | None -> Lwt.return_unit
+  | Some signer when Option.fold ~none:true ~some:(fun height ->
+      height < t.engine.state.height || height <= t.engine.finalized_height) t.engine.opening_height ->
+    ignore (opening_step t C_work_slot.Close);
+    C_opening_pipe.close signer
+  | Some signer ->
+    let submit req run =
+      match opening_step t (C_work_slot.Submit req) with
+      | [C_work_slot.Run (id, _)] ->
+        let finish reply =
+          match opening_step t (C_work_slot.Finish (id, reply)) with
+          | [C_work_slot.Complete _] when t.running -> Lwt.async wake
+          | _ -> () in
+        Lwt.on_any (Lwt.apply run ()) finish (fun _ -> finish (Opening_failed "opening vote operation failed"))
+      | _ -> () in
+    let refuse (req : C_engine.vote_request) why =
+      ignore (opening_step t C_work_slot.Close);
+      if t.running && t.engine.state.height = req.unsigned.epoch_id
+        && t.engine.finalized_height < req.unsigned.epoch_id then hold_vote_log t why;
+      C_opening_pipe.close signer in
+    let* () = match opening_step t C_work_slot.Take with
+      | [C_work_slot.Deliver (req, Opening_signature signature)] when opening_allowed t ->
+        (match C_engine.journal_reply t.engine ~request:req ~signature with
+         | None -> refuse req "opening signature is not for the current request"
+         | Some (vote, proposal) ->
+           submit req (fun () ->
+             let* stored = saved_vote ?proposal t vote in
+             Lwt.return (if stored = Some vote then Opening_recorded vote else Opening_failed "opening vote write refused"));
+           Lwt.return_unit)
+      | [C_work_slot.Deliver (req, Opening_recorded vote)] when opening_allowed t
+          && (C_engine.receive_local_signature t.engine ~request:req ~signature:vote.signature ~sign_fn:t.config.sign_fn
+            || C_engine.past_nonlocking_vote t.engine req) ->
+        Lwt.return_unit
+      | [C_work_slot.Deliver (_, Opening_not_sent)] -> Lwt.return_unit
+      | [C_work_slot.Deliver (req, Opening_failed why)] -> refuse req why
+      | [C_work_slot.Deliver (req, _)] -> refuse req "opening vote is no longer current"
+      | [] -> Lwt.return_unit
+      | _ -> Lwt.fail_with "opening signer take produced work" in
+    if opening_allowed t && C_work_slot.idle t.opening_slot then
+      Option.iter (fun (req : C_engine.vote_request) -> submit req (fun () ->
+        let current () = opening_allowed t && Option.fold ~none:false
+          ~some:(fun (now : C_engine.vote_request) -> now.ticket == req.ticket) (C_engine.current_vote_request t.engine) in
+        let locked = req.unsigned.vote_type = C_types.Precommit && not (Octra_net.Hash_domain.is_nil req.unsigned.proposal_id) in
+        let* answer = match (if locked then keep_polc t req.unsigned.round ~required:true else Ok ()) with
+          | Error why -> Lwt.return_error why
+          | Ok () -> C_opening_pipe.sign signer ~members:t.engine.vs ~proposal:req.proposed
+              ~bundle:t.config.lookup_bundle ~current req.unsigned in
+        Lwt.return (match answer with
+          | Ok (Some signature) -> Opening_signature signature
+          | Ok None -> Opening_not_sent
+          | Error why -> Opening_failed why)))
+        (C_engine.current_vote_request t.engine);
+    Lwt.return_unit
+
 let broadcast_vote t ?proposal (v : C_types.vote) =
   let open Lwt.Syntax in
   let* stored = saved_vote ?proposal t v in
@@ -1492,7 +1609,7 @@ let broadcast_vote t ?proposal (v : C_types.vote) =
        if String.length h >= 8 then String.sub h 0 8 else h);
     let payload = C_codec.encode_vote vote in
     let* () =
-      Octra_net.P2p_swarm.broadcast t.swarm
+      Octra_net.P2p_swarm.broadcast ~caller:"driver_vote" ~height:vote.epoch_id t.swarm
         { msg_type = Frame.msg_cons_vote; payload }
     in
     Lwt.return_true
@@ -1996,11 +2113,20 @@ let send_round_sync_response t conn ~requested_round ~with_witness =
   let open Lwt.Syntax in
   let generation = t.engine.generation in
   let height = t.engine.state.height in
-  let proven = requested_round < t.engine.state.round
-    && C_vote_log.polc_ready ~policy:t.policy ~chain_id:t.config.chain_id
-      ~epoch_id:height ~validator_set:t.engine.vs
-      (C_engine.polc_votes_for_round t.engine requested_round) in
-  let current () = generation = t.engine.generation && height = t.engine.state.height in
+  let members = t.engine.vs in
+  let votes, proven =
+    if requested_round >= t.engine.state.round then [], false else
+    let votes = C_engine.polc_votes_for_round t.engine requested_round in
+    if C_vote_log.polc_ready ~policy:t.policy ~chain_id:t.config.chain_id
+      ~epoch_id:height ~validator_set:members votes then votes, true
+    else match t.saved_value with
+      | Some (saved, record) when record.proposal.epoch_id = height
+        && record.proposal.round = requested_round && saved = members
+        && C_engine.polc_matches t.engine ~round:requested_round
+          ~proposal_id:(C_hash.proposal_id record.proposal.header) -> record.votes, true
+      | _ -> votes, false in
+  let current () = generation = t.engine.generation && height = t.engine.state.height
+    && members == t.engine.vs in
   let send frame = if current () then Octra_net.P2p_conn.send conn frame
     else Lwt.return_unit in
   let send_vote vote = if current () then send_round_vote_to t conn vote
@@ -2073,8 +2199,7 @@ let send_round_sync_response t conn ~requested_round ~with_witness =
           t.config.verify_fn vote.validator (C_hash.vote_sign_bytes vote) vote.signature) votes -> votes
       | Ok _ -> hold_vote_log t "vote log historical signature is invalid"; []
       | Error reason -> hold_vote_log t reason; [] in
-    let relayed = (C_engine.polc_votes_for_round t.engine requested_round
-      @ C_engine.precommits_for_round t.engine requested_round)
+    let relayed = (votes @ C_engine.precommits_for_round t.engine requested_round)
       |> List.filter (fun (vote : C_types.vote) -> vote.validator <> t.config.my_addr) in
     let _, votes = List.fold_left (fun (seen, votes) (vote : C_types.vote) ->
         let key = vote.validator, vote.vote_type in
@@ -2086,8 +2211,7 @@ let send_round_sync_response t conn ~requested_round ~with_witness =
         Lwt.return_unit
       else send_verified_vote_to conn vote) (List.rev votes)
   else if requested_round < t.engine.state.round then
-    Lwt_list.iter_s send_vote
-      (C_engine.polc_votes_for_round t.engine requested_round)
+    Lwt_list.iter_s send_vote votes
   else Lwt.return_unit in
   if not (current ()) || requested_round >= t.engine.state.round then Lwt.return_unit
   else match Hashtbl.find_opt t.engine.polc_by_round requested_round with
@@ -2568,11 +2692,21 @@ let is_seen t msg_type payload =
   let id = msg_id t msg_type payload in
   not (C_seen.remember t.seen id)
 
-let frame_known t msg_type payload =
-  C_seen.known t.seen (msg_id t msg_type payload)
+let writing_parent t epoch =
+  (epoch > 1L && t.config.local_head_epoch () = Int64.sub epoch 2L)
+  || (t.parent_pending () && (epoch > 1L || Option.is_some t.engine.pending_finalized))
 
-let remember_frame t msg_type payload =
-  ignore (C_seen.remember t.seen (msg_id t msg_type payload))
+let held_frame_id t id =
+  Printf.sprintf "held:%Ld:%d:%s" t.engine.state.height t.engine.generation id
+
+let frame_known t msg_type payload =
+  let id = msg_id t msg_type payload in
+  C_seen.known t.seen id || (msg_type = Frame.msg_cons_finalize && C_seen.known t.seen (held_frame_id t id)
+    && t.engine.state.height > t.engine.finalized_height && writing_parent t t.engine.state.height)
+
+let remember_frame ?(held = false) t msg_type payload =
+  let id = msg_id t msg_type payload in
+  ignore (C_seen.remember t.seen (if held then held_frame_id t id else id))
 
 let historical_vote_replay_needed t payload =
   try
@@ -2600,6 +2734,7 @@ let finalize_replay_needed t payload =
     finalize.chain_id = t.config.chain_id
     && finalize.epoch_id = t.engine.state.height
     && Int64.compare finalize.epoch_id t.engine.finalized_height > 0
+    && C_seen.known t.seen (msg_id t Frame.msg_cons_finalize payload)
     && C_seen.remember
          t.historical_replays
          (msg_id t Frame.msg_cons_finalize payload)
@@ -2858,7 +2993,7 @@ let clear_relief_work t =
   Hashtbl.clear t.pending_votes;
   Hashtbl.clear t.future_votes;
   Hashtbl.clear t.durable_votes;
-  Hashtbl.clear t.pending_finalizes;
+  t.held_certificates <- [];
   Hashtbl.clear t.pending_proposals;
   Hashtbl.clear t.deferred_proposals;
   Hashtbl.clear t.round_sync_replies;
@@ -2873,10 +3008,7 @@ let install_relief t cfg mark target =
     let open Result in
     bind (keep_polc t t.engine.state.locked_round ~required:false) (fun () ->
     bind (keep_polc t t.engine.state.valid_round ~required:false) (fun () ->
-      if not (C_quorum_policy.linear_weight ~chain_id:t.config.chain_id
-        ~epoch_id:t.engine.state.height) then Ok [] else
-      C_vote_log.polc_load ~policy:t.policy t.vote_log ~chain_id:t.config.chain_id
-        ~epoch_id:t.engine.state.height ~validator_set:target)) in
+      load_polc_votes t target)) in
   let* votes = match checked with
     | Ok votes -> Lwt.return votes
     | Error reason -> hold_vote_log t reason; Lwt.fail_with reason in
@@ -3013,10 +3145,8 @@ let maybe_activate_relief t =
 
 let restore_polc t =
   let height = t.engine.state.height in
-  if C_quorum_policy.select t.policy height <> C_quorum_policy.Stake
-    then Ok () else
-  match C_vote_log.polc_load ~policy:t.policy t.vote_log ~chain_id:t.config.chain_id
-    ~epoch_id:height ~validator_set:t.engine.vs with
+  if not (stores_polc t) then Ok () else
+  match load_polc_votes t t.engine.vs with
   | Error _ as error -> error
   | Ok votes ->
     let next = if C_quorum_policy.round_wait t.policy height then 0 else 1 in
@@ -3040,7 +3170,7 @@ let restore_polc t =
           C_engine.record_polc t.engine vote.round vote.proposal_id;
           C_engine.record_historical_prevote t.engine vote) record.votes;
         t.value_restore <- Some proposal;
-        t.saved_value <- Some (t.engine.vs, proposal);
+        t.saved_value <- Some (t.engine.vs, record);
         Ok ())
 
 let restore_relief t =
@@ -3698,6 +3828,59 @@ let notify_fold t ~next_epoch event =
       next_epoch
       (Printexc.to_string exn)
 
+let collect_final t validator_set (final : C_types.finalize) =
+  if not (t.collect_parent final.epoch_id) then None else
+  let parent = C_types.{validator_set; certificate = certificate_of_finalize final} in
+  let votes = match t.parent_votes with
+    | Some votes when C_parent_votes.same votes parent -> C_parent_votes.observe votes final; votes
+    | _ -> C_parent_votes.create parent in
+  List.iter (fun (v : C_types.vote) ->
+    if v.validator <> t.config.my_addr then C_parent_votes.note votes v)
+    (C_engine.precommits_for_pid t.engine ~round:final.commit_round final.proposal_id);
+  Some votes
+
+let local_commit t (final : C_types.finalize) =
+  let address = t.config.my_addr in
+  if t.collect_parent final.epoch_id then
+    match C_types.pubkey_of_addr t.engine.vs address with
+    | None -> ()
+    | Some key ->
+      let included = List.exists (fun (v : C_types.vote) -> v.validator = address) final.precommits in
+      let recorded = match C_vote_log.find_statement t.vote_log ~chain_id:final.chain_id ~validator:address
+        ~epoch_id:final.epoch_id ~round:final.commit_round ~vote_type:C_types.Precommit ~proposal_id:final.proposal_id with
+        | Ok (Some vote) when C_hash.verify_vote ~pubkey_raw:key vote ->
+          Option.iter (fun votes -> C_parent_votes.note votes vote) t.parent_votes;
+          if not included && t.running && vote_allowed t then C_relay.offer t.saved_relay
+            ~generation:t.engine.generation ~key:(vote_key vote)
+            Frame.{msg_type = msg_cons_vote; payload = C_codec.encode_vote vote};
+          "yes"
+        | Ok None when t.vote_fault = None && t.vote_log_issue = None && not !(t.finality_proof_needed) -> "no"
+        | _ -> "unknown" in
+      log_node address "event = local_commit chain = %s epoch = %Ld round = %d proposal = %s recorded = %s included = %b"
+        final.chain_id final.epoch_id final.commit_round (raw_to_hex final.proposal_id) recorded included
+
+let note_parent_vote t (v : C_types.vote) =
+  if v.validator <> t.config.my_addr then begin
+    (match t.engine.pending_finalized with
+     | Some final when t.collect_parent v.epoch_id && finalized_vote ~height:t.engine.state.height
+         ~address:v.validator (Some final) v ->
+       let parent = C_types.{validator_set = t.engine.vs; certificate = certificate_of_finalize final} in
+       if not (Option.fold ~none:false ~some:(fun votes -> C_parent_votes.same votes parent) t.parent_votes) then
+         t.parent_votes <- collect_final t t.engine.vs final
+     | _ -> ());
+    Option.iter (fun votes -> C_parent_votes.note votes v) t.parent_votes
+  end
+
+let trim_certificates t =
+  let height = t.engine.state.height in
+  t.held_certificates <- List.filter (fun (epoch, _) ->
+    epoch > t.engine.finalized_height &&
+    (epoch = height || height <> Int64.max_int && epoch = Int64.succ height)) t.held_certificates
+
+let hold_certificate t (f : C_types.finalize) peer =
+  trim_certificates t;
+  t.held_certificates <- (f.epoch_id, (f, peer)) :: List.remove_assoc f.epoch_id t.held_certificates
+
 let rec process_outputs_once t =
   let open Lwt.Syntax in
   sync_round_requests t;
@@ -3724,6 +3907,7 @@ let rec process_outputs_once t =
     (move_proposal_slot t C_work_slot.Take)
   in
   C_engine.on_ready t.engine ~sign_fn:t.config.sign_fn;
+  let* () = opening_work t (fun () -> process_outputs t) in
   let replayed_evidence = replay_future_votes t in
   let* () =
     Lwt_list.iter_s
@@ -3733,27 +3917,22 @@ let rec process_outputs_once t =
       replayed_evidence
   in
   replay_deferred_proposal t;
-  let current_height = t.engine.state.height in
-  let validator_set_hash = C_config.validator_set_hash t.engine.vs in
-  Hashtbl.filter_map_inplace (fun epoch pending ->
-    if Int64.compare epoch t.engine.C_engine.finalized_height <= 0 then None
-    else if pending.validator_set_hash <> validator_set_hash then begin
-      warn_node t.config.my_addr
-        "event = drop_pending_finalize epoch = %Ld reason = validator_set_changed"
-        epoch;
-      None
-    end
-    else if Int64.compare epoch current_height = 0 then begin
-      let accepted =
-        C_engine.accept_finalize_batch t.engine pending.finalize
-      in
-      log_node t.config.my_addr
-        "event = pending_finalize_current epoch = %Ld accepted = %b"
-        epoch accepted;
-      None
-    end else
-      Some pending
-  ) t.pending_finalizes;
+  trim_certificates t;
+  let* () = match List.assoc_opt t.engine.state.height t.held_certificates with
+    | Some (final, peer) when Int64.pred final.epoch_id = t.config.local_head_epoch ()
+                      && not (t.parent_pending ()) ->
+      t.held_certificates <- List.remove_assoc final.epoch_id t.held_certificates;
+      (match current_certificate t final with
+       | Ok () when C_engine.accept_finalize_batch t.engine final ->
+         let payload = C_codec.encode_finalize final in
+         remember_frame t Frame.msg_cons_finalize payload;
+         log_node t.config.my_addr "event = successor_certificate epoch = %Ld status = accepted" final.epoch_id;
+         Octra_net.P2p_swarm.broadcast_except ~proof:final.proposal_id t.swarm ~except:peer {msg_type = Frame.msg_cons_finalize; payload}
+       | Error (`Parent reason | `Votes reason) ->
+         warn_node t.config.my_addr "event = successor_certificate epoch = %Ld status = refused reason = %s" final.epoch_id reason;
+         Lwt.return_unit
+       | Ok () -> Lwt.return_unit)
+    | Some _ | None -> Lwt.return_unit in
   let producer : C_round_request.token = {
     scope = round_request_scope t;
     life = t.round_requests.life;
@@ -3786,7 +3965,7 @@ let rec process_outputs_once t =
                 p.epoch_id
                 p.round;
               let payload = C_codec.encode_propose p in
-              Octra_net.P2p_swarm.broadcast t.swarm
+              Octra_net.P2p_swarm.broadcast ~caller:"driver_propose" ~height:p.epoch_id t.swarm
                 { msg_type = Frame.msg_cons_propose; payload }
             | C_engine.SendFinalize f ->
               trace_node t.config.my_addr
@@ -3804,7 +3983,7 @@ let rec process_outputs_once t =
                   (min 14 (String.length f.header.creator_addr)))
                 (List.length f.precommits);
               let payload = C_codec.encode_finalize f in
-              Octra_net.P2p_swarm.broadcast t.swarm
+              Octra_net.P2p_swarm.broadcast ~proof:f.proposal_id t.swarm
                 { msg_type = Frame.msg_cons_finalize; payload }
             | C_engine.RequestProposal { round; proposal_id } ->
               if requests_current () then start_proposal_fetch t ~round ~proposal_id
@@ -3909,6 +4088,8 @@ let rec process_outputs_once t =
                 Lwt.return_unit
             | C_engine.Finalized { epoch_id; finalize } ->
               let validator_set = t.engine.vs in
+              t.parent_votes <- collect_final t validator_set finalize;
+              local_commit t finalize;
               t.finalized_set <- Some (epoch_id, validator_set);
               let header = finalize.header in
               let round = finalize.commit_round in
@@ -3991,14 +4172,15 @@ let rec process_outputs_once t =
               C_engine.start_height t.engine next;
               resume_local_vote t;
               let now_ns = Mtime_clock.elapsed_ns () in
+              let time_rule = t.time_for ~epoch_id:next in
               let slot_ns =
-                Int64.of_float (Epoch_time.interval_seconds *. 1e9)
+                Int64.mul (Epoch_time.minimum_ms time_rule) 1_000_000L
               in
               let target_ns = Int64.add t.epoch_start_mono slot_ns in
               let monotonic_remaining_ns = Int64.sub target_ns now_ns in
               let epoch_time_remaining_ns =
                 Int64.mul
-                  (Epoch_time.next_delay_ms
+                  (Epoch_time.delay_ms ~rule:time_rule
                      ~now:(Unix.gettimeofday ())
                      ~previous:header.ts)
                   1_000_000L
@@ -4183,6 +4365,172 @@ let accept_finality_proof t finalize =
           (Printexc.to_string exn);
         Lwt.return_unit)
 
+let close_finality_query_windows t =
+  Hashtbl.iter
+    (fun request_id _ ->
+      Hashtbl.remove t.catchup_query_windows request_id)
+    t.finality_query_requests;
+  Hashtbl.clear t.finality_query_requests
+
+let send_missing_finalize ?(signers = false) t ~epoch_id peer_ids =
+  match peer_ids with
+  | [] -> Lwt.return_unit
+  | _ ->
+    let now = Mtime_clock.elapsed_ns () in
+    match C_finality_query.plan ~now ~epoch:epoch_id t.finality_query with
+    | C_finality_query.Wait
+    | C_finality_query.Rest -> Lwt.return_unit
+    | C_finality_query.Send next ->
+      t.finality_query <- next;
+      let attempts =
+        match next with
+        | C_finality_query.Idle -> 0
+        | C_finality_query.Sent sent -> sent.attempts
+      in
+      let peer_ids = if not signers then peer_ids else
+        let count = List.length peer_ids in
+        let space = C_types.space ~policy:t.policy ~chain_id:t.config.chain_id ~epoch_id t.engine.vs in
+        let width = C_measure.fanout space in
+        if count <= width then peer_ids else
+          let offset = (Hashtbl.hash (t.config.my_addr, epoch_id) mod count + (attempts - 1) * width) mod count in
+          List.filteri (fun index _ -> (index + count - offset) mod count < width) peer_ids in
+      close_finality_query_windows t;
+      let request_id =
+        Octra_net.Hash_domain.hash
+          "octra:finality_query_request"
+          (Printf.sprintf
+             "%s:%Ld:%d:%Ld"
+             t.config.my_addr
+             epoch_id
+             attempts
+             now)
+        |> C_hash.mark_complete_catchup_request
+      in
+      let query = C_codec.{
+        chain_id = t.config.chain_id;
+        request_id;
+        from_epoch = epoch_id;
+        max_epochs = 1;
+      } in
+      let frame = {
+        Frame.msg_type = Frame.msg_query_catchup_range_v2;
+        payload = C_codec.encode_catchup_query_range query;
+      } in
+      Hashtbl.replace
+        t.catchup_query_windows
+        request_id
+        { from_epoch = epoch_id; max_epochs = 1;
+          replies = C_reply_window.create ~deadline:Int64.max_int peer_ids };
+      Hashtbl.replace t.finality_query_requests request_id epoch_id;
+      log_node t.config.my_addr
+        "event = request_missing_finalize epoch = %Ld peers = %d attempt = %d"
+        epoch_id
+        (List.length peer_ids)
+        attempts;
+      Lwt_list.iter_p
+        (fun peer_id ->
+          Octra_net.P2p_swarm.send_to t.swarm ~peer_id frame)
+        peer_ids
+
+let parent_gap t epoch =
+  t.running && t.engine.state.height = epoch && epoch > t.engine.finalized_height
+  && t.config.local_head_epoch () = Int64.pred epoch
+
+let parent_request_due t epoch =
+  parent_gap t epoch
+  && not (t.parent_pending ()) && not !(t.finality_proof_needed)
+  && t.parent_pull_ready ()
+  && match C_finality_query.plan ~now:(Mtime_clock.elapsed_ns ()) ~epoch t.finality_query with
+     | C_finality_query.Send _ -> true
+     | C_finality_query.Wait | C_finality_query.Rest -> false
+
+let signer_peers t members votes =
+  let current = t.engine.vs in
+  List.filter_map (fun (vote : C_types.vote) ->
+    match C_types.pubkey_of_addr members vote.validator with
+    | Some key when C_types.pubkey_of_addr current vote.validator = Some key ->
+      let id = Octra_net.P2p_handshake.node_id_of_pubkey key in
+      (match Octra_net.P2p_swarm.find_peer t.swarm id with
+       | Some peer when Octra_net.P2p_conn.is_connected peer -> Some id
+       | _ -> None)
+    | _ -> None) votes
+    |> List.sort_uniq String.compare
+
+let parent_signer_peers t epoch (header : C_types.epoch_header) evidence =
+  match evidence with
+  | Some (parent : C_types.parent_commit) when header.epoch_id = Int64.succ epoch ->
+    let cert = parent.certificate and members = t.engine.vs in
+    let verify_vote (vote : C_types.vote) =
+      Option.fold ~none:false ~some:(fun pubkey_raw -> C_hash.verify_vote ~pubkey_raw vote)
+        (C_types.pubkey_of_addr members vote.validator) in
+    if cert.epoch_id = epoch && cert.header.proto_version = C_protocol.version_for_epoch epoch
+       && cert.header.proposed_state_root = header.prev_state_root
+       && C_config.validator_set_hash parent.validator_set = C_config.validator_set_hash members
+       && C_qc.validate_certificate ~policy:t.policy ~chain_id:t.config.chain_id
+            ~validator_set:members ~verify_vote cert = C_qc.Valid then
+      signer_peers t members cert.precommits
+    else []
+  | _ -> []
+
+let request_proposal_parent t epoch (p : C_types.propose) =
+  send_missing_finalize ~signers:true t ~epoch_id:epoch (parent_signer_peers t epoch p.header p.parent_commit)
+
+let certificate_parent_peers t epoch members (f : C_types.finalize) =
+  match signer_peers t members f.precommits with
+  | [] -> parent_signer_peers t epoch f.header f.parent_commit
+  | peers -> peers
+
+let request_certificate_parent t epoch members ((child : C_types.finalize), peer) ~otherwise =
+  let attached = match child.parent_commit with
+    | Some {certificate = c; validator_set} when c.epoch_id = epoch
+        && c.header.proposed_state_root = child.header.prev_state_root
+        && c.header.parent_commit_hash = C_hash.parent_commit_hash_opt None
+        && C_config.validator_set_hash validator_set = C_config.validator_set_hash t.engine.vs ->
+      Some C_types.{chain_id = c.chain_id; epoch_id = epoch; proposal_id = c.proposal_id;
+        commit_round = c.commit_round; header = c.header; precommits = c.precommits; parent_commit = None}
+    | _ -> None in
+  match attached with
+  | Some f when not (List.mem_assoc epoch t.held_certificates) && current_certificate t f = Ok ()
+      && C_engine.accept_finalize_batch t.engine f ->
+    let open Lwt.Syntax in
+    let payload = C_codec.encode_finalize f in
+    remember_frame t Frame.msg_cons_finalize payload;
+    let* () = Octra_net.P2p_swarm.broadcast_except ~proof:f.proposal_id t.swarm ~except:peer {msg_type = Frame.msg_cons_finalize; payload} in
+    process_outputs t
+  | _ ->
+    match certificate_parent_peers t epoch members child with
+    | [] -> otherwise ()
+    | peers -> send_missing_finalize ~signers:true t ~epoch_id:epoch peers
+
+let saved_proposal t height =
+  let rec find round =
+    if round > C_engine.max_round_ahead then None
+    else match Hashtbl.find_opt t.pending_proposals (proposal_round_key height round) with
+      | Some (p : C_types.propose) when Option.is_some p.parent_commit -> Some p
+      | _ -> find (round + 1) in
+  find 0
+
+let request_saved_parent ?round t ~epoch ~generation =
+  let open Lwt.Syntax in
+  let due () = t.engine.generation = generation && parent_request_due t epoch in
+  if epoch = Int64.max_int || not (due ()) then Lwt.return_unit else
+  let height = Int64.succ epoch in
+  let qc () = List.assoc_opt height t.held_certificates in
+  let proposal () = match round with
+    | Some r -> Hashtbl.find_opt t.pending_proposals (proposal_round_key height r)
+    | None -> saved_proposal t height in
+  if Option.is_none (qc ()) && Option.is_none (proposal ()) then Lwt.return_unit else
+  let* members = validator_set_for_frame t height in
+  if not (due ()) then Lwt.return_unit else
+  let otherwise () = match proposal () with
+    | Some p when validate_proposal_frame ~chain_id:t.config.chain_id ~validator_set:members p = Ok () ->
+      request_proposal_parent t epoch p
+    | _ -> Lwt.return_unit in
+  match qc () with
+  | Some ((f, _) as entry) when certificate_votes t members f = C_qc.Valid ->
+    request_certificate_parent t epoch members entry ~otherwise
+  | _ -> otherwise ()
+
 let rec on_p2p_message t _conn (frame : Frame.frame) =
   let open Lwt.Syntax in
   let skip_dedup = repeatable_query_frame frame in
@@ -4273,7 +4621,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                   _conn
                   ~reason:"bad_signature_round_sync";
                 Lwt.return_unit
-              | Some _ ->
+              | Some pubkey ->
                 remember_frame t frame.msg_type frame.payload;
                 let current_round = t.engine.state.round in
                 remember_round_peer t sync;
@@ -4295,6 +4643,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                       Octra_net.P2p_swarm.broadcast_except
                         t.swarm
                         ~except:_conn.Octra_net.P2p_conn.peer_id
+                        ~origin:(Octra_net.P2p_handshake.node_id_of_pubkey pubkey)
                         { msg_type = Frame.msg_cons_round_sync;
                           payload = frame.payload }
                     else
@@ -4384,6 +4733,9 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
           remember_frame t frame.msg_type frame.payload;
           Lwt.return_unit
         | Proposal_future ->
+          let epoch = t.engine.state.height and generation = t.engine.generation in
+          let missing = p.epoch_id > epoch && Int64.pred p.epoch_id = epoch && parent_gap t epoch in
+          let held = missing && not (t.parent_pull_ready ()) in
           let* validator_set = validator_set_for_frame t p.epoch_id in
           (match
              validate_proposal_frame
@@ -4408,12 +4760,17 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                  p.round
                  t.engine.state.height
              end;
-             if deferred then
-               Octra_net.P2p_swarm.broadcast_except
-                 t.swarm
-                 ~except:_conn.Octra_net.P2p_conn.peer_id
-                 { msg_type = Frame.msg_cons_propose; payload = frame.payload }
-             else
+             if deferred then begin
+               let* () =
+                 Octra_net.P2p_swarm.broadcast_except
+                   t.swarm
+                   ~except:_conn.Octra_net.P2p_conn.peer_id
+                   { msg_type = Frame.msg_cons_propose; payload = frame.payload } in
+               if missing && t.engine.generation = generation && parent_request_due t epoch then
+                 if held then request_saved_parent ~round:p.round t ~epoch ~generation
+                 else request_proposal_parent t epoch p
+               else Lwt.return_unit
+             end else
                Lwt.return_unit)
         | Proposal_current ->
           let* validator_set = validator_set_for_frame t p.epoch_id in
@@ -4463,6 +4820,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
     | t' when t' = Frame.msg_cons_vote ->
       Lwt.catch (fun () ->
         let v = C_codec.decode_vote frame.payload in
+        note_parent_vote t v;
         if v.chain_id <> t.config.chain_id then begin
           remember_frame t frame.msg_type frame.payload;
           warn_node t.config.my_addr
@@ -4489,10 +4847,11 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
             match pubkey with
             | None -> `Unknown_validator
             | Some pubkey when C_hash.verify_vote ~pubkey_raw:pubkey v ->
-              `Valid
+              `Valid pubkey
             | Some _ -> `Bad_signature
           in
-          if validation = `Unknown_validator then begin
+          match validation with
+          | `Unknown_validator ->
             (match status with
              | Proposal_current ->
                remember_frame t frame.msg_type frame.payload
@@ -4504,7 +4863,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
               t.engine.state.height
               v.validator;
             Lwt.return_unit
-          end else if validation = `Bad_signature then begin
+          | `Bad_signature ->
             remember_frame t frame.msg_type frame.payload;
             warn_node t.config.my_addr
               "event = reject_vote reason = bad_signature epoch = %Ld validator = %s"
@@ -4515,7 +4874,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
               _conn
               ~reason:"bad_signature_vote";
             Lwt.return_unit
-          end else begin
+          | `Valid pubkey ->
             remember_frame t frame.msg_type frame.payload;
             let future =
               match status with
@@ -4578,12 +4937,12 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                 Octra_net.P2p_swarm.broadcast_except
                   t.swarm
                   ~except:_conn.Octra_net.P2p_conn.peer_id
+                  ~origin:(Octra_net.P2p_handshake.node_id_of_pubkey pubkey)
                   { msg_type = Frame.msg_cons_vote; payload = frame.payload }
               else
                 Lwt.return_unit
             in
-            Lwt.return_unit
-          end)
+            Lwt.return_unit)
       (fun exn ->
         remember_frame t frame.msg_type frame.payload;
         warn_node t.config.my_addr "event = bad_vote error = %s"
@@ -4593,6 +4952,14 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
     | t' when t' = Frame.msg_cons_finalize ->
       Lwt.catch (fun () ->
         let f = C_codec.decode_finalize frame.payload in
+        let reject_votes reason =
+          remember_frame t frame.msg_type frame.payload;
+          warn_node t.config.my_addr "event = reject_finalize reason = qc_%s" reason;
+          let peer_reason = if reason = "signature" then "bad_signature_finalize"
+            else "invalid_frame_finalize_qc_" ^ reason in
+          Octra_net.P2p_swarm.report_bad_peer t.swarm _conn ~reason:peer_reason;
+          Lwt.return_unit in
+        Option.iter (fun votes -> C_parent_votes.observe votes f) t.parent_votes;
         if f.chain_id <> t.config.chain_id then begin
           remember_frame t frame.msg_type frame.payload;
           warn_node t.config.my_addr
@@ -4608,47 +4975,53 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
           remember_frame t frame.msg_type frame.payload;
           accept_finality_proof t f
         | Proposal_future ->
-          log_node t.config.my_addr
-            "event = ignore_future_finalize reason = unresolved_validator_set epoch = %Ld local_height = %Ld"
-            f.epoch_id
-            t.engine.state.height;
-          Lwt.return_unit
+          let adjacent () = t.engine.state.height <> Int64.max_int
+            && f.epoch_id = Int64.succ t.engine.state.height in
+          let vacant () = not (List.mem_assoc f.epoch_id t.held_certificates) in
+          if not (adjacent () && vacant ()) then Lwt.return_unit else
+          let epoch = t.engine.state.height and generation = t.engine.generation in
+          let missing = parent_gap t epoch in
+          let held = missing && not (t.parent_pull_ready ()) in
+          let* members = validator_set_for_frame t f.epoch_id in
+          let current = f.epoch_id = t.engine.state.height in
+          let members = if current then t.engine.vs else members in
+          if t.running && f.epoch_id > t.engine.finalized_height && (current || adjacent ()) && vacant ()
+             && certificate_votes t members f = C_qc.Valid then begin
+            hold_certificate t f _conn.Octra_net.P2p_conn.peer_id;
+            if current then process_outputs t
+            else if missing && t.engine.generation = generation && parent_request_due t epoch then
+              if held then request_saved_parent t ~epoch ~generation
+              else request_certificate_parent t epoch members (f, _conn.peer_id) ~otherwise:(fun () -> Lwt.return_unit)
+            else Lwt.return_unit
+          end else Lwt.return_unit
+        | Proposal_current when writing_parent t f.epoch_id ->
+          let held = List.assoc_opt f.epoch_id t.held_certificates in
+          if Option.is_none t.engine.pending_finalized
+             && Option.fold ~none:false ~some:(fun (prior, _) -> prior = f) held then Lwt.return_unit
+          else (match certificate_votes t t.engine.vs f with
+            | C_qc.Invalid reason -> reject_votes reason
+            | C_qc.Valid ->
+              match t.engine.pending_finalized with
+              | Some pending when C_engine.same_finalize pending f && pending.header = f.header
+                  && pending.parent_commit = f.parent_commit ->
+                remember_frame t frame.msg_type frame.payload;
+                Octra_net.P2p_swarm.broadcast_except ~proof:f.proposal_id t.swarm ~except:_conn.peer_id frame
+              | _ ->
+                let waiting = f.epoch_id > t.engine.finalized_height in
+                remember_frame ~held:waiting t frame.msg_type frame.payload;
+                if waiting && Option.is_none held then
+                  hold_certificate t f _conn.peer_id;
+                Lwt.return_unit)
         | Proposal_current ->
-          match
-            t.config.verify_parent_commit
-              ~epoch_id:f.epoch_id
-              f.parent_commit
-          with
-          | Error reason ->
+          match current_certificate t f with
+          | Error (`Parent reason) ->
             remember_frame t frame.msg_type frame.payload;
             warn_node t.config.my_addr
               "event = reject_finalize reason = parent_commit detail = %s"
               reason;
             Lwt.return_unit
+          | Error (`Votes reason) -> reject_votes reason
           | Ok () ->
-          let verify_vote (vote : C_types.vote) =
-            match C_types.pubkey_of_addr t.engine.vs vote.C_types.validator with
-            | Some pk -> C_hash.verify_vote ~pubkey_raw:pk vote
-            | None -> false
-          in
-          match C_qc.validate_finalize
-            ~policy:t.policy
-            ~chain_id:t.config.chain_id
-            ~validator_set:t.engine.vs
-            ~verify_vote
-            f
-          with
-          | C_qc.Invalid reason ->
-            remember_frame t frame.msg_type frame.payload;
-            warn_node t.config.my_addr
-              "event = reject_finalize reason = qc_%s" reason;
-            let peer_reason =
-              if reason = "signature" then "bad_signature_finalize"
-              else "invalid_frame_finalize_qc_" ^ reason
-            in
-            Octra_net.P2p_swarm.report_bad_peer t.swarm _conn ~reason:peer_reason;
-            Lwt.return_unit
-          | C_qc.Valid ->
             remember_frame t frame.msg_type frame.payload;
             let expected_pid = C_hash.proposal_id f.header in
           trace_node t.config.my_addr
@@ -4665,7 +5038,8 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                   f.epoch_id f.commit_round
                   (List.length f.precommits)
                   (List.length f.precommits);
-                let* () = Octra_net.P2p_swarm.broadcast t.swarm
+                let* () = Octra_net.P2p_swarm.broadcast_except ~proof:f.proposal_id t.swarm
+                  ~except:_conn.Octra_net.P2p_conn.peer_id
                   { msg_type = Frame.msg_cons_finalize; payload = frame.payload } in
                 process_outputs t
               end else begin
@@ -4775,7 +5149,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
         let q = C_codec.decode_bundle_query frame.payload in
         if q.chain_id <> t.config.chain_id then Lwt.return_unit
         else if not (local_validator t) then Lwt.return_unit
-        else serve_query t _conn ~validator:(query_validator t _conn) ~cost:4 (fun id ->
+        else serve_query ~during_credit:true t _conn ~validator:(query_validator t _conn) ~cost:4 (fun id ->
           match t.config.lookup_bundle q.proposal_id with
           | None -> Lwt.return_unit
           | Some (tx_hashes, txs_json, receipts_json) ->
@@ -5456,7 +5830,7 @@ let query_bundle ?(now = Mtime_clock.elapsed_ns) ?(sleep = Lwt_unix.sleep)
        | None -> ());
       Lwt.return_unit)
 
-let query_catchup_range t ~from_epoch ~max_epochs ~timeout_seconds
+let query_catchup_range ?(page_probe = false) t ~from_epoch ~max_epochs ~timeout_seconds
     ~(validate : catchup_range_response_record -> bool)
     ~(prove : catchup_range_response_record -> bool) =
   let open Lwt.Syntax in
@@ -5550,7 +5924,8 @@ let query_catchup_range t ~from_epoch ~max_epochs ~timeout_seconds
             (weight, count, agreement_epoch, repr);
           if rec_.status = "ok" then begin
             let len = List.length rec_.records in
-            for prefix_len = 1 to len do
+            let first_prefix = if page_probe then 2 else 1 in
+            for prefix_len = first_prefix to len do
               let prefix_records = take_prefix prefix_len rec_.records in
               let prefix_root = C_hash.catchup_records_root prefix_records in
               let prefix_key =
@@ -5852,70 +6227,13 @@ let finality_proof_peer_ids validator_set ~epoch_id records =
     | None -> None)
   |> List.sort_uniq String.compare
 
-let close_finality_query_windows t =
-  Hashtbl.iter
-    (fun request_id _ ->
-      Hashtbl.remove t.catchup_query_windows request_id)
-    t.finality_query_requests;
-  Hashtbl.clear t.finality_query_requests
-
 let request_missing_finalize t ~epoch_id records =
   let open Lwt.Syntax in
   let* validator_set = validator_set_for_frame t epoch_id in
   let peer_ids = finality_query_peer_ids
     (C_types.space ~policy:t.policy ~chain_id:t.config.chain_id ~epoch_id validator_set)
     validator_set ~epoch_id records in
-  match peer_ids with
-  | [] -> Lwt.return_unit
-  | _ ->
-    let now = Mtime_clock.elapsed_ns () in
-    match C_finality_query.plan ~now ~epoch:epoch_id t.finality_query with
-    | C_finality_query.Wait
-    | C_finality_query.Rest -> Lwt.return_unit
-    | C_finality_query.Send next ->
-      t.finality_query <- next;
-      let attempts =
-        match next with
-        | C_finality_query.Idle -> 0
-        | C_finality_query.Sent sent -> sent.attempts
-      in
-      close_finality_query_windows t;
-      let request_id =
-        Octra_net.Hash_domain.hash
-          "octra:finality_query_request"
-          (Printf.sprintf
-             "%s:%Ld:%d:%Ld"
-             t.config.my_addr
-             epoch_id
-             attempts
-             now)
-        |> C_hash.mark_complete_catchup_request
-      in
-      let query = C_codec.{
-        chain_id = t.config.chain_id;
-        request_id;
-        from_epoch = epoch_id;
-        max_epochs = 1;
-      } in
-      let frame = {
-        Frame.msg_type = Frame.msg_query_catchup_range_v2;
-        payload = C_codec.encode_catchup_query_range query;
-      } in
-      Hashtbl.replace
-        t.catchup_query_windows
-        request_id
-        { from_epoch = epoch_id; max_epochs = 1;
-          replies = C_reply_window.create ~deadline:Int64.max_int peer_ids };
-      Hashtbl.replace t.finality_query_requests request_id epoch_id;
-      log_node t.config.my_addr
-        "event = request_missing_finalize epoch = %Ld peers = %d attempt = %d"
-        epoch_id
-        (List.length peer_ids)
-        attempts;
-      Lwt_list.iter_p
-        (fun peer_id ->
-          Octra_net.P2p_swarm.send_to t.swarm ~peer_id frame)
-        peer_ids
+  send_missing_finalize t ~epoch_id peer_ids
 
 let request_finality_proof t ~epoch_id records =
   let open Lwt.Syntax in
@@ -6063,10 +6381,16 @@ let try_propose ?parent_commit t ~header ~tx_hashes =
     ~sign_fn:t.config.sign_fn;
   process_outputs t
 
-let wake_ready t =
+let wake_ready ?(released = false) t =
   let open Lwt.Syntax in
+  let epoch = t.engine.state.height and generation = t.engine.generation in
   let* () = broadcast_round_sync t ~request:true in
-  process_outputs t
+  let* () = process_outputs t in
+  if released then request_saved_parent t ~epoch ~generation else Lwt.return_unit
+
+let health_wake t =
+  let held = not (t.parent_pull_ready ()) in
+  fun () -> wake_ready ~released:(held && t.parent_pull_ready ()) t
 
 let clear_local_transients t =
   clear_pace t;
@@ -6102,10 +6426,17 @@ let clear_round_local_state t ~height ~round =
     t.deferred_proposals
 
 let set_height t height =
+  let leaving = Option.is_some t.opening_signer && t.engine.opening_height = Some t.engine.state.height
+    && height <> t.engine.state.height in
   if height <> t.engine.state.height then t.proof_lock <- None;
+  if height < t.engine.state.height then begin
+    t.held_certificates <- [];
+    Hashtbl.clear t.pending_proposals
+  end;
   clear_height_local_state t;
   Hashtbl.clear t.round_peers;
   C_engine.start_height t.engine height;
+  if leaving then require_vote_floor t;
   sync_round_requests t;
   resume_local_vote t
 
@@ -6215,6 +6546,7 @@ let start ?(sleep = Lwt_unix.sleep) t =
   ignore (move_round_requests t
     (C_round_request.Open (round_request_scope t, t.proof_clock ())));
   C_relay.open_ t.proposal_relay ~generation:t.engine.generation;
+  C_relay.open_ t.saved_relay ~generation:t.engine.generation;
   ignore (move_proposal_slot t C_work_slot.Open);
   C_engine.set_round_skip_ready
     t.engine
@@ -6265,7 +6597,10 @@ let start ?(sleep = Lwt_unix.sleep) t =
         t
         ~target_epoch:t.engine.state.height
   in
-  if not pristine then load_round_sync t;
+  if not pristine then begin
+    load_round_sync t;
+    C_engine.start_initial_clock t.engine
+  end;
   if !(t.finality_proof_needed) then
     Lwt.async (fun () ->
       recover_finality_proof t);
@@ -6277,20 +6612,46 @@ let start ?(sleep = Lwt_unix.sleep) t =
   Lwt.async (fun () -> wake);
   Lwt.return_unit
 
+let run_health t action =
+  if Option.is_some t.health_task then invalid_arg "driver health already started";
+  let job = {task = Lwt.apply action (); closing = false} in
+  t.health_task <- Some job;
+  Lwt.async (fun () -> Lwt.catch (fun () -> job.task) (function
+    | Lwt.Canceled when job.closing -> Lwt.return_unit
+    | error -> Lwt.fail error))
+
 let stop t =
   t.running <- false;
+  t.held_certificates <- [];
+  ignore (opening_step t C_work_slot.Close);
+  let open Lwt.Syntax in
+  let* () = match t.opening_signer with None -> Lwt.return_unit | Some signer -> C_opening_pipe.close signer in
   ignore (move_round_requests t (C_round_request.Close (t.proof_clock ())));
   Option.iter Lwt.cancel t.proof_wake;
   t.proof_wake <- None;
   t.proof_search <- None;
   t.engine.proof_search <- None;
   C_relay.close t.proposal_relay;
+  C_relay.close t.saved_relay;
   ignore (move_proposal_slot t C_work_slot.Close);
   t.proposal_build <- None;
   t.proposal_verify <- None;
   t.proposal_retry <- None;
   clear_pace t;
-  Lwt.return_unit
+  match t.health_task with
+  | None -> Lwt.return_unit
+  | Some job ->
+    if not job.closing then begin
+      job.closing <- true;
+      Lwt.cancel job.task
+    end;
+    let open Lwt.Syntax in
+    Lwt.no_cancel (let* () = Lwt.catch (fun () -> job.task) (function
+      | Lwt.Canceled -> Lwt.return_unit | error -> Lwt.fail error) in
+      (match t.health_task with
+       | Some current when current == job -> t.health_task <- None
+       | _ -> ());
+      Lwt.return_unit)
 
 let current_height t = t.engine.state.height
 let current_round t = t.engine.state.round

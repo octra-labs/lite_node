@@ -22,7 +22,7 @@ let ok = function Ok value -> value | Error reason -> failwith reason
 let codes = Array.init 8 (fun index -> Base64.encode_exn (Code_rss_input.make index))
 
 let payload code = C.Circles.{
-  runtime = Wasm_v1; privacy_class = Public; browser_mode = Native_sealed;
+  runtime = Wasm; privacy_class = Public; browser_mode = Native_sealed;
   resource_mode = Public_resources; code_b64 = Some code;
   policy_hash = None; members_root = None; export_policy = None; limits = default_limits;
 }
@@ -31,11 +31,11 @@ let fold epoch = E.prior_fold epoch |> Result.map (fun state ->
   {state with E.proof_key = R.Active; proof_exec = R.Active; vm_bytes = R.Active;
     wasm_float = R.Active})
 
-let profile ~epoch = Ok V.Contract_rpc.{
-  epoch; point_ops = false; math = false; object_cost = false;
+let profile ~epoch = Ok (V.Program_rpc.{
+  epoch; slots = false; archived_image = None; program_bytes = false; program_xcalls = false; wallet_keys = false; point_ops = false; math = false; object_cost = false;
   int_work = V.Int_work.Prior; fhe_work = R.Prior;
   proof_exec = R.Active; proof_key = R.Active; wasm_float = R.Active;
-}
+}, None)
 
 let transact backend nonce target op_type message =
   let tx = T.{from = owner; to_ = target; amount = Z.zero; nonce; ou = Z.of_int 100_000;

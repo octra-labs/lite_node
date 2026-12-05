@@ -6,6 +6,8 @@ type msg =
   | Get of string list
   | Tx of { hash : string; tx_json : string }
 
+exception Refused of { hash : string; reason : string }
+
 let version = 1
 let kind_inv = 1
 let kind_get = 2
@@ -72,14 +74,16 @@ let decode payload =
         let tx_json = Oce1.get_string c in
         if String.length tx_json > max_tx_json then
           failwith "p2p_tx_gossip: tx json too large";
-        Tx { hash; tx_json }
+        (match Json_depth.check tx_json with
+         | Ok () -> Tx { hash; tx_json }
+         | Error reason -> raise (Refused { hash; reason }))
       | _ -> failwith "p2p_tx_gossip: bad kind")
     payload
 
 let is_control payload =
   String.length payload <= 4 + max_hashes * 68
   && try match decode payload with Inv _ | Get _ -> true | Tx _ -> false
-    with Failure _ | Invalid_argument _ -> false
+    with Failure _ | Invalid_argument _ | Refused _ -> false
 
 type parse_kind = Direct | Encrypted | Program
 
@@ -106,7 +110,7 @@ let is_light payload =
       | Inv _ | Get _ -> "null"
       | exception (Failure _ | Invalid_argument _) ->
         Oce1.decode Oce1.get_string payload in
-    match Yojson.Safe.from_string raw with
+    match Json_depth.read raw with
     | `Assoc fields ->
       let names = List.map fst fields in
       List.length names = List.length (List.sort_uniq String.compare names)
@@ -115,4 +119,4 @@ let is_light payload =
         | Some (`String op) -> parse_kind op = Some Direct
         | _ -> false)
     | _ -> false
-  with Failure _ | Invalid_argument _ | Yojson.Json_error _ -> false
+  with Failure _ | Invalid_argument _ | Refused _ | Yojson.Json_error _ -> false

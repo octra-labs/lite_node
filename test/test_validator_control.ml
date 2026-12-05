@@ -103,7 +103,7 @@ let check_storage () =
   let rpc_control () =
     let snapshot = Octra_node_runtime.Status_read_rpc.{
       head_epoch = 10; state_root = ""; chain_id = identity.chain_id;
-      head_proposal_id = None;
+      head_proposal_id = None; recent = [];
       config_hash = ""; duty = None; sets = (None, None);
       entry = Some Octra_core.Validator_entry.{
         address = identity.address; pubkey = Base64.decode_exn pubkey;
@@ -270,7 +270,7 @@ let check_bonded () =
     let snapshot = Status.{
       head_epoch = 10; state_root = ""; chain_id = identity.chain_id;
       config_hash = ""; entry = Some entry; duty = None; sets = (None, None);
-      head_proposal_id = None;
+      head_proposal_id = None; recent = [];
     } in
     let read = Duty.bonded ~control ~address:identity.address ~pubkey in
     expect "read errors retained" (read (Error "read failed") = Error "read failed");

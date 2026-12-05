@@ -19,8 +19,13 @@ import validator_rpc as rpc_client
 import validator_common as common
 from validator_common import ValidatorError
 
+FEATURES = {"exit_intent": True, "prepare_transaction": True, "tx_domain": True, "check_payment": True}
+
 class ValidatorExitTest(unittest.TestCase):
     def setUp(self):
+        verifier = mock.patch.object(exit_control, "verify_payment", autospec = True)
+        verifier.start()
+        self.addCleanup(verifier.stop)
         self.work = Path(__file__).resolve().parent / "runtime_data" / f"exit_test_{os.getpid()}"
         self.work.mkdir(parents=True, exist_ok=True)
         self.addCleanup(shutil.rmtree, self.work)
@@ -105,7 +110,7 @@ class ValidatorExitTest(unittest.TestCase):
 
         def run(command, **_options):
             if "--capabilities" in command:
-                value = {"prepare_transaction": True}
+                value = FEATURES
             else:
                 number = int(command[command.index("--nonce") + 1])
                 tx = {**self.tx, "nonce": number, "to_": exit_control.BOND_ESCROW,
@@ -876,15 +881,25 @@ class ValidatorExitTest(unittest.TestCase):
         result = mock.Mock(returncode=0, stdout=json.dumps(
             {"status": "request", "intent_id": self.id},
         ))
+        features = mock.Mock(returncode = 0, stdout = json.dumps(FEATURES))
         with mock.patch.object(exit_control, "call", side_effect=[
             self.view(), self.view(self.id),
         ]), mock.patch.object(exit_control, "sha256_file", return_value="c" * 64), mock.patch(
-            "validator_exit.subprocess.run", return_value=result,
+            "validator_exit.subprocess.run", side_effect = [features, result],
         ) as run:
             self.assertEqual(exit_control.intent(
                 self.values, self.wallet, self.work / "wallet.json", 1, self.url, "request",
             ), self.id)
             self.assertIn("--exit-intent", run.call_args.args[0])
+            self.assertEqual(run.call_args_list[0].args[0], [self.values["OCTRA_OPERATOR_CONTROL_BINARY"], "--capabilities"])
+
+        canceled = mock.Mock(returncode = 0, stdout = json.dumps({"status": "cancel", "intent_id": None}))
+        with mock.patch.object(exit_control, "call", side_effect = [self.view(self.id), self.view()]), mock.patch.object(
+            exit_control, "sha256_file", return_value = "c" * 64,
+        ), mock.patch("validator_exit.subprocess.run", return_value = canceled) as run:
+            self.assertIsNone(exit_control.intent(self.values, self.wallet, self.work / "wallet.json", 1, self.url, "cancel"))
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("cancel", run.call_args.args[0])
 
     def test_intent_refusals(self):
         views = [
@@ -904,12 +919,25 @@ class ValidatorExitTest(unittest.TestCase):
                 run.assert_not_called()
 
     def test_unacknowledged_intent(self):
+        for missing in ("check_payment", "exit_intent"):
+            def previous(command, **_kwargs):
+                if command != [self.values["OCTRA_OPERATOR_CONTROL_BINARY"], "--capabilities"]:
+                    raise AssertionError("incompatible tool received duty-pause request")
+                value = {k: v for k, v in FEATURES.items() if k != missing}
+                return subprocess.CompletedProcess(command, 0, json.dumps(value), "")
+            with self.subTest(missing = missing), mock.patch.object(exit_control, "call", return_value = self.view()), mock.patch.object(
+                exit_control, "sha256_file", return_value = "c" * 64,
+            ), mock.patch("validator_exit.subprocess.run", side_effect = previous) as run:
+                with self.assertRaisesRegex(ValidatorError, "safe preparation"):
+                    exit_control.intent(self.values, self.wallet, self.work / "wallet.json", 1, self.url, "request")
+                self.assertEqual(run.call_count, 1)
+        features = mock.Mock(returncode = 0, stdout = json.dumps(FEATURES))
         result = mock.Mock(returncode=0, stdout=json.dumps(
             {"status": "request", "intent_id": self.id},
         ))
         with mock.patch.object(exit_control, "call", return_value=self.view()), mock.patch.object(
             exit_control, "sha256_file", return_value="c" * 64,
-        ), mock.patch("validator_exit.subprocess.run", return_value=result):
+        ), mock.patch("validator_exit.subprocess.run", side_effect = [features, result]):
             with self.assertRaisesRegex(ValidatorError, "not acknowledged"):
                 exit_control.intent(self.values, self.wallet, self.work / "wallet.json",
                                     1, self.url, "request")
@@ -1386,13 +1414,18 @@ class ValidatorExitTest(unittest.TestCase):
             mock.Mock(returncode=1, stdout="", stderr="missing wallet"),
             mock.Mock(returncode=0, stdout="{}", stderr=""),
             mock.Mock(returncode=0, stdout='{"prepare_transaction":false}', stderr=""),
+            mock.Mock(returncode = 0, stdout = '{"prepare_transaction":true,"tx_domain":true}', stderr = ""),
+            mock.Mock(returncode = 0, stdout = '{"prepare_transaction":true,"tx_domain":true,"check_payment":1}', stderr = ""),
+            mock.Mock(returncode = 0, stdout = '{"prepare_transaction":true,"check_payment":true}', stderr = ""),
         ]:
             with self.subTest(response=response), mock.patch(
                 "validator_exit.subprocess.run", return_value=response,
-            ) as run, mock.patch.object(enroll, "sha256_file", return_value="c" * 64):
+            ) as run, mock.patch.object(enroll, "sha256_file", return_value="c" * 64), mock.patch.object(
+                enroll, "next_nonce", side_effect = AssertionError("incompatible tool reached payment preparation"),
+            ):
                 with self.assertRaisesRegex(ValidatorError, "safe preparation"):
                     enroll.control_result(self.values, self.wallet, self.work / "wallet.json",
-                                          "validator_withdraw", prepare=True)
+                                          "validator_bond", amount = 1000000, prepare = True)
                 self.assertEqual(run.call_count, 1)
                 self.assertEqual(run.call_args.args[0][-1], "--capabilities")
 

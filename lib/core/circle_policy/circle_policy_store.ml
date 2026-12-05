@@ -93,7 +93,7 @@ let load_hfhe_policy ?snapshot store circle_id =
   let* verify_range_mode_raw =
     read_first_inline_value store circle_id [Circle_hfhe_policy.verify_range_mode_key] in
   let* verify_bound_mode_raw =
-    read_first_inline_value store circle_id [Circle_hfhe_policy.verify_bound_mode_key] in
+    read_first_inline_value store circle_id [Circle_hfhe_policy.verify_keyed_mode_key] in
   let* proof_receipt_signer_mode_raw =
     read_first_inline_value store circle_id [Circle_hfhe_policy.proof_receipt_signer_mode_key] in
   let* proof_receipt_class_raw =

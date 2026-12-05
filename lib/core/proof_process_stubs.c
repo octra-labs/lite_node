@@ -7,6 +7,7 @@
 #include <caml/fail.h>
 #include <caml/unixsupport.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <dirent.h>
 #include <limits.h>
 #include <stdlib.h>

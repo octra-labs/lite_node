@@ -86,13 +86,13 @@ let owner_checks samples =
       ~field_policy:PL.Unique_fields ledger operation) in
     let root = run (L.hash ledger) |> PW.state_hash in
     let source = run (PW.source_binding ledger root operation) |> Result.get_ok in
-    let receipt = match PW.receipt operation source (PL.Prepared_key_switch old) with
+    let receipt = match PW.receipt ~registered:false operation source (PL.Prepared_key_switch old) with
       | PW.Ready receipt -> receipt
       | _ -> failwith "receipt construction failed" in
     let gate = PC.create [receipt] in
     check "receipt validation failed"
-      (run (PC.check_bound ledger gate [operation]) = Ok ());
-    let transition = PT.create ~registered:false ~preverify:(Some gate)
+      (run (PC.check_unpaid ledger gate [operation]) = Ok ());
+    let transition = PT.create ~rules:None ~registered:false ~preverify:(Some gate)
       ~legacy_replay:(fun ~epoch:_ ~address:_ ~cipher:_ ->
         failwith "unexpected history read")
       ~ledger ~epoch_id:1 ~owner_migration_mode:C.Rule_graph.Active
@@ -178,7 +178,7 @@ let stored_key samples =
       strict = true};
     V.Range {pubkey; cipher; proof = ""; strict = true};
     V.Zero {pubkey; cipher; proof = ""};
-    V.Range_bound {pubkey; cipher; proof = ""; commitment = "";
+    V.Range_keyed {pubkey; cipher; proof = ""; commitment = "";
       strict = true};
     V.Circle_cell cell] in
   List.iter (fun request ->
@@ -285,15 +285,15 @@ let composition samples =
     check "switch cipher" (account.encrypted_balance = Some (F.encode_cipher new_cipher));
     check "switch value" (P.dec_value new_key new_secret new_cipher = 20L);
     let range keyed = P.make_zero_proof_bound_range ~keyed ~math:true
-      new_key new_secret new_cipher 20L blind |> F.encode_bound_range_proof in
+      new_key new_secret new_cipher 20L blind |> F.encode_keyed_range_proof in
     let current_range = range true and prior_range = range false in
     List.iter (fun (pubkey, expected) ->
       worker expected (V.Claim {pubkey; cipher = F.encode_cipher new_cipher;
         proof = new_proof; commitment; strict = true});
-      worker expected (V.Range_bound {pubkey; cipher = F.encode_cipher new_cipher;
+      worker expected (V.Range_keyed {pubkey; cipher = F.encode_cipher new_cipher;
         proof = current_range; commitment; strict = true}))
       [stored, true; samples.(4), false; samples.(6), false];
-    worker false (V.Range_bound {pubkey = stored; cipher = F.encode_cipher new_cipher;
+    worker false (V.Range_keyed {pubkey = stored; cipher = F.encode_cipher new_cipher;
       proof = prior_range; commitment; strict = true});
     let delta = P.enc_value_seeded new_key new_secret 5L (seed 96) in
     let remainder = P.ct_sub new_key new_cipher delta in
@@ -301,7 +301,7 @@ let composition samples =
     let delta_proof keyed = P.make_zero_proof_bound ~keyed ~math:true
       new_key new_secret delta 5L delta_blind |> F.encode_zero_proof in
     let rest_proof keyed = P.make_zero_proof_bound_range ~keyed ~math:true
-      new_key new_secret remainder 15L rest_blind |> F.encode_bound_range_proof in
+      new_key new_secret remainder 15L rest_blind |> F.encode_keyed_range_proof in
     let current_delta = delta_proof true and prior_delta = delta_proof false in
     let current_rest = rest_proof true and prior_rest = rest_proof false in
     let decrypt first second =

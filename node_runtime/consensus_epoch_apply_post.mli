@@ -71,11 +71,11 @@ type node_input = {
   validators : int;
   validators_sha : string;
   ordered_txs_count : int;
-  confirmed_txs : Octra_core.Transaction.t list;
+  confirmed_txs : Octra_core.Transaction.request list;
   confirmed_count : int;
   confirmed_fees : Z.t;
   plan : Octra_core.Epoch_exec.reward_plan;
-  prev_supply : Z.t;
+  prev_supply : Z.t option;
   emission_remaining : Z.t;
   reward_recipients : Octra_core.Epochlog.reward_recipient list;
   reward_source : Octra_consensus.C_types.reward_source;
@@ -101,7 +101,7 @@ val input_of_finalized :
   validators:int ->
   validators_sha:string ->
   ordered_txs_count:int ->
-  confirmed_txs:Octra_core.Transaction.t list ->
+  confirmed_txs:Octra_core.Transaction.request list ->
   confirmed_fees:Z.t ->
   epoch_receipts_json:string list ->
   active_validators:string list ->
@@ -117,6 +117,7 @@ val run :
   result Lwt.t
 
 val run_node :
+  ?rules:Octra_core.Rule_graph.t ->
   node_refs ->
   node_effects ->
   node_input ->

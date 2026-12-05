@@ -70,7 +70,7 @@ let test_activation_cycle () =
   let activation = 1_663_000L in
   let before = 1_662_840L in
   let after = Int64.succ activation in
-  let event epoch = Publish.cycle_event
+  let event epoch = Publish.cycle_event ~rules:None
     ~chain_id:"octra-devnet-9871-cluster" ~epoch in
   let tick state epoch = expect_ok (Cycle.step Cycle.default state (event epoch)) in
   let complete state epoch outcome =
@@ -138,6 +138,39 @@ let test_capture_crossing () =
   let _, effects = expect_ok (Cycle.step policy state event) in
   expect_effects [Cycle.Capture 138L] effects
 
+let test_table_capture () =
+  let height = 138L in
+  let head epoch = Some (Sync_archive_case.head (Int64.to_int epoch)) in
+  let choose target epoch = Publish.capture_epochs ~changes:[180L; height] ~target (head epoch) in
+  if Publish.capture_epochs ~target:height (head 139L) <> [139L; height] then fail "ordinary tableless capture changed";
+  if Publish.capture_epochs ~changes:[height] ~target:height None <> [height] then fail "missing head changed target";
+  if choose height 139L <> [height] then fail "table snapshot skipped exact head";
+  if choose 130L 185L <> [height; 130L] then fail "ordinary capture skipped table change";
+  if choose 140L 147L <> [147L; 140L] then fail "ordinary capture did not prefer latest";
+  let late = Int64.add 181L Http.manifest_epoch_limit in
+  if choose 130L late <> [late; 130L] then fail "capture preferred an obsolete table";
+  let policy = expect_ok (Cycle.policy ~interval:10L ~retain:2) in
+  let tick state epoch = expect_ok (Cycle.step policy state (Cycle.Table_changed { epoch; height })) in
+  let state = Cycle.init ~published:(Some 120L) in
+  let prior, _ = expect_ok (Cycle.step policy state (Cycle.Finalized 131L)) in
+  let busy, effects = tick prior 153L in
+  expect_effects [] effects;
+  let idle, _ = expect_ok (Cycle.step policy busy (Cycle.Completed {epoch = 130L; outcome = Cycle.Published 131L})) in
+  let active, effects = tick idle 154L in
+  expect_effects [Cycle.Capture height] effects;
+  let finish outcome = Cycle.step policy active (Cycle.Completed {epoch = height; outcome}) in
+  (match finish (Cycle.Published 154L) with
+   | Error "table snapshot height differs" -> ()
+   | _ -> fail "later image counted as table snapshot");
+  let saved, _ = expect_ok (finish (Cycle.Published height)) in
+  expect_effects [Cycle.Capture 150L] (snd (tick saved 154L));
+  let missed, _ = expect_ok (finish Cycle.Failed) in
+  if Cycle.published missed <> Some 131L then fail "missing table image changed published height";
+  let fresh, effects = tick missed 155L in
+  expect_effects [Cycle.Capture 155L] effects;
+  let saved, _ = expect_ok (Cycle.step policy fresh (Cycle.Completed {epoch = 155L; outcome = Cycle.Published 156L})) in
+  expect_effects [] (snd (tick saved 157L))
+
 let test_cycle_minimum () =
   let policy = expect_ok (Cycle.policy ~interval:10L ~retain:2) in
   let initial = Cycle.init ~published:(Some 120L) in
@@ -156,10 +189,10 @@ let test_cycle_minimum () =
       (Cycle.Finalized_after { epoch; minimum = 0L }) in
     if actual <> legacy then fail "zero minimum changed interval cycle"
   done;
-  if Publish.cycle_event ~chain_id:"unconfigured-chain" ~epoch:1_663_001L
+  if Publish.cycle_event ~rules:None ~chain_id:"unconfigured-chain" ~epoch:1_663_001L
      <> Cycle.Finalized 1_663_001L then
     fail "unconfigured chain changed interval cycle";
-  if Publish.cycle_event ~chain_id:"octra-devnet-9871-cluster" ~epoch:1_499_999L
+  if Publish.cycle_event ~rules:None ~chain_id:"octra-devnet-9871-cluster" ~epoch:1_499_999L
      <> Cycle.Finalized 1_499_999L then
     fail "publisher selected activation before first profile"
 
@@ -265,6 +298,7 @@ let () =
   test_published_before_capture ();
   test_activation_cycle ();
   test_capture_crossing ();
+  test_table_capture ();
   test_cycle_minimum ();
   test_read_only_retention ();
   test_staged_retention ();

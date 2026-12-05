@@ -30,10 +30,14 @@ let pipe_signal () =
       let worker = C.Pvac_verify_worker.write_available output "x" offset in
       let intact = mask = Thread.sigmask Unix.SIG_BLOCK []
         && List.mem Sys.sigpipe (Unix.sigpending ()) = pending in
+      let disposition = Sys.signal Sys.sigpipe Sys.Signal_default in
       Unix.close output;
+      if disposition <> Sys.Signal_default then Unix._exit 3;
       Unix._exit (if refused && intact && worker = Error "worker_input_closed" && !offset = 0 then 0 else 2)
     end;
-    need "closed pipe killed writer" (snd (Unix.waitpid [] child) = Unix.WEXITED 0)) [false; true]
+    let _, status = Unix.waitpid [] child in
+    need "pipe write changed signal disposition" (status <> Unix.WEXITED 3);
+    need "closed pipe killed writer" (status = Unix.WEXITED 0)) [false; true]
 
 let decisions () =
   let configured = C.Pvac_verify_worker.prepared_config in
@@ -41,8 +45,12 @@ let decisions () =
     (configured ~workers:1 ~memory:K.min_memory_mb = Ok ());
   need "prepared low memory accepted"
     (configured ~workers:1 ~memory:(K.min_memory_mb - 1) = Error "memory_limit");
-  need "prepared parallel workers accepted"
-    (configured ~workers:2 ~memory:K.min_memory_mb = Error "worker_count");
+  List.iter (fun workers ->
+    let memory = K.min_memory_mb + (workers - 1) * K.reserve_mb in
+    need "warm slots rejected" (configured ~workers ~memory = Ok ());
+    need "parent reserves omitted" (configured ~workers ~memory:(memory - 1) = Error "memory_limit"))
+    [2; 4; 8];
+  need "too many warm slots" (configured ~workers:9 ~memory:32768 = Error "worker_count");
   let state, effects = W.delta W.empty (W.Tick 0.) in
   need "warm start missing" (effects = [W.Spawn 1]);
   need "wrong warm generation accepted" (W.delta state (W.Warmed 2) = (state, []));
@@ -687,7 +695,7 @@ let memory_case path warm =
   if not warm then need "small shared session created"
     (match K.shared ~memory Sys.executable_name with
     | None -> true | Some owner -> K.stop owner; false);
-  Worker.start_prepared ();
+  Worker.start_prepared ~workers:1 ();
   let owner = K.current Sys.executable_name in
   need "memory selected wrong session" (Option.is_some owner = warm);
   Fun.protect ~finally:(fun () -> Option.iter K.stop owner) (fun () ->
@@ -722,6 +730,32 @@ let memory_selection () = Test_workspace.with_dir "proof_memory" (fun path ->
     end;
     need "memory route control failed" (snd (Unix.waitpid [] child) = Unix.WEXITED 0))
     [false; true])
+
+let slot_selection () =
+  let child = Unix.fork () in
+  if child = 0 then begin
+    (try
+      Unix.putenv "OCTRA_SESSION_CASE" "refused";
+      let memory = K.min_memory_mb + 3 * K.reserve_mb and worker = Sys.executable_name in
+      ignore (K.shared ~workers:4 ~memory worker |> Option.get);
+      let owners = K.members worker in
+      Fun.protect ~finally:(fun () -> List.iter K.stop owners) (fun () ->
+        List.iter wait_ready owners;
+        need "parent processes differ" (List.length (List.sort_uniq compare (K.processes ())) = 4);
+        need "shared parents not reserved" (K.footprint () = 4 * K.reserve_mb);
+        let rec borrow taken = match K.with_slot ~memory worker (fun slot limit ->
+          need "warm slot leased twice" (not (List.exists ((==) slot) taken));
+          need "other parents not reserved" (limit = K.min_memory_mb);
+          borrow (slot :: taken)) with
+          | None -> need "wrong concurrent lease limit" (List.length taken = 4)
+          | Some () -> () in
+        borrow [];
+        (try ignore (K.with_slot ~memory worker (fun _ _ -> raise Exit)) with Exit -> ());
+        borrow []);
+      Unix._exit 0
+    with error -> prerr_endline (Printexc.to_string error); Unix._exit 2)
+  end;
+  need "prepared pool selection failed" (snd (Unix.waitpid [] child) = Unix.WEXITED 0)
 
 let cold_settlement () =
   let module Worker = C.Pvac_verify_worker in
@@ -785,6 +819,7 @@ let () =
     partial_cancel Sys.argv.(1);
     protocol_faults ();
     cold_recovery ();
+    slot_selection ();
     memory_selection ();
     cold_settlement ();
     print_endline "event = proof_session status = passed"

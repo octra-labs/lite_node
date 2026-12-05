@@ -14,7 +14,14 @@ val full_set :
   validator_pubkeys:(string * string) list ->
   t
 
+val range_source :
+  ?rules:Octra_core.Rule_graph.t -> chain_id:string -> epoch_id:int64 ->
+  historical:(unit -> (Octra_consensus.C_types.reward_source, string) result) ->
+  Octra_consensus.C_codec.catchup_finality -> Octra_core.Epochlog.epoch_header ->
+  (Octra_consensus.C_types.reward_source, string) result
+
 val resolve_for_epoch :
+  ?rules:Octra_core.Rule_graph.t ->
   ?policy:Octra_consensus.C_quorum_policy.t ->
   chain_id:string ->
   epoch_id:int64 ->
@@ -36,6 +43,7 @@ val of_source :
   (t, string) result
 
 val bind_finality :
+  ?rules:Octra_core.Rule_graph.t ->
   ?policy:Octra_consensus.C_quorum_policy.t ->
   validator_set:Octra_consensus.C_types.validator_set ->
   Octra_consensus.C_types.finalize ->
@@ -43,6 +51,7 @@ val bind_finality :
   (t, string) result
 
 val prove_finality :
+  ?rules:Octra_core.Rule_graph.t ->
   ?policy:Octra_consensus.C_quorum_policy.t ->
   validator_set:Octra_consensus.C_types.validator_set ->
   Octra_consensus.C_types.finalize ->

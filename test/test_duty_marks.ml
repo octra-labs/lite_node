@@ -99,6 +99,20 @@ let check_wire () =
   let tx = Octra_core.Transaction.sign_with_privkey tx secret in
   expect "outer signature invalid" (Octra_core.Transaction.verify tx (Option.get tx.public_key));
   expect "claim message exceeds published wire rule" (Octra_core.Tx_payload.admit tx = Ok ());
+  let one = match Yojson.Safe.from_string message with
+    | `Assoc entries -> `Assoc (("duty_marks", `String (F.encode_marks [List.hd sent])) :: List.remove_assoc "duty_marks" entries)
+    | _ -> failwith "expected mark fields" in
+  let one = Octra_core.Transaction.sign_with_privkey {tx with message = Some (Yojson.Safe.to_string one)} secret in
+  expect "single mark does not fit regular duty" (Octra_core.Tx_payload.admit one = Ok ());
+  expect "timed profile reinterpreted a mark" (Octra_core.Tx_payload.admit ~timed:true one = Error "invalid reward ready fields");
+  let marked = Octra_core.Tx_payload.admit ~timed:true ~marks:true in
+  expect "assigned timed duty refused a saved mark" (marked one = Ok ());
+  let fields = Yojson.Safe.Util.to_assoc (Yojson.Safe.from_string (Option.get one.message)) in
+  List.iter (fun fields ->
+    let message = Some (Yojson.Safe.to_string (`Assoc fields)) in
+    expect "invalid paid claim accepted" (Result.is_error (marked {one with message})))
+    [List.remove_assoc "head_proposal_id" fields; ("duty_marks", `String "") :: fields;
+     ("duty_vote", `String "") :: fields; ("duty_marks", `String "AA==") :: List.remove_assoc "duty_marks" fields];
   expect "marks expired before challenge"
     (not (Octra_core.Tx_staging.duty_expired ~marks:true ~mode:G.Active ~head:(Some 99L) tx));
   expect "marks expired before delivery window"
@@ -150,6 +164,10 @@ let check_signatures () =
   let repeated = F.apply_mark_claims cfg ~chain_id ~epoch:100L ~active:true ~address
     ~sets claims next |> ok in
   expect "repeat added state" (F.to_string next = F.to_string repeated);
+  let partial = apply (List.tl claims) |> ok in
+  let mixed = F.apply_mark_claims cfg ~chain_id ~epoch:100L ~active:true ~address ~sets claims partial |> ok in
+  expect "claim effect differs" (Octra_core.Ready_effect.same [Some (F.to_string next), F.to_string repeated]
+    && not (Octra_core.Ready_effect.same [Some (F.to_string partial), F.to_string mixed]));
   expect "descending claims accepted" (Result.is_error (apply (List.rev claims)));
   expect "duplicate epoch accepted" (Result.is_error (apply [List.hd claims; List.hd claims]));
   expect "expired claim accepted" (Result.is_error (apply ~at:101L claims));
@@ -309,13 +327,54 @@ let check_restore () = Test_workspace.with_dir "duty_marks" (fun dir ->
       | [Some left; Some right] -> left = right
       | _ -> false)))
 
+let check_terms () =
+  let wide = {cfg with F.window = 64L; challenge = 40L} in
+  let proofs = List.init 15 (fun index -> proof (Int64.of_int (84 + index))) in
+  let marked cfg = match D.mark_fields ~cfg ~epoch:100L ~chain_id ~address ~state proofs |> ok with
+    | ["duty_marks", `String value] -> List.map (fun (claim : F.mark_claim) -> claim.epoch) (F.decode_marks cfg value |> ok)
+    | _ -> [] in
+  expect "mark fields left the table challenge" (marked wide = List.init 15 (fun index -> Int64.of_int (84 + index))
+    && marked cfg = List.init 13 (fun index -> Int64.of_int (86 + index)));
+  let signed count = List.init count (fun index ->
+    F.{epoch = Int64.of_int (80 + index); signature = String.make 64 (Char.chr (97 + index))}) in
+  let message count = Yojson.Safe.to_string (`Assoc ["duty_marks", `String (F.encode_marks (signed count));
+    "consensus_pubkey", `String (Base64.encode_exn (fst (List.nth keys 3)).pubkey);
+    "head_epoch", `String "99"; "state_root", `String (String.make 64 'a');
+    "chain_id", `String chain_id; "config_hash", `String (String.make 64 'c');
+    "catchup_head_epoch", `String "99"; "head_proposal_id", `String (String.make 64 'b')]) in
+  let ready count = Octra_core.Transaction.{from = address; to_ = address; amount = Z.zero; nonce = 1;
+    ou = Z.of_int 1000; timestamp = 1.; signature = ""; public_key = Some (Base64.encode_exn (fst (List.nth keys 3)).pubkey);
+    message = Some (message count); op_type = ValidatorReady; encrypted_data = None} in
+  let admit cfg = Octra_core.Tx_payload.admit ~timed:true ~cfg ~marks:true (ready 20) in
+  let claim cfg = Octra_core.Tx_payload.paid_claim ~cfg ~chain_id (Some (message 20)) in
+  expect "pool claim check left the table challenge" (admit wide = Ok () && Result.is_error (admit cfg)
+    && claim wide && not (claim cfg));
+  let expired cfg = Octra_core.Tx_staging.duty_expired ~cfg ~marks:true ~mode:G.Active ~head:(Some 99L) (ready 10) in
+  expect "pool expiry left the table challenge" (not (expired wide) && expired cfg);
+  let pulses gap =
+    let module A = Octra_node_runtime.Set_actor in
+    let sent = ref 0 in
+    let actor = A.create ~cfg:(fun _ -> {cfg with F.pulse_gap = gap}) A.{
+      sample = (fun () -> {epoch = 102L; active = false; bonded = Ok true});
+      read = (fun ~epoch:_ -> Lwt.return_ok F.{marked = []; pulse = Some 100L});
+      peers = (fun () -> 1);
+      send = (fun ~epoch:_ _ -> incr sent; Lwt.return_ok ());
+      warn = (fun _ reason -> failwith reason);
+    } in
+    let rec turns n = if n = 0 then Lwt.return_unit else Lwt.bind (Lwt.pause ()) (fun () -> turns (n - 1)) in
+    ignore (A.wake actor ~head:101);
+    run (turns 20);
+    run (A.shutdown actor);
+    !sent in
+  expect "pulse step left the table gap" (pulses 4L = 1 && pulses 8L = 0)
+
 let check_actor () =
   let module A = Octra_node_runtime.Set_actor in
   let sample = ref A.{epoch = 99L; active = false; bonded = Ok false} in
-  let sent = ref [] in
-  let actor = A.create ~batch:(fun () -> true) A.{
+  let sent = ref [] and credited = ref [] in
+  let actor = A.create ~batch:(fun _ -> Ok true) A.{
     sample = (fun () -> !sample);
-    read = (fun ~epoch:_ -> Lwt.return_ok F.{marked = []; pulse = None});
+    read = (fun ~epoch:_ -> Lwt.return_ok F.{marked = !credited; pulse = None});
     peers = (fun () -> 1);
     send = (fun ~epoch:_ action -> sent := action :: !sent; Lwt.return_ok ());
     warn = (fun _ reason -> failwith reason);
@@ -335,6 +394,13 @@ let check_actor () =
     | [A.Appeals proofs] -> List.map (fun (proof : F.proof) -> proof.vote.epoch_id) proofs
       = List.map (fun (claim : F.mark_claim) -> claim.epoch) claims
     | _ -> false);
+  credited := List.map (fun (claim : F.mark_claim) -> claim.epoch) claims;
+  for height = 100 to 116 do
+    sample := {!sample with epoch = Int64.of_int (height + 1)};
+    ignore (A.wake actor ~head:height);
+    run (turns 4)
+  done;
+  expect "credited claims sent twice" (List.length !sent = 1);
   run (A.shutdown actor)
 
 let () =
@@ -344,4 +410,5 @@ let () =
   check_snapshot ();
   check_restore ();
   check_actor ();
+  check_terms ();
   print_endline "event = duty_marks status = pass"

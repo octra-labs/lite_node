@@ -29,18 +29,18 @@ type node_deps = {
     Consensus_finality_journal.bundle ->
     unit;
   chaos_after_finality_log : unit -> unit;
-  cached_bundle_for_pid :
-    string ->
-    (string list * Octra_core.Transaction.t list * string list) option;
-  wait_bundle : proposal_id:string -> unit Lwt.t;
+  cached_body :
+    Octra_consensus.C_types.epoch_header ->
+    (string list * Octra_core.Transaction.request list * string list) option;
+  wait_bundle : Octra_consensus.C_types.epoch_header -> unit Lwt.t;
   header_has_empty_bundle : Octra_consensus.C_types.epoch_header -> bool;
   store_empty_bundle : Octra_consensus.C_types.epoch_header -> unit;
   driver : unit -> Octra_consensus.C_driver.t option;
-  set_proposal : Octra_core.Transaction.t list -> string list -> unit;
+  set_proposal : Octra_core.Transaction.request list -> string list -> unit;
   store_proposal_bundle :
     proposal_id:string ->
     tx_hashes:string list ->
-    txs:Octra_core.Transaction.t list ->
+    txs:Octra_core.Transaction.request list ->
     receipts_json:string list ->
     unit;
   deactivate_gap : unit -> unit;
@@ -99,9 +99,9 @@ type t = {
   replay_stashed_while_safe : source:string -> unit Lwt.t;
 }
 
-let create_with_failure ?(before_apply = fun _ _ -> Lwt.return_unit)
+let create_with_failure ?rules ?(head = fun () -> None) ?(before_apply = fun _ _ -> Lwt.return_unit)
     deps on_failure on_deferred on_recovered =
-  let apply_deps = Consensus_finalized_apply.node_deps deps.apply in
+  let apply_deps = Consensus_finalized_apply.node_deps ?rules deps.apply in
   let active_apply = ref None in
   let jobs = ref Lwt.return_unit in
   let rec apply_next ~validator_set finalize =
@@ -141,7 +141,7 @@ let create_with_failure ?(before_apply = fun _ _ -> Lwt.return_unit)
             let open Lwt.Syntax in
             let* () = if apply_deps.finish_applied finalize then Lwt.return_unit
               else before_apply validator_set finalize in
-            Consensus_finalized_apply.run
+            Consensus_finalized_apply.run ?rules
               apply_deps
               ~validator_set
               finalize)
@@ -177,7 +177,10 @@ let create_with_failure ?(before_apply = fun _ _ -> Lwt.return_unit)
     if pending == !jobs then Lwt.return_unit else await_jobs ()
   in
   let replay =
-    Consensus_finalized_replay.node_runner
+    let parent_root set (f : Octra_consensus.C_types.finalize) = match rules with
+      | None -> Ok f.header.prev_state_root
+      | Some rules -> Consensus_parent_commit.parent_root ~rules head set f in
+    Consensus_finalized_replay.node_runner ~parent_root
       {
         committed_head_epoch = deps.replay.committed_head_epoch;
         catchup_active = deps.replay.catchup_active;
@@ -205,8 +208,8 @@ let stop_after_fatal () =
   let pending, _ = Lwt.wait () in
   pending
 
-let create_node ?before_apply deps =
-  create_with_failure
+let create_node ?rules ?head ?before_apply deps =
+  create_with_failure ?rules ?head
     ?before_apply
     {
       apply =
@@ -220,14 +223,7 @@ let create_node ?before_apply deps =
             |> Option.iter (deps.finality.store_proposer (Int64.to_int finalize.epoch_id)));
           persist_finality_bundle = deps.persist_finality_bundle;
           chaos_after_finality_log = deps.chaos_after_finality_log;
-          cached_bundle = (fun ~proposal_id ->
-            deps.cached_bundle_for_pid proposal_id <> None);
-          cached_bundle_data = (fun ~proposal_id ->
-            deps.cached_bundle_for_pid proposal_id);
-          cached_bundle_len = (fun ~proposal_id ->
-            match deps.cached_bundle_for_pid proposal_id with
-            | Some (_tx_hashes, txs, _receipts_json) -> List.length txs
-            | None -> 0);
+          cached_bundle_data = deps.cached_body;
           header_has_empty_bundle = deps.header_has_empty_bundle;
           store_empty_bundle = deps.store_empty_bundle;
           driver = deps.driver;
@@ -293,7 +289,7 @@ let create_node ?before_apply deps =
     deps.defer_apply
     deps.recover_apply
 
-let node_deps_of_runtime runtime =
+let node_deps_of_runtime ?rules runtime =
   let bundle_wait_reason epoch_id =
     "finalized_bundle_unavailable:" ^ Int64.to_string epoch_id
   in
@@ -307,7 +303,7 @@ let node_deps_of_runtime runtime =
       let module J = Consensus_finality_journal in
       let epoch = Int64.to_int finalize.Octra_consensus.C_types.epoch_id in
       if runtime.committed_head_epoch () < epoch then false
-      else match J.read_committed_epoch ~chain_id:finalize.chain_id
+      else match J.read_committed_epoch ?rules ~chain_id:finalize.chain_id
           ~epoch:finalize.epoch_id runtime.data_dir with
       | J.Valid record when J.same_block record.finalize finalize ->
         (match runtime.committed_epoch_root_raw epoch with
@@ -321,25 +317,25 @@ let node_deps_of_runtime runtime =
         Octra_consensus.Finality_log.write runtime.data_dir
           (Octra_consensus.Finality_log.of_finalize finalize)));
     persist_finality_certificate = (fun ~validator_set finalize ->
-      Consensus_finality_journal.prepare
+      Consensus_finality_journal.prepare ?rules
         runtime.data_dir
         ~chain_id:finalize.Octra_consensus.C_types.chain_id
         ~validator_set
         finalize);
     persist_finality_bundle = (fun finalize bundle ->
-      Consensus_finality_journal.persist_bundle
+      Consensus_finality_journal.persist_bundle ?rules
         runtime.data_dir
         finalize
         bundle);
     chaos_after_finality_log = (fun () ->
       Octra_core.Chaos.inject "after_finality_log");
-    cached_bundle_for_pid = runtime.bundles.cached_bundle;
-    wait_bundle = runtime.bundles.wait_bundle;
+    cached_body = runtime.bundles.saved_members;
+    wait_bundle = runtime.bundles.wait_members;
     header_has_empty_bundle = runtime.bundles.header_has_empty_bundle;
     store_empty_bundle = runtime.bundles.store_empty_bundle;
     driver = (fun () -> !(runtime.driver_ref));
-    set_proposal = Consensus_proposal_state.set runtime.proposal_state;
-    store_proposal_bundle = runtime.bundles.store_bundle;
+    set_proposal = Consensus_proposal_state.set_members runtime.proposal_state;
+    store_proposal_bundle = runtime.bundles.restore_members;
     deactivate_gap = (fun () ->
       Consensus_catchup_queue.deactivate_gap runtime.catchup_queue);
     set_consensus_finalized = (fun finalized ->
@@ -351,7 +347,7 @@ let node_deps_of_runtime runtime =
     read_commit_root = runtime.read_commit_root;
     read_local_root_raw = runtime.read_local_root_raw;
     commit_finality_journal = (fun () ->
-      Consensus_finality_journal.promote runtime.data_dir);
+      Consensus_finality_journal.promote ?rules runtime.data_dir);
     apply_timeout_seconds = runtime.apply_timeout_seconds;
     stall_timeout_seconds = runtime.stall_timeout_seconds;
     defer_apply = (fun ~epoch ~reason ->
@@ -385,5 +381,6 @@ let node_deps_of_runtime runtime =
     finality = runtime.finality;
   }
 
-let create_node_runtime ?before_apply runtime =
-  create_node ?before_apply (node_deps_of_runtime runtime)
+let create_node_runtime ~rules ?before_apply runtime =
+  create_node ~rules ~head:(fun () -> Octra_core.Head_manifest.load runtime.data_dir)
+    ?before_apply (node_deps_of_runtime ~rules runtime)

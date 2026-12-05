@@ -32,8 +32,20 @@ let opt_str_of_json = function
   | `Null -> None
   | value -> Some (Yojson.Safe.Util.to_string value)
 
+let matches_root expected actual =
+  let expected = if String.length expected = 32 then Epoch_index_commitment.raw_hex expected else expected in
+  expected = actual || String.length expected = 64 && String.starts_with ~prefix:expected actual
+
 let ledger_state_root head =
   match head.ledger_state_root with Some root -> root | None -> head.state_root
+
+let checked_ledger_root head =
+  match head.epoch_index_root, head.ledger_state_root with
+  | Some index, Some root when Epoch_index_commitment.folded_state_root
+      ~ledger_state_root:root ~epoch_index_root:index = head.state_root -> Ok root
+  | None, Some root when root = head.state_root -> Ok root
+  | None, None -> Ok head.state_root
+  | _ -> Error "HEAD ledger and index roots differ"
 
 let to_json head =
   `Assoc [

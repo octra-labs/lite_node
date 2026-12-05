@@ -34,7 +34,6 @@ val seed :
   head:int ->
   root:string option ->
   txid:int64 option ->
-  trusted:(unit -> (Octra_consensus.C_types.validator_set, string) result) ->
-  exporters:(unit -> (Octra_consensus.C_types.validator_set, string) result) ->
+  authority:(unit -> (Sync_cert.trust, string) result) ->
   active:Octra_consensus.C_types.validator_set ->
   (outcome, fault) result

@@ -29,8 +29,8 @@ let header epoch creator = C.{proto_version = C.proto_version_current; chain_id 
   receipt_root = H.receipt_root []; proposed_state_root = raw "next";
   parent_commit_hash = Octra_net.Hash_domain.nil_hash; creator_addr = creator;
   txid_hi = 0L; ts = 0.}
-let vote epoch round pid kind member =
-  let value = C.{chain_id = chain; epoch_id = epoch; round; proposal_id = pid;
+let vote ?(chain_id = chain) epoch round pid kind member =
+  let value = C.{chain_id; epoch_id = epoch; round; proposal_id = pid;
     vote_type = kind; validator = member.C.address; signature = ""} in
   {value with signature = sign member.address (H.vote_sign_bytes value)}
 let path () = Test_workspace.unique_dir "polc-cache"
@@ -178,10 +178,11 @@ let state_apply source destination =
     (fun stream -> output_string stream (Yojson.Safe.to_string result ^ "\n"));
   print_endline "event = polc_state status = passed"
 
-let make ?(durable = ref true) directory members epoch member role ready pending =
+let make ?(durable = ref true) ?(chain = chain) ?policy ?local directory members epoch member role ready pending =
   let store = V.disk ~data_dir:directory in
-  let swarm = Octra_net.P2p_swarm.create Octra_net.P2p_swarm.{
-    listen_port = 0; chain_id = chain;
+  let listen_port = Option.fold ~none:0 ~some:(fun addr -> (Octra_net.P2p_advertise.endpoint addr).port) local in
+  let swarm = Octra_net.P2p_swarm.create ?local Octra_net.P2p_swarm.{
+    listen_port; chain_id = chain;
     node_id = Octra_net.P2p_handshake.node_id_of_pubkey member.C.pubkey;
     node_addr = member.address; pubkey_raw = member.pubkey;
     consensus_config_hash = raw "config"; binary_hash = raw "binary";
@@ -199,7 +200,7 @@ let make ?(durable = ref true) directory members epoch member role ready pending
     make_proposal = (fun _ -> Lwt.return_none);
     before_precommit_broadcast = (fun ~epoch_id ~round ~proposal_id ~proposed_state_root:_
       ~txid_hi:_ ~proposal_wire:_ ~vote_wire:_ ->
-      let proofs = get (V.polc_load store ~chain_id:chain ~epoch_id ~validator_set:members) in
+      let proofs = get (V.polc_load ?policy store ~chain_id:chain ~epoch_id ~validator_set:members) in
       check "proof durable before pending" (List.exists (fun (v : C.vote) ->
         v.round = round && v.proposal_id = proposal_id) proofs);
       incr pending; Lwt.return !durable);
@@ -210,7 +211,8 @@ let make ?(durable = ref true) directory members epoch member role ready pending
     scheduled_validator_set_config = None;
     load_scheduled_validator_set_config = (fun () -> Lwt.return_none);
     resource_committee_config = None} in
-  D.create ~config ~validator_set:members ~swarm ~start_height:epoch
+  let create = match policy with None -> D.create | Some policy -> D.create_for_policy policy in
+  create ~config ~validator_set:members ~swarm ~start_height:epoch
     ~sync_log:(C_sync_log.memory ()) ~relief_log:(C_relief_log.memory ()) ~vote_log:store
 
 let test_local_proof () =
@@ -247,6 +249,145 @@ let test_local_proof () =
 let inode directory =
   try Some (Unix.stat (Filename.concat directory "vote_log/polc")).Unix.st_ino
   with Unix.Unix_error (Unix.ENOENT, _, _) -> None
+
+let assigned_node directory epoch member pending =
+  let module Q = C_quorum_policy in
+  let chain = "octra-mainnet" in
+  let plan = Some Q.{anchor_epoch = 42; activation_epoch = 43; anchor_state_root = String.make 64 'a'} in
+  let policy = Q.of_plans ~chain_id:chain ~count:plan ~stake:plan ~seatless:plan ~round_epoch:(Some 43L) in
+  let env = function "OCTRA_ADVERTISE_HOST" -> Some "127.0.0.1"
+    | "OCTRA_PEERS" -> Some "127.0.0.1:2" | _ -> None in
+  let local = get (Lwt_main.run (Octra_net.P2p_advertise.read ~env ~listen_port:1)) in
+  make ~chain ~policy ~local directory (set 4) epoch member (ref true) (ref true) pending
+
+let open_assigned_proof directory epoch address =
+  let members = set 4 in
+  let member = List.find (fun v -> v.C.address = address) members.validators in
+  let node = assigned_node directory epoch member (ref 0) in
+  check "fresh engine knows a proof" (Hashtbl.length node.engine.polc_by_round = 0);
+  let votes = get (D.load_polc_votes node members) in
+  let round, pid = match votes with
+    | (v : C.vote) :: _ when List.length votes = members.quorum -> v.round, v.proposal_id
+    | _ -> failwith "saved proof missing" in
+  let others = get (C.make_weighted_validator_set (List.init 4 (fun i ->
+    fst (List.nth keys (i + 4)), Z.one))) in
+  check "unrelated set accepted saved proof" (Result.is_error (D.load_polc_votes node others));
+  get (D.restore_polc node);
+  let restored = E.polc_votes_for_round node.engine round in
+  check "restored proof differs" (List.length restored = List.length votes
+    && List.for_all (fun v -> List.mem v votes) restored && E.polc_matches node.engine ~round ~proposal_id:pid);
+  check "proof made a new lock" (node.engine.state.locked_round = -1);
+  let prior = Option.get node.value_restore in
+  let rec next r = if (C.leader_of members ~epoch_id:epoch ~round:r).address = address then r else next (r + 1) in
+  let current = next (round + 400) in
+  E.start_round node.engine current;
+  node.running <- true;
+  Lwt_main.run (let open Lwt.Syntax in
+    let* result = node.config.verify_proposal prior in
+    D.finish_check node ~route:D.Publish_verified_proposal prior (Some result));
+  ignore (E.drain_outputs node.engine);
+  E.do_propose node.engine prior.header prior.tx_hashes ~sign_fn:node.config.sign_fn;
+  let proposal = E.drain_outputs node.engine |> List.find_map (function
+    | E.SendPropose p -> Some p | _ -> None) |> Option.get in
+  check "proposal lost saved round" (proposal.valid_round = Some round);
+  let other = List.find (fun member ->
+    not (List.exists (fun (v : C.vote) -> v.validator = member.C.address) votes)) members.validators in
+  Test_workspace.with_dir "proof-receiver" (fun place ->
+    let receiver = assigned_node place epoch other (ref 0) in
+    get (D.restore_polc receiver);
+    E.start_round receiver.engine current;
+    Polc_link.receive node receiver proposal);
+  Printf.printf "status = pass test = assigned_proof epoch = %Ld stored = %d served = %d signers = %d\n%!"
+    epoch round current (List.length votes)
+
+let test_assigned_proof () =
+  List.iter (fun epoch -> Test_workspace.with_dir "assigned-proof" (fun directory ->
+    let members = set 4 and round = 807 in
+    let leader = C.leader_of members ~epoch_id:epoch ~round in
+    let pending = ref 0 in
+    let node = assigned_node directory epoch leader pending in
+    let chain_id = node.config.chain_id in
+    if epoch < 43L then begin
+      get (D.keep_polc node round ~required:true);
+      check "proof written before rule" (inode directory = None && get (D.load_polc_votes node members) = [])
+    end else begin
+      E.start_round node.engine round;
+      ignore (E.drain_outputs node.engine);
+      let value = {(header epoch leader.address) with C.chain_id} in
+      let pid = H.proposal_id value in
+      let remote = members.validators |> List.filter (fun v -> v.C.address <> leader.address)
+        |> List.filteri (fun i _ -> i < members.quorum - 1) in
+      List.iter (fun member -> ignore (E.add_vote ~policy:node.policy node.engine.prevotes
+        (vote ~chain_id epoch round pid C.Prevote member) ~validator_set:members)) remote;
+      check "incomplete proof accepted" (Result.is_error (D.keep_polc_votes node round ~required:true)
+        && inode directory = None);
+      E.do_propose node.engine value [] ~sign_fn:node.config.sign_fn;
+      let own = E.drain_outputs node.engine |> List.filter_map (function E.SendVote (v, _) -> Some v | _ -> None) in
+      check "own vote order differs" (List.map (fun v -> v.C.vote_type) own = [C.Prevote; C.Precommit]);
+      List.iter (fun v -> check "assigned vote was not saved" (Lwt_main.run (D.saved_vote node v) = Some v)) own;
+      check "assigned proof not durable" (!pending = 1 && Option.is_some (inode directory));
+      let exe = Sys.executable_name in
+      let args = [|exe; "--open-proof"; directory; Int64.to_string epoch; leader.address|] in
+      check "fresh proof process failed" (Lwt_main.run (Lwt_process.exec (exe, args)) = Unix.WEXITED 0)
+    end)) [42L; 43L; 44L]
+
+let share_members epoch current =
+  let members = set 4 in
+  let leader = C.leader_of members ~epoch_id:epoch ~round:current in
+  List.filter (fun m -> m.C.address <> leader.address) members.validators
+
+let open_shares directory epoch =
+  let current = 1300 and round = 807 and pid = raw "split-value" in
+  let members = share_members epoch current in
+  let nodes = List.map (fun member ->
+    let node = assigned_node (Filename.concat directory member.C.address) epoch member (ref 0) in
+    check "complete journal before exchange" (get (D.load_polc_votes node node.engine.vs) = []);
+    get (D.restore_polc node);
+    node) members in
+  let receiver = List.hd nodes and peers = List.tl nodes in
+  let saved () = get (V.round_votes receiver.vote_log ~chain_id:receiver.config.chain_id
+    ~epoch_id:epoch ~validator:receiver.config.my_addr ~round) in
+  let prior = saved () in
+  D.resume_local_vote receiver;
+  check "reopened round differs" (receiver.engine.state.round = current && List.length prior = 1);
+  List.iter (fun peer -> E.start_round peer.D.engine current;
+    ignore (E.drain_outputs peer.engine); peer.running <- true) peers;
+  Polc_link.shares receiver peers ~round ~pid;
+  check "past statement changed" (saved () = prior);
+  Printf.printf "status = pass test = separate_votes epoch = %Ld round = %d signers = 3\n%!" epoch round
+
+let test_shares () =
+  let chain_id = "octra-mainnet" and current = 1300 and round = 807 in
+  List.iter (fun epoch -> Test_workspace.with_dir "separate-votes" (fun directory ->
+    List.iter (fun member ->
+      let dir = Filename.concat directory member.C.address in
+      Unix.mkdir dir 0o700;
+      let store = V.disk ~data_dir:dir in
+      let put r pid = ignore (get (V.keep store (vote ~chain_id epoch r pid C.Prevote member))) in
+      put 40 (raw "earlier");
+      put round (raw "split-value");
+      put 1100 Octra_net.Hash_domain.nil_hash;
+      put current (if epoch = 43L then Octra_net.Hash_domain.nil_hash else raw "current")
+    ) (share_members epoch current);
+    let exe = Sys.executable_name in
+    let args = [|exe; "--open-shares"; directory; Int64.to_string epoch|] in
+    check "fresh share process failed" (Lwt_main.run (Lwt_process.exec (exe, args)) = Unix.WEXITED 0)
+  )) [43L; 44L]
+
+let test_share_key () =
+  Test_workspace.with_dir "share-key" (fun dir ->
+    let epoch = 43L and current = 1300 and round = 807 in
+    let members = share_members epoch current in
+    let member = List.hd members and other = List.nth members 1 in
+    let node = assigned_node dir epoch member (ref 0) in
+    let make r pid = vote ~chain_id:node.config.chain_id epoch r pid C.Prevote member in
+    let prior = make round (raw "share") in
+    ignore (get (V.keep node.vote_log {prior with signature = sign other.address (H.vote_sign_bytes prior)}));
+    ignore (get (V.keep node.vote_log (make current Octra_net.Hash_domain.nil_hash)));
+    D.resume_local_vote node;
+    check "unverified share restored" (node.engine.state.round = current
+      && not (E.polc_request_pending node.engine round)
+      && not (E.historical_prevote_known node.engine ~round ~validator:member.address)))
 
 let test_many_votes () =
   let members = set 200 in
@@ -467,6 +608,36 @@ let test_proof_replay () = with_peer (fun peer ->
   check "complete proof replay must remain deduped" (not (D.historical_vote_replay_needed node wire.payload));
   check "proof replay was not saved" (List.length (get (V.polc_load node.vote_log ~policy:node.policy
     ~chain_id:chain ~epoch_id:height ~validator_set:members)) >= members.quorum))
+
+let test_closed_ready () =
+  let members = set 4 in
+  let local = List.hd members.validators in
+  let leader = C.leader_of members ~epoch_id:height ~round:0 in
+  let value = header height leader.address in
+  let pid = H.proposal_id value in
+  let unsigned = C.{chain_id = chain; epoch_id = height; round = 0; valid_round = None;
+    header = value; tx_hashes = []; parent_commit = None; proposer = leader.address; signature = ""} in
+  let proposal = {unsigned with signature = sign leader.address (H.propose_sign_bytes unsigned)} in
+  let verify addr msg signature = match C.pubkey_of_addr members addr with
+    | None -> false | Some pubkey_raw -> H.verify_ed25519 ~pubkey_raw ~msg ~signature in
+  List.iter (fun closed ->
+    let node = E.create ~chain_id:chain ~my_addr:local.address ~validator_set:members
+      ~start_height:height ~can_vote:(fun () -> true) in
+    let sign_fn msg =
+      check "signer called after local finality" (node.finalized_height < height);
+      sign local.address msg in
+    E.start_height node height;
+    List.iter (fun member -> if member.C.address <> local.address then begin
+      ignore (E.add_vote ~policy:node.policy node.prevotes (vote height 0 pid C.Prevote member)
+        ~validator_set:members);
+      if closed then ignore (E.add_vote ~policy:node.policy node.precommits
+        (vote height 0 pid C.Precommit member) ~validator_set:members)
+    end) members.validators;
+    E.on_propose node proposal ~verify_fn:verify ~execute_fn:(fun _ -> true) ~sign_fn;
+    check "cached finality differs" ((node.finalized_height = height) = closed);
+    E.on_ready node ~sign_fn;
+    let signed = Hashtbl.mem node.precommits.votes local.address in
+    check "open vote or closed silence missing" (signed <> closed)) [false; true]
 
 let test_proof_limits () =
   let selected = List.filteri (fun index _ -> index < 4) keys |> List.map fst in
@@ -894,7 +1065,6 @@ let test_wake_error () =
 let test_search_frames count known =
   let module F = Octra_net.P2p_frame in
   let module B = Octra_net.P2p_frame_budget in
-  let module Conn = Octra_net.P2p_conn in
   let members = set count in
   let donor = List.hd members.validators and requester = List.nth members.validators 1 in
   let now = ref 0L in
@@ -915,46 +1085,36 @@ let test_search_frames count known =
     members.validators;
   let frames = ref [] in
   let budget = B.create ~now:0. ~peer_class:B.Validator in
-  let capture peer_id =
-    let fd, writer = Lwt_unix.pipe () in
-    let conn = Conn.create ~peer_class:B.Validator fd ~peer_id ~addr:"response-test"
-      ~direction:Conn.Inbound in
-    let count = ref 0 in
-    let rec consume () =
-      let open Lwt.Syntax in
-      let* frame = Lwt_mvar.take conn.write_queue in
-      conn.pending_writes <- max 0 (conn.pending_writes - 1);
-      incr count;
-      frames := frame :: !frames;
-      check "proof replies exceeded frame budget" (B.admit budget
-        ~now:(Int64.to_float !now /. 1_000_000_000.) ~msg_type:frame.F.msg_type
-        ~bytes:(String.length frame.payload) = B.Accept);
-      consume () in
-    conn, writer, count, consume () in
-  let own_id = Octra_net.P2p_handshake.node_id_of_pubkey requester.pubkey in
-  let proper, writer, delivered, consumer = capture own_id in
-  let copied, other_writer, stolen, other_consumer = capture "other-authenticated-peer" in
-  Fun.protect ~finally:(fun () ->
-    List.iter Lwt.cancel [consumer; other_consumer];
-    Lwt_main.run (Conn.close proper);
-    Lwt_main.run (Conn.close copied);
-    Lwt_main.run (Lwt_unix.close writer);
-    Lwt_main.run (Lwt_unix.close other_writer);
-    Lwt_main.run (D.stop node)) (fun () ->
+  let window_clock () = Octra_net.P2p_conn.monotonic_seconds () +. Int64.to_float !now /. 1_000_000_000. in
+  let capture member counter action =
+    let remote = make (path ()) members height member (ref true) (ref true) (ref 0) in
+    Polc_link.with_channel ~window_clock node.swarm.config remote.swarm.config
+      (List.map (fun m -> m.C.pubkey) members.validators) (fun conn other ->
+      let flush, reader = Polc_link.read_writes conn other.fd (fun frame ->
+        incr counter;
+        frames := frame :: !frames;
+        check "proof replies exceeded frame budget" (B.admit budget
+          ~now:(Int64.to_float !now /. 1_000_000_000.) ~msg_type:frame.F.msg_type
+          ~bytes:(String.length frame.payload) = B.Accept)) in
+      Fun.protect ~finally:(fun () -> Lwt.cancel reader) (fun () -> action conn (fun job -> Lwt_main.run (flush job)))) in
+  let delivered = ref 0 and stolen = ref 0 in
+  Fun.protect ~finally:(fun () -> Lwt_main.run (D.stop node)) (fun () ->
+    capture requester delivered (fun proper flush ->
+    capture (List.nth members.validators 2) stolen (fun copied flush_copy ->
     let request = C_codec.{chain_id = chain; epoch_id = height; round = 2;
       step = C.ProposeStep; request = true; validator = requester.address; signature = ""} in
     let request = {request with signature = sign requester.address (H.round_sync_sign_bytes request)} in
     let frame = F.{msg_type = msg_cons_round_sync; payload = C_codec.encode_round_sync request} in
-    Lwt_main.run (D.on_p2p_message node copied frame);
+    flush_copy (D.on_p2p_message node copied frame);
     check "copied request consumed signer slot" (!stolen = 0
       && not (Hashtbl.mem node.round_sync_replies requester.address));
-    Lwt_main.run (D.on_p2p_message node proper frame);
+    flush (D.on_p2p_message node proper frame);
     check "real signer received no proof" (!delivered >= 30);
     check "proven response included current votes" (not known || List.for_all (fun frame ->
       frame.F.msg_type <> F.msg_cons_vote || (C_codec.decode_vote frame.payload).round = 2) !frames);
     let first = !delivered in
-    Lwt_main.run (D.on_p2p_message node copied frame);
-    Lwt_main.run (D.on_p2p_message node proper frame);
+    flush_copy (D.on_p2p_message node copied frame);
+    flush (D.on_p2p_message node proper frame);
     check "duplicate request bypassed reply window" (!stolen = 0 && !delivered = first);
     let search = ref None and sent = ref 0 in
     for tenth = 0 to 1_799 do
@@ -967,22 +1127,22 @@ let test_search_frames count known =
       let state, query = C_proof_search.step ~validators:count !search ~height ~round:83
         ~known:(if known then Some 2 else None) ~enabled:true ~now:!now in
       search := state;
-      Option.iter (fun _ -> incr sent; Lwt_main.run (D.on_p2p_message node proper frame)) query
+      Option.iter (fun _ -> incr sent; flush (D.on_p2p_message node proper frame)) query
     done;
     check "incomplete value queried forever" (!sent = if known then 4 else 3);
     check "historical response fanout grew" (!delivered <= if known then 5 * 34 else 3 * (2 * count + 4));
     now := 180_000_000_000L;
     frames := [];
-    Lwt_main.run (D.send_round_sync_response node proper ~requested_round:1 ~with_witness:true);
+    flush (D.send_round_sync_response node proper ~requested_round:1 ~with_witness:true);
     check "missing proof hid current progress" (List.exists (fun frame ->
       frame.F.msg_type = F.msg_cons_round_sync && (C_codec.decode_round_sync frame.payload).round = 83) !frames);
     Hashtbl.remove node.engine.prevotes_by_round 2;
     Hashtbl.remove node.engine.source_prevotes 2;
     frames := [];
     now := 240_000_000_000L;
-    Lwt_main.run (D.send_round_sync_response node proper ~requested_round:2 ~with_witness:true);
+    flush (D.send_round_sync_response node proper ~requested_round:2 ~with_witness:true);
     check "empty proof marker hid current votes" (List.exists (fun frame ->
-      frame.F.msg_type = F.msg_cons_vote && (C_codec.decode_vote frame.payload).round = 83) !frames))
+      frame.F.msg_type = F.msg_cons_vote && (C_codec.decode_vote frame.payload).round = 83) !frames))))
 
 let test_request_queue () =
   let module Q = C_round_request in
@@ -1203,15 +1363,59 @@ let test_sweep_progress () =
     List.iter (fun limit ->
       let cursor = ref (0, limit) in
       for expected = 0 to limit do
-        let found, next = E.sweep_step ~through !cursor in
+        let found, next = E.sweep_step ~floor:0 ~through !cursor in
         check "sweep skipped a round" (found = expected);
         check "sweep moved pass end" (snd !cursor = limit);
         cursor := next
       done;
       check "sweep did not wrap" (!cursor = (0, through))) [0; 1; 2; 63; 64; 1000])
     [0; 1; 9999; max_int - 1];
-  let target, next = E.sweep_step ~through:0 (max_int - 1, max_int - 1) in
+  let target, next = E.sweep_step ~floor:0 ~through:0 (max_int - 1, max_int - 1) in
   check "sweep overflowed integer" (target = max_int - 1 && next = (0, 0))
+
+let test_lock_sweep () =
+  let found, next = E.sweep_step ~floor:103 ~through:140 (2, 100) in
+  check "old pass did not reopen" (found = 103 && next = (104, 140));
+  let found, next = E.sweep_step ~floor:104 ~through:170 (100, 140) in
+  check "lock moved pass end" (found = 104 && next = (105, 140));
+  let found, next = E.sweep_step ~floor:104 ~through:190 (140, 140) in
+  check "pass lost lock at wrap" (found = 140 && next = (104, 190));
+  let members = set 4 in
+  let local = List.hd members.validators in
+  let node = make (path ()) members height local (ref true) (ref true) (ref 0) in
+  let leader = C.leader_of members ~epoch_id:height ~round:1000 in
+  let value = header height leader.address in
+  let proposal = C.{chain_id = chain; epoch_id = height; round = 1000; valid_round = None;
+    header = value; tx_hashes = []; parent_commit = None; proposer = leader.address; signature = ""} in
+  get (D.restore_precommit_lock node {proposal with signature =
+    sign leader.address (H.propose_sign_bytes proposal)});
+  E.start_round node.engine 1300;
+  for round = 1150 to 1215 do E.request_polc node.engine round done;
+  ignore (E.drain_outputs node.engine);
+  E.start_round node.engine 1301;
+  check "eligible round was not requested" (E.drain_outputs node.engine
+    |> List.exists (function E.RequestRoundEvidence 1001 -> true | _ -> false));
+  E.start_round node.engine 1302;
+  let pid = H.proposal_id value in
+  let module Conn = Octra_net.P2p_conn in
+  node.running <- true;
+  Fun.protect ~finally:(fun () -> Lwt_main.run (D.stop node)) (fun () ->
+    List.iteri (fun index member ->
+      let fd, writer = Lwt_unix.pipe () in
+      let conn = Conn.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd
+        ~peer_id:(Octra_net.P2p_handshake.node_id_of_pubkey member.C.pubkey)
+        ~addr:"lock-sweep" ~direction:Conn.Inbound in
+      let payload = C_codec.encode_vote (vote height 1001 pid C.Prevote member) in
+      Fun.protect ~finally:(fun () ->
+        Lwt_main.run (Conn.close conn);
+        Lwt_main.run (Lwt_unix.close writer)) (fun () ->
+        Lwt_main.run (D.on_p2p_message node conn Octra_net.P2p_frame.{msg_type = msg_cons_vote; payload}));
+      check "wrong proof threshold"
+        (E.polc_matches node.engine ~round:1001 ~proposal_id:pid = (index + 1 >= members.quorum)))
+      members.validators;
+    check "sweep changed restored lock" (node.engine.state.locked_round = 1000
+      && node.engine.state.locked_value = Some value);
+    check "sweep exceeded request limit" (Hashtbl.length node.engine.polc_requests <= E.round_history_limit))
 
 let test_named_requests () =
   let members = set 4 in
@@ -1282,6 +1486,18 @@ let test_named_send_order () =
   check "priority cancelled active send" (Option.map fst node.round_requests.active = Some active);
   Lwt_main.run (D.stop node)
 
+let fill_peer node (conn : Octra_net.P2p_conn.t) =
+  let module Conn = Octra_net.P2p_conn in
+  let rec fill round =
+    check "peer exceeded queue capacity" (round <= Conn.queue_frames + Conn.publication_frames);
+    let notice = D.make_round_sync_at node ~round ~step:C.PrevoteStep ~request:false in
+    let sent = Octra_net.P2p_swarm.publish ~caller:"proof" conn (D.round_sync_frame notice) in
+    check "peer did not retain signed notice" (Lwt.state sent = Lwt.Return true);
+    if conn.pending_publication = None then fill (round + 1) in
+  fill 0;
+  check "peer not ready for overflow" (conn.connected && conn.pending_writes > 0
+    && List.length conn.publications = Conn.publication_frames && conn.msg_count_out = 0)
+
 let test_send_refusal () =
   let module Conn = Octra_net.P2p_conn in
   let members = set 4 in
@@ -1299,21 +1515,23 @@ let test_send_refusal () =
     Lwt_main.run (D.stop node);
     Lwt_main.run (Conn.close conn);
     Lwt_main.run (Lwt_unix.close writer)) (fun () ->
-    Lwt_main.run (Lwt_mvar.put conn.write_queue Octra_net.P2p_frame.{msg_type = 0; payload = "occupied"});
-    let pending = D.broadcast_round_sync_at node ~round:2 in
-    check "full peer queue did not suspend send" (Lwt.is_sleeping pending);
-    Lwt_main.run (Conn.close conn);
-    Lwt_main.run pending;
+    fill_peer node conn;
+    let prior = Hashtbl.find node.engine.polc_requests 2 in
+    check "request was not offered" (prior.delivery = E.Offered);
+    Lwt_main.run (D.broadcast_round_sync_at node ~round:2);
+    check "sole peer did not refuse request" (not conn.connected && conn.msg_count_out = 0
+      && Octra_net.P2p_swarm.connected_count node.swarm = 0);
     let query = Hashtbl.find node.engine.polc_requests 2 in
-    check "failed peer enqueue counted as delivery" (query.delivery = E.Waiting);
+    check "failed peer enqueue counted as delivery" (query.stamp = prior.stamp && query.delivery = E.Waiting);
     check "failed peer enqueue kept active send" (node.round_send = None && node.round_requests.active = None);
     E.start_round node.engine 4;
-    check "failed send was not retried" (List.exists (function
-      | E.RequestRoundEvidence 2 -> true | _ -> false) (E.drain_outputs node.engine)))
+    let retries = List.filter (function E.RequestRoundEvidence 2 -> true | _ -> false)
+      (E.drain_outputs node.engine) in
+    check "failed send was not retried once" (List.length retries = 1
+      && (Hashtbl.find node.engine.polc_requests 2).stamp > query.stamp))
 
 let test_request_notice () =
   let module F = Octra_net.P2p_frame in
-  let module Conn = Octra_net.P2p_conn in
   let members = set 4 in
   let leader = C.leader_of members ~epoch_id:height ~round:83 in
   let member = List.find (fun member -> member.C.address <> leader.address) members.validators in
@@ -1323,21 +1541,12 @@ let test_request_notice () =
   E.start_round node.engine 83;
   ignore (E.drain_outputs node.engine);
   node.running <- true;
-  let fd, writer = Lwt_unix.pipe () in
-  let conn = Conn.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd
-    ~peer_id:(Octra_net.P2p_handshake.node_id_of_pubkey leader.pubkey)
-    ~addr:"request-notice" ~direction:Conn.Inbound in
+  let conn, frames, start, finish, close = Polc_link.record ~addr:"request-notice"
+    ~peer_id:(Octra_net.P2p_handshake.node_id_of_pubkey leader.pubkey) in
   Hashtbl.add node.swarm.peers conn.peer_id conn;
-  let frames = ref [] in
-  let rec consume () =
-    let open Lwt.Syntax in
-    let* frame = Lwt_mvar.take conn.write_queue in
-    conn.pending_writes <- max 0 (conn.pending_writes - 1);
-    frames := frame :: !frames;
-    consume () in
-  let consumer = consume () in
+  start ();
   let retry, release = Lwt.task () in
-  let run work = Lwt_main.run (let open Lwt.Syntax in let* () = work in Lwt.pause ()) in
+  let run work = Lwt_main.run (finish (Lwt.bind work Lwt.pause)) in
   let syncs () = List.rev !frames |> List.map (fun frame ->
     check "unexpected notification frame" (frame.F.msg_type = F.msg_cons_round_sync);
     let sync = C_codec.decode_round_sync frame.payload in
@@ -1349,9 +1558,7 @@ let test_request_notice () =
   Fun.protect ~finally:(fun () ->
     Lwt_main.run (D.stop node);
     if Lwt.is_sleeping retry then Lwt.wakeup release ();
-    Lwt.cancel consumer;
-    Lwt_main.run (Conn.close conn);
-    Lwt_main.run (Lwt_unix.close writer)) (fun () ->
+    close ()) (fun () ->
     run (D.broadcast_round_sync_at node ~round:82);
     let pid = raw "request-notice-proof" in
     E.record_polc node.engine 2 pid;
@@ -1399,7 +1606,6 @@ let test_request_notice () =
 
 let test_request_generation () =
   let module F = Octra_net.P2p_frame in
-  let module Conn = Octra_net.P2p_conn in
   let members = set 4 in
   let leader = C.leader_of members ~epoch_id:height ~round:83 in
   let member = List.find (fun member -> member.C.address <> leader.address) members.validators in
@@ -1428,66 +1634,67 @@ let test_request_generation () =
       precommits = List.map (vote height 83 pid C.Precommit) members.validators} in
     check "batch finalize was not retained" (E.emit_finalized node.engine final);
     node.running <- true;
-    let fd, writer = Lwt_unix.pipe () in
-    let conn = Conn.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd
-      ~peer_id:(Octra_net.P2p_handshake.node_id_of_pubkey leader.pubkey)
-      ~addr:"request-generation" ~direction:Conn.Inbound in
-    Hashtbl.add node.swarm.peers conn.peer_id conn;
-    let occupied = F.{msg_type = 0; payload = "occupied"} in
-    Lwt_main.run (Lwt_mvar.put conn.write_queue occupied);
-    let frames = ref [] and consumer = ref None and work = ref None in
-    let rec consume () =
-      let open Lwt.Syntax in
-      let* frame = Lwt_mvar.take conn.write_queue in
-      if frame != occupied then begin
-        conn.pending_writes <- max 0 (conn.pending_writes - 1);
-        frames := frame :: !frames
-      end;
-      consume () in
+    let neighbor = List.find (fun v -> v.C.address <> member.address && v.address <> leader.address)
+      members.validators in
+    let slow, _, _, _, close_slow = Polc_link.record ~addr:"old-request"
+      ~peer_id:(Octra_net.P2p_handshake.node_id_of_pubkey neighbor.pubkey) in
+    let conn, frames, start, finish, close = Polc_link.record ~addr:"request-generation"
+      ~peer_id:(Octra_net.P2p_handshake.node_id_of_pubkey leader.pubkey) in
+    let join () = Hashtbl.replace node.swarm.peers conn.peer_id conn in
+    Hashtbl.add node.swarm.peers slow.peer_id slow;
+    if proposal_query then join ();
     Fun.protect ~finally:(fun () ->
       Lwt_main.run (D.stop node);
-      Option.iter Lwt.cancel !work;
-      Option.iter Lwt.cancel !consumer;
-      Lwt_main.run (Conn.close conn);
-      Lwt_main.run (Lwt_unix.close writer)) (fun () ->
-      let pending = D.process_outputs node in
-      work := Some pending;
-      check "request did not block on peer queue" (Lwt.is_sleeping pending
-        && Option.fold ~none:false ~some:(fun (_, query) -> query.C_round_request.round = 82)
-          node.round_requests.active && conn.pending_writes > 0);
+      close_slow ();
+      close ()) (fun () ->
+      fill_peer node slow;
       let before = D.round_request_scope node in
-      D.set_height node (Int64.succ height);
-      ignore (E.drain_outputs node.engine);
-      check "blocked batch scope did not change" (D.round_request_scope node <> before);
-      consumer := Some (consume ());
-      let rec settle turns = match Lwt.state pending with
-        | Lwt.Return () -> Lwt.return_unit
-        | Lwt.Fail error -> Lwt.fail error
-        | Lwt.Sleep ->
-          check "blocked batch did not complete" (turns > 0);
-          Lwt.bind (Lwt.pause ()) (fun () -> settle (turns - 1)) in
-      Lwt_main.run (settle 100);
-      Lwt_main.run (Lwt.pause ());
+      let next = Int64.succ height and stamp = E.polc_request_stamp node.engine 82 in
+      let switched = ref false in
+      slow.on_slow <- (fun () ->
+        let _, old = Option.get node.round_requests.active in
+        check "wrong request at overflow" (old.round = 82 && old.token.scope = before
+          && old.stamp = stamp && stamp <> None);
+        D.set_height node next;
+        E.start_round node.engine 3;
+        E.realign_round node.engine 83;
+        ignore (E.drain_outputs node.engine);
+        check "new request must share the old stamp" (E.polc_request_stamp node.engine 82 = stamp
+          && (D.round_request_scope node).generation <> before.generation);
+        if not proposal_query then join ();
+        check "new request did not enter retry window"
+          (Lwt.state (D.broadcast_round_sync_at node ~round:82) = Lwt.Return ());
+        switched := true);
+      start ();
+      Lwt_main.run (finish (D.process_outputs node));
+      let current () = Hashtbl.find node.engine.polc_requests 82 in
+      check "old result changed the new request" (!switched && not slow.connected
+        && (current ()).delivery = E.Offered);
       check "scope change discarded finalized output" (!applied = [final]
         && node.engine.pending_finalized = None);
-      check "scope change discarded signed finalize" (List.exists (fun frame ->
-        frame.F.msg_type = F.msg_cons_finalize && C_codec.decode_finalize frame.payload = final) !frames);
-      now := 1_100_000_000L;
-      Lwt_main.run (D.drain_round_requests node);
-      Lwt_main.run (Lwt.pause ());
-      let requests = List.filter_map (fun frame ->
+      check "signed finalize missing or repeated" (List.filter_map (fun frame ->
+        if frame.F.msg_type = F.msg_cons_finalize then Some (C_codec.decode_finalize frame.payload) else None)
+        !frames = [final]);
+      let requests () = List.rev !frames |> List.filter_map (fun frame ->
         if frame.F.msg_type <> F.msg_cons_round_sync then None else
         let sync = C_codec.decode_round_sync frame.payload in
         check "batch request signature differs" (H.verify_round_sync ~pubkey_raw:member.pubkey sync);
-        if sync.request then Some sync else None) !frames in
+        if sync.request then Some (sync.epoch_id, sync.round) else None) in
+      let accepted = if proposal_query then [height, 82] else [] in
       check (if proposal_query then "old proposal batch crossed height"
-        else "old evidence batch crossed height") (requests = []
-          && node.round_requests.queue = [] && Hashtbl.length node.proposal_fetches = 0)))
+        else "old evidence batch crossed height") (requests () = accepted
+          && (match node.round_requests.queue with
+              | [q] -> q.token.scope = D.round_request_scope node && q.round = 82 && q.stamp = stamp
+              | _ -> false) && Hashtbl.length node.proposal_fetches = 0);
+      now := C_round_request.interval;
+      Lwt_main.run (finish (D.drain_round_requests node));
+      check "new request did not finish on its own send" (requests () = accepted @ [next, 82]
+        && (current ()).delivery = E.Delivered && node.round_requests.queue = []
+        && node.round_requests.active = None && node.round_send = None)))
     [false; true]
 
 let test_reply_order () =
   let module F = Octra_net.P2p_frame in
-  let module Conn = Octra_net.P2p_conn in
   let members = set 4 in
   let leaders = List.map (fun round ->
     (C.leader_of members ~epoch_id:height ~round).address) [3; 83] in
@@ -1511,28 +1718,15 @@ let test_reply_order () =
     if member.C.address = donor.address then ignore (get (V.keep sender.vote_log old)))
     members.validators;
   let capture member =
-    let fd, writer = Lwt_unix.pipe () in
-    let conn = Conn.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd
-      ~peer_id:(Octra_net.P2p_handshake.node_id_of_pubkey member.C.pubkey)
-      ~addr:"reply-order" ~direction:Conn.Inbound in
-    let frames = ref [] in
-    let rec consume () =
-      let open Lwt.Syntax in
-      let* frame = Lwt_mvar.take conn.write_queue in
-      conn.pending_writes <- max 0 (conn.pending_writes - 1);
-      frames := frame :: !frames;
-      consume () in
-    conn, writer, frames, consume () in
-  let outgoing, left, requests, sent = capture donor in
-  let incoming, right, replies, received = capture requester in
+    let conn, frames, start, finish, close = Polc_link.record ~addr:"reply-order"
+      ~peer_id:(Octra_net.P2p_handshake.node_id_of_pubkey member.C.pubkey) in
+    start (); conn, frames, finish, close in
+  let outgoing, requests, sent, left = capture donor in
+  let incoming, replies, received, right = capture requester in
   Fun.protect ~finally:(fun () ->
     Lwt_main.run (D.stop receiver);
     Lwt_main.run (D.stop sender);
-    List.iter Lwt.cancel [sent; received];
-    Lwt_main.run (Conn.close outgoing);
-    Lwt_main.run (Conn.close incoming);
-    Lwt_main.run (Lwt_unix.close left);
-    Lwt_main.run (Lwt_unix.close right)) (fun () ->
+    left (); right ()) (fun () ->
     check "reply window opened early" (D.round_sync_response_due ~last:None ~now:0L
       && not (D.round_sync_response_due ~last:(Some 0L) ~now:999_999_999L)
       && D.round_sync_response_due ~last:(Some 0L) ~now:1_000_000_000L);
@@ -1565,8 +1759,7 @@ let test_reply_order () =
         else sync.round = 83 && sync.step = C.ProposeStep);
       observed := (sync, frame) :: !observed;
       let before = List.length !replies in
-      let* () = D.on_p2p_message sender incoming frame in
-      let* () = Lwt.pause () in
+      let* () = received (D.on_p2p_message sender incoming frame) in
       if List.length !replies > before then begin
         check "round change bypassed reply window" (Option.fold ~none:true
           ~some:(fun prior -> Int64.sub !now prior >= 1_000_000_000L) !last_reply);
@@ -1574,6 +1767,8 @@ let test_reply_order () =
       end;
       Lwt.return_unit in
     let flush () =
+      let open Lwt.Syntax in
+      let* () = sent Lwt.return_unit in
       let frames = List.rev !requests in
       requests := [];
       Lwt_list.iter_s deliver frames in
@@ -1731,15 +1926,13 @@ let test_driver_recovery epoch =
       ts = 0.; quorum_cert_hash = None; epoch_index_hash = None; epoch_index_root = None} in
     Octra_core.Head_manifest.set_cached head;
     let runtime = R.node_driver_runtime R.{data_dir = directory; query_timeout = 0.;
+      rules = Octra_core.Rule_graph.create ~chain_id:chain ~root_at:(fun _ -> Octra_core.Rule_graph.Missing);
       run_catchup_to_target = (fun _ ~target_epoch:_ ~reason:_ -> Lwt.fail_with "unexpected catchup");
       chain_id = chain; select_set = (fun ~epoch:_ ~round:_ -> Ok members);
       store_bundle = (fun ~proposal_id ~tx_hashes ~txs ~receipts_json ->
         check "pending bundle differs" (proposal_id = pid && tx_hashes = List.map hex hashes);
-        cache := Some (hashes, List.map (fun tx -> Octra_core.Transaction.to_yojson tx
-          |> Yojson.Safe.to_string) txs, receipts_json));
-      validator_count = members.n;
-      reached = (fun matched -> List.length matched >= max 0 (members.quorum - 1));
-      level = string_of_int (max 0 (members.quorum - 1))} in
+        cache := Some (hashes, List.map Octra_core.Transaction.request_bytes txs, receipts_json));
+      threshold = (fun _ -> Error "signed recovery must not query peers")} in
     Fun.protect ~finally:(fun () -> Octra_core.Head_manifest.cached := saved_head) (fun () ->
       check "pending did not restore" (Lwt_main.run (R.run_with_driver runtime sender)));
     get (Lwt_main.run (D.restore_relief sender));
@@ -1751,38 +1944,36 @@ let test_driver_recovery epoch =
     E.start_round sender.engine round;
     ignore (E.drain_outputs sender.engine);
     sender.running <- true;
-    let left, right = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
-    let conn fd member = Octra_net.P2p_conn.create
-      ~peer_class:Octra_net.P2p_frame_budget.Validator fd
-      ~peer_id:(Octra_net.P2p_handshake.node_id_of_pubkey member.C.pubkey)
-      ~addr:"proof-test" ~direction:Octra_net.P2p_conn.Inbound in
-    let outgoing = conn left donor and incoming = conn right heavy in
+    Polc_link.with_channel receiver.swarm.config sender.swarm.config
+      (List.map (fun m -> m.C.pubkey) members.validators) (fun outgoing incoming ->
     Hashtbl.add receiver.swarm.peers outgoing.peer_id outgoing;
     Hashtbl.add sender.swarm.peers incoming.peer_id incoming;
-    let jobs = [Octra_net.P2p_conn.write_loop outgoing; Octra_net.P2p_conn.write_loop incoming;
-      Octra_net.P2p_conn.read_loop outgoing ~on_message:(fun _ frame ->
+    let jobs, drained = Polc_link.exchange outgoing incoming (fun _ frame ->
         if old_reply && frame.Octra_net.P2p_frame.msg_type = Octra_net.P2p_frame.msg_cons_propose
         then Lwt.return_unit
-        else D.on_p2p_message (Option.get !receiver_ref) outgoing frame);
-      Octra_net.P2p_conn.read_loop incoming ~on_message:(fun _ frame ->
-        D.on_p2p_message sender incoming frame)] in
-    let rec settle count = if count = 0 then Lwt.return_unit else
-      Lwt.bind (Lwt.pause ()) (fun () -> settle (count - 1)) in
+        else D.on_p2p_message (Option.get !receiver_ref) outgoing frame)
+      (fun _ frame -> D.on_p2p_message sender incoming frame) in
+    let settle () =
+      let rec finish () =
+        let open Lwt.Syntax in
+        let* () = drained () in
+        let* () = Lwt.pause () in
+        if C_work_slot.idle (Option.get !receiver_ref).proposal_slot && C_work_slot.idle sender.proposal_slot
+        then drained () else finish () in
+      Lwt_main.run (Lwt_unix.with_timeout 8. finish) in
     Fun.protect ~finally:(fun () ->
       Lwt_main.run (D.stop (Option.get !receiver_ref));
       Lwt_main.run (D.stop sender);
-      Lwt_main.run (Octra_net.P2p_conn.close outgoing);
-      Lwt_main.run (Octra_net.P2p_conn.close incoming);
       List.iter Lwt.cancel jobs) (fun () ->
       List.iter (fun target ->
         now := Int64.mul (Int64.of_int target) C_proof_search.interval;
         Lwt_main.run (D.process_outputs receiver);
-        Lwt_main.run (settle 1000)) [0; 1; 2];
+        settle ()) [0; 1; 2];
       if old_reply then begin
         for second = 7 to 180 do
           now := Int64.mul (Int64.of_int second) 1_000_000_000L;
           Lwt_main.run (D.process_outputs receiver);
-          Lwt_main.run (settle 100)
+          settle ()
         done;
         check "missing old proposal falsely recovered" (receiver.engine.state.valid_value = None
           && receiver.engine.state.locked_round = -1 && !checks = 0);
@@ -1811,7 +2002,7 @@ let test_driver_recovery epoch =
       receiver_ref := Some restarted;
       Lwt_main.run (D.stop receiver);
       Lwt_main.run (D.process_outputs restarted);
-      Lwt_main.run (settle 1000);
+      settle ();
       check "second restart lost executed value" (restarted.engine.state.valid_value = Some value);
       let others = members.validators |> List.filter (fun member -> member.C.address <> heavy.address)
         |> List.map (fun member ->
@@ -1847,7 +2038,7 @@ let test_driver_recovery epoch =
           (Option.fold ~none:false ~some:(fun f -> f.C.proposal_id = pid) node.engine.pending_finalized)) nodes;
       recovered := (members, locked, proposal, repeated) :: !recovered;
       Printf.printf "status = pass test = driver_value epoch = %Ld round = %d restart = %b validators = 31 locked = 17\n%!"
-        epoch round restart end))
+        epoch round restart end)))
     [83, true, true; 56, true, false; 67, true, false; 71, true, false;
       83, true, false; 122, true, false; 56, false, false; 67, false, false;
       71, false, false; 83, false, false];
@@ -1855,11 +2046,23 @@ let test_driver_recovery epoch =
 
 let () =
   Printexc.record_backtrace true;
+  if Array.length Sys.argv = 4 && Sys.argv.(1) = "--open-shares" then begin
+    open_shares Sys.argv.(2) (Int64.of_string Sys.argv.(3));
+    exit 0
+  end;
+  if Array.length Sys.argv = 5 && Sys.argv.(1) = "--open-proof" then begin
+    open_assigned_proof Sys.argv.(2) (Int64.of_string Sys.argv.(3)) Sys.argv.(4);
+    exit 0
+  end;
   if Array.length Sys.argv = 4 && Sys.argv.(1) = "--apply-state" then begin
     state_apply Sys.argv.(2) Sys.argv.(3);
     exit 0
   end;
   test_sweep_progress ();
+  test_lock_sweep ();
+  test_assigned_proof ();
+  test_share_key ();
+  test_shares ();
   test_returned_requests ();
   test_named_requests ();
   test_named_send_order ();
@@ -1902,6 +2105,7 @@ let () =
   test_past_value ();
   test_late_proof ();
   test_proof_replay ();
+  test_closed_ready ();
   test_proof_limits ();
   test_bad_proof ();
   test_local_proof ();

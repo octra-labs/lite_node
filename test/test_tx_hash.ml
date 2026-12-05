@@ -6,8 +6,63 @@ let read value =
   | Ok tx -> Octra_core.Transaction.hash tx
   | Error message -> failwith message
 
+let fee_order wire =
+  let module S = Octra_core.Tx_signature in
+  let module T = Octra_core.Transaction in
+  let scope = S.Scoped ("octra-mainnet", "rehearsal.fee") in
+  let get = function Ok v -> v | Error why -> failwith why in
+  let tx = get (S.read_order scope wire) in
+  let id = T.request_id (T.Budgeted tx) in
+  if id <> "e50df0763942e9b7b4a53ed0d6d3d6108d64ebc1419a4e6dd8e0e4941bb49d25" then failwith "signed Program ID differs from independent digest";
+  let differs ou = T.request_id (T.Budgeted {tx with ou}) <> id in
+  if not (differs {tx.ou with max_fee = Z.succ tx.ou.max_fee}
+    && differs {tx.ou with vm_budget = Z.succ tx.ou.vm_budget})
+  then failwith "fee identity omitted signed terms";
+  if tx.ou.max_fee <> Z.of_int 8200 || tx.ou.vm_budget <> Z.of_int 2000000 then failwith "fee order terms differ";
+  let fields = Yojson.Safe.Util.to_assoc wire in
+  let change k v = `Assoc ((k, v) :: List.remove_assoc k fields) in
+  let seconds = get (T.read_limits (change "timestamp" (`Int 1700000000))) in
+  if seconds.timestamp <> 1700000000. || Result.is_ok (T.read_limits (change "timestamp" (`Int 9007199254740993)))
+  then failwith "fee order seconds changed precision";
+  let checks = [change "max_fee" (`String "8201"); change "vm_budget" (`String "1999999");
+    change "amount" (`String "6"); change "message" (`String "other"); change "nonce" (`Int 4);
+    change "op_type" (`String "standard"); change "timestamp" (`Float 1700000001.125);
+    change "to_" (`String "other"); change "from" (`String "other"); change "public_key" `Null;
+    change "max_fee" (`String "08200"); change "vm_budget" (`Int 2000000); change "max_fee" (`String "-1");
+    `Assoc (("timestamp", `Float infinity) :: ("timestamp", `Int 7) :: List.remove_assoc "timestamp" fields);
+    change "vm_budget" (`String (String.make (T.network_number_chars + 1) '1'));
+    `Assoc (List.remove_assoc "max_fee" fields); `Assoc (("max_fee", `String "8200") :: fields);
+    change "ou" (`String "2000000")] in
+  List.iter (fun other -> if Result.is_ok (S.read_order scope other) then failwith "edited fee order accepted") checks;
+  List.iter (fun mode -> if Result.is_ok (S.read_order mode wire) then failwith "fee order domain differs")
+    [S.Historical; S.Network "octra-mainnet"; S.Scoped ("other", "rehearsal.fee"); S.Scoped ("octra-mainnet", "other")];
+  let exact = ("ou", `String "8200") :: List.remove_assoc "vm_budget" (List.remove_assoc "max_fee" fields) in
+  let legacy = get (T.of_network_yojson (`Assoc exact)) in
+  if Result.is_ok (S.check scope legacy) then failwith "fee order accepted as exact payment";
+  List.iter (fun name ->
+    if Result.is_ok (T.of_network_yojson (`Assoc ((name, `String "1") :: exact))) then
+      failwith "exact payment ignored a fee term") ["max_fee"; "vm_budget"];
+  if Result.is_ok (T.of_network_yojson wire) then failwith "unassigned fee order accepted"
+
+let wallet_order () =
+  let address = "oct3if6S3YHWG2pn2T7UJoNSwPTCYuFd2PC8NM66a3GW5mx" in
+  fee_order (`Assoc ["from", `String address; "to_", `String address; "amount", `String "7";
+    "nonce", `Int 3; "timestamp", `Float 1700000000.125; "op_type", `String "program_exec";
+    "max_fee", `String "8200"; "vm_budget", `String "2000000"; "message", `String "meter";
+    "public_key", `String "dYS4PfbpaBKO9wG/Zv4pjIro7O6lBL96/Q1iNH4lXLQ=";
+    "signature", `String "orOXE4hrp4CtdJL8zuD9LQAuQlAYvtm/2aEgYzkP2sO4vHyBisx5sIHIvVlQZJECAlT/J5Vo8FRh22Vu+Z+8DQ=="])
+
 let () =
   match Array.to_list Sys.argv with
+  | [_; "--fee-order"] -> fee_order (Yojson.Safe.from_channel stdin); print_endline "status = pass case = fee_order"
+  | [_; ("--read-order" | "--order-id" as mode); chain; domain] ->
+    let module S = Octra_core.Tx_signature in
+    let module T = Octra_core.Transaction in
+    (match S.read_order (S.for_domain ~chain_id:chain ~domain) (Yojson.Safe.from_channel stdin) with
+    | Error why -> failwith why
+    | Ok tx when mode = "--order-id" -> print_endline (T.request_id (T.Budgeted tx))
+    | Ok tx -> Printf.printf "op = %s max_raw = %s vm_budget = %s\n" (T.op_type_to_string tx.op_type)
+      (Z.to_string tx.ou.max_fee) (Z.to_string tx.ou.vm_budget))
   | [_; ("--hash" | "--signed" | "--signing" as mode)] ->
     let value = Yojson.Safe.from_channel stdin in
     if mode = "--signed" then begin
@@ -22,6 +77,7 @@ let () =
       | Error error -> failwith error
     end else read value |> print_endline
   | [_; file] ->
+    wallet_order ();
     let open Yojson.Safe.Util in
     let values = Yojson.Safe.from_file file |> to_list in
     List.iter (fun value ->

@@ -165,7 +165,7 @@ let components ~epoch getenv =
        (if Octra_consensus.C_quorum_policy.round_wait
           (Octra_consensus.C_quorum_policy.for_chain chain_id) (Int64.of_int epoch)
         then (if Octra_core.Rule_graph.scalar_work_at ~chain_id ~epoch = Octra_core.Rule_graph.Active
-          then Octra_vm.Program_record.consensus_id else Octra_vm.Program_record.prior_id)
+          then Octra_vm.Program_record.scalar_id else Octra_vm.Program_record.prior_id)
         else Octra_vm.Program_record.released_id)])
   @ (match Octra_core.Rule_graph.seatless_at ~chain_id ~epoch with
      | Octra_core.Rule_graph.Prior -> []
@@ -270,7 +270,7 @@ let test_execution_parent () =
           begin_chaindata_batch = (fun () -> incr chaindata_batches);
           ledger_hash = (fun () -> Lwt.map Option.get (S.get_head_hash store));
           cached_head = (fun () -> head);
-          expected_prev_root = (fun _ -> Option.map (fun value -> value.H.state_root) head);
+          expected_prev_root = (fun _ _ -> Ok (Option.map (fun value -> value.H.state_root) head));
           check_execution = (fun epoch selected ->
             before_batches ();
             expect (name ^ " preflight execution arguments differ") (epoch = target && selected = head);
@@ -326,6 +326,13 @@ let test_execution_parent () =
 
 let () =
   test_execution_parent ();
+  expect "historical time components differ" (P.time_components Historical = [] && P.time_components Uniform = []);
+  expect "ready time components differ" (P.time_components Ready = [
+    "epoch_time", "ready_monotonic_future_5000_initial_300000";
+    "reward_cycle", "state_policy:clock_quorum:clock_ranges:reward_resume:own_windows:escrow_weights:fee_receipts:recyclable_burn:private_supply";
+    "fee_custody", "inclusion_slot:work_marks:stake_rate:window_count_times_cap:separate_claims";
+      "issue_payout", "window_rate:period_cash:funded_carry";
+  ]);
   expect "profile validates" (P.validate getenv = Ok ());
   let standard = P.standard_hash ~chain_id ~epoch:1_500_000 getenv in
   let compat = P.compat_hash getenv in

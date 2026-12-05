@@ -22,6 +22,7 @@ type deps = {
   head_epoch : unit -> int;
   root_at_epoch : int -> string option;
   current_root : unit -> string option;
+  parent_root : Journal.record -> (string, string) result;
   write_finality : C_types.finalize -> unit;
   store_finalized :
     epoch:int ->
@@ -33,11 +34,11 @@ type deps = {
   store_bundle :
     proposal_id:string ->
     tx_hashes:string list ->
-    txs:Octra_core.Transaction.t list ->
+    txs:Octra_core.Transaction.request list ->
     receipts_json:string list ->
     unit;
   set_proposal :
-    Octra_core.Transaction.t list ->
+    Octra_core.Transaction.request list ->
     string list ->
     unit;
   reset_proposal_state : unit -> unit;
@@ -147,18 +148,17 @@ let store_bundle deps finalize = function
 let arm deps record target =
   let finalize = record.Journal.finalize in
   let current_root =
-    try Ok (deps.current_root ()) with
+    try Result.map (fun expected -> deps.current_root (), expected) (deps.parent_root record) with
     | exn -> Error (Printexc.to_string exn)
   in
   match current_root with
   | Error reason ->
     block deps ("finality_journal_head_root_failed:" ^ reason)
-  | Ok None ->
+  | Ok (None, _) ->
     block deps "finality_journal_head_root_missing"
-  | Ok (Some root)
-    when root <> finalize.C_types.header.prev_state_root ->
+  | Ok (Some root, expected) when root <> expected ->
     block deps "finality_journal_prev_root_mismatch"
-  | Ok (Some _) ->
+  | Ok (Some _, _) ->
     try
       deps.write_finality finalize;
       deps.store_finalized

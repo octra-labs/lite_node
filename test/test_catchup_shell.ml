@@ -269,7 +269,7 @@ let test_reject_stripped_parent () =
       ~chain_id:"octra-test"
       ~expected_validator_set_hash:trusted_validator_set_hash
       ~expected_txid:4L
-      ~record:intact
+      intact
   in
   if Result.is_error valid then
     failwith "intact parent commit was rejected";
@@ -294,7 +294,7 @@ let test_reject_stripped_parent () =
       ~chain_id:"octra-test"
       ~expected_validator_set_hash:trusted_validator_set_hash
       ~expected_txid:4L
-      ~record:stripped
+      stripped
   with
   | Error "finality qc is invalid at epoch = 11 reason = parent_commit_hash" -> ()
   | Error error -> failwith ("unexpected stripped parent error: " ^ error)
@@ -651,6 +651,7 @@ let probe_weights ?(epoch_id = 10L) ?(count_floor = 2)
 
 let probe_state active change = Health.{
     head_time = (fun _ -> Some 100.);
+    time_for = (fun ~epoch_id:_ -> Octra_consensus.Epoch_time.Uniform);
     now = (fun () -> 100100.);
     root_weights = (fun ~epoch_id -> Some (probe_weights ~epoch_id ()));
     normalize_next_epoch_for_head = (fun ~source:_ -> ());
@@ -786,16 +787,71 @@ let test_probe_target_confirm () =
       (!calls = 2 && Option.is_some !need = (variant = "same"))
   ) ["same"; "weak"; "owner"; "set"; "head"; "root"]
 
+let test_probe_clock () =
+  List.iter (fun (first, expected) ->
+    let requested = ref false in
+    let state = { (probe_state (ref false) ignore) with
+      time_for = (fun ~epoch_id -> if epoch_id >= first then Octra_consensus.Epoch_time.Ready
+        else Octra_consensus.Epoch_time.Historical);
+      now = (fun () -> 111.);
+      query_epoch_root = (fun ~epoch_id:_ ~timeout_seconds:_ ->
+        Lwt.return [probe_peer 5010L "left"; probe_peer 5010L "right"]);
+      require_sync = (fun _ -> requested := true);
+    } in
+    run (Health.run probe_config state);
+    assert_true "health target differs at next reachable height" (!requested = expected))
+    [16L, false; 15L, true; 10L, true]
+
 let test_probe_time_limits () =
   let module P = Octra_node_runtime.Consensus_health_probe in
-  assert_true "target clock exact" (P.target_ceiling ~head:10L
+  let open Octra_consensus.Epoch_time in
+  let fixed rule ~epoch_id:_ = rule in
+  let maximum = Int64.of_int (max_int - 1) in
+  let check epoch target =
+    let time_for ~epoch_id = if epoch_id >= epoch then Ready else Historical in
+    let ceiling = P.target_ceiling ~time_for ~head:10L ~head_time:(Some 100.) ~now:111. ~allowance:2 in
+    assert_true "target range differs at next reachable height" (ceiling = Some target) in
+  List.iter (fun (epoch, target) -> check epoch target)
+    [16L, 14L; 15L, maximum; 11L, maximum; 10L, maximum];
+  for first = 1 to 24 do
+    let time_for ~epoch_id = if epoch_id >= Int64.of_int first then Ready else Historical in
+    for slots = 0 to 8 do
+      for allowance = 0 to 2 do
+        let now = float_of_int (100 + 10 * slots) in
+        let limit = P.target_ceiling ~time_for ~head:10L ~head_time:(Some 100.) ~now ~allowance
+          |> Option.get in
+        let rec reaches height left target =
+          if height >= target then true
+          else if height + 1 >= first then reaches (height + 1) left target
+          else left > 0 && reaches (height + 1) (left - 1) target in
+        for target = 10 to 28 do
+          assert_true "target differs from stepwise clock"
+            ((Int64.of_int target <= limit) = reaches 10 (slots + allowance) target)
+        done
+      done
+    done
+  done;
+  let fast = P.target_ceiling ~time_for:(fixed Ready) ~head:10L
+    ~head_time:(Some 100.) ~now:100.001 ~allowance:2 |> Option.get in
+  assert_true "fast epochs rejected by old cadence"
+    (P.peer_target ~weights:(probe_weights ()) ~ceiling:fast
+      [probe_peer 50010L "left"; probe_peer 50010L "right"] = Some 50010L);
+  assert_true "fast epochs removed peer quorum"
+    (P.peer_target ~weights:(probe_weights ()) ~ceiling:fast
+      [probe_peer 50010L "left"] = None);
+  assert_true "fast epochs accepted impossible height"
+    (P.peer_target ~weights:(probe_weights ()) ~ceiling:fast
+      [probe_peer Int64.max_int "left"; probe_peer Int64.max_int "right"] = None);
+  assert_true "target clock exact" (P.target_ceiling ~time_for:(fixed Uniform) ~head:10L
     ~head_time:(Some 100.) ~now:111. ~allowance:2 = Some 14L);
   List.iter (fun time ->
-    assert_true "invalid clock produced target" (P.target_ceiling ~head:10L
+    assert_true "invalid clock produced target" (P.target_ceiling ~time_for:(fixed Uniform) ~head:10L
       ~head_time:time ~now:110. ~allowance:2 = None)
   ) [None; Some nan; Some infinity; Some (-1.); Some 111.];
-  assert_true "target overflow" (P.target_ceiling ~head:Int64.max_int
+  assert_true "target overflow" (P.target_ceiling ~time_for:(fixed Uniform) ~head:Int64.max_int
     ~head_time:(Some 0.) ~now:10. ~allowance:2 = None);
+  assert_true "unrepresentable duration allowed" (P.target_ceiling ~time_for:(fixed Uniform)
+    ~head:10L ~head_time:(Some 100.) ~now:max_float ~allowance:2 = None);
   assert_true "future claims were clamped into votes"
     (P.peer_target ~weights:(probe_weights ()) ~ceiling:20L
       [probe_peer Int64.max_int "left"; probe_peer Int64.max_int "right"] = None)
@@ -1864,7 +1920,7 @@ let test_replay_rechecks_owner () =
         Lwt.return base_root);
       apply_finalized = (fun ~validator_set:_ _ -> incr calls; Lwt.return_unit);
     } in
-    run (R.replay_while_safe state ~source:"test");
+    run (R.replay_while_safe ~parent_root:(fun _ f -> Ok f.header.prev_state_root) state ~source:"test");
     assert_true "replay rechecks owner and head after read" (!calls = 0)
   ) [false; true]
 
@@ -1902,7 +1958,7 @@ let test_range_plan_defaults () =
     (probe ~current:11L 1000. [record ()] = None);
   assert_true "unsafe state started catchup"
     (probe ~allowed:false 1000. [record ()] = None);
-  let next = S.next_target ~now:1000. ~initial:10L in
+  let next = S.next_target ~now:1000. ~start:0L ~initial:10L ~cursor:None in
   let extended, short = S.next_window ~extended:false ~target:10L ~next:26L ~count:1 in
   assert_true "short extension not recorded" (extended && short);
   let extended, short = S.next_window ~extended ~target:26L ~next:26L ~count:16 in
@@ -1915,6 +1971,15 @@ let test_range_plan_defaults () =
     (next ~reason:"lagging" ~target:26L ~epoch:20L ~epoch_ts:0. = 26L);
   assert_true "fresh head did not finish"
     (next ~reason:"lagging" ~target:26L ~epoch:20L ~epoch_ts:990. = 20L);
+  let fresh ?(reason = "lagging") ~initial ~target epoch cursor =
+    S.next_target ~now:1000. ~reason ~start:0L ~initial ~target ~epoch ~epoch_ts:999. ~cursor in
+  assert_true "fresh history ignored the next page" (fresh ~initial:10L ~target:10L 10L (Some 11L) = 26L);
+  assert_true "fresh history followed a gap" (fresh ~initial:10L ~target:10L 10L (Some 12L) = 10L);
+  assert_true "fixed request followed a cursor" (fresh ~reason:"finalized_gap" ~initial:10L ~target:10L 10L (Some 11L) = 10L);
+  assert_true "fresh history exceeded its allowance" (fresh ~initial:10L ~target:26L 26L (Some 27L) = 26L);
+  assert_true "fresh history skipped its required range" (fresh ~initial:30L ~target:30L 12L None = 30L);
+  assert_true "fresh history wrapped its height"
+    (fresh ~initial:(Int64.pred Int64.max_int) ~target:(Int64.pred Int64.max_int) (Int64.pred Int64.max_int) (Some Int64.max_int) = Int64.max_int);
   let plan =
     S.range_plan
       ~env_timeout:None
@@ -1947,7 +2012,7 @@ let test_range_retry_success () =
     sleep = (fun _ ->
       incr slept;
       Lwt.return_unit);
-    query_range = (fun ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
+    query_range = (fun ~page_probe:_ ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
         ~validate:_ ~prove:_ ->
       incr attempts;
       if !attempts = 3 then Lwt.return_some (chunk ())
@@ -1979,6 +2044,7 @@ let query_chunk_deps ?(local_root = base_root) ?(answer = Some (chunk ()))
       ~chain_id:"octra-test"
       ~expected_validator_set_hash:(fun _ -> Ok trusted_validator_set_hash)
       ~start_txid:4L;
+    continuity = Octra_consensus.C_catchup.verify_chain_continuity;
     read_query_root = (fun () ->
       add events "query_root";
       Lwt.return local_root);
@@ -1986,7 +2052,7 @@ let query_chunk_deps ?(local_root = base_root) ?(answer = Some (chunk ()))
       sleep = (fun _ ->
         add events "query_sleep";
         Lwt.return_unit);
-      query_range = (fun ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
+      query_range = (fun ~page_probe:_ ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
           ~validate ~prove ->
         add events "query_range";
         match answer with
@@ -2027,9 +2093,9 @@ let test_probe_moving_head () =
       ~answer:(Some (chunk ~records ())) events in
     let read = query.S.range_query.query_range in
     let query = { query with S.range_query = { query.range_query with
-      query_range = (fun ~from_epoch ~max_epochs ~timeout_seconds ~validate ~prove ->
+      query_range = (fun ~page_probe ~from_epoch ~max_epochs ~timeout_seconds ~validate ~prove ->
         let open Lwt.Syntax in
-        let* response = read ~from_epoch ~max_epochs ~timeout_seconds ~validate ~prove in
+        let* response = read ~page_probe ~from_epoch ~max_epochs ~timeout_seconds ~validate ~prove in
         current := after;
         allowed := permitted;
         Lwt.return response) } } in
@@ -2056,6 +2122,35 @@ let test_probe_rejects_range () =
     assert_true "unverified range started catchup" (not !started)
   ) [[]; [{ (proved_record ()) with finality = None }];
      [proved_record ~prev:wrong_root ()]]
+
+let test_page_queue () =
+  let a = proved_record () and b = proved_record ~epoch:12L ~prev:next_root () in
+  let c = proved_record ~epoch:13L ~prev:next_root () in
+  let check ?singleton rows after expected =
+    let head = ref 10L and targets = ref [] in
+    let query = query_chunk_deps ~quorum:true ~answer:(Some (chunk ~records:rows ())) (ref []) in
+    let io = query.S.range_query in
+    let query = { query with range_query = { io with query_range = (fun ~page_probe ~from_epoch ~max_epochs ~timeout_seconds ~validate ~prove ->
+      let open Lwt.Syntax in
+      let+ page = io.query_range ~page_probe ~from_epoch ~max_epochs ~timeout_seconds ~validate ~prove in
+      head := after;
+      page) } } in
+    let queue ~target_epoch ~reason =
+      let next = S.next_target ~now:1000. ~reason ~start:10L ~initial:target_epoch
+        ~target:target_epoch ~epoch:target_epoch ~epoch_ts:999. ~cursor:(Some (Int64.succ target_epoch)) in
+      targets := (target_epoch, next > target_epoch) :: !targets in
+    run (S.queue_proven_page ?singleton query ~head:10L ~current_head:(fun () -> !head) ~queue);
+    assert_true "queued height or extension differs from signed page" (!targets = expected) in
+  check [a; b] 10L [12L, true];
+  check [a] 10L [11L, false];
+  check ~singleton:false [a] 10L [];
+  check ~singleton:false [a; b] 10L [12L, true];
+  check [a] 11L [];
+  check [{a with finality = None}] 10L [];
+  check [] 10L [];
+  check [a; b] 11L [];
+  check [a; {b with finality = None}] 10L [];
+  check [a; b; {c with finality = None}] 10L [12L, true]
 
 let test_query_peer_proof () =
   let events = ref [] in
@@ -2179,7 +2274,7 @@ let test_query_chunk_http_reject () =
   let calls = ref 0 in
   let deps = query_chunk_deps events in
   let range_query = S.{ deps.range_query with
-    query_range = (fun ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
+    query_range = (fun ~page_probe:_ ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
         ~validate ~prove:_ ->
       incr calls;
       add events "query_range";
@@ -2242,7 +2337,7 @@ let test_http_early () =
   let range_query = S.{
     sleep = (fun seconds ->
       if seconds = 1.0 then Lwt.return_unit else Lwt_unix.sleep seconds);
-    query_range = (fun ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
+    query_range = (fun ~page_probe:_ ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
         ~validate:_ ~prove:_ ->
       add events "peer";
       let open Lwt.Syntax in
@@ -2302,14 +2397,19 @@ let test_query_chunk_http_prefix () =
       assert_true "prefix cursor" (response.next_epoch = Some 12L)
     | _ -> failwith "proved prefix should be used"
   end;
-  assert_true "proof checked once" (!checks = 1)
+  assert_true "proof checked once" (!checks = 1);
+  let queued = ref [] in
+  run (S.queue_proven_page {deps with range_query; verify_http} ~head:10L ~current_head:(fun () -> 10L)
+    ~queue:(fun ~target_epoch ~reason:_ -> queued := target_epoch :: !queued));
+  assert_true "page probe did not check the HTTP response" (!checks > 1);
+  assert_true "HTTP prefix scheduled a singleton" (!queued = [])
 
 let test_query_chunk_http_read () =
   let events = ref [] in
   let calls = ref 0 in
   let deps = query_chunk_deps ~answer:None events in
   let range_query = S.{ deps.range_query with
-    query_range = (fun ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
+    query_range = (fun ~page_probe:_ ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
         ~validate ~prove:_ ->
       incr calls;
       let response = chunk () in
@@ -2424,7 +2524,7 @@ let test_base_gate_decisions () =
   | _ -> failwith "base gate should fail"
 
 let test_continuity_gate_failure () =
-  match S.continuity_gate
+  match S.continuity_gate Octra_consensus.C_catchup.verify_chain_continuity
           ~records:[ record ~prev:wrong_root () ]
           ~from_epoch:11L
           ~prev_root:base_root
@@ -2637,6 +2737,7 @@ let apply_deps events ~head_before_record ~point =
     chain_id = "octra-test";
     expected_validator_set_hash = (fun _ ->
       Ok trusted_validator_set_hash);
+    rules = None;
     head_before_record = (fun () -> head_before_record);
     find_finalized = (fun _ -> None);
     put_proposer = (fun epoch _ ->
@@ -2683,6 +2784,7 @@ let apply_deps events ~head_before_record ~point =
 let chunk_apply_deps ?(local_root = base_root) ?(gap_active = false)
     events ~head ~point =
   S.{
+    continuity = Octra_consensus.C_catchup.verify_chain_continuity;
     read_local_root = (fun () ->
       add events "chunk_root";
       Lwt.return local_root);
@@ -2726,6 +2828,29 @@ let test_apply_chunk_records_apply () =
   assert_true "height advanced" (has "advance:12" events);
   assert_true "post point" (has "cached_point" events);
   assert_true "final point" (has "read_point" events)
+
+let test_stop_replay staged () =
+  let events = ref [] in
+  let pending, _ = Lwt.task () and cleanup, release = Lwt.wait () in
+  let wait () = Lwt.finalize (fun () -> pending) (fun () -> cleanup) in
+  let run_one ~target_epoch:_ ~reason:_ ~finish_success:_ ~fail_catchup:_ =
+    if not staged then wait () else
+    let point = apply_point ~epoch:10L () in
+    let apply = { (apply_deps events ~head_before_record:10 ~point) with
+      apply_record = (fun _ -> wait ()) } in
+    Lwt.map ignore (S.apply_chunk_records apply ~prev_eic:"eic0" ~start_txid:4L
+      (chunk ~records:[record ()] ())) in
+  let task = S.run (deps events) ~run_one ~target_epoch:11L ~reason:"peer" in
+  Lwt.cancel task;
+  assert_true "stop returned before range cleanup" (Lwt.is_sleeping task);
+  Lwt.wakeup release ();
+  assert_true "catchup consumed process cancellation"
+    (match Lwt.state task with Lwt.Fail Lwt.Canceled -> true | _ -> false);
+  let seen = snapshot events in
+  assert_true "catchup stop retained active work" (has "clear_queue" seen && has "active:false" seen);
+  assert_true "catchup stop changed staged finality" (has "write:11" seen = staged &&
+    not (has "promote:11" seen || has "advance:12" seen));
+  assert_true "stop treated as failure or readiness" (not (has "mark_quarantine:catchup_failed:unexpected" seen || has "wake" seen))
 
 let test_worker_stop () =
   let events = ref [] in
@@ -2772,7 +2897,7 @@ let test_saved_round () =
         let cert = Option.get value.S.record.finality in
         let saved = Journal.stage dir ~chain_id:"octra-test"
           ~validator_set:cert.validator_set
-          ~bundle:{ tx_hashes = value.record.tx_hashes; txs = value.parsed_txs;
+          ~bundle:{ tx_hashes = value.record.tx_hashes; txs = List.map (fun tx -> Octra_core.Transaction.Exact tx) value.parsed_txs;
             receipts_json = value.record.receipts_json } cert.finalize in
         Log.write dir (Log.of_finalize saved);
         S.bind_finality value saved |> Result.get_ok);
@@ -2794,7 +2919,7 @@ let test_saved_round () =
     assert_true "range accepts retained proof and metadata"
       (Result.is_ok (Octra_consensus.C_catchup.verify_record_finality
         ~chain_id:"octra-test" ~expected_validator_set_hash:trusted_validator_set_hash
-        ~expected_txid:checked.expected_txid ~record:exported));
+        ~expected_txid:checked.expected_txid exported));
     assert_true "log round matches metadata"
       (Option.map (fun value -> value.Log.round) (Log.last_entry_fast dir) = Some 0)
   ) [false; true]
@@ -2904,6 +3029,7 @@ let test_range_grows_head () =
   let events = ref [] in
   let point = apply_point ~epoch:10L ~root:base_root ~eic:"eic0" ~txid:4L () in
   let record_apply = S.{ (apply_deps events ~head_before_record:10 ~point) with
+    rules = None;
     head_before_record = (fun () -> !head);
     point_source = {
       head_epoch = (fun () -> !head);
@@ -3201,6 +3327,35 @@ let test_run_target_continue () =
   assert_true "finished" (has "finish:target" events);
   assert_true "applied root is verified" (has "root_verified:true" events)
 
+let test_fresh_range_cursor () =
+  let paths cursor =
+    let events = ref [] in
+    let calls = ref [] in
+    let h = ref 10 in
+    let record = record ~root:(String.make 32 'v') () in
+    let valid = validated_or_fail ~head_before_record:10 record in
+    let point = apply_point ~epoch:11L ~root:record.state_root ~eic:valid.S.expected_eic ~txid:valid.expected_txid () in
+    let answer = {(chunk ~records:[record] ()) with next_epoch = cursor} in
+    let deps = target_deps ~answer:(Some answer) events ~head:10 ~point in
+    let range = deps.query.range_query and apply = deps.apply.record_apply in
+    let range_query = {range with query_range = (fun ~page_probe ~from_epoch ~max_epochs ~timeout_seconds ~validate ~prove ->
+      calls := from_epoch :: !calls;
+      range.query_range ~page_probe ~from_epoch ~max_epochs ~timeout_seconds ~validate ~prove)} in
+    let record_apply = {apply with apply_record = (fun row ->
+      let open Lwt.Syntax in
+      let+ () = apply.apply_record row in
+      h := Int64.to_int row.S.record.epoch_id)} in
+    let deps = {deps with head_epoch = (fun () -> !h); query = {deps.query with range_query};
+      apply = {deps.apply with record_apply}} in
+    run (S.run_target ~now:(fun () -> record.epoch_ts) deps ~target_epoch:11L ~reason:"lagging"
+      ~finish_success:(fun finish -> add_finish events finish; Lwt.return_unit)
+      ~fail_catchup:(fun why -> failwith why));
+    assert_true "unavailable continuation changed the applied head" (!h = 11 && has "root_verified:true" (snapshot events));
+    List.sort_uniq Int64.compare !calls in
+  assert_true "missing cursor launched another read" (paths None = [11L]);
+  assert_true "cursor crossed an unverified range" (paths (Some 13L) = [11L]);
+  assert_true "verified page did not request its immediate successor" (paths (Some 12L) = [11L; 12L])
+
 let test_run_target_query_failed () =
   let events = ref [] in
   run
@@ -3218,6 +3373,40 @@ let test_run_target_query_failed () =
   assert_true "failed" (has "fail:catchup_failed:miss" events);
   assert_true "not finished" (not (has "finish:miss" events))
 
+let test_singleton_cursor () =
+  let first = proved_record () in
+  let second = proved_record ~epoch:12L ~prev:first.state_root () in
+  let third = proved_record ~epoch:13L ~prev:second.state_root () in
+  let valid = validated_or_fail ~head_before_record:10 first in
+  let point = apply_point ~epoch:11L ~root:first.state_root ~eic:valid.expected_eic ~txid:valid.expected_txid () in
+  let check cursor page probes targets =
+    let head = ref 10 and reads = ref [] and queued = ref [] and events = ref [] in
+    let deps = target_deps events ~head:10 ~point in
+    let apply = deps.apply.record_apply in
+    let record_apply = {apply with apply_record = (fun row ->
+      let open Lwt.Syntax in
+      let+ () = apply.apply_record row in head := Int64.to_int row.S.record.epoch_id)} in
+    let query_range ~page_probe ~from_epoch ~max_epochs ~timeout_seconds ~validate ~prove =
+      reads := (from_epoch, page_probe) :: !reads;
+      let local_root, answer = if page_probe then first.state_root, chunk ~records:page ()
+        else base_root, {(chunk ~records:[first] ()) with next_epoch = cursor} in
+      (query_chunk_deps ~local_root ~answer:(Some answer) events).range_query.query_range
+        ~page_probe ~from_epoch ~max_epochs ~timeout_seconds ~validate ~prove in
+    let query = {deps.query with range_query = {deps.query.range_query with query_range};
+      read_query_root = (fun () -> Lwt.return (if !head = 10 then base_root else first.state_root))} in
+    run (S.run_target ~now:(fun () -> first.epoch_ts)
+      ~queue_page:(fun ~target_epoch ~reason -> queued := (target_epoch, reason) :: !queued)
+      {deps with head_epoch = (fun () -> !head); query; apply = {deps.apply with record_apply}}
+      ~target_epoch:11L ~reason:"verified_singleton"
+      ~finish_success:(fun finish -> add_finish events finish; Lwt.return_unit) ~fail_catchup:failwith);
+    assert_true "singleton did not finish at its verified root" (!head = 11 && has "root_verified:true" !events);
+    assert_true "singleton page read differs" (List.rev !reads = (11L, false) :: probes);
+    assert_true "singleton page queued wrong target" (!queued = targets) in
+  check None [second; third] [] [];
+  check (Some 13L) [second; third] [] [];
+  check (Some 12L) [second] [12L, true] [];
+  check (Some 12L) [second; third] [12L, true] [13L, "verified_lag"]
+
 let test_local_apply_cancels_query () =
   let events = ref [] in
   let head = ref 10 in
@@ -3229,12 +3418,13 @@ let test_local_apply_cancels_query () =
       ~chain_id:"octra-test"
       ~expected_validator_set_hash:(fun _ -> Ok trusted_validator_set_hash)
       ~start_txid:4L;
+    continuity = Octra_consensus.C_catchup.verify_chain_continuity;
     read_query_root = (fun () -> Lwt.return base_root);
     range_query = {
       sleep = (fun _ ->
         head := 11;
         Lwt.return_unit);
-      query_range = (fun ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
+      query_range = (fun ~page_probe:_ ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
           ~validate:_ ~prove:_ ->
         add events "query_range";
         Lwt.finalize
@@ -3873,6 +4063,7 @@ let tests = [
   "probe light target", test_probe_light_target;
   "probe weight rules", test_probe_weight_rules;
   "probe target confirm", test_probe_target_confirm;
+  "probe clock", test_probe_clock;
   "probe time limits", test_probe_time_limits;
   "probe root recovery", test_probe_root_recovery;
   "probe missing weights", test_probe_missing_weights;
@@ -3952,6 +4143,8 @@ let tests = [
   "finality reward mismatch", test_finality_reward_mismatch;
   "apply chunk records apply", test_apply_chunk_records_apply;
   "worker stop", test_worker_stop;
+  "stop requesting a range", test_stop_replay false;
+  "stop with staged finality", test_stop_replay true;
   "apply chunk records skip", test_apply_chunk_records_skip;
   "apply chunk records retry", test_apply_chunk_records_retry;
   "apply chunk gate continue", test_apply_chunk_gate_continue;
@@ -3960,6 +4153,9 @@ let tests = [
   "chunk continuity fail", test_chunk_continuity_fail;
   "run target already in sync", test_run_target_already_in_sync;
   "run target continue", test_run_target_continue;
+  "fresh range cursor", test_fresh_range_cursor;
+  "singleton cursor", test_singleton_cursor;
+  "page queue", test_page_queue;
   "catchup ready flow", test_catchup_ready_flow;
   "run target query failed", test_run_target_query_failed;
   "local apply cancels query", test_local_apply_cancels_query;
@@ -3990,7 +4186,7 @@ let tests = [
       if phase = "root" then ["root"] else if phase = "repair" then ["success"] else []))
     ["query"; "root"; "proof"; "repair"]
 
-let () =
+let () = if Array.to_list Sys.argv = [Sys.argv.(0); "--singleton"] then test_singleton_cursor () else
   let failed = ref 0 in
   List.iter (fun (name, f) ->
     try f () with exn ->

@@ -94,11 +94,11 @@ type node_input = {
   validators : int;
   validators_sha : string;
   ordered_txs_count : int;
-  confirmed_txs : Octra_core.Transaction.t list;
+  confirmed_txs : Octra_core.Transaction.request list;
   confirmed_count : int;
   confirmed_fees : Z.t;
   plan : Octra_core.Epoch_exec.reward_plan;
-  prev_supply : Z.t;
+  prev_supply : Z.t option;
   emission_remaining : Z.t;
   reward_recipients : Octra_core.Epochlog.reward_recipient list;
   reward_source : Octra_consensus.C_types.reward_source;
@@ -176,7 +176,7 @@ let run (effects : effects) =
     post_consensus_root = committed.post_consensus_root;
   }
 
-let node_effects refs effects input =
+let node_effects ?rules refs effects input =
   {
     current_epoch = (fun () -> !(refs.current_epoch));
     set_current_epoch = (fun epoch -> refs.current_epoch := epoch);
@@ -236,7 +236,7 @@ let node_effects refs effects input =
       in
       Lwt.return { post_consensus_root = committed.post_consensus_root });
     cleanup = (fun ~epoch_id ~post_consensus_root ->
-      Cleanup.run_node
+      Cleanup.run_node ?rules
         (Cleanup.refs
           ~last_epoch_time:refs.last_epoch_time
           ~tree:refs.tree
@@ -263,5 +263,5 @@ let node_effects refs effects input =
       Lifecycle.run_node ~store:effects.store ~current_epoch);
   }
 
-let run_node refs effects input =
-  run (node_effects refs effects input)
+let run_node ?rules refs effects input =
+  run (node_effects ?rules refs effects input)

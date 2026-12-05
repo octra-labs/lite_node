@@ -31,6 +31,9 @@ val state_relative_path : string
 
 val state_path : string -> string
 
+val read_state :
+  chain_id:string -> expected_root:string -> data_dir:string -> (t * string, string) result
+
 val disabled :
   chain_id:string ->
   t

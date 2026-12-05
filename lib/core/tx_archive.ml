@@ -129,9 +129,7 @@ let retain_signed_fields tx =
     op_type = Transaction.Standard;
   }
 
-let decode ~hash ~json:raw_json =
-  try
-    let json = Yojson.Safe.from_string raw_json in
+let decode_json ~hash ~raw_json json =
     match Tx_payload.decode_final json with
     | Error reason -> Error reason
     | Ok tx when Transaction.hash tx = hash ->
@@ -162,6 +160,9 @@ let decode ~hash ~json:raw_json =
         else
           Error "signed operation shape is invalid"
     | Ok _ -> Error "transaction hash mismatch"
+
+let decode ~hash ~json:raw_json =
+  try decode_json ~hash ~raw_json (Yojson.Safe.from_string raw_json)
   with exn -> Error (Printexc.to_string exn)
 
 let carried_public_key = function
@@ -217,6 +218,33 @@ let verify ~public_key_of value =
         | Error _ as error -> error
         | Ok public_key -> verify_signature public_key value
       end
+
+let index_request ~scope ~public_key_of ~hash ~json:raw_json =
+  let ( let* ) = Result.bind in
+  try
+    let* () = Octra_net.Json_depth.check raw_json in
+    let json = Yojson.Safe.from_string raw_json in
+    match json with
+    | `Assoc fields when List.mem_assoc "max_fee" fields || List.mem_assoc "vm_budget" fields ->
+        let* op = match List.assoc_opt "op_type" fields with
+          | Some (`String name) -> Transaction.op_type_of_string name
+          | _ -> Error "fee order operation is missing" in
+        let* mode = scope op in
+        let* mode = Option.to_result ~none:"fee order not assigned at record epoch" mode in
+        let* order = Tx_signature.read_order mode json in
+        let request = Transaction.Budgeted order in
+        if order.nonce <= 0 then Error "fee order nonce is not positive"
+        else if Option.fold ~none:false ~some:(fun k -> Some k <> order.public_key) (public_key_of order.from)
+        then Error "fee order key differs from sender record"
+        else if Transaction.request_id request <> hash then Error "transaction hash mismatch"
+        else if Transaction.request_bytes request <> raw_json then Error "transaction encoding mismatch"
+        else Ok request
+    | _ ->
+        let* value = decode_json ~hash ~raw_json json in
+        let* mode = scope value.tx.op_type in
+        if Option.is_some mode then Error "signed Program fee order required"
+        else let* () = verify ~public_key_of value in Ok (Transaction.Exact value.tx)
+  with exn -> Error (Printexc.to_string exn)
 
 let visible_json value =
   match value.proof with

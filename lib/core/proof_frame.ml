@@ -14,15 +14,7 @@ let rec reap pid =
   try snd (Unix.waitpid [] pid)
   with Unix.Unix_error (Unix.EINTR, _, _) -> reap pid
 
-let write_part fd raw offset length =
-  let previous = Thread.sigmask Unix.SIG_BLOCK [Sys.sigpipe] in
-  Fun.protect ~finally:(fun () -> ignore (Thread.sigmask Unix.SIG_SETMASK previous)) (fun () ->
-    let pending = List.mem Sys.sigpipe (Unix.sigpending ()) in
-    try Unix.single_write_substring fd raw offset length with
-    | Unix.Unix_error (Unix.EPIPE, _, _) as error ->
-      if not pending && List.mem Sys.sigpipe (Unix.sigpending ()) then
-        ignore (Thread.wait_signal [Sys.sigpipe]);
-      raise error)
+let write_part = Octra_net.Pipe_write.part
 
 let write fd raw =
   let rec loop offset =

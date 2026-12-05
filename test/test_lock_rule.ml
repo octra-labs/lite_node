@@ -441,7 +441,7 @@ let test_polc_reset_on_height_change () =
   assert (t.state.valid_round = -1);
   assert (t.state.locked_value = None)
 
-let test_single_reproposal () =
+let test_closed_proposal () =
   let t = make_engine one_validator ~my_addr:"v0" in
   let empty_tlh = Octra_net.Hash_domain.hash "octra:tx_list:v1" "" in
   let h_a = {
@@ -449,23 +449,13 @@ let test_single_reproposal () =
     Octra_consensus.C_types.tx_list_hash = empty_tlh;
   } in
   let _ = lock_on_round_0 t h_a in
+  assert (t.finalized_height = t.state.height);
   advance_to_round t 1;
   let h_fresh = mk_header 5 in
   C_engine.do_propose t h_fresh ["fresh_tx_hash"] ~sign_fn:dummy_sign;
-  let outs = drain t in
-  let send_propose =
-    List.find_map (function
-      | C_engine.SendPropose p -> Some p
-      | _ -> None
-    ) outs
-  in
-  match send_propose with
-  | Some p ->
-    let pid = C_hash.proposal_id p.header in
-    assert (pid = C_hash.proposal_id h_a);
-    assert (p.valid_round = Some 0);
-    assert (p.tx_hashes = [])
-  | None -> failwith "no SendPropose emitted"
+  assert (not (List.exists (function
+    | C_engine.SendPropose _ | C_engine.SendVote _ -> true
+    | _ -> false) (drain t)))
 
 let test_multi_reproposal () =
   let t = make_engine four_validators ~my_addr:(leader_addr (make_engine four_validators) 1) in
@@ -490,8 +480,8 @@ let test_multi_reproposal () =
     assert (p.tx_hashes = [])
   | None -> failwith "no SendPropose emitted"
 
-let test_single_hash_cache () =
-  let t = make_engine one_validator ~my_addr:"v0" in
+let test_open_hash_cache () =
+  let t = make_engine four_validators ~my_addr:(leader_addr (make_engine four_validators) 1) in
   let tx1 = String.make 32 '\xa1' in
   let tx2 = String.make 32 '\xa2' in
   let agreed_hashes = [tx1; tx2] in
@@ -503,7 +493,7 @@ let test_single_hash_cache () =
     "octra:tx_list:v1"
     (String.concat "" (List.map raw_to_hex agreed_hashes)) in
   let h_a = {
-    (mk_header ~creator:"v0" 0) with
+    (mk_header ~creator:(leader_addr t 0) 0) with
     Octra_consensus.C_types.tx_list_hash = agreed_tlh;
   } in
   let p_a = mk_propose ~proposer:(leader_addr t 0) { h_a with tx_list_hash = agreed_tlh } in
@@ -512,6 +502,7 @@ let test_single_hash_cache () =
   let pid = C_hash.proposal_id h_a in
   inject_prevote_quorum t 0 pid;
   drain_clear t;
+  assert (t.finalized_height < t.state.height && t.state.locked_round = 0);
   advance_to_round t 1;
   let h_fresh = mk_header 7 in
   let fresh_hashes = [String.make 32 '\xff'] in
@@ -996,6 +987,42 @@ let test_split_timer () =
   expire_step t;
   check_nil_step t
 
+let test_prevote_clock_on_return () =
+  let ready = ref true in
+  let policy = C_quorum_policy.make ~count_epoch:0L ~stake_epoch:(Some 1L)
+    ~round_epoch:(Some 1L) in
+  let validator_set = Result.get_ok (C_types.make_weighted_validator_set
+    (List.mapi (fun i address ->
+      C_types.{address; pubkey = String.make 32 (Char.chr i)}, Z.one) four_validators)) in
+  let t = C_engine.create_for_policy policy ~chain_id:"octra-test" ~my_addr:"v0"
+    ~validator_set ~start_height:1L ~can_vote:(fun () -> !ready) in
+  let clock = function
+    | C_engine.ScheduleTimeout {step = C_types.PrevoteStep; _} -> true
+    | _ -> false in
+  let sent outputs = List.filter_map (function
+    | C_engine.SendVote (vote, _) -> Some (vote.vote_type, vote.proposal_id)
+    | _ -> None) outputs in
+  let nil = Octra_net.Hash_domain.nil_hash in
+  expire_step t;
+  assert (sent (drain t) = [C_types.Prevote, nil]);
+  List.iter (fun address ->
+    C_engine.on_vote t (mk_vote C_types.Prevote (String.make 32 'x') address)
+      ~sign_fn:dummy_sign) ["v1"; "v2"];
+  assert (List.length (List.filter clock (drain t)) = 1);
+  ready := false;
+  expire_step t;
+  assert (sent (drain t) = []);
+  C_engine.on_ready t ~sign_fn:dummy_sign;
+  assert (drain t = []);
+  ready := true;
+  C_engine.on_ready t ~sign_fn:dummy_sign;
+  assert (List.length (List.filter clock (drain t)) = 1);
+  expire_step t;
+  assert (sent (drain t) = [C_types.Precommit, nil]);
+  C_engine.on_ready t ~sign_fn:dummy_sign;
+  assert (sent (drain t) = []);
+  assert (t.state.round = 0 && t.state.step = C_types.PrecommitStep)
+
 let local_lock () =
   let probe = make_engine four_validators in
   let t = make_engine ~my_addr:(leader_addr probe 1) four_validators in
@@ -1276,6 +1303,7 @@ let () =
   test_nil_propose ();
   test_value_timeout ();
   test_split_timer ();
+  test_prevote_clock_on_return ();
   test_no_lock_accepts_anything ();
   test_lock_conflict ();
   test_lock_same_value ();
@@ -1293,9 +1321,9 @@ let () =
   test_finalize_lower_lock ();
   test_finalize_higher_lock ();
   test_polc_reset_on_height_change ();
-  test_single_reproposal ();
+  test_closed_proposal ();
   test_multi_reproposal ();
-  test_single_hash_cache ();
+  test_open_hash_cache ();
   test_single_cache_miss ();
   test_single_cache_hash ();
   test_precommit_header_wait ();

@@ -65,7 +65,7 @@ let driver_round driver_ref =
   | Some driver -> Octra_consensus.C_driver.current_round driver
   | None -> 0
 
-let create deps =
+let create ~rules deps =
   let private_limits =
     Startup_runtime_limits.private_limits deps.runtime_env
   in
@@ -89,7 +89,7 @@ let create deps =
       ~cap:consensus_limits.bundle_cache_cap
   in
   let proposal_bundle_runtime =
-    Consensus_bundle_cache.node_runtime proposal_bundles
+    Consensus_bundle_cache.node_runtime ~rules proposal_bundles
   in
   let state_ops =
     Consensus_health_wiring.node_runtime_state_ops

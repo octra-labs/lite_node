@@ -103,7 +103,9 @@ type command = {
 
 type t = {
   deps : deps;
-  batch : unit -> bool;
+  cfg : int64 -> Octra_core.Set_fold.cfg;
+  batch : int64 -> (bool, string) result;
+  first_ready : int64 -> bool;
   observe : observation -> unit;
   mutable state : state;
   stream : command Queue.t;
@@ -120,8 +122,8 @@ let control_capacity = 2
 let appeal_capacity = 32
 let lifetime = 120.0
 
-let pulse_step =
-  let half = Int64.div Octra_core.Set_fold.standard.pulse_gap 2L in
+let pulse_step (cfg : Octra_core.Set_fold.cfg) =
+  let half = Int64.div cfg.pulse_gap 2L in
   if Int64.compare half 1L < 0 then 1L else half
 
 let plan ~epoch (point : point) =
@@ -198,27 +200,27 @@ let trim appeals =
     | [] -> appeals
     | (key, _) :: _ -> String_map.remove key appeals
 
-let appeal proof =
+let appeal (cfg : Octra_core.Set_fold.cfg) proof =
   let vote = proof.Octra_core.Set_fold.vote in
   let ready = Int64.add vote.Octra_consensus.C_types.epoch_id 2L in
   let expires =
     Int64.add
       vote.epoch_id
-      Octra_core.Set_fold.standard.challenge
+      cfg.challenge
   in
   { proof; ready; expires }
 
-let add_proof epoch proof appeals =
-  let entry = appeal proof in
+let add_proof cfg epoch proof appeals =
+  let entry = appeal cfg proof in
   if epoch > entry.expires then appeals
   else String_map.add (proof_key proof) entry appeals |> trim
 
-let ingest epoch notice state =
+let ingest cfg epoch notice state =
   let appeals = prune epoch state.appeals in
   let appeals =
     match notice.proof with
     | None -> appeals
-    | Some proof -> add_proof epoch proof appeals
+    | Some proof -> add_proof cfg epoch proof appeals
   in
   { state with appeals }
 
@@ -232,12 +234,12 @@ let ready_appeal epoch appeals =
     if order = 0 then String.compare left_key right_key else order)
   |> function [] -> None | first :: _ -> Some first
 
-let pulse_due epoch = function
+let pulse_due cfg epoch = function
   | None -> true
   | Some prior ->
     Int64.compare
       (Int64.sub epoch prior)
-      pulse_step
+      (pulse_step cfg)
     >= 0
 
 let acknowledge epoch (receipt : Octra_core.Set_fold.receipt) state =
@@ -248,10 +250,10 @@ let acknowledge epoch (receipt : Octra_core.Set_fold.receipt) state =
   in
   { state with appeals }
 
-let decide ?(batch = false) (sample : sample) (receipt : Octra_core.Set_fold.receipt) state =
+let decide ~cfg ~first_ready ~batch (sample : sample) (receipt : Octra_core.Set_fold.receipt) state =
   if sample.bonded <> Ok true || state.last_send = Some sample.epoch then None
-  else if not sample.active then
-    if pulse_due sample.epoch receipt.pulse then Some Pulse else None
+  else if first_ready || not sample.active then
+    if pulse_due cfg sample.epoch receipt.pulse then Some Pulse else None
   else
     if batch then
       let proofs = String_map.bindings state.appeals
@@ -316,13 +318,9 @@ let permit t (sample : sample) =
   if changed then Option.iter (report t Control) error;
   sample.bonded = Ok true
 
-let handle_notice t notice =
+let handle_sample t notice (sample : sample) before batch =
   let open Lwt.Syntax in
-  let sample = t.deps.sample () in
-  let before = match notice.proof with
-    | None -> t.state.appeals
-    | Some proof -> String_map.add (proof_key proof) (appeal proof) t.state.appeals in
-  t.state <- ingest sample.epoch notice t.state;
+  t.state <- ingest (t.cfg sample.epoch) sample.epoch notice t.state;
   let allowed = permit t sample in
   if not allowed && String_map.is_empty before then Lwt.return_unit
   else
@@ -333,16 +331,24 @@ let handle_notice t notice =
     let allowed = permit t current in
     let settle_read marked next =
       record_changes t before current.epoch marked next in
-    match receipt with
-    | Error error ->
+    let hold () =
+      record_changes t before sample.epoch None {t.state with appeals = trim before};
+      Lwt.return_unit in
+    if current.epoch <> sample.epoch then hold () else
+    match receipt, t.batch current.epoch with
+    | _, Error error ->
+      report t Control error;
+      hold ()
+    | Error error, Ok _ ->
       settle_read None { t.state with appeals = prune current.epoch t.state.appeals };
       report t Receipt error;
       Lwt.return_unit
-    | Ok receipt ->
+    | Ok _, Ok checked when checked <> batch -> hold ()
+    | Ok receipt, Ok _ ->
       settle_read (Some (sample.epoch, receipt.marked))
         (acknowledge current.epoch receipt t.state);
-      if current.epoch <> sample.epoch || not allowed then Lwt.return_unit else
-      match decide ~batch:(t.batch ()) current receipt t.state with
+      if not allowed then Lwt.return_unit else
+      match decide ~cfg:(t.cfg current.epoch) ~first_ready:(t.first_ready current.epoch) ~batch current receipt t.state with
       | None -> Lwt.return_unit
       | Some _ when t.deps.peers () <= 0 ->
         report t Transport "validator set fold transport has no peers";
@@ -363,6 +369,18 @@ let handle_notice t notice =
             report t fault error;
             Lwt.return_unit
         end
+
+let handle_notice t notice =
+  let sample = t.deps.sample () in
+  let before = match notice.proof with
+    | None -> t.state.appeals
+    | Some proof -> String_map.add (proof_key proof) (appeal (t.cfg sample.epoch) proof) t.state.appeals in
+  match t.batch sample.epoch with
+  | Ok batch -> handle_sample t notice sample before batch
+  | Error reason ->
+    record_changes t before sample.epoch None {t.state with appeals = trim before};
+    report t Control reason;
+    Lwt.return_unit
 
 let rec loop t =
   match take t with
@@ -444,10 +462,13 @@ let notify t ~epoch event =
 let wake t ~head =
   notify t ~epoch:(Int64.succ (Int64.of_int head)) None
 
-let create ?(observe = fun _ -> ()) ?(batch = fun () -> false) deps =
+let create ?(observe = fun _ -> ()) ?(batch = fun _ -> Ok false) ?(first_ready = fun _ -> false)
+    ?(cfg = fun _ -> Octra_core.Set_fold.participating) deps =
   let t = {
     deps;
+    cfg;
     batch;
+    first_ready;
     observe;
     state = empty;
     stream = Queue.create ();

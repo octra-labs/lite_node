@@ -3,7 +3,7 @@
 
 type runtime =
   | Octb
-  | Wasm_v1
+  | Wasm
 
 type privacy_class =
   | Public
@@ -344,11 +344,11 @@ let validate_stable_storage limits storage_tbl =
 
 let string_of_runtime = function
   | Octb -> "octb"
-  | Wasm_v1 -> "wasm_v1"
+  | Wasm -> "wasm_v1"
 
 let runtime_of_string = function
   | "octb" -> Ok Octb
-  | "wasm_v1" -> Ok Wasm_v1
+  | "wasm_v1" -> Ok Wasm
   | s -> Error ("unknown runtime: " ^ s)
 
 let string_of_privacy_class = function

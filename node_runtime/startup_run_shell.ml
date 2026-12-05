@@ -60,9 +60,10 @@ type node_launch_runtime = {
   guard : Octra_net.P2p_tx_gossip_guard.t;
   find_tx : string -> Octra_core.Transaction.t option;
   find_account : string -> Octra_core.Ledger.account option;
-  add_tx : Octra_core.Transaction.t -> (string, string) result;
+  add_tx : Octra_core.Transaction.t -> (string, string) result Lwt.t;
   now : unit -> float;
   max_drift : float;
+  timed : unit -> bool;
   signing : unit -> Octra_core.Tx_signature.t;
   driver_ref : Octra_consensus.C_driver.t option ref;
   resource_compute : Resource_compute_service.t option;
@@ -75,7 +76,7 @@ type join_log = {
 }
 
 let make_node_swarm_deps ~observer ~guard ~find_tx ~find_account ~add_tx
-    ~now ~max_drift ~signing ~driver_ref ~resource_compute =
+    ~now ~max_drift ~timed ~signing ~driver_ref ~resource_compute =
   P2p_swarm_lifecycle.{
     observer;
     guard;
@@ -84,6 +85,7 @@ let make_node_swarm_deps ~observer ~guard ~find_tx ~find_account ~add_tx
     add_tx;
     now;
     max_drift;
+    timed;
     signing;
     driver_ref;
     resource_compute;
@@ -94,7 +96,7 @@ let make_node_launch_deps ~p2p ~rpc ~services ~observer ~follow ~tick_loop ~swar
   { p2p; rpc; services; observer; follow; tick_loop; swarm; swarm_deps }
 
 let make_node_launch_deps_with_swarm ~p2p ~rpc ~services ~observer ~follow ~tick_loop
-    ~swarm ~guard ~find_tx ~find_account ~add_tx ~now ~max_drift ~signing ~driver_ref
+    ~swarm ~guard ~find_tx ~find_account ~add_tx ~now ~max_drift ~timed ~signing ~driver_ref
     ~resource_compute =
   make_node_launch_deps
     ~p2p
@@ -113,6 +115,7 @@ let make_node_launch_deps_with_swarm ~p2p ~rpc ~services ~observer ~follow ~tick
          ~add_tx
          ~now
          ~max_drift
+         ~timed
          ~signing
          ~driver_ref
          ~resource_compute)
@@ -150,9 +153,9 @@ let observer_loop () =
 let idle ~observer ~follow =
   observer && not follow
 
-let node_launch_tasks ?duty_head ?bft_mode (deps : node_launch_deps) =
+let node_launch_tasks ?duty_head ?orders ?ingress ?bft_mode (deps : node_launch_deps) =
   let swarm_task = P2p_swarm_lifecycle.node_task
-    ?duty_head ?bft_mode ~swarm:deps.swarm deps.swarm_deps in
+    ?duty_head ?orders ?ingress ?bft_mode ~swarm:deps.swarm deps.swarm_deps in
   task_plan
     ~base_tasks:
       (transport_tasks ~p2p:deps.p2p ~rpc:deps.rpc ~swarm:swarm_task
@@ -207,19 +210,19 @@ let run_launch_tasks ?(exit_refused = fun () -> Unix._exit 78)
     ~exit_refused
     ~exit_fatal
 
-let run_node_launch_tasks ?duty_head ?bft_mode ?(exit_refused = fun () -> Unix._exit 78)
+let run_node_launch_tasks ?duty_head ?orders ?ingress ?bft_mode ?(exit_refused = fun () -> Unix._exit 78)
     (deps : node_launch_deps)
     ~exit_fatal =
   run_join
     ~log:default_join_log
-    ~tasks:(node_launch_tasks ?duty_head ?bft_mode deps)
+    ~tasks:(node_launch_tasks ?duty_head ?orders ?ingress ?bft_mode deps)
     ~exit_refused
     ~exit_fatal
 
-let run_node_runtime ?duty_head ?bft_mode ?exit_refused (runtime : node_launch_runtime) =
+let run_node_runtime ?duty_head ?orders ?ingress ?bft_mode ?exit_refused (runtime : node_launch_runtime) =
   run_node_launch_tasks
     ?duty_head
-    ?bft_mode
+    ?orders ?ingress ?bft_mode
     ?exit_refused
     (make_node_launch_deps_with_swarm
        ~p2p:runtime.p2p
@@ -235,6 +238,7 @@ let run_node_runtime ?duty_head ?bft_mode ?exit_refused (runtime : node_launch_r
        ~add_tx:runtime.add_tx
        ~now:runtime.now
        ~max_drift:runtime.max_drift
+       ~timed:runtime.timed
        ~signing:runtime.signing
        ~driver_ref:runtime.driver_ref
        ~resource_compute:runtime.resource_compute)

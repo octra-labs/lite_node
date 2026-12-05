@@ -96,12 +96,12 @@ let decode raw =
   if String.length raw > 1024 then Error "compute funding size"
   else try
     Wire.decode (fun cursor ->
-      if Wire.get_string_bounded ~max:15 cursor <> "compute_funding" then
+      if Wire.get_string_limited ~max:15 cursor <> "compute_funding" then
         invalid_arg "compute funding format";
-      let chain_id = Wire.get_string_bounded ~max:128 cursor in
-      let payer = Wire.get_string_bounded ~max:47 cursor in
+      let chain_id = Wire.get_string_limited ~max:128 cursor in
+      let payer = Wire.get_string_limited ~max:47 cursor in
       let public_key = Wire.get_hash32 cursor in
-      let target = Wire.get_string_bounded ~max:47 cursor in
+      let target = Wire.get_string_limited ~max:47 cursor in
       let call_hash = Wire.get_hash32 cursor in
       let nonce = Wire.get_u64 cursor in
       let amount = Wire.get_u64 cursor in
@@ -167,8 +167,8 @@ let decode_request raw =
   else try
     let raw = Base64.decode_exn raw in
     Wire.decode (fun cursor ->
-      let header = Wire.get_string_bounded ~max:4096 cursor |> Protocol.decode_header in
-      let permission = Wire.get_string_bounded ~max:1024 cursor |> decode in
+      let header = Wire.get_string_limited ~max:4096 cursor |> Protocol.decode_header in
+      let permission = Wire.get_string_limited ~max:1024 cursor |> decode in
       Result.bind header (fun header -> Result.map (fun permission -> header, permission) permission)) raw
   with
   | (Out_of_memory | Stack_overflow) as error -> raise error
@@ -198,10 +198,10 @@ let decode_deposit raw =
   if String.length raw > 2048 then Error "compute deposit size"
   else try
     Wire.decode (fun cursor ->
-      if Wire.get_string_bounded ~max:15 cursor <> "compute_deposit" then
+      if Wire.get_string_limited ~max:15 cursor <> "compute_deposit" then
         invalid_arg "compute deposit format";
       let request_id = Wire.get_hash32 cursor in
-      match decode (Wire.get_string_bounded ~max:1024 cursor) with
+      match decode (Wire.get_string_limited ~max:1024 cursor) with
       | Error _ as error -> error
       | Ok permission ->
         let opened_epoch = Wire.get_u64 cursor in

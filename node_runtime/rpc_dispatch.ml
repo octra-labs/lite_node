@@ -263,22 +263,37 @@ let handle_request meta req ctx routes =
        | Ok v -> Rpc.Result (v, req.id)
        | Error rpc_err -> Rpc.Error_ (rpc_err, req.id))
 
+let metered = function
+  | Ok req -> (match req.Rpc.method_ with
+    | "octra_programAbi" | "octra_contractAbi"
+    | "contract_call" | "octra_programCall"
+    | "circle_view" | "octra_circleView"
+    | "circle_view_auth" | "octra_circleViewAuth"
+    | "circle_program_info" | "octra_circleProgramInfo"
+    | "circle_program_info_auth" | "octra_circleProgramInfoAuth" -> true
+    | _ -> false)
+  | Error _ -> false
+
+let batch_reads = 4
+
+let read_limit = Rpc.err 107 "program read batch limit is 4" None
+
 let batch_plan requests =
   let _, plan = List.fold_left (fun (remaining, plan) request ->
-    let metered = match request with
-      | Ok req -> (match req.Rpc.method_ with
-        | "octra_programAbi" | "octra_contractAbi"
-        | "contract_call" | "octra_programCall"
-        | "circle_view" | "octra_circleView"
-        | "circle_view_auth" | "octra_circleViewAuth"
-        | "circle_program_info" | "octra_circleProgramInfo"
-        | "circle_program_info_auth" | "octra_circleProgramInfoAuth" -> true
-        | _ -> false)
-      | Error _ -> false in
-    let allowed = not metered || remaining > 0 in
-    let remaining = if metered && allowed then remaining - 1 else remaining in
-    remaining, (allowed, request) :: plan) (4, []) requests in
+    let counted = metered request in
+    let allowed = not counted || remaining > 0 in
+    let remaining = if counted && allowed then remaining - 1 else remaining in
+    remaining, (allowed, request) :: plan) (batch_reads, []) requests in
   List.rev plan
+
+let left plan = batch_reads - List.length (List.filter (fun (allowed, request) -> allowed && metered request) plan)
+
+let reads = Lwt.new_key ()
+
+let take_read () = match Lwt.get reads with
+  | None -> true
+  | Some count when !count > 0 -> decr count; true
+  | Some _ -> false
 
 let process_body meta body ctx routes =
   match Rpc.parse_body body with
@@ -291,13 +306,14 @@ let process_body meta body ctx routes =
   | Ok (`Batch reqs) ->
     let open Lwt.Syntax in
     let count = List.length reqs in
+    let plan = batch_plan reqs in
     let* results =
-      Lwt_list.map_s
+      Lwt.with_value reads (Some (ref (left plan))) (fun () -> Lwt_list.map_s
         (function
          | allowed, Ok req ->
            let* resp =
              if not allowed then
-               Lwt.return (Rpc.Error_ (Rpc.err 107 "program read batch limit is 4" None, req.Rpc.id))
+               Lwt.return (Rpc.Error_ (read_limit, req.Rpc.id))
              else handle_request meta req ctx routes in
            Lwt.return (Rpc_response_limit.batch_item ~count resp)
          | _, Error e ->
@@ -305,6 +321,6 @@ let process_body meta body ctx routes =
              (Rpc_response_limit.batch_item
                 ~count
                 (Rpc.Error_ (e, `Null))))
-        (batch_plan reqs)
+        plan)
     in
     Lwt.return (`List results)

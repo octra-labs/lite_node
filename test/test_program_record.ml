@@ -6,9 +6,13 @@ module C = Octra_core.Store_chaindata
 module E = Octra_core.Epoch_exec
 module T = Octra_core.Transaction
 module R = Octra_vm.Program_record
-module Rpc = Octra_vm.Contract_rpc
+module Rpc = Octra_vm.Program_rpc
 module U = Octra_vm.Program_upgrade
 module Graph = Octra_core.Rule_graph
+
+let record_rules chain_id =
+  let module R = Octra_core.Rule_graph in
+  R.create ~chain_id ~root_at:(fun _ -> R.Missing)
 
 let run = Lwt_main.run
 let expect label value = if not value then failwith label
@@ -44,15 +48,15 @@ let code_hash = Digestif.SHA256.(digest_string code |> to_hex)
 
 let install store =
   run (S.set_meta store "last_epoch" "0");
-  run (S.deploy_contract store ~address ~owner ~code_hash ~version:compiled.version
+  run (S.deploy_program store ~address ~owner ~code_hash ~version:compiled.version
     ~ctype:"CUSTOM" ~check:"binary" ~bytecode_b64:(Base64.encode_exn code));
   let storage = Hashtbl.create 1 in
   Hashtbl.add storage "n" "73";
-  run (S.save_contract_storage store address storage)
+  run (S.save_program_storage store address storage)
 
 let install_code store ~kind stored =
   run (S.set_meta store "last_epoch" "0");
-  run (S.deploy_contract store ~address ~owner
+  run (S.deploy_program store ~address ~owner
     ~code_hash:Digestif.SHA256.(digest_string stored |> to_hex)
     ~version:compiled.version ~ctype:"CUSTOM" ~check:kind
     ~bytecode_b64:(Base64.encode_exn stored))
@@ -60,13 +64,13 @@ let install_code store ~kind stored =
 let request ?(sender = owner) ?(expected = code_hash) ?(text = source) ?fee nonce =
   let data = R.{main = "main.aml"; compiler = "protocol"; loops = false;
     files = [Octra_vm.Program_package.{path = "main.aml"; body = text}]} in
-  let record = Rpc.compile_record ~main:"main.aml" ~meta:None ~source
+  let record = Rpc.compile_record ~slots:false ~main:"main.aml" ~meta:None ~source
     ~files_json:None ~stored:code |> ok in
   let tx = T.{from = sender; to_ = address; amount = Z.zero; nonce;
     ou = Option.value fee ~default:(R.fee record); timestamp = 170.;
     signature = ""; public_key = Some public_key;
     message = Some (U.source_message ~expected_code_hash:expected);
-    op_type = ContractUpgrade;
+    op_type = LegacyUpgrade;
     encrypted_data = Some (Base64.encode_exn (R.encode_sources data))} in
   T.sign_with_privkey tx secret
 
@@ -177,7 +181,7 @@ let test_publish () =
       let decoded = T.of_yojson (T.to_yojson tx) |> ok in
       expect "transaction encoding changed" (decoded = tx);
       with_cache (Filename.concat dir "cache") (fun chaindata ->
-        let result = run (Rpc.verify ~chain_id:"record-test" ~store ~chaindata ~addr:address ~source ~files_json:None)
+        let result = run (Rpc.verify ~rules:(record_rules "record-test") ~store ~chaindata ~addr:address ~source ~files_json:None)
           |> Result.get_ok in
         expect "RPC claimed chain publication" (field "published" result = `Bool false);
         expect "publication request missing" (field "publication" result <> `Null);
@@ -193,7 +197,7 @@ let test_publish () =
       expect "report missing" (Option.is_some record.report);
       expect "certificate missing" (Option.is_some record.certificate);
       with_cache (Filename.concat dir "before-commit") (fun chaindata ->
-        let checked = run (Rpc.verify ~chain_id:"record-test" ~store ~chaindata ~addr:address
+        let checked = run (Rpc.verify ~rules:(record_rules "record-test") ~store ~chaindata ~addr:address
           ~source ~files_json:None) |> Result.get_ok in
         expect "uncommitted record reported as published"
           (field "published" checked = `Bool false);
@@ -228,7 +232,7 @@ let test_publish () =
             let result = run (Rpc.source ~store:restored ~chaindata ~addr:address) |> Result.get_ok in
             expect "restored source missing" (field "source" result = `String source);
             expect "restored record not committed" (field "committed" result = `Bool true);
-            let verified = run (Rpc.verify ~chain_id:"record-test" ~store:restored ~chaindata ~addr:address
+            let verified = run (Rpc.verify ~rules:(record_rules "record-test") ~store:restored ~chaindata ~addr:address
               ~source ~files_json:None) |> Result.get_ok in
             expect "restored publication missing" (field "published" verified = `Bool true))))
         [Octra_core.Ledger_image.Flat; Octra_core.Ledger_image.Shared]));
@@ -342,8 +346,8 @@ let test_rollback () =
         (fun () ->
           Unix.putenv setting "vm_commit_after_program";
           match apply backend (request 1) with
-          | Error _ -> true
-          | Ok _ -> false) in
+          | _ -> false
+          | exception Octra_vm.Tx_effects.Commit_failed _ -> true) in
       expect "injected storage failure accepted" failed;
       expect "storage failure kept report" (run (S.read store (R.key address)) = None);
       expect "storage failure changed program" (invariant store = before);
@@ -384,18 +388,18 @@ let test_history () =
         install_code store ~kind stored;
         let backend = make_backend store Graph.Active in
         with_cache (Filename.concat dir "cache") (fun chaindata ->
-          let verify () = run (Rpc.verify_params ~chain_id:"record-test" ~store ~chaindata
+          let verify () = run (Rpc.verify_params ~rules:(record_rules "record-test") ~store ~chaindata
             (`List [`String address; `Assoc ["main", `String main;
               "files", `List files]])) |> Result.get_ok in
           let response = if main = "main.aml" then
-            run (Rpc.verify ~chain_id:"record-test" ~store ~chaindata ~addr:address ~source ~files_json:None)
+            run (Rpc.verify ~rules:(record_rules "record-test") ~store ~chaindata ~addr:address ~source ~files_json:None)
             |> Result.get_ok else verify () in
           let tx = publish_fields 1 response in
           apply backend tx |> confirmed;
           run (backend.flush_dirty ());
           run (backend.commit_batch ());
           let checked = if main = "main.aml" then
-            run (Rpc.verify ~chain_id:"record-test" ~store ~chaindata ~addr:address ~source ~files_json:None)
+            run (Rpc.verify ~rules:(record_rules "record-test") ~store ~chaindata ~addr:address ~source ~files_json:None)
             |> Result.get_ok else verify () in
           expect "historical publication differs" (field "published" checked = `Bool true);
           expect "historical publication not committed" (field "committed" checked = `Bool true);
@@ -463,7 +467,7 @@ let test_publication_rule () =
         with_cache (Filename.concat dir "cache") (fun chaindata ->
           List.iter (fun (chain_id, epoch, offered) ->
             run (S.set_meta store "last_epoch" (string_of_int (epoch - 1)));
-            let response = run (Rpc.verify ~chain_id ~store ~chaindata
+            let response = run (Rpc.verify ~rules:(record_rules chain_id) ~store ~chaindata
               ~addr:address ~source:body ~files_json:None) |> Result.get_ok in
             expect "historical verification was lost" (field "verified" response = `Bool true);
             expect "historical publication rule differs"
@@ -491,8 +495,8 @@ let test_publication_wait () =
       install_code store ~kind:"source" stored;
       run (S.set_meta store "last_epoch" (string_of_int (activation - 2)));
       let saved, finish = Lwt.wait () in
-      let response = Rpc.publication_response ~chain_id ~store ~addr:address ~record
-        ~sources:(Some sources) ~committed:false saved in
+      let response = Rpc.publication_response ~rules:(record_rules chain_id) ~slots:false ~kind:"source" ~store ~addr:address ~record
+        ~encoded_bytes:(String.length (Base64.encode_exn stored)) ~sources:(Some sources) ~committed:false saved in
       expect "publication did not wait for storage" (Lwt.is_sleeping response);
       run (S.set_meta store "last_epoch" (string_of_int (activation - 1)));
       Lwt.wakeup_later finish (Ok true);
@@ -511,7 +515,7 @@ let test_deploy () =
       with_store (Filename.concat dir "state") (fun store ->
         run (S.set_meta store "last_epoch" "0");
         let backend = make_backend store mode in
-        let target = Octra_vm.Contract.addr_from_code package.envelope owner 1 in
+        let target = Octra_vm.Program.addr_from_code package.envelope owner 1 in
         let tx = T.sign_with_privkey {(request 1) with T.to_ = target;
           op_type = T.ProgramDeploy; ou = Z.of_int 1_000_000;
           message = Some "[]"; encrypted_data = Some (Base64.encode_exn package.package)} secret in
@@ -522,7 +526,7 @@ let test_deploy () =
         expect "deployment record activation differs" (Option.is_some stored = (mode = Graph.Active));
         if mode = Graph.Active then begin
           run (backend.begin_batch Graph.Prior);
-          let target = Octra_vm.Contract.addr_from_code package.envelope owner 2 in
+          let target = Octra_vm.Program.addr_from_code package.envelope owner 2 in
           let next = T.sign_with_privkey {tx with T.to_ = target; nonce = 2} secret in
           let payer = backend.ops.find_opt owner in
           let setting = "OCTRA_CHAOS_FAIL_AT" in
@@ -531,19 +535,19 @@ let test_deploy () =
             ~finally:(fun () -> Unix.putenv setting (Option.value previous ~default:""))
             (fun () ->
               Unix.putenv setting "vm_commit_after_program";
-              match apply backend next with Error _ -> true | Ok _ -> false) in
+              match apply backend next with _ -> false | exception Octra_vm.Tx_effects.Commit_failed _ -> true) in
           expect "failed deployment accepted" failed;
           expect "failed deployment kept record" (run (S.read store (R.key target)) = None);
-          expect "failed deployment kept code" (not (run (S.contract_exists store target)));
+          expect "failed deployment kept code" (not (run (S.program_exists store target)));
           expect "failed deployment changed payer" (backend.ops.find_opt owner = payer);
           run (backend.commit_batch ())
         end;
         if mode = Graph.Active then with_cache (Filename.concat dir "empty") (fun chaindata ->
-          let checked = run (Rpc.verify ~chain_id:"record-test" ~store ~chaindata ~addr:target ~source ~files_json:None)
+          let checked = run (Rpc.verify ~rules:(record_rules "record-test") ~store ~chaindata ~addr:target ~source ~files_json:None)
             |> Result.get_ok in
           if field "published" checked <> `Bool true then
-            let meta = run (S.get_contract_meta store target) in
-            let actual = Rpc.compile_record ~main:"main.aml" ~meta ~source ~files_json:None
+            let meta = run (S.get_program_meta store target) in
+            let actual = Rpc.compile_record ~slots:false ~main:"main.aml" ~meta ~source ~files_json:None
               ~stored:package.envelope |> ok |> R.raw |> Yojson.Safe.from_string in
             let expected = Option.get stored |> Yojson.Safe.from_string in
             let differences = ["source"; "abi"; "report"; "certificate"; "code_hash"]
@@ -568,7 +572,7 @@ let test_reads () =
           (field "source" (visible () |> Result.get_ok) = `String source);
         let changed = Octra_vm.Oct_compile.compile "contract Changed { fn value(): int { return 99 } }" in
         let hash = Digestif.SHA256.(digest_string changed.bytecode |> to_hex) in
-        run (S.upgrade_contract store ~address ~owner ~expected_code_hash:code_hash
+        run (S.upgrade_program store ~address ~owner ~expected_code_hash:code_hash
           ~code_hash:hash ~version:changed.version ~ctype:"CUSTOM" ~check:"binary"
           ~bytecode_b64:(Base64.encode_exn changed.bytecode)) |> ok;
         expect "old report survived code replacement"
@@ -588,9 +592,9 @@ let test_facts () =
     ~private_key:(Base64.decode_exn secret) compiled in
   let stored = Option.get signed.program_envelope in
   expect "envelope argument types ignored"
-    (Result.is_error (Rpc.compile_record ~main:"main.aml" ~meta:None
+    (Result.is_error (Rpc.compile_record ~slots:false ~main:"main.aml" ~meta:None
       ~source:text ~files_json:None ~stored));
-  ignore (Rpc.compile_record ~main:"main.aml" ~meta:None
+  ignore (Rpc.compile_record ~slots:false ~main:"main.aml" ~meta:None
     ~source:boolean ~files_json:None ~stored |> ok);
   print_endline "status = pass test = program_record_facts"
 
@@ -610,10 +614,10 @@ let check_program source_path code_path =
     (Digestif.SHA256.(digest_string (Base64.decode_exn bytes) |> to_hex) = code_hash);
   Test_workspace.with_dir "program-check" (fun dir ->
     with_store (Filename.concat dir "state") (fun store ->
-      run (S.deploy_contract store ~address ~owner ~code_hash ~version:"1.0 Rehovot"
+      run (S.deploy_program store ~address ~owner ~code_hash ~version:"1.0 Rehovot"
         ~ctype:"CUSTOM" ~check:"binary" ~bytecode_b64:bytes);
       with_cache (Filename.concat dir "cache") (fun chaindata ->
-        let result = run (Rpc.verify ~chain_id:"record-test" ~store ~chaindata ~addr:address ~source ~files_json:None)
+        let result = run (Rpc.verify ~rules:(record_rules "record-test") ~store ~chaindata ~addr:address ~source ~files_json:None)
           |> Result.get_ok in
         expect "program verification failed" (field "verified" result = `Bool true);
         expect "local check claimed publication" (field "published" result = `Bool false);

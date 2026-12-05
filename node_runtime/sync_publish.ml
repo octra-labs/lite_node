@@ -12,6 +12,7 @@ module Cycle = Octra_bootstrap.Sync_cycle
 module Epochlog = Octra_core.Epochlog
 module Head = Octra_core.Head_manifest
 module Manifest = Octra_bootstrap.State_sync_manifest
+module Verify = Octra_bootstrap.State_sync_verify
 module Roots = Octra_bootstrap.Root_win
 module State_sync = Octra_bootstrap.State_sync
 module C_config = Octra_consensus.C_config
@@ -29,6 +30,8 @@ type prepared = {
 }
 
 type deps = {
+  rules : Octra_core.Rule_graph.t option;
+  migration : string option;
   data_dir : string;
   chain_id : string;
   store : Octra_core.Store_irmin.t;
@@ -69,7 +72,7 @@ let epoch_head ~store ~chaindata epoch record =
     Lwt.return_error "state sync finality epoch differs from target"
   else
     let epoch_id = Int64.to_int epoch in
-    match Store.epoch_boundary chaindata epoch_id with
+    match Store.epoch_position chaindata epoch_id with
     | Error reason -> Lwt.return_error reason
     | Ok entry ->
         Irmin.epoch_binding store epoch_id >|= function
@@ -173,18 +176,18 @@ let prepare_body ~chain_id ~config_hash ~validator_set
         in
         Ok (head, checkpoint, anchor)
 
-let prepare ~chain_id ~config_hash ~trusted_validator_set ~validator_set
+let prepare ?policy ~chain_id ~config_hash ~trusted_validator_set ~validator_set
     ~steps ~head record =
   match prepare_body ~chain_id ~config_hash ~validator_set
     ~steps ~head record with
   | Error reason -> Lwt.return_error reason
   | Ok (head, checkpoint, anchor) ->
       Lwt_preemptive.detach
-        (fun () -> Anchor.verify_checkpoint checkpoint anchor)
+        (fun () -> Anchor.verify_checkpoint ?policy checkpoint anchor)
         () >>= function
       | Error reason -> Lwt.return_error reason
       | Ok () ->
-          Anchor.compact_lwt ~validator_set:trusted_validator_set anchor
+          Anchor.compact_lwt ?policy ~validator_set:trusted_validator_set anchor
           >|= fun result ->
             let* anchor = result in
             if Anchor.encoded_size anchor > Manifest.manifest_limit then
@@ -365,14 +368,14 @@ let publisher_current deps ~force expected =
         | Ok () -> Ok ()
       end
 
-let build_draft prepared target =
-  Lwt_preemptive.detach
-    (fun () ->
-      Manifest.build
-        ~checkpoint:prepared.checkpoint
-        ~source_dir:target
-        ~chunk_size:(16 * 1024 * 1024))
-    ()
+let checked_draft migration ~checkpoint ~source_dir ~chunk_size =
+  let* draft = Manifest.build ~checkpoint ~source_dir ~chunk_size in
+  let* () = Verify.migration migration checkpoint draft.manifest source_dir in
+  Ok draft
+
+let build_draft migration prepared target =
+  Lwt_preemptive.detach (fun () ->
+    checked_draft migration ~checkpoint:prepared.checkpoint ~source_dir:target ~chunk_size:(16 * 1024 * 1024)) ()
 
 let clear_stage archive target =
   Lwt_preemptive.detach
@@ -464,7 +467,7 @@ let read_certificate deps exporter_set path =
              || certificate.checkpoint.config_hash <> config_hash ->
           Lwt.return_error "state sync stored certificate network differs"
       | Ok certificate ->
-          Manifest.verify_certificate_lwt ~validator_set ~exporter_set certificate
+          Manifest.verify_certificate_lwt ?rules:deps.rules ~validator_set ~exporter_set certificate
 
 let archive_current deps exporter_set =
   read_certificate deps exporter_set (deps.certificate_path ()) >>= function
@@ -488,12 +491,92 @@ let stored_manifest_hash deps exporter_set prepared target =
         | Error reason -> read reason rest
         | Ok certificate when certificate.checkpoint_hash <> prepared.checkpoint_hash ->
             read "state sync stored checkpoint differs" rest
-        | Ok certificate -> Lwt.return_ok certificate.manifest_hash
+        | Ok certificate -> Lwt.return (Result.map (fun _ -> certificate.manifest_hash)
+            (Verify.migration_file deps.migration certificate.manifest))
   in
   read "state sync snapshot has no local certificate"
     [State_sync.snapshot_certificate_path target; deps.certificate_path ()]
 
-let publish_owned archive deps ~force exporter_set prepared =
+type prefix = {
+  records : (int64 * Consensus_finality_journal.record) list;
+  older : int64 -> (C_types.parent_commit, string) result;
+}
+
+type received = {cutoff : int64; prefix : (prefix, string) result Lazy.t}
+
+let snapshot_history ~rules ~data_dir certificate =
+  let* encoded = Option.to_result ~none:"installed snapshot finality missing" (Manifest.finality certificate) in
+  let* anchor = Anchor.decode encoded in
+  let final = Anchor.finality anchor in
+  let file name = List.find_opt (fun (f : Manifest.file) -> f.path = name) certificate.manifest.files in
+  let* entry = Option.to_result ~none:"installed ready file missing" (file Roots.name) in
+  let* values = Roots.read (Filename.concat data_dir Roots.name) in
+  let bytes = Roots.encode values in
+  let* count = Roots.history_length (Some rules) final.epoch_id in
+  if List.length values <> count || Int64.of_int (String.length bytes) <> entry.size
+     || Digestif.SHA256.(to_hex (digest_string bytes)) <> entry.sha256 then Error "installed ready file differs" else
+  let* _ = Roots.verify ?policy:(Octra_core.Rule_graph.table_quorum rules) ~anchor:final values in
+  let rec index (tip : C_types.finalize) voters rest =
+    let row = Consensus_finality_journal.{finalize = tip; validator_set = voters; bundle = None} in
+    (tip.epoch_id, row) :: (match rest, tip.parent_commit with
+      | prior :: remaining, Some parent -> index prior parent.validator_set remaining
+      | _ -> []) in
+  let older = match file Roots.opening_name with
+    | None -> (fun _ -> Error "installed opening file missing")
+    | Some f -> Roots.saved_parent ~checkpoint:final.epoch_id ~size:f.size ~sha256:f.sha256
+        (Filename.concat data_dir Roots.opening_name) in
+  Ok {records = index final (Anchor.validator_set anchor) values; older}
+
+let received_history ~rules ~floor ~data_dir certificate =
+  let module Floor = Octra_core.History_floor in
+  let* prior = Octra_bootstrap.State_sync_client.floor_of_certificate ~rules certificate in
+  if Floor.to_string prior <> Floor.to_string floor then Error "snapshot differs from installed floor"
+  else snapshot_history ~rules ~data_dir certificate
+
+let received_row ?received read epoch : Consensus_finality_journal.read_result =
+  match read epoch, received with
+  | Consensus_finality_journal.Missing, Some history when epoch <= history.cutoff ->
+    (match Lazy.force history.prefix with
+     | Error reason -> Invalid reason
+     | Ok prefix -> match List.assoc_opt epoch prefix.records with Some row -> Valid row | None -> Missing)
+  | status, _ -> status
+
+let opening_parent ?received ?(later = lazy None) ~head ~read ~saved epoch =
+  let retired tip = epoch <= Int64.sub tip Consensus_finality_journal.history_limit in
+  match received_row ?received read epoch, received with
+  | Consensus_finality_journal.Valid record, _ ->
+    Option.to_result ~none:"snapshot opening parent missing" record.finalize.parent_commit
+  | Missing, Some history when epoch <= history.cutoff ->
+    let* prefix = Lazy.force history.prefix in prefix.older epoch
+  | Missing, _ when retired head || Option.fold ~none:false ~some:retired (Lazy.force later) -> saved epoch
+  | Missing, _ -> Error "snapshot opening record missing"
+  | Invalid reason, _ -> Error reason
+
+let parent_reader ?received ~rules ~data_dir ~head ~plan:(plan : Octra_core.Rule_graph.activation) ~read previous =
+  let missing _ = Error "snapshot opening record missing" in
+  let kept child = Parent_rows.find ~finality_dir:(Filename.concat data_dir "finality") ~child in
+  let later = lazy (Option.bind (Head.load data_dir) (fun h ->
+    let at = Int64.of_int h.Head.epoch_id in
+    if at <= head then None else match read at with
+    | Consensus_finality_journal.Valid row when row.finalize.epoch_id = at
+      && row.finalize.header.txid_hi = h.txid_hi
+      && Checkpoint.raw_to_hex row.finalize.header.proposed_state_root = h.state_root -> Some at
+    | _ -> None)) in
+  let resolve saved = opening_parent ?received ~later ~head ~read ~saved in
+  if Roots.opening_count plan head = 0L
+  then Lwt.return (resolve missing) else previous () >|= function
+  | Ok (prior : Manifest.certificate) when prior.checkpoint.epoch < head ->
+    let root = State_sync.snapshot_dir data_dir prior.manifest.snapshot_id in
+    let published = lazy (snapshot_history ~rules ~data_dir:root prior) in
+    resolve (fun epoch ->
+      if epoch > prior.checkpoint.epoch then kept epoch else
+      let* prefix = Lazy.force published in
+      match List.assoc_opt epoch prefix.records with
+      | Some row -> Option.to_result ~none:"snapshot opening parent missing" row.finalize.parent_commit
+      | None -> prefix.older epoch)
+  | _ -> resolve kept
+
+let publish_owned ?received archive deps ~force exporter_set prepared =
   let target = Archive.path archive prepared.checkpoint_hash in
   let stage = target ^ ".next" in
   deps.info
@@ -512,7 +595,7 @@ let publish_owned archive deps ~force exporter_set prepared =
         stored_manifest_hash deps exporter_set prepared source >>= function
         | Error reason -> Lwt.return_error reason
         | Ok expected_hash ->
-            build_draft prepared source >|= function
+            build_draft deps.migration prepared source >|= function
             | Error reason -> Error reason
             | Ok draft when draft.manifest_hash <> expected_hash ->
                 Error "state sync snapshot differs from local certificate"
@@ -530,11 +613,22 @@ let publish_owned archive deps ~force exporter_set prepared =
       in
       let fresh () =
         clear_stage archive target >>= fun () ->
+        let profile = Option.bind deps.rules (fun graph ->
+          Option.bind (Octra_core.Rule_graph.validator_quorum_activation graph) (fun plan ->
+            if not (Octra_core.Rule_graph.has_table graph) || prepared.head.epoch_id < plan.activation_epoch then None
+            else Some (graph, plan))) in
+        (match profile with
+         | None -> Lwt.return_none
+         | Some (graph, plan) ->
+           parent_reader ?received ~rules:graph ~data_dir:deps.data_dir ~head:prepared.checkpoint.epoch ~plan ~read:deps.read_root
+             (fun () -> read_certificate deps exporter_set (deps.certificate_path ())) >|= fun read ->
+           Some (graph, plan, prepared.anchor, read))
+        >>= fun opening ->
         monitor_capture
           deps
           prepared
           target
-          (Capture.stage_owned archive
+          (Capture.stage_owned ?opening ?migration:(Option.map (fun root -> deps.chain_id, root) deps.migration) archive
              ~format:(Capture.format ~chain_id:prepared.checkpoint.chain_id
                ~epoch:prepared.head.epoch_id)
              Capture.{
@@ -546,7 +640,7 @@ let publish_owned archive deps ~force exporter_set prepared =
              ~target) >>= function
         | Error reason -> Lwt.return_error reason
         | Ok report ->
-            build_draft prepared stage >|= function
+            build_draft deps.migration prepared stage >|= function
           | Error reason -> Error reason
           | Ok draft -> Ok (draft, report.files, report.bytes, `Staged)
       in
@@ -585,7 +679,7 @@ let publish_owned archive deps ~force exporter_set prepared =
                             exporter_signatures = [exporter_signature];
                           } in
                           begin
-                            Manifest.verify_certificate_lwt
+                            Manifest.verify_certificate_lwt ?rules:deps.rules
                               ~validator_set:prepared.trusted_validator_set
                               ~exporter_set
                               certificate >>= function
@@ -626,7 +720,7 @@ let publish_owned archive deps ~force exporter_set prepared =
           end)
     (fun exn -> Lwt.return_error (Printexc.to_string exn))
 
-let publish deps ~force exporter_set prepared =
+let publish ?received deps ~force exporter_set prepared =
   let root = State_sync.snapshot_root deps.data_dir in
   Archive.run_lwt root (fun archive ->
     let clean () =
@@ -638,7 +732,7 @@ let publish deps ~force exporter_set prepared =
     in
     clean () >>= fun () ->
     Lwt.finalize
-      (fun () -> publish_owned archive deps ~force exporter_set prepared)
+      (fun () -> publish_owned ?received archive deps ~force exporter_set prepared)
       clean)
 
 let load_published deps exporter_set =
@@ -655,7 +749,7 @@ let load_published deps exporter_set =
                 ~now:(Int64.of_float (deps.now ()))
                 certificate ->
         begin
-          Manifest.verify_certificate_lwt
+          Manifest.verify_certificate_lwt ?rules:deps.rules
             ~validator_set
             ~exporter_set
             certificate >>= function
@@ -675,11 +769,12 @@ let load_published deps exporter_set =
               Lwt_preemptive.detach
                 (fun () ->
                   try
+                    let* _ = Verify.migration_file deps.migration certificate.manifest in
                     if not (Sys.file_exists target) then
                       Error "state sync snapshot directory is missing"
                     else
                       match
-                        Manifest.build
+                        checked_draft deps.migration
                           ~checkpoint:certificate.checkpoint
                           ~source_dir:target
                           ~chunk_size:certificate.manifest.chunk_size
@@ -713,7 +808,8 @@ let load_published deps exporter_set =
         end
     | _ -> Lwt.return_none
 
-let read_prepared deps epoch =
+let read_prepared ?received deps epoch =
+  let policy = Option.bind deps.rules Octra_core.Rule_graph.table_quorum in
   match deps.config_hash (), deps.trusted_validator_set () with
   | Error reason, _
   | _, Error reason -> Lwt.return_error reason
@@ -738,7 +834,7 @@ let read_prepared deps epoch =
                 | Error reason -> Lwt.return_error reason
                 | Ok head ->
                     let validator_set = record.validator_set in
-                    Chain.build
+                    Chain.build ?policy
                       Chain.{
                         data_dir = deps.data_dir;
                         chain_id = deps.chain_id;
@@ -753,7 +849,7 @@ let read_prepared deps epoch =
                     | Error reason -> Lwt.return_error reason
                     | Ok steps ->
                         begin
-                          prepare
+                          prepare ?policy
                               ~chain_id:deps.chain_id
                               ~config_hash
                               ~trusted_validator_set
@@ -770,7 +866,7 @@ let read_prepared deps epoch =
                                 else
                                   let prior = Int64.pred current.epoch_id in
                                   Lwt_preemptive.detach
-                                    (fun () -> deps.read_root prior)
+                                    (fun () -> received_row ?received deps.read_root prior)
                                     () >>= function
                                   | Consensus_finality_journal.Missing ->
                                       Lwt.return_error
@@ -781,42 +877,65 @@ let read_prepared deps epoch =
                                   | Consensus_finality_journal.Valid item ->
                                       Lwt_preemptive.detach (fun () ->
                                         let* next =
-                                          Roots.bind
+                                          Roots.bind ?policy
                                             ~current
                                             ~validator_set:item.validator_set
                                             item.finalize in
-                                        let* _ = Roots.verify ~anchor:current [next] in
+                                        let* _ = Roots.verify ?policy ~anchor:current [next] in
                                         Ok next) () >>= function
                                       | Error _ as error -> Lwt.return error
                                       | Ok next ->
                                           collect next (left - 1) (next :: acc)
                               in
-                              collect
-                                (Anchor.finality prepared.anchor)
-                                Roots.width
-                                [] >>= function
+                              let final = Anchor.finality prepared.anchor in
+                              Lwt_result.bind (Lwt.return (Roots.history_length deps.rules final.epoch_id))
+                                (fun count -> collect final count []) >>= function
                               | Error _ as error -> Lwt.return error
                               | Ok roots -> Lwt.return_ok { prepared with roots }
                         end
           end
 
-let capture_epochs ~target = function
-  | Some head ->
-      let latest = Int64.of_int head.Head.epoch_id in
-      if Int64.compare latest target > 0 then [latest; target] else [target]
-  | None -> [target]
+let table_epochs = function
+  | None -> []
+  | Some graph -> List.map (fun (height, _) -> Int64.of_int height) (Octra_core.Rule_graph.table_changes graph)
+
+let can_serve epoch height =
+  match State_sync_http.snapshot_epoch_state ~current_epoch:epoch ~snapshot_epoch:height with
+  | `Ready _ -> true
+  | `Old_epoch _ -> false
+
+let capture_epochs ?(changes = []) ~target head =
+  match Option.map (fun h -> Int64.of_int h.Head.epoch_id) head with
+  | Some latest when latest > target && not (List.mem target changes) ->
+      let first = List.fold_left (fun next height ->
+        if height > target && height < next && can_serve latest height then height else next) latest changes in
+      [first; target]
+  | _ -> [target]
+
+let installed_history deps exporter_set =
+  match deps.rules with
+    | Some rules when Octra_core.Rule_graph.has_table rules ->
+      (match Store.history_floor deps.chaindata, Octra_core.Rule_graph.validator_quorum_activation rules with
+       | Error reason, _ -> Lwt.return_error reason
+       | Ok (Some floor), Some plan when Octra_core.History_floor.epoch floor >= plan.activation_epoch ->
+         read_certificate deps exporter_set (State_sync.anchor_path deps.data_dir) >|= fun result ->
+         let prefix = lazy (Result.bind result (received_history ~rules ~floor ~data_dir:deps.data_dir)) in
+         Ok (Some {cutoff = Int64.of_int (Octra_core.History_floor.epoch floor); prefix})
+       | _ -> Lwt.return_ok None)
+    | _ -> Lwt.return_ok None
 
 let capture deps ~force exporter_set target =
-  let rec loop last = function
+  let rec loop received last = function
     | [] ->
         Lwt.return_error
           (Option.value ~default:"state sync HEAD is missing" last)
     | epoch :: rest ->
-        read_prepared deps epoch >>= function
-        | Ok prepared -> publish deps ~force exporter_set prepared
-        | Error reason -> loop (Some reason) rest
+        read_prepared ?received deps epoch >>= function
+        | Ok prepared -> publish ?received deps ~force exporter_set prepared
+        | Error reason -> loop received (Some reason) rest
   in
-  loop None (capture_epochs ~target (deps.head ()))
+  Lwt_result.bind (installed_history deps exporter_set) (fun received ->
+    loop received None (capture_epochs ~changes:(table_epochs deps.rules) ~target (deps.head ())))
 
 let rec perform deps ~force exporter_set state effects =
   match effects with
@@ -886,15 +1005,20 @@ let rec perform deps ~force exporter_set state effects =
             perform deps ~force exporter_set state rest
       end
 
-let cycle_event ~chain_id ~epoch =
+let cycle_event ~rules ~chain_id ~epoch =
+  let module G = Octra_core.Rule_graph in
+  if Option.fold ~none:false ~some:(fun graph -> G.chain_id graph <> chain_id) rules then
+    invalid_arg "snapshot rule chain differs";
+  let changes = table_epochs rules in
+  let starts = List.rev_append changes (List.map Int64.of_int (Consensus_profile.epochs chain_id)) in
   let minimum =
-    Consensus_profile.epochs chain_id
+    starts
     |> List.fold_left (fun prior activation ->
-      let activation = Int64.of_int activation in
       if Int64.compare activation epoch <= 0 then Int64.max prior activation
       else prior) 0L
   in
   if minimum = 0L then Cycle.Finalized epoch
+  else if List.mem minimum changes && can_serve epoch minimum then Cycle.Table_changed { epoch; height = minimum }
   else Cycle.Finalized_after { epoch; minimum }
 
 let run_loop deps ~force exporter_set initial =
@@ -914,6 +1038,7 @@ let run_loop deps ~force exporter_set initial =
                     Cycle.default
                     state
                     (cycle_event
+                       ~rules:deps.rules
                        ~chain_id:deps.chain_id
                        ~epoch:(Int64.of_int head.Head.epoch_id)) with
                   | Error reason ->

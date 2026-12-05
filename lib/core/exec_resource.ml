@@ -8,7 +8,8 @@ exception Unavailable of resource
 exception Exhausted of string * resource
 exception Window_expired of string
 
-type slice = { limit : float option; clock : unit -> float; running : unit -> bool; mutable used : float }
+type slice = {hash : string; limit : float option; clock : unit -> float; running : unit -> bool;
+  mutable used : float; mutable expired : bool}
 
 let selection = Lwt.new_key ()
 let active_slice = Lwt.new_key ()
@@ -45,6 +46,15 @@ type progress = Open | Partial | Complete
 type preview = {accept : unit -> bool; replay : string -> bool; allow : string -> bool;
   defer : string -> resource -> unit; omit : (string -> unit) option; mutable progress : progress}
 let preview_state = Lwt.new_key ()
+let can_defer () = Option.is_some (Lwt.get preview_state)
+let partial_preview () = match Lwt.get preview_state with
+  | Some {progress = (Partial | Complete); _} -> true
+  | None | Some {progress = Open; _} -> false
+
+let offer_expiry () = match Lwt.get active_slice with
+  | Some slice when can_defer () && Option.is_some slice.limit ->
+    Some (slice.hash, fun () -> slice.expired && slice.running ())
+  | _ -> None
 
 let preview ?(replay = fun _ -> false) ?(allow = fun _ -> true) ?omit ~accept ~defer action =
   let state = {accept; replay; allow; defer; omit; progress = Open} in
@@ -120,7 +130,7 @@ let interrupt ?(charge = true) action =
     | Some slice, Some (timer, used) ->
       if Option.fold ~none:false ~some:(fun limit ->
         used +. elapsed timer >= limit) slice.limit
-      then raise (Unavailable Time)
+      then begin slice.expired <- true; raise (Unavailable Time) end
     | _ -> () in
   let rec watch () =
     let open Lwt.Syntax in
@@ -208,7 +218,7 @@ let run ~hash action =
     let limit = Option.map (function Operation seconds | Completion seconds ->
       if not (Float.is_finite seconds) || seconds <= 0. then invalid_arg "execution duration invalid";
       seconds) allowance in
-    {limit; clock; running; used = 0.}, allowance)
+    {hash; limit; clock; running; used = 0.; expired = false}, allowance)
     (Lwt.get selection) in
   let slice = Option.map fst selected in
   let completion = match selected with

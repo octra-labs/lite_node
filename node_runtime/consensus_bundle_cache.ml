@@ -21,12 +21,14 @@ type decoded = {
   rejections : Octra_core.Tx_outcome.rejection list;
 }
 
-type frozen = {
+type 'a frozen_block = {
   header : C_types.epoch_header;
   tx_hashes : string list;
-  txs : Transaction.t list;
+  txs : 'a list;
   receipts_json : string list;
 }
+
+type frozen = Transaction.t frozen_block
 
 type stats = {
   stores : int;
@@ -68,7 +70,7 @@ type t = {
   shared_cap : int;
   shared_limit : int;
   mutable shared_bytes : int;
-  frozen : (string, frozen) Hashtbl.t;
+  frozen : (string, Transaction.request frozen_block) Hashtbl.t;
   preverify : (string, check_job) Hashtbl.t;
   preverify_fifo : (string * unit ref) Queue.t;
   mutable stores : int;
@@ -78,8 +80,11 @@ type t = {
 }
 
 type node_runtime = {
-  cached_bundle : string -> (string list * Transaction.t list * string list) option;
-  wait_bundle : proposal_id:string -> unit Lwt.t;
+  saved_members : C_types.epoch_header -> (string list * Transaction.request list * string list) option;
+  wait_members : C_types.epoch_header -> unit Lwt.t;
+  restore_members : proposal_id:string -> tx_hashes:string list -> txs:Transaction.request list -> receipts_json:string list -> unit;
+  cached_bundle : C_types.epoch_header -> (string list * Transaction.t list * string list) option;
+  wait_bundle : C_types.epoch_header -> unit Lwt.t;
   store_bundle :
     proposal_id:string ->
     tx_hashes:string list ->
@@ -219,10 +224,9 @@ let evict_excess t =
   in
   loop ()
 
-let store t ~pid ~tx_hashes ~txs ~receipts_json =
+let store_bytes t ~pid (hashes, wires, receipts) =
   let share = List.map (Text.merge t.texts) in
-  let txs_json = encode_txs txs |> share in
-  let raw = share tx_hashes, txs_json, share receipts_json in
+  let raw = share hashes, share wires, share receipts in
   let bytes = encoded_bytes pid raw in
   let old = Hashtbl.find_opt t.cache pid in
   let is_new = Option.is_none old in
@@ -233,6 +237,18 @@ let store t ~pid ~tx_hashes ~txs ~receipts_json =
   evict_excess t;
   Lwt_condition.broadcast t.changed ();
   if t.stores mod 50 = 0 then Some (stats t) else None
+
+let store t ~pid ~tx_hashes ~txs ~receipts_json =
+  store_bytes t ~pid (tx_hashes, encode_txs txs, receipts_json)
+
+let block_matches id (block : _ frozen_block) =
+  let rec same hashes items = match hashes, items with
+    | [], [] -> true
+    | h :: hs, tx :: rest -> h = id tx && same hs rest
+    | _ -> false in
+  block.header.receipt_root = C_hash.receipt_root block.receipts_json &&
+  block.header.tx_list_hash = Octra_net.Hash_domain.hash "octra:tx_list:v1" (String.concat "" block.tx_hashes) &&
+  same block.tx_hashes block.txs
 
 let peek_raw t pid =
   Option.map fst (Hashtbl.find_opt t.cache pid)
@@ -246,59 +262,19 @@ let lookup_raw t pid =
     t.misses <- t.misses + 1;
     None
 
-let parse_txs (_tx_hashes, txs_json, _receipts_json) =
-  List.fold_left
-    (fun acc tx_json ->
-       match acc with
-       | Error _ -> acc
-       | Ok lst ->
-         try
-           let json = Yojson.Safe.from_string tx_json in
-           match Octra_core.Tx_payload.decode_admit json with
-           | Ok tx -> Ok (tx :: lst)
-           | Error e -> Error ("of_yojson: " ^ e)
-         with exn ->
-           Error (Printexc.to_string exn))
-    (Ok [])
-    txs_json
-  |> Result.map List.rev
+let parse_txs (hashes, wires, _) = Consensus_bundle_validation.exact_members ~hashes wires
 
-let decode (tx_hashes, txs_json, receipts_json as raw) =
-  if List.length tx_hashes <> List.length txs_json then
-    Error "bundle length mismatch"
-  else
-    match parse_txs raw with
-    | Error _ as e -> e
-    | Ok parsed ->
-      let recomputed = List.map Transaction.hash parsed in
-      if recomputed <> tx_hashes then
-        Error "bundle tx hash mismatch"
-      else
-        match Octra_core.Tx_outcome.split_admit receipts_json with
-        | Error error -> Error ("bundle outcome: " ^ error)
-        | Ok artifacts ->
-          begin
-            match
-              Octra_core.Preverify_commit.check_strings
-                artifacts.preverify
-                (Octra_core.Tx_outcome.executed ~confirmed:parsed artifacts.rejections)
-            with
-            | Error error -> Error ("bundle preverify: " ^ error)
-            | Ok () ->
-              match
-                Octra_core.Tx_outcome.merge
-                  ~confirmed:parsed
-                  ~rejections:artifacts.rejections
-              with
-              | Error error -> Error ("bundle outcome: " ^ error)
-              | Ok _ ->
-                Ok {
-                  tx_hashes;
-                  txs = parsed;
-                  receipts_json;
-                  rejections = artifacts.rejections;
-                }
-          end
+let decode (tx_hashes, _, receipts_json as raw) =
+  let ( let* ) = Result.bind in
+  let* parsed = parse_txs raw in
+  let* artifacts = Octra_core.Tx_outcome.split_admit receipts_json
+    |> Result.map_error (fun why -> "bundle outcome: " ^ why) in
+  let* () = Octra_core.Preverify_commit.check_strings artifacts.preverify
+    (Octra_core.Tx_outcome.executed ~confirmed:parsed artifacts.rejections)
+    |> Result.map_error (fun why -> "bundle preverify: " ^ why) in
+  let* _ = Octra_core.Tx_outcome.merge ~confirmed:parsed ~rejections:artifacts.rejections
+    |> Result.map_error (fun why -> "bundle outcome: " ^ why) in
+  Ok {tx_hashes; txs = parsed; receipts_json; rejections = artifacts.rejections}
 
 let cached t pid =
   match lookup_raw t pid with
@@ -308,13 +284,20 @@ let cached t pid =
     | Ok bundle -> Cached bundle
     | Error e -> Decode_error e
 
-let rec wait t pid =
-  match Option.map decode (peek_raw t pid) with
-  | Some (Ok _) -> Lwt.return_unit
-  | None | Some (Error _) ->
-    let open Lwt.Syntax in
-    let* () = Lwt_condition.wait t.changed in
-    wait t pid
+let cached_header ?rules t header =
+  Option.bind (lookup_raw t (C_hash.proposal_id header)) (fun raw ->
+    Result.to_option (Consensus_bundle_validation.body ?rules ~header raw))
+
+let wait_header valid t header =
+  let pid = C_hash.proposal_id header in
+  let rec read () =
+    match peek_raw t pid with
+    | Some body when Result.is_ok (valid ~header body) -> Lwt.return_unit
+    | _ ->
+      let open Lwt.Syntax in
+      let* () = Lwt_condition.wait t.changed in
+      read () in
+  read ()
 
 let pid_label pid =
   Digestif.SHA256.(to_hex (of_raw_string pid))
@@ -326,6 +309,17 @@ let log_summary (stats : stats) =
     stats.stores stats.hits stats.misses stats.evictions
     stats.cache_size stats.fifo_size stats.preverify_size stats.preverify_queue
     stats.cache_bytes stats.preverify_bytes
+
+let publish_block t ~member block =
+  let items = List.map member block.txs in
+  let block = {block with txs = items} in
+  if not (block_matches Transaction.request_id block) then Error "proposal body differs from header"
+  else begin
+    store_bytes t ~pid:(C_hash.proposal_id block.header)
+      (block.tx_hashes, List.map Transaction.request_bytes items, block.receipts_json)
+    |> Option.iter log_summary;
+    Ok ()
+  end
 
 let store_with_log t ~pid ~tx_hashes ~txs ~receipts_json =
   match store t ~pid ~tx_hashes ~txs ~receipts_json with
@@ -354,12 +348,20 @@ let store_empty_header_with_log t header =
   let pid = C_hash.proposal_id header in
   store_with_log t ~pid ~tx_hashes:[] ~txs:[] ~receipts_json:[]
 
-let node_runtime t =
+let node_runtime ?rules t =
   {
-    wait_bundle = (fun ~proposal_id -> wait t proposal_id);
-    cached_bundle = (fun pid ->
-      cached_with_log t pid
-      |> Option.map (fun (bundle : decoded) ->
+    saved_members = (fun header ->
+      Option.bind (lookup_raw t (C_hash.proposal_id header)) (fun (hashes, _, receipts as raw) ->
+        Result.to_option (Consensus_bundle_validation.certified ?rules ~header raw)
+        |> Option.map (fun txs -> hashes, txs, receipts)));
+    wait_members = wait_header (Consensus_bundle_validation.certified ?rules) t;
+    restore_members = (fun ~proposal_id ~tx_hashes ~txs ~receipts_json ->
+      store_bytes t ~pid:proposal_id (tx_hashes, List.map Transaction.request_bytes txs, receipts_json)
+      |> Option.iter log_summary);
+    wait_bundle = wait_header (Consensus_bundle_validation.body ?rules) t;
+    cached_bundle = (fun header ->
+      cached_header ?rules t header
+      |> Option.map (fun (bundle : Consensus_bundle_validation.accepted) ->
         bundle.tx_hashes,
         bundle.txs,
         bundle.receipts_json));

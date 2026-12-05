@@ -2,11 +2,13 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 type rpc_result = (Yojson.Safe.t, Octra_core.Rpc.rpc_error) result
+type read_profile = Octra_vm.Program_rpc.view_profile * Octra_core.Circle_origin.reader option
+val circle_profile : Octra_core.Rule_graph.t -> epoch:int -> (read_profile, Octra_core.Rpc.rpc_error) result
 
 type 'handler dispatch_adapters = {
   store_read : (Octra_core.Store_irmin.t -> Yojson.Safe.t -> rpc_result Lwt.t) -> 'handler;
   program_read :
-    (profile:(epoch:int -> (Octra_vm.Contract_rpc.view_profile, Octra_core.Rpc.rpc_error) result) ->
+    (profile:(epoch:int -> (read_profile, Octra_core.Rpc.rpc_error) result) ->
      Octra_core.Store_irmin.t -> Yojson.Safe.t -> rpc_result Lwt.t) -> 'handler;
   epoch_read :
     (Octra_core.Store_irmin.t ->
@@ -37,6 +39,7 @@ val option_result :
   rpc_result
 
 val program_descriptor :
+  ?origin:Octra_core.Circle_origin.reader ->
   ?snapshot:Octra_core.Store_irmin.read_snapshot ->
   ?float_mode:Octra_core.Rule_graph.mode ->
   table_mode:Octra_core.Rule_graph.mode ->
@@ -45,6 +48,7 @@ val program_descriptor :
   rpc_result Lwt.t
 
 val program_descriptor_auth_params :
+  ?origin:Octra_core.Circle_origin.reader ->
   ?snapshot:Octra_core.Store_irmin.read_snapshot ->
   ?float_mode:Octra_core.Rule_graph.mode ->
   table_mode:Octra_core.Rule_graph.mode ->
@@ -282,6 +286,7 @@ val with_object_member_auth :
   rpc_result Lwt.t
 
 val program_info_public :
+  ?origin:Octra_core.Circle_origin.reader ->
   ?snapshot:Octra_core.Store_irmin.read_snapshot ->
   ?float_mode:Octra_core.Rule_graph.mode ->
   table_mode:Octra_core.Rule_graph.mode ->
@@ -290,6 +295,7 @@ val program_info_public :
   rpc_result Lwt.t
 
 val program_info_public_params :
+  ?origin:Octra_core.Circle_origin.reader ->
   ?snapshot:Octra_core.Store_irmin.read_snapshot ->
   ?float_mode:Octra_core.Rule_graph.mode ->
   table_mode:Octra_core.Rule_graph.mode ->
@@ -318,16 +324,17 @@ val program_auth_params :
 val program_rpc :
   authenticated:bool ->
   describe:bool ->
-  profile:(epoch:int -> (Octra_vm.Contract_rpc.view_profile, Octra_core.Rpc.rpc_error) result) ->
+  profile:(epoch:int -> (read_profile, Octra_core.Rpc.rpc_error) result) ->
   Octra_core.Store_irmin.t ->
   Yojson.Safe.t ->
   rpc_result Lwt.t
 
 val view_call :
+  ?origin:Octra_core.Circle_origin.reader ->
   ?snapshot:Octra_core.Store_irmin.read_snapshot ->
   ?trusted:Octra_vm.Program_attestation.key list ->
   Octra_core.Store_irmin.t ->
-  view_ctx:Octra_vm.Contract_vm.exec_ctx ->
+  view_ctx:Octra_vm.Program_vm.exec_ctx ->
   running:(unit -> bool) ->
   stop:(unit -> unit) ->
   circle_id:string ->
@@ -338,10 +345,11 @@ val view_call :
   rpc_result Lwt.t
 
 val view_call_public :
+  ?origin:Octra_core.Circle_origin.reader ->
   ?snapshot:Octra_core.Store_irmin.read_snapshot ->
   ?trusted:Octra_vm.Program_attestation.key list ->
   Octra_core.Store_irmin.t ->
-  view_ctx:Octra_vm.Contract_vm.exec_ctx ->
+  view_ctx:Octra_vm.Program_vm.exec_ctx ->
   running:(unit -> bool) ->
   stop:(unit -> unit) ->
   circle_id:string ->
@@ -351,21 +359,23 @@ val view_call_public :
   rpc_result Lwt.t
 
 val view_call_public_params :
+  ?origin:Octra_core.Circle_origin.reader ->
   ?snapshot:Octra_core.Store_irmin.read_snapshot ->
   ?trusted:Octra_vm.Program_attestation.key list ->
   Octra_core.Store_irmin.t ->
   Yojson.Safe.t ->
-  view_ctx:Octra_vm.Contract_vm.exec_ctx ->
+  view_ctx:Octra_vm.Program_vm.exec_ctx ->
   running:(unit -> bool) ->
   stop:(unit -> unit) ->
   rpc_result Lwt.t
 
 val view_call_auth :
+  ?origin:Octra_core.Circle_origin.reader ->
   ?snapshot:Octra_core.Store_irmin.read_snapshot ->
   ?trusted:Octra_vm.Program_attestation.key list ->
   Octra_core.Store_irmin.t ->
   Yojson.Safe.t ->
-  view_ctx:Octra_vm.Contract_vm.exec_ctx ->
+  view_ctx:Octra_vm.Program_vm.exec_ctx ->
   running:(unit -> bool) ->
   stop:(unit -> unit) ->
   rpc_result Lwt.t
@@ -373,7 +383,7 @@ val view_call_auth :
 val view_rpc :
   authenticated:bool ->
   trusted:Octra_vm.Program_attestation.key list ->
-  profile:(epoch:int -> (Octra_vm.Contract_rpc.view_profile, Octra_core.Rpc.rpc_error) result) ->
+  profile:(epoch:int -> (read_profile, Octra_core.Rpc.rpc_error) result) ->
   store:Octra_core.Store_irmin.t ->
   ledger:Octra_core.Ledger.t ->
   Yojson.Safe.t ->
@@ -754,5 +764,6 @@ val ingress_packet_auth :
   rpc_result Lwt.t
 
 val dispatch :
+  ?info:(Yojson.Safe.t -> 'ctx -> rpc_result Lwt.t) ->
   (Yojson.Safe.t -> 'ctx -> rpc_result Lwt.t) dispatch_adapters ->
   (Yojson.Safe.t -> 'ctx -> rpc_result Lwt.t) Rpc_dispatch.route list

@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+JOIN_EPOCH = "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 ENDPOINT = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.-]*:[1-9][0-9]{0,4}$")
@@ -65,7 +66,7 @@ NETWORK_KEYS = frozenset({
     "OCTRA_STEALTH_MAX_DEFER",
     "OCTRA_STEALTH_MAX_PER_EPOCH",
     "OCTRA_STEALTH_MIN_OU",
-    "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH",
+    JOIN_EPOCH,
     "OCTRA_VALIDATORS",
     "OCTRA_VALIDATOR_READY_MAX_LAG_EPOCHS",
     "OCTRA_VALIDATOR_READY_MIN_SHADOW_EPOCHS",
@@ -109,7 +110,7 @@ REQUIRED_KEYS = frozenset({
     "OCTRA_STEALTH_MAX_PER_EPOCH",
     "OCTRA_STATE_SYNC_EXPORTERS",
     "OCTRA_STATE_SYNC_SOURCES",
-    "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH",
+    JOIN_EPOCH,
     "OCTRA_VALIDATORS",
 })
 class ValidatorError(RuntimeError):
@@ -122,9 +123,12 @@ def sha256_file(path):
             digest.update(chunk)
     return digest.hexdigest()
 
-def parse_env(path, allowed=None):
+def parse_env(path, allowed = None):
+    return env_values(Path(path).read_text(encoding = "utf-8"), allowed)
+
+def env_values(text, allowed):
     values = {}
-    for number, raw in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+    for number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line:
             continue
@@ -226,14 +230,16 @@ def signer_entries(raw):
         entries.append((address, encoded))
     return entries
 
-def validator_entries(raw):
+def validator_entries(raw, chain):
     entries = signer_entries(raw)
-    if len(entries) != 5:
+    if chain != "octra-mainnet" and len(entries) != 5:
         raise ValidatorError("first devnet BFT set requires exactly five identities")
     return entries
 
-def exporter_entries(raw):
+def exporter_entries(raw, chain):
     entries = signer_entries(raw)
+    if chain == "octra-mainnet" and len(entries) < 2:
+        raise ValidatorError("two exporter identities are required")
     if not entries:
         raise ValidatorError("state sync exporter set is empty")
     return entries
@@ -356,9 +362,8 @@ def validate_network(values, _bundle_dir):
         values, "OCTRA_PROPOSAL_PROTOCOL_ACTIVATION_EPOCH"
     )
     migration = nonnegative_int(values, "OCTRA_PVAC_MIGRATION_ACTIVATION_EPOCH")
-    validator_activation = nonnegative_int(
-        values, "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH"
-    )
+    validator_activation = nonnegative_int(values, JOIN_EPOCH)
+    strict_ready(values)
     if activation != receipt or activation != migration:
         raise ValidatorError("activation epochs must match")
     if private_result < activation:
@@ -373,8 +378,8 @@ def validate_network(values, _bundle_dir):
         raise ValidatorError("invalid checkpoint state root")
     if not HEX64.fullmatch(values["OCTRA_PVAC_MIGRATION_ROOT"]):
         raise ValidatorError("invalid migration root")
-    validator_entries(values["OCTRA_VALIDATORS"])
-    exporter_entries(values["OCTRA_STATE_SYNC_EXPORTERS"])
+    validator_entries(values["OCTRA_VALIDATORS"], values["OCTRA_CHAIN_ID"])
+    exporter_entries(values["OCTRA_STATE_SYNC_EXPORTERS"], values["OCTRA_CHAIN_ID"])
     state_sync_sources(values["OCTRA_STATE_SYNC_SOURCES"])
     if "OCTRA_JOIN_RPC" in values:
         state_sync_sources(values["OCTRA_JOIN_RPC"])
@@ -386,6 +391,20 @@ def validate_network(values, _bundle_dir):
     endpoint_list(peers)
     values["OCTRA_PEERS"] = peers
     return values
+
+def join_open(values, head):
+    raw = values.get(JOIN_EPOCH)
+    if raw is None:
+        return False
+    if not raw.isascii() or not raw.isdecimal():
+        raise ValidatorError("invalid validator join epoch")
+    return head + 1 >= int(raw)
+
+def strict_ready(values):
+    value = values.get("OCTRA_VALIDATOR_READY_STRICT", "0")
+    if value not in {"0", "1"}:
+        raise ValidatorError("invalid strict readiness flag")
+    return value == "1"
 
 def validate_network_binding(values, network):
     local = {
@@ -482,6 +501,13 @@ def read_digest(path):
         raise ValidatorError(f"invalid digest file: {path}")
     return value
 
+def has_vote_journal(data_dir):
+    try:
+        (Path(data_dir) / "vote_log").lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
 def state_ready(data_dir):
     root = Path(data_dir)
     required = [root / "HEAD.json", root / "irmin_store", root / "chaindata"]
@@ -491,7 +517,9 @@ def load_head(data_dir):
     path = Path(data_dir) / "HEAD.json"
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-        epoch = int(value["epoch_id"])
+        epoch = value["epoch_id"]
+        if type(epoch) is not int:
+            raise ValueError("epoch id is not an integer")
         state_root = value["state_root"]
         txid_hi = int(value["txid_hi"])
     except Exception as error:

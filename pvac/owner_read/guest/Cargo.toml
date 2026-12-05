@@ -1,0 +1,12 @@
+[package]
+name = "octra-owner-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+octra-owner-read = { path = ".." }
+sp1-zkvm = "=6.10.0"
+
+[patch.crates-io]
+sha2 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", rev = "e48b656ebc806117554bb33c2f8687e4637e37ff" }

@@ -128,10 +128,10 @@ module FheBalance = struct
          with (Out_of_memory | Stack_overflow) as error -> raise error | exn -> Error (Printexc.to_string exn))
       | Error _ as error -> error
 
-  let cipher_has_key_bound_material ?(cap = true) s =
+  let cipher_has_key_linked_material ?(cap = true) s =
     match decode_cipher ~cap s with
     | Error e -> Error e
-    | Ok ct -> Ok (Pvac_ffi.cipher_has_key_bound_material ct)
+    | Ok ct -> Ok (Pvac_ffi.cipher_has_key_linked_material ct)
 
   let cipher_is_key_bound_extension legacy_s bound_s =
     match decode_cipher legacy_s, decode_cipher bound_s with
@@ -381,7 +381,7 @@ module FheBalance = struct
     let blob = Pvac_ffi.serialize_agg_range_proof arp in
     range_proof_prefix ^ Base64.encode_exn (Bytes.to_string blob)
 
-  let encode_bound_range_proof proof =
+  let encode_keyed_range_proof proof =
     let blob = Pvac_ffi.serialize_bound_range_proof proof in
     range_proof_prefix ^ Base64.encode_exn (Bytes.to_string blob)
 
@@ -910,15 +910,43 @@ let is_octra_address s =
 module Wallet = struct
   type t = { priv : string; pub : string; address : string }
 
+  let of_json json =
+    let open Yojson.Safe.Util in
+    {
+      priv = json |> member "priv" |> to_string;
+      pub = json |> member "pub" |> to_string;
+      address = json |> member "address" |> to_string;
+    }
+
+  let existing path =
+    let private_file info = info.Unix.st_kind = Unix.S_REG && info.st_uid = Unix.geteuid ()
+      && info.st_perm land 0o077 = 0 && info.st_nlink = 1 in
+    let named = Unix.lstat path in
+    if not (private_file named) then invalid_arg "wallet must be a private regular file";
+    let fd = Unix.openfile path [Unix.O_RDONLY; Unix.O_NONBLOCK; Unix.O_CLOEXEC] 0 in
+    let channel = Unix.in_channel_of_descr fd in
+    Fun.protect ~finally:(fun () -> close_in_noerr channel) (fun () ->
+      let opened = Unix.fstat fd in
+      if not (private_file opened) || named.st_ino <> opened.st_ino || named.st_dev <> opened.st_dev then
+        invalid_arg "wallet file changed";
+      let wallet = try
+        let json = Yojson.Safe.from_channel channel in
+        let names = List.map fst (Yojson.Safe.Util.to_assoc json) in
+        if List.length names <> List.length (List.sort_uniq String.compare names) then raise Exit;
+        of_json json
+        with Yojson.Json_error _ | Yojson.Safe.Util.Type_error _ | Exit -> invalid_arg "wallet JSON is invalid" in
+      let key = match Base64.decode wallet.priv with
+        | Ok raw -> (match Mirage_crypto_ec.Ed25519.priv_of_octets raw with
+          | Ok key -> key | Error _ -> invalid_arg "wallet private key is invalid")
+        | Error _ -> invalid_arg "wallet private key is invalid" in
+      let pub = Mirage_crypto_ec.Ed25519.(pub_to_octets (pub_of_priv key)) |> Base64.encode_exn in
+      if pub <> wallet.pub || not (Address.verify_address_pubkey wallet.address pub) then
+        invalid_arg "wallet identity differs";
+      wallet)
+
   let ensure path =
     if Sys.file_exists path then
-      let json = Yojson.Safe.from_file path in
-      let open Yojson.Safe.Util in
-      {
-        priv = json |> member "priv" |> to_string;
-        pub = json |> member "pub" |> to_string;
-        address = json |> member "address" |> to_string;
-      }
+      of_json (Yojson.Safe.from_file path)
     else
       let rec gen_loop n =
         if n <= 0 then failwith "failed to generate valid address in 100 attempts"
@@ -938,4 +966,7 @@ module Wallet = struct
           end else gen_loop (n - 1)
       in
       gen_loop 100
+
+  let for_chain ~chain_id =
+    if chain_id = "octra-mainnet" then existing else ensure
 end

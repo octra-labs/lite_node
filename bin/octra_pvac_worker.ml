@@ -48,6 +48,8 @@ let () =
   try
     if Array.length Sys.argv = 2 && Sys.argv.(1) = "--proof-session" then
       Octra_core.Proof_serve.serve ()
+    else if Array.length Sys.argv = 2 && Sys.argv.(1) = "--write-proof-points" then
+      Octra_core.Proof_ready.emit ()
     else if Array.length Sys.argv = 2 && Sys.argv.(1) = "--circle-session" then begin
       Pvac_ffi.isolate_worker ();
       set_oom_priority ();

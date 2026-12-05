@@ -17,6 +17,8 @@ val addr_valid : Octra_core.Transaction.t -> bool
 val sig_valid : signing:Octra_core.Tx_signature.t -> Octra_core.Transaction.t -> string option -> bool
 
 val sender_check :
+  ?at:(Octra_core.Rule_graph.t * int64) ->
+  ?timed:bool ->
   ?duty:(int64 * Octra_core.Rule_graph.mode) option ->
   ?bft_mode:bool ->
   signing:Octra_core.Tx_signature.t ->
@@ -27,6 +29,8 @@ val sender_check :
   verdict
 
 val admit :
+  ?at:(Octra_core.Rule_graph.t * int64) ->
+  ?timed:bool ->
   ?duty:(int64 * Octra_core.Rule_graph.mode) option ->
   ?bft_mode:bool ->
   signing:Octra_core.Tx_signature.t ->

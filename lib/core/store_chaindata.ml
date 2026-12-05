@@ -165,6 +165,7 @@ type public_reader = {
 
 type t = {
   resources : Store_scope.t;
+  rules : Rule_graph.t option;
   origin : Store_origin.t option;
   txlog : Txlog.t;
   epochlog : Epochlog.t;
@@ -190,9 +191,14 @@ let rec mkdir_p path =
     (try Unix.mkdir path 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
   end
 
-let open_chaindata ?(readonly = false) ?(lock_wait = 0.) base_dir =
-  if not readonly then mkdir_p base_dir;
-  let owner = if readonly then None else Some (Store_lock.acquire ~wait_seconds:lock_wait base_dir) in
+let open_chaindata ?rules ?(readonly = false) ?(lock_wait = 0.) ?owner base_dir =
+  let owner = match owner with
+    | Some _ when readonly -> invalid_arg "read-only open cannot take writer ownership"
+    | Some owner -> Some (Store_lock.take owner base_dir)
+    | None when readonly -> None
+    | None ->
+      mkdir_p base_dir;
+      Some (Store_lock.acquire ~wait_seconds:lock_wait base_dir) in
   let resources = Store_scope.create ~release:(fun () -> Option.iter Store_lock.release owner) in
   Store_scope.guard resources (fun () ->
   let origin = Store_scope.acquire resources
@@ -213,6 +219,7 @@ let open_chaindata ?(readonly = false) ?(lock_wait = 0.) base_dir =
     | None -> 0L in
   {
     resources;
+    rules;
     origin;
     txlog;
     epochlog;
@@ -445,7 +452,18 @@ let save_tx t ~hash ~epoch_id ~from_addr ~to_addr ~tx_json
     t.tx_writes <- Pending (row :: rows);
     t.next_txid <- Int64.succ t.next_txid
 
-let save_rejected ?(op_type = Transaction.Standard) t ~hash ~from_addr ~to_addr ~amount ~nonce
+let refusal_price op_type (limits : Transaction.limits) charged =
+  if not (Resource_lanes.direct_program op_type || op_type = Transaction.ProgramDeploy)
+     || Z.sign charged < 0 || Z.gt charged limits.max_fee || Z.sign limits.vm_budget < 0
+  then invalid_arg "invalid rejected Program price";
+  ("op_type", `String (Transaction.op_type_to_string op_type)) ::
+    Transaction.limit_fields limits @ ["fee_charged_raw", `String (Z.to_string charged)]
+
+let charged_field fee =
+  if Z.sign fee < 0 then invalid_arg "invalid rejected fee";
+  ["fee_charged_raw", `String (Z.to_string fee)]
+
+let save_rejected ?price ?charged ?(op_type = Transaction.Standard) t ~hash ~from_addr ~to_addr ~amount ~nonce
     ~error_type ~reason ~epoch_id ~ts =
   let private_row = op_type = Transaction.StealthOp || op_type = Transaction.ClaimOp in
   let from_addr = if private_row then "-" else from_addr in
@@ -464,6 +482,11 @@ let save_rejected ?(op_type = Transaction.Standard) t ~hash ~from_addr ~to_addr 
   ] in
   let fields = if private_row then
     ("op_type", `String (Transaction.op_type_to_string op_type)) :: fields else fields in
+  let fields = match price, charged with
+    | None, None -> fields
+    | Some (limits, charged), None -> refusal_price op_type limits charged @ fields
+    | None, Some fee -> charged_field fee @ fields
+    | Some _, Some _ -> invalid_arg "rejected fee recorded twice" in
   let rj = Yojson.Safe.to_string (`Assoc fields) in
   if private_row then
     Chaindata_index.buffer_rejected t.index ~hash ~json:rj ~epoch_id
@@ -473,10 +496,10 @@ let save_rejected ?(op_type = Transaction.Standard) t ~hash ~from_addr ~to_addr 
     Chaindata_index.buffer_rejected t.index ~hash ~addr:to_addr ~json:rj ~epoch_id
   end
 
-let save_receipt t ~tx_hash ~contract_addr ~method_name
+let save_receipt t ~tx_hash ~program_addr ~method_name
     ~success ~effort_used ~events_json ~error ~epoch_id =
   let json = Yojson.Safe.to_string (`Assoc [
-    "contract", `String contract_addr;
+    "contract", `String program_addr;
     "method", `String method_name;
     "success", `Bool success;
     "effort", `Int effort_used;
@@ -547,7 +570,7 @@ let history_floor_key = "history_floor"
 let history_floor t =
   match Chaindata_index.get_meta t.index history_floor_key with
   | None -> Ok None
-  | Some encoded -> Result.map Option.some (History_floor.of_string encoded)
+  | Some encoded -> Result.map Option.some (History_floor.of_string ?rules:t.rules encoded)
 
 let first_history_epoch t =
   match history_floor t with
@@ -574,6 +597,8 @@ let validate_history_floor t floor =
 
 let seed_history_floor t floor =
   let encoded = History_floor.to_string floor in
+  let ( let* ) = Result.bind in
+  let* floor = History_floor.of_string ?rules:t.rules encoded in
   match history_floor t with
   | Error _ as error -> error
   | Ok (Some current) when History_floor.to_string current <> encoded ->
@@ -717,6 +742,24 @@ let json_number_field_prefix s key =
     let stop = loop start in
     if stop <= start then "" else String.sub s start (stop - start)
 
+let summary_price = function
+  | `Assoc fields ->
+      let term k = List.assoc_opt k fields in
+      let decimal s = String.length s > 0 && String.length s <= Transaction.network_number_chars
+        && (String.length s = 1 || s.[0] <> '0') && String.for_all (function '0'..'9' -> true | _ -> false) s in
+      (match term "ou", term "max_fee", term "vm_budget" with
+       | Some (`String s), None, None -> ["ou", `String s]
+       | None, Some (`String fee), Some (`String work) when decimal fee && decimal work ->
+           ["max_fee", `String fee; "vm_budget", `String work]
+       | _ -> [])
+  | _ -> []
+
+let prefix_price prefix =
+  let read raw = try summary_price (Yojson.Safe.from_string raw) with Yojson.Json_error _ -> [] in
+  match find_sub_from prefix ",\"timestamp\":" 0 with
+  | Some n -> (match read (String.sub prefix 0 n ^ "}") with [] -> read prefix | fields -> fields)
+  | None -> read prefix
+
 let tx_prefix_to_summary_row hash epoch_id tx_prefix =
   let tx_json_prefix =
     if String.length tx_prefix <= 64 then ""
@@ -729,17 +772,17 @@ let tx_prefix_to_summary_row hash epoch_id tx_prefix =
       try `Float (float_of_string raw)
       with _ -> `Float 0.0
   in
-  Some (`Assoc [
+  Some (`Assoc ([
     "hash", `String hash;
     "epoch", `Int epoch_id;
     "from", `String (json_string_field_prefix tx_json_prefix "from");
     "to", `String (json_string_field_prefix tx_json_prefix "to_");
     "amount", `String (match json_string_field_prefix tx_json_prefix "amount" with "" -> "0" | s -> s);
-    "ou", `String (match json_string_field_prefix tx_json_prefix "ou" with "" -> "0" | s -> s);
+  ] @ prefix_price tx_json_prefix @ [
     "timestamp", ts;
     "op_type", `String (match json_string_field_prefix tx_json_prefix "op_type" with "" -> "standard" | s -> s);
     "summary_truncated", `Bool true;
-  ])
+  ]))
 
 let compute_epoch_index_hash_raw t ~epoch_id ~start_txid ~tx_count =
   let items = ref [] in
@@ -1030,7 +1073,7 @@ exception Tx_location_invalid of string
 let repair_committed_history t ~max_epoch =
   try
     let checked, repaired, epochs, legacy_epochs = Chaindata_index.with_tx_loc_write t.index (fun io ->
-      match Committed_history.verify io ~head:(Head_manifest.get_cached ()) ~max_epoch
+      match Committed_history.verify ?rules:t.rules io ~head:(Head_manifest.get_cached ()) ~max_epoch
         ~txlog:t.txlog ~epochlog:t.epochlog with
       | Ok result -> result
       | Error reason -> raise (Tx_location_invalid reason)) in
@@ -1107,14 +1150,13 @@ let tx_json_to_summary_row hash epoch_id tx_json =
     let op = try j |> member "op_type" |> to_string with _ -> "standard" in
     let ed = try j |> member "encrypted_data" |> to_string with _ -> "" in
     let msg = try j |> member "message" |> to_string with _ -> "" in
-    let ou = try j |> member "ou" |> to_string with _ -> "0" in
     let base = [
       "hash", `String hash;
       "epoch", `Int epoch_id;
       "from", `String from_f;
       "to", `String to_f;
       "amount", `String amount;
-      "ou", `String ou;
+    ] @ summary_price j @ [
       "timestamp", ts;
       "op_type", `String op;
     ] in
@@ -1136,6 +1178,23 @@ let tx_json_to_summary_row hash epoch_id tx_json =
     in
     Some (`Assoc base)
   with _ -> None
+
+let receipt_charge raw =
+  match Yojson.Safe.from_string raw with
+  | `Assoc fields ->
+    (match List.assoc_opt "fee_charged_raw" fields, List.assoc_opt "fee_limit_raw" fields with
+     | Some (`String fee), Some (`String _) -> ["fee_charged_raw", `String fee]
+     | _ -> [])
+  | _ -> []
+  | exception Yojson.Json_error _ -> []
+
+let charged_fields t hash = Option.fold ~none:[] ~some:receipt_charge (Chaindata_index.get_receipt t.index hash)
+
+let charged_row t hash = function
+  | Some (`Assoc fields) -> Some (`Assoc (fields @ charged_fields t hash))
+  | row -> row
+
+let summary_row t hash epoch_id tx_json = charged_row t hash (tx_json_to_summary_row hash epoch_id tx_json)
 
 let summary_row_mentions_addr addr = function
   | `Assoc fields ->
@@ -1163,7 +1222,7 @@ let read_tx_summary_at_txid t txid =
         if String.length prefix < 64 then None
         else
           let hash = String.sub prefix 0 64 in
-          tx_prefix_to_summary_row hash epoch_id prefix
+          charged_row t hash (tx_prefix_to_summary_row hash epoch_id prefix)
       with _ -> None
 
 type token_transfer_match =
@@ -1233,7 +1292,7 @@ let recent_txs_by_addr_rows_status t addr ~limit =
   let resolved = List.filter_map (fun txid ->
     match read_tx_at_txid t txid with
     | Some (hash, epoch_id, tx_json) ->
-        (match tx_json_to_summary_row hash epoch_id tx_json with
+        (match summary_row t hash epoch_id tx_json with
          | Some row -> Some (epoch_id, txid, row)
          | None -> incr missing; None)
     | None -> incr missing; None
@@ -1298,7 +1357,7 @@ let materialized_txs_by_addr_rows_status_profile t addr ~limit ~offset =
         let rows = List.filter_map (fun (expected_epoch_id, txid) ->
           match read_tx_at_txid t txid with
           | Some (hash, actual_epoch_id, tx_json) when actual_epoch_id = expected_epoch_id ->
-              (match tx_json_to_summary_row hash actual_epoch_id tx_json with
+              (match summary_row t hash actual_epoch_id tx_json with
                | Some row -> Some row
                | None -> incr missing; None)
           | Some _ ->
@@ -1335,7 +1394,7 @@ let compute_txs_by_addr_rows_status_profile t addr ~limit ~offset =
   let resolved = List.filter_map (fun txid ->
     match read_tx_at_txid t txid with
     | Some (hash, epoch_id, tx_json) ->
-        (match tx_json_to_summary_row hash epoch_id tx_json with
+        (match summary_row t hash epoch_id tx_json with
          | Some row when summary_row_mentions_addr addr row -> Some (epoch_id, txid, row)
          | Some _ -> None
          | None -> incr missing; None)
@@ -1394,7 +1453,7 @@ let bounded_txs_by_addr_rows_status_profile t addr ~limit ~offset =
         match read_tx_at_txid t txid with
         | Some (hash, epoch_id, tx_json) ->
           begin
-            match tx_json_to_summary_row hash epoch_id tx_json with
+            match summary_row t hash epoch_id tx_json with
             | Some row when summary_row_mentions_addr addr row -> Some row
             | Some _ -> None
             | None ->
@@ -1530,12 +1589,12 @@ let public_addr_rows t addr ~limit ~offset =
       | Some (`Assoc fields as row) ->
         begin match List.assoc_opt "op_type" fields with
         | Some (`String ("stealth" | "claim")) -> None
-        | _ when summary_row_mentions_addr addr row -> Some row
+        | _ when summary_row_mentions_addr addr row -> Some (hash, row)
         | _ -> None
         end
       | _ -> raise (Public_read "address history record invalid")) () in
     check ();
-    Lwt.return result in
+    Lwt.return (Option.bind result (fun (hash, row) -> charged_row t hash (Some row))) in
   let rec count goal (index : public_index) =
     check ();
     if index.raw_count = goal then Lwt.return index
@@ -1832,7 +1891,7 @@ let txs_by_epoch_rows_status t epoch_id ~limit ~offset =
                           if not (Chaindata_index.addr_has_txid_raw t.index addr txid) then
                             incr missing_addr_refs
                         ) addrs;
-                        (match tx_json_to_summary_row hash epoch_id tx_json with
+                        (match summary_row t hash epoch_id tx_json with
                          | Some row -> results := row :: !results
                          | None -> incr malformed_records)
                       end
@@ -1983,7 +2042,7 @@ let get_epoch_header t epoch_id =
   | None -> None
   | Some s -> Epochlog.epoch_of_json s
 
-let get_bound_epoch_header t epoch_id =
+let stored_header ?(report_missing = false) t epoch_id =
   let report reason =
     let bytes, device, inode =
       try let stat = Unix.fstat t.epochlog.fd in stat.st_size, stat.st_dev, stat.st_ino
@@ -1993,25 +2052,32 @@ let get_bound_epoch_header t epoch_id =
       epoch_id (Thread.id (Thread.self ())) bytes device inode
       reason in
   let indexed = match Chaindata_index.get_epoch t.index epoch_id with
+    | None when not (Epochlog.contains_epoch t.epochlog epoch_id) ->
+      if report_missing then report "index_entry_missing";
+      Ok None
     | None -> report "index_entry_missing"; Error "epoch not found"
     | Some raw ->
       match Epochlog.epoch_of_json raw with
       | None -> report "index_header_invalid"; Error "epoch index header invalid"
-      | Some header -> Ok header in
+      | Some header -> Ok (Some header) in
   match indexed with
   | Error _ as error -> error
-  | Ok indexed ->
+  | Ok None -> Ok None
+  | Ok (Some indexed) ->
     try
       match Epochlog.get ~on_error:(fun error -> report (Epochlog.read_error_message error))
               t.epochlog epoch_id with
       | None -> Error "epoch log entry missing"
-      | Some durable when indexed = durable -> Ok durable
+      | Some durable when indexed = durable -> Ok (Some durable)
       | Some _ ->
         report "index_header_mismatch";
         Error "epoch metadata does not match epoch log"
     with Unix.Unix_error _ -> Error "epoch log read failed"
 
-type epoch_boundary = {
+let checked_epoch_header t epoch_id =
+  Result.bind (stored_header ~report_missing:true t epoch_id) (Option.to_result ~none:"epoch not found")
+
+type epoch_position = {
   header : Epochlog.epoch_header;
   txid_hi : int64;
   txlog_seg : int;
@@ -2034,19 +2100,45 @@ let epoch_txid_hi (header : Epochlog.epoch_header) =
     else
       Ok (Int64.add header.start_txid delta)
 
-let txlog_boundary t epoch_id tx_count txid_hi =
-  if Int64.compare txid_hi 0L < 0 then Ok (0, Txlog.header_size)
-  else
-    match history_floor t with
-    | Error _ as error -> error
-    | Ok (Some floor)
-      when Int64.compare txid_hi (History_floor.next_txid floor) < 0 ->
-        if tx_count = 0 && epoch_id > History_floor.epoch floor then
-          Ok (Txlog.current_position t.txlog)
-        else
-          Error "epoch transaction boundary precedes history floor"
-    | Ok _ ->
-      match Chaindata_index.get_txid_loc_raw t.index txid_hi with
+let empty_prefix_end t epoch_id txid_hi =
+  let missing = Error "epoch transaction boundary is missing" in
+  let start = 0, Txlog.header_size and next = Int64.succ txid_hi in
+  if t.index.batch <> None || t.tx_writes <> Pending [] then missing else
+  let ( let* ) = Result.bind in
+  let* () = Txlog.fold_strict ~end_at:start t.txlog ~init:() ~f:(fun () _ -> Error "unexpected prefix transaction")
+    |> Result.map_error Txlog.scan_error_message in
+  let* previous = Chaindata_index.txid_span t.index txid_hi in
+  if Option.is_some previous then missing else
+  let* location = Chaindata_index.txid_span t.index next in
+  match location with
+  | None when t.next_txid = next && Txlog.current_position t.txlog = start -> Ok start
+  | Some (0, offset, len) when t.next_txid > next && offset = Txlog.header_size && len >= 8 && len <= max_txlog_record_len ->
+    begin try
+      let first, _ = Txlog.read_location ~dir:t.txlog.dir ~seg_id:0 ~offset ~len in
+      if first > epoch_id then Ok start else Error "first transaction precedes empty boundary"
+    with Unix.Unix_error _ | Failure _ | End_of_file -> Error "first transaction is unreadable"
+    end
+  | _ -> missing
+
+let received_txlog_end t epoch_id tx_count txid_hi =
+  match Opening_successor.received t.rules (Chaindata_index.get_meta t.index Opening_successor.received_key) with
+  | Error _ as error -> error
+  | Ok (Some stop) when tx_count = 0 && epoch_id > stop.head.epoch_id && txid_hi = stop.head.txid_hi
+    && Chaindata_index.get_epoch t.index stop.head.epoch_id = None -> empty_prefix_end t epoch_id txid_hi
+  | Ok None when txid_hi = -1L && tx_count = 0 -> Ok (0, Txlog.header_size)
+  | Ok _ -> Error "epoch transaction boundary is missing"
+
+let txlog_end t epoch_id tx_count txid_hi =
+  match history_floor t with
+  | Error _ as error -> error
+  | Ok (Some floor) when txid_hi < History_floor.next_txid floor ->
+    if tx_count = 0 && epoch_id > History_floor.epoch floor && txid_hi = History_floor.txid_hi floor then
+      empty_prefix_end t epoch_id txid_hi
+    else Error "epoch transaction boundary precedes history floor"
+  | Ok None when txid_hi < 0L -> received_txlog_end t epoch_id tx_count txid_hi
+  | Ok floor ->
+    match Chaindata_index.get_txid_loc_raw t.index txid_hi with
+    | None when floor = None -> received_txlog_end t epoch_id tx_count txid_hi
     | None -> Error "epoch transaction boundary is missing"
     | Some (segment, offset, length)
       when segment < 0
@@ -2070,8 +2162,8 @@ let txlog_boundary t epoch_id tx_count txid_hi =
           with exn ->
             Error ("epoch transaction boundary cannot be read: " ^ Printexc.to_string exn)
 
-let epoch_boundary t epoch_id =
-  match get_bound_epoch_header t epoch_id with
+let epoch_position t epoch_id =
+  match checked_epoch_header t epoch_id with
   | Error _ as error -> error
   | Ok header ->
       begin
@@ -2079,7 +2171,7 @@ let epoch_boundary t epoch_id =
         | Error _ as error -> error
         | Ok txid_hi ->
             begin
-              match txlog_boundary t epoch_id header.tx_count txid_hi,
+              match txlog_end t epoch_id header.tx_count txid_hi,
                 Epochlog.offset_after t.epochlog epoch_id,
                 get_epoch_index_commitment t epoch_id with
               | Ok (txlog_seg, txlog_off), Some epochlog_off,
@@ -2120,14 +2212,31 @@ let recent_tx_count t ~n_epochs ~current_epoch =
   done;
   !total
 
-let get_rejected_tx t hash =
+let archived_refusal_price hash fields =
+  let names = ["max_fee"; "vm_budget"; "fee_charged_raw"] in
+  let present = List.filter (fun name -> List.mem_assoc name fields) names in
+  if present = [] then [] else
+  let text name = match List.filter (fun (key, _) -> key = name) fields with
+    | [_, `String s] -> s | _ -> invalid_arg name in
+  let number name =
+    let s = text name in
+    if String.length s > Transaction.network_number_chars then invalid_arg name;
+    let n = Z.of_string s in
+    if Z.to_string n <> s then invalid_arg name else n in
+  if text "hash" <> hash then invalid_arg "rejected Program hash differs";
+  if present = ["fee_charged_raw"] then charged_field (number "fee_charged_raw") else
+  let op = Result.get_ok (Transaction.op_type_of_string (text "op_type")) in
+  refusal_price op {max_fee = number "max_fee"; vm_budget = number "vm_budget"} (number "fee_charged_raw")
+
+let get_rejected_entry t hash =
   match Chaindata_index.get_rejected t.index hash with
-  | None -> None
+  | None -> Ok None
   | Some s ->
     (try
        let j = Yojson.Safe.from_string s in
        let open Yojson.Safe.Util in
-       Some (
+       let price = archived_refusal_price hash (to_assoc j) in
+       Ok (Some ((
          j |> member "from_addr" |> to_string,
          j |> member "to_addr" |> to_string,
          j |> member "amount" |> to_string,
@@ -2136,8 +2245,11 @@ let get_rejected_tx t hash =
          j |> member "reason" |> to_string,
          j |> member "epoch_id" |> to_int,
          j |> member "ts" |> to_number
-       )
-     with _ -> None)
+       ), price))
+     with _ -> Error "invalid rejected transaction record")
+
+let get_rejected_tx t hash =
+  match get_rejected_entry t hash with Ok (Some (row, _)) -> Some row | _ -> None
 
 let rejected_to_row hash rj_json =
   try
@@ -2146,7 +2258,8 @@ let rejected_to_row hash rj_json =
     let private_op = match j |> member "op_type" with
       | `String ("stealth" | "claim") -> true
       | _ -> false in
-    Some (`Assoc [
+    let price = archived_refusal_price hash (to_assoc j) in
+    Some (`Assoc ([
       "hash", `String hash;
       "epoch", `Int (j |> member "epoch_id" |> to_int);
       "from", `String (j |> member "from_addr" |> to_string);
@@ -2157,7 +2270,7 @@ let rejected_to_row hash rj_json =
       "reason", `String (j |> member "reason" |> to_string);
       "timestamp", j |> member "ts";
       "type", `String "rejected";
-    ])
+    ] @ price))
   with _ -> None
 
 let get_rejected_txs_by_addr t addr ~limit =
@@ -2209,12 +2322,12 @@ let rejected_by_epoch_rows t epoch_id ~limit ~offset =
 let rejected_count_by_addr t addr =
   Chaindata_index.rejected_count_by_addr t.index addr
 
-let get_contract_receipt t ~tx_hash =
+let get_program_receipt t ~tx_hash =
   match Chaindata_index.get_receipt t.index tx_hash with
   | Some s -> (try Some (Yojson.Safe.from_string s) with _ -> None)
   | None -> None
 
-let get_contract_receipt_raw t ~tx_hash =
+let get_program_receipt_raw t ~tx_hash =
   Chaindata_index.get_receipt t.index tx_hash
 
 let get_tx_fields t hash =
@@ -2275,7 +2388,19 @@ let epochs_empty_after t ~from_epoch ~to_epoch =
   in
   loop (from_epoch + 1)
 
-let rollback_to_head t ~(head : Head_manifest.t) ~inflight_start_txid ~inflight_tx_count =
+let reopen_cut t next =
+  Chaindata_index.sync t.index;
+  t.next_txid <- next;
+  t.tx_writes <- Pending [];
+  Hashtbl.clear t.epoch_status_cache;
+  Hashtbl.clear t.epoch_rows_page_cache;
+  Hashtbl.clear t.addr_rows_page_cache;
+  Hashtbl.clear t.public_cache;
+  t.public_epoch <- t.public_epoch + 1;
+  Hashtbl.clear t.rejected_rows_page_cache;
+  Hashtbl.clear t.token_rows_page_cache
+
+let rollback_to_head ?range ?(before_write = fun () -> ()) t ~(head : Head_manifest.t) ~inflight_start_txid ~inflight_tx_count =
   let head_epoch = head.epoch_id in
   if head.txid_hi < -1L || head.txid_hi = Int64.max_int
      || inflight_start_txid <> Int64.succ head.txid_hi
@@ -2293,7 +2418,7 @@ let rollback_to_head t ~(head : Head_manifest.t) ~inflight_start_txid ~inflight_
         invalid_arg "rollback target precedes history floor"
     | _ -> ()
   end;
-  (match Head_cut.verify ~head ~index:t.index ~txlog:t.txlog ~epochlog:t.epochlog with
+  (match Head_cut.inspect ~range ~rules:t.rules ~head ~index:t.index ~txlog:t.txlog ~epochlog:t.epochlog with
    | Ok () -> ()
    | Error reason -> failwith reason);
   verify_auxiliary t (Some head);
@@ -2301,8 +2426,15 @@ let rollback_to_head t ~(head : Head_manifest.t) ~inflight_start_txid ~inflight_
     match head.txlog_seg, head.txlog_off, head.epochlog_off with
     | Some segment, Some offset, Some epoch_offset -> segment, offset, epoch_offset
     | _ -> invalid_arg "rollback requires journal offsets" in
-  Txlog.truncate_to t.txlog ~seg_id:head_txlog_seg ~offset:head_txlog_off;
-  Epochlog.truncate_to t.epochlog ~offset:head_epochlog_off;
+  let after = Option.map (fun r ->
+    if r.Stopped_files.epochs > head_epochlog_off || r.tx > (head_txlog_seg, head_txlog_off)
+      || not (Disk_read.Prefix.matches r.epoch_prefix t.epochlog.fd r.epochs)
+    then invalid_arg "retained archive cursor differs";
+    r.epochs, r.epoch_prefix) range in
+  let tx = Option.map (fun r -> r.Stopped_files.tx, r.tx_prefix) range in
+  before_write ();
+  Txlog.truncate_to ?after:tx t.txlog ~seg_id:head_txlog_seg ~offset:head_txlog_off;
+  Epochlog.truncate_to ?after t.epochlog ~offset:head_epochlog_off;
   let metadata = ["repaired_upto_epoch", string_of_int head_epoch;
     "next_txid", Int64.to_string inflight_start_txid] @
     (match floor with
@@ -2319,36 +2451,21 @@ let rollback_to_head t ~(head : Head_manifest.t) ~inflight_start_txid ~inflight_
     ~start_txid_inflight:inflight_start_txid
     ~tx_count_inflight:inflight_tx_count in
 
-  Chaindata_index.sync t.index;
-  t.next_txid <- inflight_start_txid;
-  t.tx_writes <- Pending [];
-  Hashtbl.clear t.epoch_status_cache;
-  Hashtbl.clear t.epoch_rows_page_cache;
-  Hashtbl.clear t.addr_rows_page_cache;
-  Hashtbl.clear t.public_cache;
-  t.public_epoch <- t.public_epoch + 1;
-  Hashtbl.clear t.rejected_rows_page_cache;
-  Hashtbl.clear t.token_rows_page_cache;
+  reopen_cut t inflight_start_txid;
   (n_tx, n_ep, n_addr, n_txid)
 
 let lower_hex_hash value =
   String.length value = 64
   && String.for_all (function '0' .. '9' | 'a' .. 'f' -> true | _ -> false) value
 
-let decode_rebuild_tx ~public_key_of payload =
+let decode_rebuild_tx ~scope ~public_key_of payload =
   if String.length payload < 65 then Error "transaction payload is too short"
   else
     let hash, tx_json = split_payload payload in
     if not (lower_hex_hash hash) then Error "transaction hash is invalid"
     else
-      match Tx_archive.decode ~hash ~json:tx_json with
-      | Error _ as error -> error
-      | Ok value ->
-          begin
-            match Tx_archive.verify ~public_key_of value with
-            | Error _ as error -> error
-            | Ok () -> Ok (hash, Tx_archive.tx value)
-          end
+      Tx_archive.index_request ~scope ~public_key_of ~hash ~json:tx_json
+      |> Result.map (fun request -> hash, request)
 
 let flush_tx_rebuild t state =
   Chaindata_index.buffer_meta t.index "next_txid" (Int64.to_string state.tx_next);
@@ -2361,10 +2478,10 @@ let flush_tx_rebuild t state =
     tx_phase = Indexed;
   }
 
-let rebuild_tx_record ~public_key_of t state (record : Txlog.scan_record) =
-  match decode_rebuild_tx ~public_key_of record.payload with
+let rebuild_tx_record ~scope ~public_key_of t state (record : Txlog.scan_record) =
+  match decode_rebuild_tx ~scope:(scope record.epoch) ~public_key_of record.payload with
   | Error _ as error -> error
-  | Ok (hash, tx) ->
+  | Ok (hash, request) ->
       let committed_duplicate =
         match state.tx_phase with
         | Initial -> false
@@ -2373,16 +2490,16 @@ let rebuild_tx_record ~public_key_of t state (record : Txlog.scan_record) =
       if String_set.mem hash state.tx_hashes || committed_duplicate then
         Error "transaction hash is duplicated"
       else
-        let op_type = Transaction.op_type_to_string tx.op_type in
-        let encrypted_data = Option.value ~default:"" tx.encrypted_data in
-        let message = Option.value ~default:"" tx.message in
+        let fields (tx : _ Transaction.body) = tx.from, tx.to_, Transaction.op_type_to_string tx.op_type,
+          Option.value ~default:"" tx.encrypted_data, Option.value ~default:"" tx.message in
+        let from_addr, to_addr, op_type, encrypted_data, message = match request with
+          | Transaction.Exact tx -> fields tx | Budgeted tx -> fields tx in
         let addrs =
           extract_call_recipient
             ~op_type
             ~encrypted_data
             ~message
-            ~from_addr:tx.from
-            ~to_addr:tx.to_
+            ~from_addr ~to_addr
         in
         Chaindata_index.buffer_tx
           t.index
@@ -2392,8 +2509,7 @@ let rebuild_tx_record ~public_key_of t state (record : Txlog.scan_record) =
           ~len:record.length
           ~epoch_id:record.epoch
           ~txid:state.tx_next
-          ~from_addr:tx.from
-          ~to_addr:tx.to_
+          ~from_addr ~to_addr
           ~addrs;
         let state = {
           tx_next = Int64.succ state.tx_next;
@@ -2504,6 +2620,16 @@ let rebuild_epoch_record t tx_total state (header : Epochlog.epoch_header) =
 
 let rebuild_index ?(public_key_of = fun _ -> None) t =
   try
+    let ( let* ) = Result.bind in
+    let* held = match t.rules with None -> Ok None | Some rules -> Fee_opening.hold rules in
+    let scope height op =
+      let* book = match t.rules with None -> Ok None | Some rules -> Fee_opening.at ?book:held rules ~epoch:height in
+      match t.rules, book with
+      | Some graph, Some book when height >= book.plan.activation_epoch
+          && Rule_graph.table_started graph ~epoch:(Int64.of_int height) && Fee_opening.metered book op ->
+          Tx_signature.assigned t.rules ~chain_id:(Rule_graph.chain_id graph) ~epoch:(Int64.of_int height)
+          |> Result.map Option.some
+      | _ -> Ok None in
     Chaindata_index.begin_rebuild_write t.index;
     let tx_initial = {
       tx_next = 0L;
@@ -2515,7 +2641,7 @@ let rebuild_index ?(public_key_of = fun _ -> None) t =
       Txlog.fold_strict
         t.txlog
         ~init:tx_initial
-        ~f:(rebuild_tx_record ~public_key_of t)
+        ~f:(rebuild_tx_record ~scope ~public_key_of t)
     with
     | Error error ->
         Chaindata_index.abort_write t.index;
@@ -2565,6 +2691,10 @@ let rebuild_index ?(public_key_of = fun _ -> None) t =
               last_epoch = epoch_state.epoch_next - 1;
               epoch_index_root = epoch_state.epoch_root;
             }
-  with exn ->
-    Chaindata_index.abort_write t.index;
-    Error (Printexc.to_string exn)
+  with
+  | Chaindata_index.Rebuild_has_receipts ->
+      Chaindata_index.abort_write t.index;
+      Error "index rebuild would discard receipts"
+  | exn ->
+      Chaindata_index.abort_write t.index;
+      Error (Printexc.to_string exn)

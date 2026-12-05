@@ -46,5 +46,6 @@ val genesis_amounts :
   genesis_amounts
 
 val run :
+  chain_id:string ->
   deps ->
   bool

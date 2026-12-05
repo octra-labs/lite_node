@@ -14,3 +14,10 @@ let initialize () =
 let groth16_verify_bn254 key proof inputs =
   initialize ();
   verify_raw key proof inputs
+
+let verify_guest_receipt ~program ~public ~receipt =
+  Guest_receipt.verify groth16_verify_bn254 ~program ~public ~receipt
+
+let verify_owner_receipt ~public ~receipt =
+  String.length public = 136 &&
+  verify_guest_receipt ~program:Guest_receipt.owner ~public ~receipt

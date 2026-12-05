@@ -1,7 +1,7 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-module VM = Octra_vm.Contract_vm
+module VM = Octra_vm.Program_vm
 module Memory = Octra_vm.Fhe_memory
 
 let expect reason condition = if not condition then failwith reason
@@ -61,12 +61,12 @@ program KeyRead {
     Fun.protect ~finally:(fun () -> Lwt_main.run (Octra_core.Store_irmin.close store))
       (fun () ->
         let journal = J.create () in
-        let address, created = V.Contract.deploy ~journal ~admitted:checked ~ctx
+        let address, created = V.Program.deploy ~journal ~admitted:checked ~ctx
           store sender "CUSTOM" [||] compiled.envelope 0 in
         expect "memory program creation refused" created.success;
         V.Program_store.stage store journal;
         J.discard journal;
-        let call count = Lwt_main.run (V.Contract.execute_call_async
+        let call count = Lwt_main.run (V.Program.execute_call_async
           ~journal ~ctx ~limit:40_000_000 store address "read" [`Int count] sender Z.zero) in
         let refused = call 10 in
         expect "async call lost its memory budget" (not refused.success);

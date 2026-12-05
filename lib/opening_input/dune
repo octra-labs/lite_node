@@ -1,0 +1,4 @@
+(library
+ (name opening_input)
+ (virtual_modules opening_input)
+ (default_implementation network_opening))

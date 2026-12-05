@@ -1,0 +1,4 @@
+(library
+ (name opening_issue)
+ (implements issue_source)
+ (libraries zarith))

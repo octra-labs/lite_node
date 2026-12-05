@@ -23,7 +23,7 @@ let delivery ~epoch ~head =
   epoch > 0L && head >= 0L && head < epoch
   && not (expired ~head:(Int64.pred epoch) ~reference:head)
 
-let reference ~epoch ~head ~proposal ~parent ~state =
+let check_reference ~epoch ~head ~proposal ~read =
   if not (delivery ~epoch ~head) then Error "head_epoch outside delivery window"
   else match proposal with
   | None -> Error "head_proposal_id missing or invalid"
@@ -31,24 +31,21 @@ let reference ~epoch ~head ~proposal ~parent ~state =
       || not (String.for_all (function '0' .. '9' | 'a' .. 'f' -> true | _ -> false) proposal) ->
     Error "head_proposal_id missing or invalid"
   | Some proposal ->
-    let expected =
-      if head = Int64.pred epoch then
+    Result.bind (read head) (function
+      | None -> Error "head_proposal_id reference unavailable"
+      | Some expected when expected = proposal -> Ok ()
+      | Some _ -> Error "head_proposal_id mismatch")
+
+let reference ~epoch ~head ~proposal ~parent ~state =
+  let read height =
+    let raw = if height = Int64.pred epoch then
         match parent with
-        | Some (parent : Octra_consensus.C_types.parent_commit)
-          when parent.certificate.epoch_id = head ->
-          Some parent.certificate.proposal_id
+        | Some (p : Octra_consensus.C_types.parent_commit) when p.certificate.epoch_id = height -> Some p.certificate.proposal_id
         | _ -> None
-      else
-        Set_fold.find_final head state
-        |> Option.map (fun item -> item.Set_fold.proposal_id)
-    in
-    match expected with
-    | None -> Error "head_proposal_id reference unavailable"
-    | Some expected ->
-      let hex = String.concat "" (List.init (String.length expected)
-        (fun index -> Printf.sprintf "%02x" (Char.code expected.[index]))) in
-      if proposal = hex then Ok ()
-      else Error "head_proposal_id mismatch"
+      else Option.map (fun f -> f.Set_fold.proposal_id) (Set_fold.find_final height state) in
+    Ok (Option.map (fun id -> String.concat "" (List.init (String.length id)
+      (fun i -> Printf.sprintf "%02x" (Char.code id.[i])))) raw) in
+  check_reference ~epoch ~head ~proposal ~read
 
 let bind f result =
   match result with

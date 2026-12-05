@@ -1,22 +1,28 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-type rejection = {
+type 'a refused = {
   position : int;
-  tx : Transaction.t;
+  tx : 'a;
   error_type : string;
   reason : string;
   charged : bool;
 }
 
-type partition = {
+type rejection = Transaction.t refused
+
+type 'a rows = {
   preverify : string list;
-  rejections : rejection list;
+  rejections : 'a refused list;
 }
 
-type item =
+type partition = Transaction.t rows
+
+type 'a note =
   | Preverify of string
-  | Rejection of rejection
+  | Rejection of 'a refused
+
+type item = Transaction.t note
 
 let schema = "octra_epoch_rejection"
 let max_rejections = 2_048
@@ -69,12 +75,16 @@ let normalize_reason ~error_type value =
       ~max_bytes:max_reason_bytes
       value
 
-let encode_rejection rejection =
+type 'a format = {id : 'a -> string; wire : 'a -> Yojson.Safe.t; order : 'a list -> 'a list}
+let exact = {id = Transaction.hash; wire = Transaction.to_yojson; order = Transaction.consensus_order}
+let member = {id = Transaction.request_id; wire = Transaction.request_wire; order = Transaction.request_order}
+
+let encode_row format rejection =
   `Assoc ([
     "schema", `String schema;
     "position", `Int rejection.position;
-    "hash", `String (Transaction.hash rejection.tx);
-    "tx", Transaction.to_yojson rejection.tx;
+    "hash", `String (format.id rejection.tx);
+    "tx", format.wire rejection.tx;
     "error_type", `String rejection.error_type;
     "reason", `String rejection.reason;
   ] @ if rejection.charged then ["charged", `Bool true] else [])
@@ -83,7 +93,9 @@ let encode_rejection rejection =
 let assoc name fields =
   List.assoc_opt name fields
 
-let parse_rejection decode_tx raw fields =
+let encode_rejection = encode_row exact
+
+let parse_rejection format decode_tx raw fields =
   match
     assoc "position" fields,
     assoc "hash" fields,
@@ -101,27 +113,27 @@ let parse_rejection decode_tx raw fields =
         let rejection = { position; tx; error_type; reason; charged } in
         if position < 0 || position >= max_rejections then
           Error "rejection_position_invalid"
-        else if Transaction.hash tx <> hash then
+        else if format.id tx <> hash then
           Error "rejection_hash_mismatch"
         else if not (text_ok max_error_type_bytes error_type) then
           Error "rejection_error_type_invalid"
         else if not (text_ok max_reason_bytes reason) then
           Error "rejection_reason_invalid"
-        else if encode_rejection rejection <> raw then
+        else if encode_row format rejection <> raw then
           Error "rejection_encoding_mismatch"
         else
           Ok (Rejection rejection)
     end
   | _ -> Error "rejection_fields_invalid"
 
-let parse_with decode_tx raw =
+let parse_with format decode_tx raw =
   try
-    match Yojson.Safe.from_string raw with
+    match Octra_net.Json_depth.read raw with
     | `Assoc fields ->
       begin
         match assoc "schema" fields with
         | Some (`String value) when value = schema ->
-          parse_rejection decode_tx raw fields
+          parse_rejection format decode_tx raw fields
         | _ -> Ok (Preverify raw)
       end
     | _ -> Ok (Preverify raw)
@@ -129,7 +141,7 @@ let parse_with decode_tx raw =
     Error ("outcome_json_invalid:" ^ Printexc.to_string exn)
 
 let parse raw =
-  parse_with Transaction.of_yojson raw
+  parse_with exact Transaction.of_yojson raw
 
 let strictly_ordered rejections =
   let rec loop prior = function
@@ -140,11 +152,11 @@ let strictly_ordered rejections =
   in
   loop (-1) rejections
 
-let distinct_hashes rejections =
-  let hashes = List.map (fun rejection -> Transaction.hash rejection.tx) rejections in
+let distinct_hashes format rejections =
+  let hashes = List.map (fun rejection -> format.id rejection.tx) rejections in
   List.length hashes = List.length (List.sort_uniq String.compare hashes)
 
-let split_with decode_tx raws =
+let split_with format decode_tx raws =
   let rec loop seen_rejection preverify rejections = function
     | [] ->
       let rejections = List.rev rejections in
@@ -152,7 +164,7 @@ let split_with decode_tx raws =
         Error "rejection_count_exceeded"
       else if not (strictly_ordered rejections) then
         Error "rejection_positions_not_ordered"
-      else if not (distinct_hashes rejections) then
+      else if not (distinct_hashes format rejections) then
         Error "rejection_hash_duplicate"
       else
         Ok {
@@ -161,7 +173,7 @@ let split_with decode_tx raws =
         }
     | raw :: rest ->
       begin
-        match parse_with decode_tx raw with
+        match parse_with format decode_tx raw with
         | Error _ as error -> error
         | Ok (Preverify _) when seen_rejection ->
           Error "preverify_after_rejection"
@@ -174,23 +186,23 @@ let split_with decode_tx raws =
   loop false [] [] raws
 
 let split raws =
-  split_with Transaction.of_yojson raws
+  split_with exact Transaction.of_yojson raws
 
 let split_admit raws =
-  split_with Tx_payload.decode_admit raws
+  split_with exact Tx_payload.decode_admit raws
 
-let find_position hash txs =
+let find_position format hash txs =
   let rec loop position = function
     | [] -> None
     | tx :: rest ->
-      if Transaction.hash tx = hash then Some position
+      if format.id tx = hash then Some position
       else loop (position + 1) rest
   in
   loop 0 txs
 
-let build ?(charged = []) ~inputs rejected =
-  let inputs = Transaction.consensus_order inputs in
-  let hashes = List.map Transaction.hash inputs in
+let build_with format ?(charged = []) ~inputs rejected =
+  let inputs = format.order inputs in
+  let hashes = List.map format.id inputs in
   if
     List.length hashes
     <> List.length (List.sort_uniq String.compare hashes)
@@ -204,24 +216,26 @@ let build ?(charged = []) ~inputs rejected =
             (fun left right -> compare left.position right.position)
             acc
         in
-        if distinct_hashes rejections then Ok rejections
+        if distinct_hashes format rejections then Ok rejections
         else Error "rejection_hash_duplicate"
       | (tx, error_type, reason) :: rest ->
-        let hash = Transaction.hash tx in
+        let hash = format.id tx in
         begin
-          match find_position hash inputs with
+          match find_position format hash inputs with
           | None -> Error "rejection_not_in_candidates"
           | Some position ->
             let reason = normalize_reason ~error_type reason in
             let error_type = normalize_error_type error_type in
-            let charged = List.exists (fun item -> Transaction.hash item = hash) charged in
+            let charged = List.exists (fun item -> format.id item = hash) charged in
             let rejection = { position; tx; error_type; reason; charged } in
             loop (rejection :: acc) rest
         end
     in
     loop [] rejected
 
-let merge ~confirmed ~rejections =
+let build = build_with exact
+
+let merge_with format ~confirmed ~rejections =
   let total = List.length confirmed + List.length rejections in
   if total > max_rejections then
     Error "outcome_count_exceeded"
@@ -231,10 +245,10 @@ let merge ~confirmed ~rejections =
         match confirmed, rejections with
         | [], [] ->
           let inputs = List.rev acc in
-          if Transaction.consensus_order inputs <> inputs then
+          if format.order inputs <> inputs then
             Error "outcome_order_invalid"
           else
-            let hashes = List.map Transaction.hash inputs in
+            let hashes = List.map format.id inputs in
             if List.length hashes <> List.length (List.sort_uniq String.compare hashes) then
               Error "outcome_hash_duplicate"
             else
@@ -259,12 +273,14 @@ let merge ~confirmed ~rejections =
     else
       loop 0 confirmed rejections []
 
+let merge = merge_with exact
+
 let executed ~confirmed rejections =
   Transaction.consensus_order (confirmed @ List.filter_map
     (fun item -> if item.charged then Some item.tx else None) rejections)
 
 let decode_with decode_tx ~confirmed raws =
-  match split_with decode_tx raws with
+  match split_with exact decode_tx raws with
   | Error _ as error -> error
   | Ok partition ->
     match merge ~confirmed ~rejections:partition.rejections with
@@ -285,3 +301,20 @@ let encode preverify rejections =
 
 let equal left right =
   List.map encode_rejection left = List.map encode_rejection right
+
+let verify_with format ~inputs ~confirmed ~rejections ~observed ~charged rejected =
+  if List.map format.id observed <> List.map format.id confirmed then Error "preview_confirmed_mismatch" else
+  match build_with format ~charged ~inputs rejected with
+  | Error why -> Error ("preview_outcome_invalid:" ^ why)
+  | Ok actual when List.map (encode_row format) actual = List.map (encode_row format) rejections -> Ok ()
+  | Ok _ -> Error "preview_rejection_mismatch"
+
+let verify_replay = verify_with exact
+
+module Signed = struct
+  let build = build_with member
+  let encode preverify rows = preverify @ List.map (encode_row member) rows
+  let split = split_with member (Tx_payload.read_request ~exact:Tx_payload.decode_final)
+  let merge = merge_with member
+  let verify_replay = verify_with member
+end

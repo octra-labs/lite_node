@@ -117,7 +117,7 @@ let verify_zero_mode_key = key "verify_zero_mode"
 
 let verify_range_mode_key = key "verify_range_mode"
 
-let verify_bound_mode_key = key "verify_bound_mode"
+let verify_keyed_mode_key = key "verify_bound_mode"
 
 let proof_receipt_signer_mode_key = key "proof_receipt_signer_mode"
 
@@ -635,7 +635,7 @@ let write_snapshot storage_tbl payload =
     (if resolved.verify_range_mode = default.verify_range_mode then None else Some (string_of_access_mode resolved.verify_range_mode));
   Circle_policy_value.set_or_clear
     storage_tbl
-    verify_bound_mode_key
+    verify_keyed_mode_key
     (if resolved.verify_bound_mode = default.verify_bound_mode then None else Some (string_of_access_mode resolved.verify_bound_mode));
   Circle_policy_value.set_or_clear
     storage_tbl

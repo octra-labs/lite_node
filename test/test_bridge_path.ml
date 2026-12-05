@@ -19,7 +19,7 @@ let check input operation =
       run (C.Ledger.flush_dirty_lwt ledger);
       run (S.begin_epoch_batch store);
       let effects = V.Tx_effects.create ~ledger ~store in
-      let vault, created = V.Contract.deploy ~journal:(V.Tx_effects.program effects)
+      let vault, created = V.Program.deploy ~journal:(V.Tx_effects.program effects)
         ~params:[`String guardian] store owner "CUSTOM" [||] code.bytecode 1 in
       need "bridge installation refused" created.success;
       unwrap (V.Tx_effects.ensure_account effects vault);
@@ -66,6 +66,6 @@ let check input operation =
 let () =
   need "bridge sources and receipt output required" (Array.length Sys.argv = 4);
   let rows = [Sys.argv.(1); Sys.argv.(2)] |> List.concat_map (fun input ->
-    [T.ContractCall; T.ProgramExec] |> List.concat_map (check input)) in
+    [T.LegacyCall; T.ProgramExec] |> List.concat_map (check input)) in
   save Sys.argv.(3) (`List rows);
   Printf.printf "event = bridge_path status = passed actions = %d\n" (List.length rows)

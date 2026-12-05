@@ -2,7 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 type t = {
-  txs : Octra_core.Transaction.t list ref;
+  txs : Octra_core.Transaction.request list ref;
   tx_hashes : string list ref;
   received : bool ref;
 }
@@ -13,10 +13,12 @@ let create () = {
   received = ref false;
 }
 
-let set t txs tx_hashes =
+let set_members t txs tx_hashes =
   t.txs := txs;
   t.tx_hashes := tx_hashes;
   t.received := true
+
+let set t txs hashes = set_members t (List.map (fun tx -> Octra_core.Transaction.Exact tx) txs) hashes
 
 let reset_empty_received t =
   set t [] []

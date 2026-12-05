@@ -157,6 +157,81 @@ let test_oversized_bundle_rejected () =
   expect "oversized parse rejected" (Result.is_error (C.parse_txs raw));
   expect "oversized decode rejected" (Result.is_error (C.decode raw))
 
+let test_fee_members () =
+  let module T = Transaction in
+  let module B = Octra_node_runtime.Consensus_bundle_validation in
+  let simple = tx 1 in
+  let order = {simple with T.op_type = T.ProgramExec; nonce = 2;
+    ou = T.{max_fee = Z.of_int 6500; vm_budget = Z.of_int 2000}} in
+  let inputs = [T.Exact simple; T.Budgeted order] in
+  let ids = List.map T.request_id inputs in
+  let wires = List.map (fun item -> Yojson.Safe.to_string (T.request_wire item)) inputs in
+  let raw_ids = List.map (fun id -> Digestif.SHA256.(to_raw_string (of_hex id))) ids in
+  let head = {(header 11L) with tx_list_hash = C_engine.tx_list_hash_for_header raw_ids} in
+  let record = Octra_consensus.C_driver.{responder_addr = simple.from; tx_hashes = raw_ids; txs_json = wires; receipts_json = []} in
+  expect "ordered fee members" (B.members ~hashes:ids wires = Ok inputs && List.hd ids = T.hash simple);
+  expect "reordered fee members" (B.members ~hashes:ids (List.rev wires) = Error "bundle tx hash mismatch");
+  expect "fee member count" (B.members ~hashes:ids (List.tl wires) = Error "bundle length mismatch");
+  let reason = "fee order requires metered execution" in
+  expect "fee body executed as exact" (C.decode (ids, wires, []) = Error reason
+    && B.finalized ~header:head record = Error reason && B.proposal ~header:head ~expected_hashes:ids record = Error reason);
+  expect "proposal and member list differ" (B.proposal ~header:head ~expected_hashes:ids
+    {record with tx_hashes = List.rev raw_ids} = Error "bundle tx hash mismatch");
+  let exact = T.request_wire (T.Exact simple) |> Yojson.Safe.Util.to_assoc in
+  let mixed = `Assoc (("max_fee", `String "6500") :: exact) |> Yojson.Safe.to_string in
+  expect "ambiguous member lost its fee" (Result.is_error (C.decode ([T.hash simple], [mixed], [])))
+
+let test_nonfinite_time () =
+  let module T = Transaction in
+  let module B = Octra_node_runtime.Consensus_bundle_validation in
+  let simple = tx 1 in
+  let order = {simple with T.op_type = T.ProgramExec; nonce = 2;
+    ou = T.{max_fee = Z.of_int 6500; vm_budget = Z.of_int 2000}} in
+  List.iter (fun request ->
+    let id = T.request_id request in
+    let valid = Yojson.Safe.to_string (T.request_wire request) in
+    expect "finite bundle member" (B.members ~hashes:[id] [valid] = Ok [request]);
+    List.iter (fun timestamp ->
+      let fields = T.request_wire request |> Yojson.Safe.Util.to_assoc in
+      let json = `Assoc (List.map (function
+        | "timestamp", _ -> "timestamp", `Float timestamp
+        | field -> field) fields) in
+      let module P = Octra_core.Tx_payload in
+      expect "nonfinite time parsed"
+        (P.read_request ~exact:P.decode_final json = Error "transaction time is not finite"))
+      [Float.nan; Float.infinity; Float.neg_infinity])
+    [T.Exact simple; T.Budgeted order]
+
+let test_bundle_retry () =
+  let module B = Octra_node_runtime.Consensus_bundle_validation in
+  let module F = Octra_node_runtime.Consensus_bundle_fetch in
+  let module J = Octra_node_runtime.Consensus_finality_journal in
+  let item = tx 1 in
+  let id = Transaction.hash item in
+  let raw = Digestif.SHA256.(to_raw_string (of_hex id)) in
+  let head = {(header 11L) with tx_list_hash = C_engine.tx_list_hash_for_header [raw]} in
+  let good = Octra_consensus.C_driver.{responder_addr = "second"; tx_hashes = [raw];
+    txs_json = [Transaction.request_bytes (Exact item)]; receipts_json = []} in
+  let bad = {good with responder_addr = "first"; txs_json = ["{"]} in
+  let nested = {bad with txs_json = ["[[[[]]]]"]} in
+  expect "reader stack exhaustion" (Result.is_error (B.read_response (fun () -> raise Stack_overflow)));
+  expect "reader memory exhaustion" (try ignore (B.read_response (fun () -> raise Out_of_memory)); false
+    with Out_of_memory -> true);
+  expect "nested non-object member" (Result.is_error (B.members ~hashes:[id] nested.txs_json));
+  let stored = ref None in
+  let deps = F.{
+    cached_bundle = (fun () -> Option.is_some !stored);
+    header_has_empty_bundle = (fun () -> false);
+    store_empty_bundle = (fun () -> fail "unexpected empty response");
+    validate_bundle = (fun r -> B.finalized ~header:head r |> Result.to_option
+      |> Option.map (fun (b : B.accepted) -> J.{tx_hashes = b.tx_hashes;
+        txs = List.map (fun tx -> Transaction.Exact tx) b.txs; receipts_json = b.receipts_json}));
+    query_bundle = (fun ~validate -> Lwt.return (List.find_opt validate [bad; nested; good]));
+    store_accepted_bundle = (fun peer -> stored := Some (peer.responder_addr, peer.bundle.txs))} in
+  expect "invalid proposal response" (Result.is_error (B.proposal ~header:head ~expected_hashes:[id] bad));
+  expect "second peer recovered body" (Lwt_main.run (F.ensure_finalized deps ~epoch_id:head.epoch_id) = F.Finalized_ready
+    && !stored = Some ("second", [Transaction.Exact item]))
+
 let test_summary_tick () =
   let cache = C.create ~cap:128 in
   let rec loop last = function
@@ -218,27 +293,37 @@ let test_node_runtime () =
   let cache = C.create ~cap:4 in
   let runtime = C.node_runtime cache in
   let tx = tx 11 in
+  let hash = Digestif.SHA256.(to_raw_string (of_hex (Transaction.hash tx))) in
+  let body = {(header 11L) with tx_list_hash = C_engine.tx_list_hash_for_header [hash]} in
   runtime.C.store_bundle
-    ~proposal_id:"p11"
+    ~proposal_id:(C_hash.proposal_id body)
     ~tx_hashes:[Transaction.hash tx]
     ~txs:[tx]
     ~receipts_json:[];
   begin
-    match runtime.cached_bundle "p11" with
+    match runtime.cached_bundle body with
     | Some (_tx_hashes, txs, _receipts_json) ->
       expect "runtime cached tx" (txs = [tx]);
-      expect "runtime raw" (Option.is_some (runtime.lookup_raw "p11"))
+      expect "runtime raw" (Option.is_some (runtime.lookup_raw (C_hash.proposal_id body)))
     | None -> fail "runtime cached missing"
   end;
+  List.iter (fun changed ->
+    let pid = C_hash.proposal_id changed in
+    runtime.store_bundle ~proposal_id:pid ~tx_hashes:[Transaction.hash tx] ~txs:[tx] ~receipts_json:[];
+    expect "other signed root accepted" (Option.is_none (runtime.cached_bundle changed));
+    let wait = runtime.wait_bundle changed in
+    expect "other signed root woke reader" (Lwt.is_sleeping wait);
+    Lwt.cancel wait) [{body with tx_list_hash = (empty_header 11L).tx_list_hash};
+      {body with receipt_root = C_hash.receipt_root ["other"]}];
   let empty = empty_header 12L in
   expect "runtime empty header" (runtime.header_has_empty_bundle empty);
   expect "runtime receipt root" (runtime.receipt_root_matches empty []);
   runtime.store_empty_bundle empty;
   expect "runtime empty cached"
-    (Option.is_some (runtime.cached_bundle (C_hash.proposal_id empty)));
+    (Option.is_some (runtime.cached_bundle empty));
   runtime.store_empty_proposal ~proposal_id:"empty-pid";
   expect "runtime empty proposal"
-    (Option.is_some (runtime.cached_bundle "empty-pid"))
+    (Option.is_some (runtime.lookup_raw "empty-pid"))
 
 let test_frozen_prune () =
   let cache = C.create ~cap:4 in
@@ -633,25 +718,25 @@ let test_check_aba () =
 let test_bundle_wait () =
   let cache = C.create ~cap:2 in
   let runtime = C.node_runtime cache in
-  let pending = runtime.wait_bundle ~proposal_id:"a" in
+  let pending = runtime.wait_bundle (empty_header 1L) in
   expect "wait initially pending" (Lwt.is_sleeping pending);
-  runtime.store_empty_proposal ~proposal_id:"b";
+  runtime.store_empty_bundle (empty_header 2L);
   Lwt_main.run (Lwt.pause ());
   expect "other proposal stays pending" (Lwt.is_sleeping pending);
-  runtime.store_empty_proposal ~proposal_id:"a";
+  runtime.store_empty_bundle (empty_header 1L);
   Lwt_main.run pending;
-  Lwt_main.run (runtime.wait_bundle ~proposal_id:"a");
-  ignore (C.store cache ~pid:"bad" ~tx_hashes:["missing"] ~txs:[] ~receipts_json:[]);
-  let invalid = runtime.wait_bundle ~proposal_id:"bad" in
+  Lwt_main.run (runtime.wait_bundle (empty_header 1L));
+  ignore (C.store cache ~pid:(C_hash.proposal_id (empty_header 3L)) ~tx_hashes:["missing"] ~txs:[] ~receipts_json:[]);
+  let invalid = runtime.wait_bundle (empty_header 3L) in
   expect "invalid data stays pending" (Lwt.is_sleeping invalid);
-  runtime.store_empty_proposal ~proposal_id:"b";
+  runtime.store_empty_bundle (empty_header 2L);
   Lwt_main.run (Lwt.pause ());
   expect "other data cannot validate entry" (Lwt.is_sleeping invalid);
-  runtime.store_empty_proposal ~proposal_id:"bad";
+  runtime.store_empty_bundle (empty_header 3L);
   Lwt_main.run invalid;
-  let cancelled = runtime.wait_bundle ~proposal_id:"c" in
+  let cancelled = runtime.wait_bundle (empty_header 4L) in
   Lwt.cancel cancelled;
-  runtime.store_empty_proposal ~proposal_id:"c";
+  runtime.store_empty_bundle (empty_header 4L);
   expect "cancelled wait is not revived"
     (match Lwt.state cancelled with Lwt.Fail Lwt.Canceled -> true | _ -> false)
 
@@ -660,13 +745,13 @@ let test_bundle_join () =
   let cache = C.create ~cap:2 in
   let runtime = C.node_runtime cache in
   let query, _ = Lwt.task () in
-  let pending = F.join ~ready:(runtime.wait_bundle ~proposal_id:"a") query in
+  let pending = F.join ~ready:(runtime.wait_bundle (empty_header 1L)) query in
   expect "join waits without data" (Lwt.is_sleeping pending);
-  runtime.store_empty_proposal ~proposal_id:"a";
+  runtime.store_empty_bundle (empty_header 1L);
   expect "local result wins" (Lwt_main.run pending = None);
   expect "unused network job is cancelled"
     (match Lwt.state query with Lwt.Fail Lwt.Canceled -> true | _ -> false);
-  let ready = runtime.wait_bundle ~proposal_id:"b" in
+  let ready = runtime.wait_bundle (empty_header 2L) in
   let query, resolve = Lwt.task () in
   let pending = F.join ~ready query in
   Lwt.wakeup_later resolve (Some "peer");
@@ -680,12 +765,12 @@ let test_finalized_wake () =
   let runtime = C.node_runtime cache in
   let query, _ = Lwt.task () in
   let deps = F.{
-    cached_bundle = (fun () -> Option.is_some (runtime.cached_bundle "a"));
+    cached_bundle = (fun () -> Option.is_some (runtime.cached_bundle (empty_header 1L)));
     header_has_empty_bundle = (fun () -> false);
     store_empty_bundle = (fun () -> failwith "unexpected empty bundle");
     validate_bundle = (fun _ -> None);
     query_bundle = (fun ~validate:_ ->
-      F.join ~ready:(runtime.wait_bundle ~proposal_id:"a") query);
+      F.join ~ready:(runtime.wait_bundle (empty_header 1L)) query);
     store_accepted_bundle = (fun _ -> failwith "unexpected peer bundle");
   } in
   let pending = F.ensure_finalized deps ~epoch_id:1L in
@@ -693,7 +778,7 @@ let test_finalized_wake () =
   runtime.store_empty_proposal ~proposal_id:"other";
   Lwt_main.run (Lwt.pause ());
   expect "finalized ignores other proposal" (Lwt.is_sleeping pending);
-  runtime.store_empty_proposal ~proposal_id:"a";
+  runtime.store_empty_bundle (empty_header 1L);
   expect "finalized uses local bundle"
     (Lwt_main.run pending = F.Finalized_ready);
   expect "finalized cancels network job"
@@ -703,7 +788,7 @@ let test_bundle_cancel () =
   let module F = Octra_node_runtime.Consensus_bundle_fetch in
   let cache = C.create ~cap:2 in
   let runtime = C.node_runtime cache in
-  let ready = runtime.wait_bundle ~proposal_id:"a" in
+  let ready = runtime.wait_bundle (empty_header 1L) in
   let query, _ = Lwt.task () in
   let pending = F.join ~ready query in
   Lwt.cancel pending;
@@ -711,14 +796,82 @@ let test_bundle_cancel () =
     (match Lwt.state query with Lwt.Fail Lwt.Canceled -> true | _ -> false);
   expect "cancel releases cache waiter"
     (match Lwt.state ready with Lwt.Fail Lwt.Canceled -> true | _ -> false);
-  let ready = runtime.wait_bundle ~proposal_id:"b" in
+  let ready = runtime.wait_bundle (empty_header 2L) in
   let result = F.join ~ready (Lwt.fail (Failure "query failed")) in
   expect "query failure is retained"
     (match Lwt.state result with Lwt.Fail (Failure reason) -> reason = "query failed" | _ -> false);
   expect "failed query releases waiter"
     (match Lwt.state ready with Lwt.Fail Lwt.Canceled -> true | _ -> false)
 
-let () =
+let read_wallet_member chain domain json =
+  let module T = Transaction in
+  let module S = Octra_core.Tx_signature in
+  let module B = Octra_node_runtime.Consensus_bundle_validation in
+  let module Codec = Octra_consensus.C_codec in
+  let module E = Mirage_crypto_ec.Ed25519 in
+  let get = function Ok value -> value | Error why -> fail why in
+  let scope = S.for_domain ~chain_id:chain ~domain in
+  let tx = get (S.read_order scope json) in
+  let request = T.Budgeted tx in
+  let id = T.request_id request in
+  let raw = Digestif.SHA256.(to_raw_string (of_hex id)) in
+  let head = {(header 11L) with chain_id = chain; tx_list_hash = C_engine.tx_list_hash_for_header [raw]} in
+  let key = E.priv_of_octets (String.make 32 'q') |> Result.get_ok in
+  let public = E.(pub_of_priv key |> pub_to_octets) in
+  let responder_addr = Octra_core.Crypto.Address.address_from_pubkey (Base64.encode_exn public) in
+  let frame = Codec.{chain_id = chain; epoch_id = head.epoch_id; proposal_id = C_hash.proposal_id head;
+    responder_addr; tx_hashes = [raw]; txs_json = [Yojson.Safe.to_string json]; receipts_json = []; signature = ""} in
+  let signed = {frame with signature = E.sign ~key (C_hash.bundle_response_sign_bytes frame)} in
+  let read = Codec.decode_bundle_response (Codec.encode_bundle_response signed) in
+  expect "peer signature differs" (read.proposal_id = C_hash.proposal_id head && C_hash.verify_ed25519 ~pubkey_raw:public
+    ~msg:(C_hash.bundle_response_sign_bytes read) ~signature:read.signature);
+  let ids = List.map (fun bits -> Digestif.SHA256.(to_hex (of_raw_string bits))) read.tx_hashes in
+  match get (B.members ~hashes:ids read.txs_json) with
+  | [T.Budgeted received] when received = tx && get (S.read_order scope (T.request_wire (T.Budgeted received))) = tx -> id
+  | _ -> fail "wallet order changed across signed bundle"
+
+let test_ready_parent () =
+  let module K = Octra_core in
+  let module S = K.Store_irmin in
+  let run = Lwt_main.run in
+  Test_workspace.with_dir "ready_parent" (fun dir ->
+    let store = run (S.open_store (Filename.concat dir "store")) in
+    Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
+      run (S.set_meta store "height" "1");
+      let book = K.Ledger.load store and root = run (S.state_hash store) in
+      let ready = List.init 6 (fun n -> tx ~op_type:Transaction.ValidatorReady n) in
+      let inspect root txs check = run (K.State_preview.for_checks ~base_store:store ~base_ledger:book
+        ~epoch_id:2 ~root txs check) in
+      let never _ = fail "unverified parent reached worker" in
+      expect "Ready copied the account table" (inspect root ready (fun scoped ->
+        Lwt.return_ok (Option.is_none scoped)) = Ok true);
+      let batch ledger = K.Preverify_worker.run_many ~registered:false ~keyed:false ~strict:true
+        ~field_policy:K.Private_ledger.Unique_fields ?ledger ready |> Lwt.map Result.ok in
+      let prior = run (K.State_preview.with_state ~base_store:store ~base_ledger:book ~epoch_id:2
+        ~proposal_id:"ready" ~expected_prev_root:root (fun _ ledger -> batch (Some ledger))) in
+      let checked = inspect root ready batch in
+      expect "Ready receipts or order changed" (checked = prior && match checked with
+        | Ok {ready = items; skipped = []} -> List.map (fun (i : K.Preverify_worker.ready) ->
+          i.tx, i.receipt) items = List.map (fun tx -> tx, None) ready
+        | _ -> false);
+      List.iter (fun op_type ->
+        let inputs = ready @ [tx ~op_type 6] in
+        expect "proof did not use a detached ledger" (inspect root inputs (function
+          | Some scoped when scoped != book -> Lwt.return_error "proof refused"
+          | _ -> Lwt.return_ok ()) = Error "proof refused"))
+        Transaction.[EncryptOp; KeySwitch; CircleCall];
+      expect "incorrect Ready parent" (inspect (String.make 64 '0') ready never = Error "preview_state_changed");
+      book.dirty <- true;
+      expect "dirty Ready parent" (inspect root ready never = Error "ledger clone requires flushed accounts");
+      book.dirty <- false;
+      ignore (Result.get_ok (K.Ledger.begin_journal book));
+      expect "Ready during a journal" (inspect root ready never = Error "ledger clone requires no active journal");
+      ignore (Result.get_ok (K.Ledger.abort_journal book));
+      expect "head changed while checking Ready" (inspect root ready (fun _ ->
+        Lwt.map Result.ok (S.set_meta store "height" "2")) = Error "preview_state_changed")))
+
+let suite () =
+  test_ready_parent ();
   test_check_owner ();
   test_bundle_wait ();
   test_bundle_join ();
@@ -737,6 +890,9 @@ let () =
   test_shared_count ();
   test_shared_txs_byte_limit ();
   test_decode_and_parse_txs ();
+  test_fee_members ();
+  test_nonfinite_time ();
+  test_bundle_retry ();
   test_oversized_bundle_rejected ();
   test_summary_tick ();
   test_log_empty ();
@@ -750,3 +906,8 @@ let () =
   test_circle_isolation ();
   test_check_hash ();
   print_endline "status = pass test = bundle_cache"
+
+let () = match Array.to_list Sys.argv with
+  | [_] -> suite ()
+  | [_; "--order-id"; chain; domain] -> print_endline (read_wallet_member chain domain (Yojson.Safe.from_channel stdin))
+  | _ -> fail "expected a signed order or no arguments"

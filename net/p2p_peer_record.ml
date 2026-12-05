@@ -85,16 +85,16 @@ let put buf r =
 let get c =
   let got_proto = Oce1.get_u16 c in
   if got_proto <> proto then failwith "peer record proto mismatch";
-  let chain_id = Oce1.get_string_bounded ~max:max_chain_id_bytes c in
-  let node_id = Oce1.get_string_bounded ~max:max_node_id_bytes c in
-  let node_addr = Oce1.get_string_bounded ~max:max_node_addr_bytes c in
+  let chain_id = Oce1.get_string_limited ~max:max_chain_id_bytes c in
+  let node_id = Oce1.get_string_limited ~max:max_node_id_bytes c in
+  let node_addr = Oce1.get_string_limited ~max:max_node_addr_bytes c in
   let pubkey = Oce1.get_raw c 32 in
   let binary_hash = Oce1.get_hash32 c in
   let config_hash = Oce1.get_hash32 c in
-  let host = Oce1.get_string_bounded ~max:max_host_bytes c in
+  let host = Oce1.get_string_limited ~max:max_host_bytes c in
   let port = Oce1.get_u16 c in
-  let features = Oce1.get_list_bounded ~max:max_features
-    (Oce1.get_string_bounded ~max:max_feature_bytes) c in
+  let features = Oce1.get_list_limited ~max:max_features
+    (Oce1.get_string_limited ~max:max_feature_bytes) c in
   let ts = Oce1.get_u64 c in
   let signature = Oce1.get_sig64 c in
   if String.length node_id <> max_node_id_bytes then
@@ -111,7 +111,7 @@ let encode_list records =
   Oce1.encode (fun buf -> Oce1.put_list put buf records)
 
 let decode_list payload =
-  Oce1.decode (fun c -> Oce1.get_list_bounded ~max:max_records get c) payload
+  Oce1.decode (fun c -> Oce1.get_list_limited ~max:max_records get c) payload
 
 let endpoint r =
   Printf.sprintf "%s:%d" r.host r.port

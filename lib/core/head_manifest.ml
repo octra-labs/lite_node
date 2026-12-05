@@ -45,15 +45,20 @@ let read_file target prior =
         if count = 0 then failwith "HEAD shortened during read" else read (offset + count) in
     read 0;
     if read_bytes fd (Bytes.create 1) 0 1 <> 0 then failwith "HEAD grew during read";
-    let head = of_json (Bytes.to_string bytes) in
     Scope.close scope;
-    Present head)
+    Bytes.to_string bytes)
+
+let contents data_dir =
+  let target = path data_dir in
+  let prior = Unix.lstat target in
+  if prior.st_kind <> Unix.S_REG then failwith "HEAD is not a regular file";
+  read_file target prior
 
 let load_result data_dir =
   let target = path data_dir in
   try
     match Unix.lstat target with
-    | stat when stat.Unix.st_kind = Unix.S_REG -> read_file target stat
+    | stat when stat.Unix.st_kind = Unix.S_REG -> Present (of_json (read_file target stat))
     | _ -> Corrupt "HEAD is not a regular file"
     | exception Unix.Unix_error (Unix.ENOENT, _, _) -> Missing
   with

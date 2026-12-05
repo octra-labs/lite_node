@@ -84,6 +84,9 @@ type capability =
   | Transfer
   | Deploy
   | Fhe
+  | Emit
+  | Journal
+  | Stored_call
 
 type xcall = {
   pc : int;
@@ -116,14 +119,20 @@ let capability_name = function
   | Transfer -> "transfer"
   | Deploy -> "deploy"
   | Fhe -> "fhe"
+  | Stored_call -> "stored_call"
+  | Emit -> "emit"
+  | Journal -> "journal"
 
-let capability_of_name = function
+let capability_of_name ?(slots = false) = function
   | "view" -> Some View
   | "storage_read" -> Some Storage_read
   | "storage_write" -> Some Storage_write
   | "transfer" -> Some Transfer
   | "deploy" -> Some Deploy
   | "fhe" -> Some Fhe
+  | "stored_call" -> Some Stored_call
+  | "emit" when slots -> Some Emit
+  | "journal" when slots -> Some Journal
   | _ -> None
 
 let kind_of_name = function
@@ -1000,6 +1009,7 @@ let runtime_entry code =
   find 0
 
 let check
+    ?(slots = false)
     ?(max_steps = Program_limits.max_flow_steps)
     ?(facts = empty_facts)
     code =
@@ -1013,6 +1023,10 @@ let check
       match op with
       | Contract_vm.JDEST label -> Hashtbl.replace labels label pc
       | _ -> ()) code;
+    let unchanged left right =
+      if not slots then left = right
+      else left.regs = right.regs && left.consts = right.consts
+        && IntMap.equal ( = ) left.mem right.mem in
     let states = Array.make len None in
     let entry = runtime_entry code in
     let steps = ref 0 in
@@ -1056,7 +1070,7 @@ let check
                     | Some old ->
                       match merge target old target_env with
                       | Error error -> Error error
-                      | Ok joined when joined = old ->
+                      | Ok joined when unchanged joined old ->
                         add_targets queue targets
                       | Ok joined ->
                         states.(target) <- Some joined;

@@ -9,6 +9,7 @@ type outcome =
 
 type event =
   | Finalized of int64
+  | Table_changed of { epoch : int64; height : int64 }
   | Finalized_after of {
       epoch : int64;
       minimum : int64;

@@ -21,9 +21,9 @@ type deps = {
 type tx_deps = {
   gate : unit -> Private_gate.reject option;
   needs_legacy_audit : Transaction.t -> bool;
-  legacy_replay : string -> Octra_core.Pvac_legacy_public_replay.decision;
+  legacy_replay : Private_ledger.history_lookup;
   apply_tx :
-    ?legacy_public_replay:Octra_core.Pvac_legacy_public_replay.decision ->
+    ?history:Private_ledger.history_lookup ->
     Transaction.t ->
     Private_ledger.key_switch_outcome Lwt.t;
   reject_gate : Private_gate.reject -> unit Lwt.t;
@@ -39,9 +39,9 @@ type tx_deps = {
 type live_tx_args = {
   gate : unit -> Private_gate.reject option;
   needs_legacy_audit : Transaction.t -> bool;
-  legacy_replay : string -> Octra_core.Pvac_legacy_public_replay.decision;
+  legacy_replay : Private_ledger.history_lookup;
   apply_tx :
-    ?legacy_public_replay:Octra_core.Pvac_legacy_public_replay.decision ->
+    ?history:Private_ledger.history_lookup ->
     Transaction.t ->
     Private_ledger.key_switch_outcome Lwt.t;
   reject_gate : Private_gate.reject -> unit Lwt.t;
@@ -60,7 +60,7 @@ type live_ledger_tx_args = {
   math : bool;
   keyed : bool;
   cipher_mode : Octra_core.Rule_graph.mode;
-  legacy_replay : string -> Octra_core.Pvac_legacy_public_replay.decision;
+  legacy_replay : Private_ledger.history_lookup;
   gate : unit -> Private_gate.reject option;
   reject_gate : Private_gate.reject -> unit Lwt.t;
   record_rejected : Transaction.t -> string -> string -> unit;

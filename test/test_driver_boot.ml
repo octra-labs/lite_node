@@ -38,6 +38,7 @@ let reads () =
   D.{
     chain_id = "octra-test";
     get_epoch_json = (fun epoch -> Some (string_of_int epoch));
+    root_at = (fun _ -> failwith "unset root read");
     epoch_time = (fun epoch -> Some (float_of_int epoch));
     get_tx_by_txid = (fun txid -> Some (Int64.to_string txid, "tx"));
     read_receipts = (fun epoch -> [string_of_int epoch]);
@@ -49,15 +50,17 @@ let reads () =
   }
 
 let test_committed_reads_open () =
-  let guarded = S.committed_reads ~readable:(fun () -> true) (reads ()) in
+  let guarded = S.committed_reads ~readable:(fun () -> true) ~root_at:(fun n -> Some (string_of_int n)) (reads ()) in
   expect "epoch visible" (guarded.get_epoch_json 7 = Some "7");
+  expect "root visible" (D.epoch_root guarded 7L = Some "7");
   expect "time visible" (guarded.epoch_time 7 = Some 7.);
   expect "transaction visible" (guarded.get_tx_by_txid 7L = Some ("7", "tx"));
   expect "receipts visible" (guarded.read_receipts 7 = ["7"])
 
 let test_committed_reads_closed () =
-  let guarded = S.committed_reads ~readable:(fun () -> false) (reads ()) in
+  let guarded = S.committed_reads ~readable:(fun () -> false) ~root_at:(fun _ -> failwith "unreadable root") (reads ()) in
   expect "epoch hidden" (guarded.get_epoch_json 7 = None);
+  expect "root hidden" (D.epoch_root guarded 7L = None);
   expect "time hidden" (guarded.epoch_time 7 = None);
   expect "transaction hidden" (guarded.get_tx_by_txid 7L = None);
   expect "receipts hidden" (guarded.read_receipts 7 = []);
@@ -141,7 +144,7 @@ let update ~epoch members =
   get (V.make_weighted ~source_epoch:(Int64.pred epoch)
     ~activate_epoch:epoch (List.map fst members))
 
-let certificate ~chain ~epoch ~prev ~root members =
+let certificate ?parent ~chain ~epoch ~prev ~root members =
   let creator, _ = List.hd members in
   let header = T.{
     proto_version = proto_version_current;
@@ -151,7 +154,7 @@ let certificate ~chain ~epoch ~prev ~root members =
     proposed_state_root = root;
     tx_list_hash = Octra_consensus.C_engine.tx_list_hash_for_header [];
     receipt_root = H.receipt_root [];
-    parent_commit_hash = Octra_net.Hash_domain.nil_hash;
+    parent_commit_hash = H.parent_commit_hash_opt parent;
     creator_addr = creator.Octra_core.Validator_entry.address;
     txid_hi = 0L;
     ts = 1.;
@@ -163,7 +166,7 @@ let certificate ~chain ~epoch ~prev ~root members =
       validator = member.Octra_core.Validator_entry.address; signature = ""} in
     {vote with signature = Mirage_crypto_ec.Ed25519.sign ~key (H.vote_sign_bytes vote)}) members in
   T.{chain_id = chain; epoch_id = epoch; commit_round = 0;
-    header; proposal_id; precommits; parent_commit = None}
+    header; proposal_id; precommits; parent_commit = parent}
 
 let read path =
   let channel = open_in_bin path in
@@ -233,7 +236,7 @@ let test_health_time (deps : S.deps) (cert : T.finalize) =
   Store.begin_batch deps.chaindata;
   Store.set_epoch deps.chaindata header;
   Store.commit_batch deps.chaindata;
-  expect "health header stored" (Store.get_bound_epoch_header deps.chaindata height = Ok header);
+  expect "health header stored" (Store.checked_epoch_header deps.chaindata height = Ok header);
   expect "health header time" (S.health_head_time deps height = Some 42.);
   List.iter (fun (label, changed) ->
     expect label (S.health_head_time changed height = None))
@@ -253,7 +256,108 @@ let test_health_time (deps : S.deps) (cert : T.finalize) =
   index_header header;
   expect "health restored header time" (S.health_head_time deps height = Some 42.)
 
+let test_received_read (head : Octra_core.Head_manifest.t) =
+  let cached = ref (Some head) and row = ref None in
+  let readers = D.{current_epoch = (fun () -> head.epoch_id + 1); cached_head = (fun () -> !cached);
+    read_head_hash = (fun () -> fail "root query read live state"); get_epoch_json = (fun _ -> !row);
+    root_to_raw32 = (fun value -> if value = head.state_root then "root" else fail "unknown root")} in
+  let get source = (D.node_root_deps ?received:source readers).committed_epoch_root_raw in
+  expect "ordinary missing row disclosed a root" (get None head.epoch_id = None);
+  expect "received root differs" (get (Some head) head.epoch_id = Some "root");
+  expect "received root at another height" (get (Some head) (head.epoch_id - 1) = None);
+  row := Some "invalid";
+  expect "unexpected received row was ignored" (get (Some head) head.epoch_id = None);
+  row := None;
+  cached := Some {head with txid_hi = Int64.succ head.txid_hi};
+  expect "other cursor gave opening root" (get (Some head) head.epoch_id = None)
+
+let test_floor_clock (deps : S.deps) =
+  let module Store = Octra_core.Store_chaindata in
+  let module Head = Octra_core.Head_manifest in
+  let module Floor = Octra_core.History_floor in
+  let module Clock = Octra_consensus.Epoch_time in
+  Test_workspace.with_dir "floor-clock" (fun dir ->
+    let chain = "clock-test" and height = 17 in
+    let rules = Octra_core.Rule_graph.create ~chain_id:chain ~root_at:(fun _ -> Missing) in
+    let ledger = String.make 64 'a' and index = String.make 64 'b' in
+    let state_root = Octra_core.Epoch_index_commitment.folded_state_root ~ledger_state_root:ledger ~epoch_index_root:index in
+    let root = Digestif.SHA256.(to_raw_string (of_hex state_root)) in
+    let keys = members 1 in
+    let set = T.validator_set_for_epoch ~chain_id:chain ~epoch_id:17L (get (V.validator_set (update ~epoch:1L keys))) in
+    let final = certificate ~chain ~epoch:17L ~prev:(String.make 32 'a') ~root keys in
+    let floor = Floor.create ~rules:(Some rules) ~chain_id:chain ~epoch:height ~state_root ~ledger_state_root:ledger
+      ~txid_hi:0L ~config_hash:(String.make 64 'c') ~validator_set_hash:(Octra_node_runtime.Text.hash32_hex (C.validator_set_hash set))
+      ~epoch_index_hash:(String.make 64 'd') ~epoch_index_root:index
+      ~parent_commit:T.{certificate = certificate_of_finalize final; validator_set = set} |> get in
+    let head = Head.{schema_version; generation = 4; epoch_id = height; state_root; ledger_state_root = Some ledger;
+      irmin_commit = None; txid_hi = 0L; txlog_seg = None; txlog_off = None; epochlog_off = None; commit_id = "tip";
+      ts = 88.; quorum_cert_hash = None; epoch_index_hash = Some (Floor.epoch_index_hash floor); epoch_index_root = Some index} in
+    test_received_read head;
+    let db = Filename.concat dir "chaindata" in
+    let data = Store.open_chaindata ~rules db in
+    Fun.protect ~finally:(fun () -> Store.close data) (fun () -> Store.seed_history_floor data floor |> get);
+    let chaindata = Store.open_chaindata ~rules db in
+    Fun.protect ~finally:(fun () -> Store.close chaindata) (fun () ->
+      let cached = ref (Some head) in
+      let deps = {deps with rules; chain_id = chain; data_dir = dir; chaindata; cached_head = (fun () -> !cached);
+        state_readable = (fun () -> true); committed_head_epoch = (fun () -> height);
+        committed_epoch_root_raw = (fun _ -> None)} in
+      let readers = D.node_store_deps ~rules ~chain_id:chain ~chaindata ~data_dir:dir ~cached_head:deps.cached_head
+        ~root_to_raw32:deps.root_to_raw32 ~reward_source:(fun _ _ -> fail "clock read reward") ~lookup_bundle:(fun _ -> None) in
+      let check label at wanted =
+        expect ("driver clock differs: " ^ label) (readers.epoch_time at = wanted);
+        expect ("health clock differs: " ^ label) (S.health_head_time deps at = wanted) in
+      check "no durable HEAD" height None;
+      Head.atomic_write dir head;
+      check "signed time" height (Some 1.);
+      let previous = Option.get (readers.epoch_time height) in
+      expect "ready clock delayed" (Clock.delay_ms ~rule:Ready ~now:1.125 ~previous = 0L);
+      expect "uniform clock shortened" (Clock.delay_ms ~rule:Uniform ~now:1.125 ~previous = 9875L);
+      let checked rule entry = Clock.check_proposal ~rule ~kind:Fresh ~now:1.125
+        ~previous:(Some (get (Clock.of_seconds previous))) ~entry in
+      expect "ready entry refused" (checked Ready 1.125 = Ok 1125L);
+      expect "backward entry accepted" (Result.is_error (checked Ready 0.999));
+      expect "future entry accepted" (Result.is_error (checked Ready 6.25));
+      expect "uniform entry accepted" (Result.is_error (checked Uniform 1.125));
+      check "other height" (height + 1) None;
+      Head.atomic_write dir {head with epoch_index_hash = None; epoch_index_root = None};
+      check "disk differs" height None;
+      Head.atomic_write dir head;
+      cached := Some {head with state_root = String.make 64 'e'};
+      check "cache differs" height None;
+      cached := Some head;
+      expect "unreadable health time" (S.health_head_time {deps with state_readable = (fun () -> false)} height = None);
+      let epoch_hash = Floor.epoch_index_hash floor in
+      let set_hash hash = Store.set_epoch_index_commitment_direct chaindata ~epoch_id:height ~epoch_hash:hash ~root:index in
+      set_hash (String.make 64 'e');
+      check "index differs" height None;
+      set_hash epoch_hash;
+      check "restored index" height (Some 1.);
+      let entry = F.of_finalize final in
+      F.replace dir [entry];
+      check "matching finality" height (Some 1.);
+      F.replace dir [{entry with ts = 9.}];
+      check "different finality" height None;
+      Out_channel.with_open_bin (F.path dir) (fun ch -> output_string ch "{");
+      check "unreadable finality" height None;
+      F.replace dir [];
+      let log = Filename.concat db "epochlog/epochs.dat" in
+      let out = open_out_gen [Open_wronly; Open_append; Open_binary] 0o600 log in
+      Fun.protect ~finally:(fun () -> close_out out) (fun () -> output_char out 'x');
+      check "incomplete journal" height None;
+      Octra_core.Epochlog.truncate_to chaindata.epochlog ~offset:Octra_core.Epochlog.header_size;
+      check "restored journal" height (Some 1.);
+      ignore (Octra_core.Epochlog.append chaindata.epochlog
+        Octra_core.Epochlog.{empty_epoch_header with id = height; finalized_at = 19.});
+      check "unindexed journal row" height None;
+      Octra_core.Epochlog.truncate_to chaindata.epochlog ~offset:Octra_core.Epochlog.header_size;
+      Store.begin_batch chaindata;
+      Octra_core.Chaindata_index.buffer_epoch (Store.index chaindata) height "{}";
+      Store.commit_batch chaindata;
+      check "invalid stored row" height None))
+
 let test_health_providers (deps : S.deps) =
+  test_floor_clock deps;
   let chain = "octra-devnet-9871-cluster" in
   let activation = Option.get (Octra_consensus.C_quorum_policy.activation_for_chain chain) in
   let epoch = Int64.of_int activation.activation_epoch in
@@ -284,9 +388,14 @@ let test_health_providers (deps : S.deps) =
     ledger_state_root = None; irmin_commit = None; txid_hi = 0L;
     txlog_seg = None; txlog_off = None; epochlog_off = None; commit_id = "health";
     ts = 1.; quorum_cert_hash = None; epoch_index_hash = None; epoch_index_root = None} in
+  let other = deps.rules in
   let deps = {deps with chain_id = chain;
-    sync_validators = (fun () -> Ok current);
-    sync_exporters = (fun () -> Ok current);
+    opening_voters = None;
+    opening_parent = None;
+    opening_signer = None;
+    rules = Octra_core.Rule_graph.create ~chain_id:chain ~root_at:(fun _ -> Octra_core.Rule_graph.Missing);
+    snapshot = (fun () -> Ok Octra_node_runtime.Sync_cert.{chain; config = String.make 64 'c';
+      rules = None; validators = current; exporters = current});
     current_epoch = ref (height + 2);
     finality = Octra_node_runtime.Consensus_finality_state.(callbacks (create ()));
     p2p_refs = {deps.p2p_refs with consensus_validator_set = ref current;
@@ -303,6 +412,8 @@ let test_health_providers (deps : S.deps) =
        && C.validator_set_hash record.validator_set = C.validator_set_hash historical
      | J.Missing | J.Invalid _ -> false);
   expect_health_set "health committed historical set" deps epoch historical;
+  expect "health used rules of another network"
+    (S.health_root_set {deps with rules = other} epoch = None);
   test_health_refusals deps epoch;
   let guarded = {deps with committed_head_epoch = (fun () -> fail "health invalid epoch read")} in
   List.iter (fun at ->
@@ -316,13 +427,29 @@ let test_health_providers (deps : S.deps) =
 exception Driver_ready
 exception Store_stopped
 
-let test_boot_set ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = false) ?(range = false)
-    ?(root_retry = false) ?(health = false) ?(seatless = false)
-    ?(mark_here = false) ?(old_vote = false) ?wal_round relief =
+let boot_rules timed =
+  let module G = Octra_core.Rule_graph in
+  let chain_id = "octra-mainnet" and anchor = String.make 64 'a' in
+  let root_at epoch = if epoch = 42 then G.Root anchor else G.Missing in
+  let plan = G.{anchor_epoch = 42; activation_epoch = 43; anchor_state_root = anchor} in
+  let names = ["validator_quorum"; "stake"; "seatless"; "math"; "standard"; "proof_key"; "cipher_migration"] in
+  let rows = G.startup_checks (G.create ~chain_id ~root_at) |> List.map (fun (row : G.check) ->
+    row.name, if List.mem row.name names || timed && row.name = "epoch_time" then Some plan else None) in
+  let table_hash = if timed then "564bedf3c187019e93b3780dfb1424f061d3395750b3876ceb6e1508982b26fd"
+    else "c1cb0c74d3cf8439c1356f91ea882127d25128a734403da09f76288b962a4730" in
+  G.open_table ~chain_id ~root_at ~table_hash rows ~round_epoch:(Some 43L) |> get
+
+let test_boot_set ?weights ?(at = 44L) ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = false) ?(range = false)
+    ?opening_health ?(root_retry = false) ?(health = false) ?(seatless = false) ?(timed = false)
+    ?graph ?(mark_here = false) ?(old_vote = false) ?wal_round relief =
   let module N = Octra_node_runtime in
   let module Driver = Octra_consensus.C_driver in
-  let chain = if relief || seatless then "octra-devnet-9871-cluster" else "boot-set" in
-  let epoch = if seatless then
+  let assigned = Option.is_some weights in
+  let seatless = seatless || assigned in
+  let chain = if assigned then "octra-mainnet" else if seatless || relief then "octra-devnet-9871-cluster" else "boot-set" in
+  let rules = if assigned then Option.value graph ~default:(boot_rules timed) else Octra_core.Rule_graph.create ~chain_id:chain
+    ~root_at:(fun _ -> Octra_core.Rule_graph.Missing) in
+  let epoch = if assigned then at else if seatless then
       let activation = Option.get (Octra_consensus.C_quorum_policy.seatless_activation_for_chain chain) in
       Int64.succ (Int64.of_int activation.activation_epoch)
     else if relief then 1_614_505L else 12L in
@@ -330,13 +457,17 @@ let test_boot_set ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = fal
     {member with Octra_core.Validator_entry.weight = Z.one}, key) keys in
   let start = if wal then epoch else Int64.succ epoch in
   let active_epoch = if relief || ahead then Int64.add epoch 8L else epoch in
-  let old_keys = if relief then
+  let old_keys = match weights with
+    | Some (values, _) -> List.mapi (fun i weight ->
+      let member, key = List.nth (members 21 @ members 25) i in
+      {member with Octra_core.Validator_entry.weight = Z.of_int weight}, key) values
+    | None -> if relief then
       List.map (fun (member, key) ->
         {member with Octra_core.Validator_entry.weight = Z.one}, key)
         (members 21 @ members 25)
       |> List.filteri (fun index _ -> index < seats)
     else if seatless then equal (members 21) else members 21 in
-  let keys = if ahead then old_keys
+  let keys = if ahead || assigned then old_keys
     else if relief then List.filteri (fun index _ -> index < seats - 1) old_keys
     else if seatless then equal (members 25) else members 25 in
   let old = update ~epoch:1L old_keys in
@@ -346,7 +477,7 @@ let test_boot_set ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = fal
   let next_votes = T.validator_set_for_epoch ~chain_id:chain ~epoch_id:start next_set in
   let head = ref (Int64.to_int (Int64.pred epoch)) in
   let active = ref (Some (V.to_string old)) in
-  let pending = ref (Some (V.to_string next)) in
+  let pending = ref (if assigned then None else Some (V.to_string next)) in
   let root = String.make 32 'a' in
   let data_dir = Test_workspace.unique_dir "boot-set" in
   let store = Lwt_main.run (Octra_core.Store_irmin.open_store
@@ -369,12 +500,20 @@ let test_boot_set ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = fal
         epoch_index_hash = None; epoch_index_root = Some index} in
       Some manifest, Digestif.SHA256.(to_raw_string (of_hex state_root))
     end in
+    let local_epoch = Int64.of_int !head in
+    let prior = if assigned then Some (certificate ~chain ~epoch:(Int64.pred local_epoch)
+      ~prev:(String.make 32 'q') ~root:(String.make 32 'p') old_keys) else None in
+    let parent = Option.map (fun final -> T.{certificate = certificate_of_finalize final;
+      validator_set = old_set}) prior in
+    let committed = certificate ?parent ~chain ~epoch:local_epoch ~prev:(String.make 32 'p') ~root old_keys in
     if seatless then begin
-      let committed = certificate ~chain ~epoch:(Int64.of_int !head)
-        ~prev:(String.make 32 'p') ~root old_keys in
+      Option.iter (fun (final : T.finalize) ->
+        J.persist_certificate data_dir ~validator_set:old_set final;
+        J.persist_bundle ~rules data_dir final J.{tx_hashes = []; txs = []; receipts_json = []};
+        J.promote_applied ~rules data_dir ~epoch:final.epoch_id ~state_root:final.header.proposed_state_root) prior;
       J.persist_certificate data_dir ~validator_set:old_set committed;
-      J.persist_bundle data_dir committed J.{tx_hashes = []; txs = []; receipts_json = []};
-      J.promote_applied data_dir ~epoch:committed.epoch_id ~state_root:root;
+      J.persist_bundle ~rules data_dir committed J.{tx_hashes = []; txs = []; receipts_json = []};
+      J.promote_applied ~rules data_dir ~epoch:committed.epoch_id ~state_root:root;
       F.write data_dir (F.of_finalize committed)
     end;
     let cert = certificate ~chain ~epoch ~prev:root
@@ -395,7 +534,7 @@ let test_boot_set ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = fal
         | Relief.Apply mark -> mark
         | Relief.Refuse reason -> fail reason
         | Relief.Wait -> fail "relief not available" in
-      let source saved = A.{getenv = (fun _ -> None); chain_id = chain;
+      let source saved = A.{rules = None; getenv = (fun _ -> None); chain_id = chain;
         current_height = (fun () -> height);
         active_raw = (fun () -> !active); pending_raw = (fun () -> !pending);
         relief = (fun _ -> Ok (Some saved))} in
@@ -427,7 +566,7 @@ let test_boot_set ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = fal
       ignore (get (Octra_consensus.C_relief_log.keep
         (Octra_consensus.C_relief_log.disk ~data_dir) mark))
     end;
-    if not wal && not health then begin
+    if not wal && not health && not assigned then begin
       J.persist_certificate data_dir ~validator_set:next_votes cert;
       J.persist_bundle data_dir cert J.{tx_hashes = []; txs = []; receipts_json = []};
       F.write data_dir (F.of_finalize cert)
@@ -445,8 +584,11 @@ let test_boot_set ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = fal
       env_int = (fun _ value -> value);
       data_dir;
       chain_id = chain;
-      sync_validators = (fun () -> Ok old_set);
-      sync_exporters = (fun () -> Ok old_set);
+      snapshot = (fun () -> Result.map (fun set -> N.Sync_cert.{chain; config = String.make 64 'c';
+        rules = Some rules; validators = set; exporters = set}) (Octra_bootstrap.Sync_anchor.encoded_validator_set old_set));
+      opening_voters = (if assigned then Some old_set else None);
+      opening_parent = None;
+      opening_signer = None;
       store;
       chaindata;
       consensus_mode = true;
@@ -459,7 +601,8 @@ let test_boot_set ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = fal
         priv = Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets key)};
       p2p_refs = {consensus_config_hash = ref "";
         consensus_validator_set = p2p_set; scheduled_validator_set = scheduled;
-        set_swarm = ignore};
+        set_swarm = (fun _ -> if assigned then
+          expect "initial peer weights differ" (T.same_voting_set !p2p_set old_set))};
       current_epoch = ref (Int64.to_int epoch);
       consensus_finalized = finalized;
       catchup_active = ref false;
@@ -470,7 +613,7 @@ let test_boot_set ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = fal
       on_driver = (fun _ -> raise Driver_ready);
       proposal_state = N.Consensus_proposal_state.create ();
       proposal_bundles = bundles;
-      bundle_runtime = N.Consensus_bundle_cache.node_runtime bundles;
+      bundle_runtime = N.Consensus_bundle_cache.node_runtime ~rules bundles;
       proposal_limits = N.Consensus_proposal.limits
         ~max_txs:10 ~max_bytes:1000 ~max_ou:(Z.of_int 1000);
       current_round = (fun () -> 0);
@@ -493,7 +636,10 @@ let test_boot_set ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = fal
       build_preverify = N.Consensus_preverify_role.build no_work;
       validate_preverify = N.Consensus_preverify_role.validate no_work;
       proposal_preview = (fun ?catch_exn:_ _ -> fail "unexpected preview");
+      rules;
+      method_preview = (fun _ -> fail "unexpected method vote");
       prepare_at = (fun _ -> Ok None);
+      proposal_fees = Octra_core.Fee_state.block store;
       apply_catchup_record = (fun _ -> fail "unexpected apply");
       catchup_base_eic = (fun () -> "");
       next_txid = (fun () -> 1L);
@@ -524,7 +670,23 @@ let test_boot_set ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = fal
       exit_error = (fun () -> raise Store_stopped);
       exit_refused = (fun () -> raise Store_stopped);
     } in
-    if health then test_health_providers deps
+    if assigned then begin
+      let env = function "OCTRA_ADVERTISE_HOST" -> Some "127.0.0.1"
+        | "OCTRA_PEERS" -> Some "127.0.0.1:2" | _ -> None in
+      let local = get (Lwt_main.run (Octra_net.P2p_advertise.read ~env ~listen_port:deps.consensus_port)) in
+      (try S.run ~local deps; fail "assigned driver missing" with Driver_ready -> ());
+      let driver = Option.get !driver_ref in
+      let expected = if epoch < 43L then Octra_consensus.C_quorum_policy.Prior else Octra_consensus.C_quorum_policy.Stake in
+      expect "driver ignored assigned quorum" (Octra_consensus.C_quorum_policy.select driver.policy epoch = expected);
+      let open Octra_consensus.Epoch_time in
+      expect "started driver ignored clock table" (List.map (fun epoch_id -> driver.time_for ~epoch_id)
+        [42L; 43L; 44L] = (if timed then [Historical; Ready; Ready] else [Historical; Historical; Historical]));
+      expect "peer set differs from funded weights" (T.same_voting_set !p2p_set old_set);
+      expect "engine set differs from funded weights" (T.same_voting_set driver.engine.vs old_set);
+      let _, check = Option.get weights in
+      check deps driver old_set committed old_keys
+    end else if Option.is_some opening_health then Option.iter (fun check -> check deps) opening_health
+    else if health then test_health_providers deps
     else if root_retry then begin
       let module Mark = N.Sync_mark in
       let need = N.Sync_need.root ~head:!head ~epoch:(Int64.to_int epoch) in
@@ -708,8 +870,8 @@ let test_boot_set ?(seats = 8) ?(ahead = false) ?(wal = false) ?(recovered = fal
          = C.validator_set_hash old_set)
     end;
     if not wal then begin
-      let saved = get (S.pending_runtime deps
-        (fun _ ~target_epoch:_ ~reason:_ -> fail "unexpected catchup") ~epoch:start) in
+      let runtime = S.pending_runtime deps (fun _ ~target_epoch:_ ~reason:_ -> fail "unexpected catchup") in
+      let saved = get (runtime.threshold start) in
       let peers count = if seatless then next_votes.validators
           |> List.filteri (fun index _ -> index < count)
           |> List.map (fun member -> member.T.address)
@@ -901,10 +1063,36 @@ let test_journal_set () =
   let head = ref 11 in
   let active = ref (Some (V.to_string old)) in
   let pending = ref (Some (V.to_string next)) in
-  let anchor = A.{getenv = (fun _ -> None); chain_id = chain;
+  let anchor = A.{rules = None; getenv = (fun _ -> None); chain_id = chain;
     current_height = (fun () -> Int64.of_int !head);
     active_raw = (fun () -> !active); pending_raw = (fun () -> !pending);
     relief = (fun _ -> Ok None)} in
+  let opening = get (V.validator_set (update ~epoch:1L (members 9))) in
+  let assigned = {anchor with getenv = (fun _ -> fail "assigned roster read local settings")} in
+  let initial = {assigned with active_raw = (fun () -> None); pending_raw = (fun () -> None)} in
+  let cfg = Octra_node_runtime.Validator_config.from_opening ~policy:None ~chain_id:chain
+    ~current_height:11L ~chain_pending_entries:[] opening in
+  expect "opening weights changed" (T.same_voting_set cfg.stake_vs opening && opening.weighted);
+  let check source epoch set =
+    expect "assigned voting set differs" (C.validator_set_hash (get (A.expected_set ~opening source ~epoch))
+      = C.validator_set_hash set) in
+  check initial 11L (T.validator_set_for_epoch ~chain_id:chain ~epoch_id:11L opening);
+  check assigned 11L old_set;
+  check assigned 12L next_set;
+  expect "opening stake differs" (get (A.stake_set ~opening initial ~epoch:11L) = opening);
+  expect "opening replaced active stake" (get (A.stake_set ~opening assigned ~epoch:11L) = get (V.validator_set old));
+  expect "opening replaced scheduled stake" (get (A.stake_set ~opening assigned ~epoch:12L) = get (V.validator_set next));
+  let boundary = {initial with rules = Some (boot_rules false); chain_id = "octra-mainnet"} in
+  expect "opening stake used before assignment"
+    (A.stake_set ~opening boundary ~epoch:42L = Error "opening validator set precedes its assignment");
+  let past epoch = {boundary with current_height = (fun () -> 42L);
+    active_raw = (fun () -> Some (V.to_string (update ~epoch (members 1))))} in
+  expect "opening replaced historical weights"
+    (get (A.stake_set ~opening (past 1L) ~epoch:42L) = get (V.validator_set old));
+  expect "later roster used in earlier history"
+    (A.stake_set ~opening (past 42L) ~epoch:41L = Error "historical validator set is missing");
+  expect "invalid active roster accepted" (Result.is_error
+    (A.expected_set ~opening {assigned with active_raw = (fun () -> Some "invalid")} ~epoch:11L));
   let selected epoch = A.expected_set anchor ~epoch in
   expect "old epoch retains old set"
     (C.validator_set_hash (get (selected 11L)) = C.validator_set_hash old_set);
@@ -937,6 +1125,7 @@ let test_journal_set () =
     head_epoch = (fun () -> !head);
     root_at_epoch = (fun epoch -> if epoch = 12 then Some root else None);
     current_root = (fun () -> Some prev);
+    parent_root = (fun r -> Ok r.finalize.header.prev_state_root);
     write_finality = (fun value -> record "finality"; F.write base (F.of_finalize value));
     store_finalized = (fun ~epoch ~validator_set value ->
       expect "stored certificate epoch" (epoch = 12 && value = cert);
@@ -1041,7 +1230,7 @@ let test_anchor_epoch () =
   let epoch = Int64.of_int activation.activation_epoch in
   let active = update ~epoch:1L (members 1) in
   let stake = get (V.validator_set active) in
-  let source = A.{getenv = (fun _ -> None); chain_id = chain;
+  let source = A.{rules = None; getenv = (fun _ -> None); chain_id = chain;
     current_height = (fun () -> Int64.pred epoch);
     active_raw = (fun () -> Some (V.to_string active));
     relief = (fun _ -> Ok None);
@@ -1119,7 +1308,7 @@ let test_eviction_metadata () =
     ~offenders:witness.offenders forged_source) in
   expect "persistent pending trusted self declared source"
     (Result.is_error (bind epoch (Some active) (Some forged)));
-  let source_at head active pending = A.{getenv = (fun _ -> None); chain_id = chain;
+  let source_at head active pending = A.{rules = None; getenv = (fun _ -> None); chain_id = chain;
     current_height = (fun () -> head); active_raw = (fun () -> Some (V.to_string active));
     pending_raw = (fun () -> pending); relief = (fun _ -> Ok None)} in
   expect "anchor lost trusted eviction target"
@@ -1249,7 +1438,7 @@ let test_eviction_relief_source () =
     let waiting = get (bind ~eviction_source:resolve ()) in
     expect "authenticated relief eviction was not scheduled"
       ((Option.get waiting.scheduled_driver_config).eviction = exact.eviction);
-    let anchor = A.{getenv = (fun _ -> None); chain_id = chain;
+    let anchor = A.{rules = None; getenv = (fun _ -> None); chain_id = chain;
       current_height = (fun () -> epoch);
       active_raw = (fun () -> Some (V.to_string raw_active));
       pending_raw = (fun () -> Some (V.to_string exact));
@@ -1553,7 +1742,7 @@ let test_relief_set_epoch () =
     expect "Boot collector omitted due plan epoch"
       (S.validator_set_epoch ~height:later.activate_epoch restored
         = Some (if plan = None then exact.activate_epoch else later.activate_epoch));
-    let anchor = A.{getenv = (fun _ -> None); chain_id = chain;
+    let anchor = A.{rules = None; getenv = (fun _ -> None); chain_id = chain;
       current_height = (fun () -> !head);
       active_raw = runtime.read_active_validator_meta;
       pending_raw = runtime.read_pending_validator_meta;
@@ -1583,7 +1772,7 @@ let test_relief_set_epoch () =
     | Relief.Refuse reason -> fail reason
     | Relief.Wait -> fail "current relief proof is missing" in
   ignore (get (Log.keep relief_log current_mark));
-  let current_anchor = A.{getenv = (fun _ -> None); chain_id = chain;
+  let current_anchor = A.{rules = None; getenv = (fun _ -> None); chain_id = chain;
     current_height = (fun () -> !head);
     active_raw = (fun () -> Some (V.to_string exact));
     pending_raw = (fun () -> Some (V.to_string later));
@@ -1716,7 +1905,7 @@ let test_relief_entry_epoch () =
         (T.same_voting_set start.view.active_vs target && T.same_voting_set start.view.stake_vs target);
       if at < future.activate_epoch then expect "HEAD recovery dropped proven relief pending"
         (Option.is_some start.view.scheduled_validator_set_config);
-      let anchor = A.{getenv = (fun _ -> None); chain_id = chain;
+      let anchor = A.{rules = None; getenv = (fun _ -> None); chain_id = chain;
         current_height = runtime.current_height;
         active_raw = runtime.read_active_validator_meta;
         pending_raw = runtime.read_pending_validator_meta;
@@ -1885,8 +2074,8 @@ let test_recovery_faults () =
     delete_pending_commit = (fun ~epoch_id:_ ~round:_ -> incr deleted);
     restore_pending = (fun _ -> P.Legacy);
   } in
-  let run deps = Lwt_main.run (P.run_once deps ~validator_count:4
-    ~reached:(fun matched -> List.length matched >= 3) ~level:"3") in
+  let run deps = Lwt_main.run (P.run_once deps ~threshold:(fun _ ->
+    Ok P.{validator_count = 4; reached = (fun matched -> List.length matched >= 3); level = "3"})) in
   expect "missing peers stop startup" (not (run base) && !queried = 1 && !deleted = 0);
   List.iter (fun deps ->
     queried := 0;
@@ -1895,7 +2084,11 @@ let test_recovery_faults () =
     [{base with read_pending_commits = (fun () -> raise (Sys_error "disk"))};
      {base with read_pending_commits = (fun () -> [{record with epoch_id = 12}])};
      {base with restore_pending = (fun _ -> P.Invalid "bad vote")}];
-  expect "valid stored lock cannot resume" (run {base with restore_pending = (fun _ -> P.Restored)});
+  let missing _ = Error "missing recovery set" in
+  let resume deps = Lwt_main.run (P.run_once deps ~threshold:missing) in
+  expect "unknown recovery set queried peers" (try ignore (resume base); false with
+    | P.Store_fault reason -> reason = "missing recovery set" && !queried = 0 && !deleted = 0);
+  expect "valid stored lock cannot resume" (resume {base with restore_pending = (fun _ -> P.Restored)});
   let voters = T.make_validator_set (List.init 4 (fun index ->
     T.{address = "member" ^ string_of_int index; pubkey = String.make 32 (Char.chr index)})) in
   let root = String.make 32 '\000' in
@@ -1907,10 +2100,10 @@ let test_recovery_faults () =
       query_epoch_root = (fun ~epoch_id:_ -> Lwt.return (List.init count (fun index -> reply (index + 1))));
       run_catchup_to_target = (fun ~target_epoch:_ ~reason:_ -> incr caught; head := 11; Lwt.return_unit);
       delete_pending_commit = (fun ~epoch_id:_ ~round:_ -> incr removed)} in
-    let released = Lwt_main.run (P.run_once deps ~validator_count:voters.n
-      ~reached:(T.promise_at ~chain_id:"boot-set" ~epoch_id:11L voters)
-      ~level:(Octra_consensus.C_measure.promise_text
-        (T.space ~chain_id:"boot-set" ~epoch_id:11L voters))) in
+    let threshold epoch_id = Ok P.{validator_count = voters.n;
+      reached = T.promise_at ~chain_id:"boot-set" ~epoch_id voters;
+      level = Octra_consensus.C_measure.promise_text (T.space ~chain_id:"boot-set" ~epoch_id voters)} in
+    let released = Lwt_main.run (P.run_once deps ~threshold) in
     released, !caught, !removed in
   expect "voter set differs" (voters.n = 4 && voters.quorum = 3);
   expect "two matching peers did not start recovery" (promised 2 = (true, 1, 1));
@@ -1982,6 +2175,27 @@ let test_health_poll delayed error contained =
   Lwt_main.run (Health.poll_step next);
   expect "poll failure contaminated next ahead" (!streak = 1)
 
+let test_health_stop recovering =
+  let module Driver = Octra_consensus.C_driver in
+  let driver = pending_driver ~activation:4L ~head:(ref 2L) ~pending:(ref None)
+    ~on_finalized:(fun ~validator_set:_ _ -> Lwt.return_unit) (members 4) in
+  let events = ref [] in
+  let emit event = events := event :: !events in
+  let deps = health_launch emit (fun () -> Lwt.return_unit) in
+  let joined, release = Lwt.wait () in
+  let wait () =
+    Lwt.finalize (fun () -> fst (Lwt.task ())) (fun () -> emit "closing"; joined) in
+  let deps = if recovering then {deps with pending_recovery = (fun () -> Lwt.map (fun () -> true) (wait ()))}
+    else {deps with poll_loop = wait} in
+  Health.launch ~own:(Driver.run_health driver) deps;
+  let first = Driver.stop driver in
+  let again = Driver.stop driver in
+  expect "health worker still running" (List.mem "closing" !events);
+  expect "driver skipped health cleanup" (Lwt.is_sleeping first && Lwt.is_sleeping again);
+  Lwt.wakeup release ();
+  Lwt_main.run (Lwt.join [first; again]);
+  expect "health started after stop" (List.mem "start" !events <> recovering)
+
 let test_health_start_success () =
   let events = ref [] and escaped = ref [] in
   let emit event = events := event :: !events in
@@ -2026,10 +2240,8 @@ let test_health_launch_scope delayed recovery =
         (List.rev !events = if recovery then ["hold"; "recover"]
           else ["hold"; "recover"; "start"]))
 
-let test_health_reset_link () =
+let health_node state catchup =
   let module N = Octra_node_runtime in
-  let state = N.Consensus_runtime_state.create () in
-  let catchup = ref true in
   let unused label = fail ("unexpected " ^ label) in
   let repair : Health.fork_repair_runtime = {
     committed_head_epoch = (fun () -> unused "repair head");
@@ -2073,7 +2285,139 @@ let test_health_reset_link () =
     voting = (fun () -> false);
     finality = N.Consensus_finality_state.(callbacks (create ()));
   } in
-  let health = Health.node_driver_health_deps node in
+  node
+
+let probe_head (deps : S.deps) driver record =
+  let open Lwt.Syntax in
+  let module Wire = Octra_consensus.C_codec in
+  let module Sync = Octra_bootstrap.State_sync in
+  let epoch = record.Wire.epoch_id in
+  let head = Int64.to_int epoch - 1 in
+  let base = record.prev_state_root in
+  let range = ref 0 and announced = ref 0 and target = ref None in
+  let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  let* () = Lwt_unix.bind socket (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) in
+  Lwt_unix.listen socket 4;
+  let port = match Lwt_unix.getsockname socket with Unix.ADDR_INET (_, n) -> n | _ -> fail "probe port" in
+  let url = Printf.sprintf "http://127.0.0.1:%d" port in
+  let callback _ request _ =
+    let uri = Cohttp.Request.uri request in
+    let reply = match Uri.path uri with
+      | "/state-sync/head" ->
+        incr announced;
+        `Assoc ["head_epoch", `String (Int64.to_string epoch);
+          "state_root", `String (Octra_node_runtime.Text.hash32_hex record.state_root)]
+      | "/state-sync/range" when Uri.get_query_param uri "from_epoch" = Some (Int64.to_string epoch) ->
+        incr range;
+        Sync.range_response ~head:None ~from_epoch:epoch ~max_epochs:1 (`Ok ([record], None))
+      | _ -> `Null in
+    Cohttp_lwt_unix.Server.respond_string ~status:`OK ~body:(Yojson.Safe.to_string reply) () in
+  let stop, wake = Lwt.wait () in
+  let server = Cohttp_lwt_unix.Server.create ~stop ~mode:(`TCP (`Socket socket))
+    (Cohttp_lwt_unix.Server.make ~callback ()) in
+  Lwt.finalize (fun () ->
+    let root_at h = if h = head then Some base else None in
+    let lagging = {deps with committed_head_epoch = (fun () -> head); committed_epoch_root_raw = root_at} in
+    let node = health_node deps.runtime_state (ref false) in
+    let node = {node with root_set = S.health_root_set lagging; head_time = S.health_head_time lagging;
+      getenv = (function "OCTRA_JOIN_RPC" -> Some url | _ -> None);
+      normalize_next_epoch_for_head = (fun ~source:_ -> ());
+      committed_head_epoch = lagging.committed_head_epoch; current_epoch = (fun () -> head + 1);
+      read_local_root_raw = (fun () -> Lwt.return base); committed_epoch_root_raw = root_at;
+      probe_range = (fun _ -> Lwt.return_unit);
+      run_catchup_to_target = (fun _ ~target_epoch ~reason -> target := Some (target_epoch, reason); Lwt.return_unit)} in
+    let* () = Health.run_driver_probe (Health.node_driver_health_deps node).probe driver in
+    expect "missing HTTP proof request" (!announced = 1 && !range > 0);
+    Lwt.return !target)
+    (fun () -> Lwt.wakeup_later wake (); server)
+
+let check_pending_weights (deps : S.deps) driver keys =
+  let module P = Octra_node_runtime.Consensus_pending_commit_recovery in
+  let module W = Octra_core.Wal in
+  let module D = Octra_consensus.C_driver in
+  let root = String.make 32 'r' and head = ref 0 and caught = ref [] in
+  let runtime = S.pending_runtime deps (fun _ ~target_epoch ~reason ->
+    caught := (target_epoch, reason) :: !caught; Lwt.return_unit) |> P.node_driver_runtime in
+  let base = P.deps_of_driver_runtime runtime driver in
+  let address i = (fst (List.nth keys i)).Octra_core.Validator_entry.address in
+  let check epoch indices different should level =
+    let id = Int64.of_int epoch in
+    head := epoch - 1;
+    caught := [];
+    let record = W.{epoch_id = epoch; round = 0; proposal_id = "saved";
+      proposed_state_root = Octra_node_runtime.Text.hash32_hex root; txid_hi = 0L; ts = 1.;
+      validator_addr = address 0; proposal_b64 = None; vote_b64 = None;
+      tx_hashes = []; txs_json = []; receipts_json = []} in
+    W.write_pending_commit deps.data_dir record;
+    let replies = List.map (fun i -> D.{responder_addr = address i; responder_head_epoch = id;
+      state_root = Some (if Some i = different then String.make 32 's' else root)}) indices in
+    let recovery = {base with head_epoch = (fun () -> !head); query_epoch_root = (fun ~epoch_id ->
+      expect "wrong recovery query epoch" (epoch_id = id); Lwt.return replies)} in
+    let run recovery = Lwt_main.run (P.run_once recovery ~threshold:runtime.threshold) in
+    expect "recovery advanced without a new head" (not (run recovery));
+    expect "recovery weight at saved epoch" (!caught = if should then [id, "pending_commit_recovery"] else []);
+    expect "recovery threshold text" ((get (runtime.threshold id)).level = level);
+    expect "unapplied record was removed" (W.read_pending_commits deps.data_dir = [record]);
+    if should then begin
+      let advance ~target_epoch ~reason =
+        head := Int64.to_int target_epoch; base.run_catchup_to_target ~target_epoch ~reason in
+      expect "advanced recovery kept the record"
+        (run {recovery with run_catchup_to_target = advance} && W.read_pending_commits deps.data_dir = [])
+    end else W.delete_pending_commit deps.data_dir epoch 0 in
+  List.iter (fun (epoch, assigned) ->
+    let level = if assigned then "34" else "4" in
+    check epoch [0; 2] None assigned level;
+    check epoch [2; 3; 4; 5] None (not assigned) level;
+    check epoch [0; 0] None false level;
+    check epoch [0; 2] (Some 2) false level) [42, false; 43, true; 44, true]
+
+let check_heads indices accepts (deps : S.deps) driver set (final : T.finalize) keys =
+  let module Driver = Octra_consensus.C_driver in
+  let module Wire = Octra_consensus.C_codec in
+  let header = final.header in
+  let members = List.map (fun ((entry : Octra_core.Validator_entry.member), _) ->
+    T.{reward_address = entry.address; reward_public_key = Some entry.pubkey; reward_weight = entry.weight}) keys in
+  let source = get (Octra_consensus.C_reward_source.validate T.{reward_members = members;
+    reward_proposer_addr = header.creator_addr; reward_proposer_public_key = T.pubkey_of_addr set header.creator_addr}) in
+  let run votes expected =
+    let proof = {final with precommits = votes} in
+    let record = Wire.{epoch_id = final.epoch_id; prev_state_root = header.prev_state_root;
+      state_root = header.proposed_state_root; tx_list_hash = header.tx_list_hash; tx_hashes = [];
+      txs_json = []; receipts_json = []; receipt_root = header.receipt_root; epoch_ts = header.ts;
+      creator_addr = header.creator_addr; commit_round = final.commit_round; reward_source = Some source;
+      finality = Some {validator_set = set; finalize = proof}} in
+    let seen = ref None in
+    driver.Driver.finality_proof_needed := true;
+    driver.on_finality_proof <- (fun used received -> seen := Some (used, received); Lwt.return_false);
+    Lwt_main.run (Driver.accept_finality_proof driver proof);
+    expect "driver signed weight differs" (!seen = (if expected then Some (set, proof) else None));
+    let checked = S.range_qcs deps [record] in
+    expect "range signed weight differs" (if expected then checked = Ok [record] else Result.is_error checked);
+    if expected then begin
+      let cursor = ref 1L in
+      let moving = {deps with next_txid = (fun () -> !cursor)} in
+      let verify = S.range_qcs moving in
+      cursor := 2L;
+      expect "pending range cursor changed" (verify [record] = Ok [record]);
+      expect "new range reused prior cursor" (Result.is_error (S.range_qcs moving [record]));
+      let changed = List.map (fun member -> member, Z.one) set.validators
+        |> T.make_weighted_validator_set |> get in
+      let wrong = {record with finality = Some {validator_set = changed; finalize = proof}} in
+      expect "missing range proof accepted" (Result.is_error (S.range_qcs deps [{record with finality = None}]));
+      expect "wrong range set accepted" (Result.is_error (S.range_qcs deps [wrong]))
+    end;
+    let target = Lwt_main.run (probe_head deps driver record) in
+    expect "HTTP signed weight differs"
+      (target = if expected then Some (proof.epoch_id, "attestation_secondary") else None)
+  in
+  if not accepts then run final.precommits true;
+  run (List.filteri (fun index _ -> List.mem index indices) final.precommits) accepts
+
+let test_health_reset_link () =
+  let module N = Octra_node_runtime in
+  let state = N.Consensus_runtime_state.create () and catchup = ref true in
+  let unused label = fail ("unexpected " ^ label) in
+  let health = Health.node_driver_health_deps (health_node state catchup) in
   let runtime : Health.consensus_driver_runtime = {
     sleep = (fun _ -> unused "sleep");
     state = {catchup; quarantine = N.Consensus_runtime_state.quarantine_active_ref state};
@@ -2117,6 +2461,8 @@ let test_health_errors () =
     "cancel", Lwt.Canceled, false;
   ] in
   let cases = ["startup_success", test_health_start_success;
+    "stop_recover", (fun () -> test_health_stop true);
+    "stop_poll", (fun () -> test_health_stop false);
     "poll_success", test_health_poll_success]
     @ List.concat_map (fun delayed ->
       let mode = if delayed then "async" else "sync" in
@@ -2159,7 +2505,191 @@ let test_health_errors () =
           Some label) cases) in
   expect ("health error cases failed: " ^ String.concat "," failures) (failures = [])
 
-let () =
+let test_clock_profile () =
+  let module Swarm = Octra_net.P2p_swarm in
+  let module Hello = Octra_net.P2p_handshake in
+  let rules = Some (boot_rules true) in
+  let unsupported = function "OCTRA_BFT_RELEASE_PROFILE" -> Some "other" | _ -> None in
+  expect "wire profile accepted an unknown release"
+    (Octra_node_runtime.Consensus_profile.assigned_profile rules ~chain_id:"octra-mainnet"
+       ~height:42L unsupported = Error "unknown BFT release profile = other");
+  let read chain_id height = Octra_node_runtime.Consensus_profile.assigned_profile
+    rules ~chain_id ~height (fun _ -> None) in
+  expect "wire profile accepted another network" (Result.is_error (read "other" 42L));
+  expect "wire profile accepted an invalid height" (List.for_all (fun height ->
+    Result.is_error (read "octra-mainnet" height)) [-1L; Int64.succ (Int64.of_int32 Int32.max_int)]);
+  let accepts hash (hello : Hello.hello) =
+    Hello.validate_hello ~my_chain_id:"octra-mainnet" ~my_config_hash:hash
+      ~allowed_pubkeys:[hello.pubkey] hello = Ok () in
+  let wire swarm =
+    let msg = Swarm.make_my_hello swarm |> Hello.encode_hello |> Hello.decode_hello in
+    expect "signed peer profile differs" (accepts (Swarm.config_hash swarm) msg);
+    msg in
+  let sample ?graph timed at =
+    let hashes = ref None in
+    let check (deps : S.deps) (driver : Octra_consensus.C_driver.t) set _ _ =
+      let swarm = driver.swarm in
+      let active = wire swarm in
+      let module P = Octra_node_runtime.Consensus_profile in
+      let module Rpc = Octra_node_runtime.Status_read_rpc in
+      let module Json = Yojson.Safe.Util in
+      let chain_id = deps.chain_id and epoch = Int64.to_int at in
+      let profile = P.assigned_profile (Some deps.rules) ~chain_id ~height:(Int64.pred at) deps.env |> get in
+      let trust = Octra_vm.Program_trust.of_env deps.env |> Result.get_ok |> Octra_vm.Program_trust.config_hash in
+      let report config_hash =
+        let runtime_profile_hash = P.status_hash profile ~chain_id ~epoch ~config_hash deps.env in
+        match Lwt_main.run (Rpc.runtime_version ~profile ~chain_id ~epoch ~validator_address:deps.wallet.address
+          ~signing:Octra_core.Tx_signature.Historical
+          ~program_trust_hash:trust ~runtime_profile_hash ~validator_set_ref:deps.p2p_refs.consensus_validator_set
+          ~scheduled_validator_set_ref:deps.p2p_refs.scheduled_validator_set) with
+        | Ok json -> json | Error _ -> fail "profile report refused" in
+      expect "inactive config reported a profile" (Json.member "runtime_profile_hash" (report (String.make 32 '\x00')) = `Null);
+      let config_hash = !(deps.p2p_refs.consensus_config_hash) in
+      let json = report config_hash in
+      let reported = Json.member "runtime_profile_hash" json |> Json.to_string in
+      let raw = Octra_net.Oce1.hash32_of_hex reported |> get in
+      let network = C.network_hash ~chain_id ?program_trust_hash:trust ~runtime_profile_hash:raw () in
+      expect "status disagrees with signed peer" (accepts network active);
+      expect "reported voter config differs" (Json.member "config_hash" json = `String (Octra_node_runtime.Text.raw_to_hex config_hash));
+      let starts = Json.member "runtime_profiles" json |> Json.to_list |> List.map (fun row ->
+        Json.member "from_epoch" row |> Json.to_int, Json.member "hash" row |> Json.to_string) in
+      expect "reported switch height differs" (List.map fst starts = [0; 43] && reported = List.assoc (if at < 43L then 0 else 43) starts);
+      if at >= 43L then begin
+        let row = match Swarm.active_profile swarm with
+          | Some row -> row | None -> fail "active wire profile missing" in
+        let module Trust = Octra_vm.Program_trust in
+        let program_trust_hash = Trust.config_hash (Result.get_ok (Trust.of_env deps.env)) in
+        let expected = C.hash ~chain_id:deps.chain_id ~validator_set:set
+          ?program_trust_hash ~runtime_profile_hash:row.profile_hash () in
+        Lwt_main.run (driver.on_validator_set_activated set (C.validator_set_hash set));
+        expect "updated set profile differs" (!(deps.p2p_refs.consensus_config_hash) = expected);
+        Lwt_main.run (driver.on_validator_set_relief set (C.validator_set_hash set));
+        expect "restored set profile differs" (!(deps.p2p_refs.consensus_config_hash) = expected)
+      end;
+      let module Finish = Octra_node_runtime.Consensus_epoch_apply_finish_shell in
+      if at = 42L then Lwt_main.run (Finish.cutover (Some deps.rules) ~chain_id:deps.chain_id
+        ~applied_epoch:42 ~switch:(fun epoch ->
+          let switch swarm = Finish.switch_profile (Some deps.rules) ~swarm ~chain_id:deps.chain_id
+            ~epoch ~env:deps.env in
+          let open Lwt.Syntax in
+          let* live = switch (Some swarm) in
+          let* offline = switch None in
+          expect "offline wire switch differs" (get live = get offline);
+          Lwt.return_unit));
+      hashes := Some (active, wire swarm) in
+    test_boot_set ?graph ~timed ~at ~weights:([30; 25; 20; 15; 10], check) false;
+    Option.get !hashes in
+  let old, switched = sample false 42L in
+  let same, ready = sample true 42L in
+  expect "prior wire profile differs" (accepts old.consensus_config_hash same);
+  let a, _ = sample false 43L and b, _ = sample true 43L in
+  expect "active clocks share a wire profile" (not (accepts a.consensus_config_hash b));
+  expect "wire switch differs from boot"
+    (accepts switched.consensus_config_hash a && accepts ready.consensus_config_hash b);
+  let c, _ = sample false 44L and d, _ = sample true 44L in
+  expect "wire profile changed after switch" (accepts c.consensus_config_hash a && accepts d.consensus_config_hash b);
+  let table = boot_rules false in
+  let bind (encrypt, decrypt, money, continuation_hash) =
+    Octra_core.Rule_graph.bind_balance table ~old_head_hash:(String.make 64 'b') ~ready_config_hash:(String.make 64 'c')
+      ~money_profile_hash:(String.make 64 money) ~encrypt ~decrypt ~continuation_hash |> get in
+  let records = [true, false, 'd', "e82dcf7f29b5905ff39536bf1de7e37135c61a4bfad14702f991047b1b9ea0f7";
+    false, true, 'd', "89cab6ae973514e106c6e17e1f2a3ddc7a46ae363b07ff200b9b703a067a03a8";
+    true, true, 'd', "d71704661e7db7b2731d91c590b96d0ef81737985d5a88cba9a33af7d7c18cca";
+    false, false, 'd', "199d8a0138b5eb3f8b47b643f06d1b79ac98598ba14197e0f59e4677b09e7b2c";
+    false, false, 'e', "3939ad47cf555f6166a94e44118dc9803322148956ecf496b6e448f610f6b44c"] in
+  let peers = List.map (fun row ->
+    let graph = bind row in
+    let prior, switch = sample ~graph false 42L in
+    let at, _ = sample ~graph false 43L and next, _ = sample ~graph false 44L in
+    expect "record changed historical hello" (accepts old.consensus_config_hash prior);
+    expect "record switch differs from restart" (accepts switch.consensus_config_hash at && accepts at.consensus_config_hash next);
+    at) records in
+  let active = a :: peers in
+  List.iteri (fun i (left : Hello.hello) -> List.iteri (fun j right ->
+    expect "different records share the active hello" (accepts left.consensus_config_hash right = (i = j))) active) active
+
+let check_mark_lock (deps : S.deps) driver validators (final : T.finalize) keys =
+  let module N = Octra_node_runtime in
+  let module P = N.Consensus_pending_commit_recovery in
+  let module W = Octra_core.Wal in
+  let module R = Octra_core.Reward_time in
+  let module Tx = Octra_core.Transaction in
+  let module E = Mirage_crypto_ec.Ed25519 in
+  let module Wire = Octra_consensus.C_codec in
+  let epoch_id = Octra_consensus.C_driver.current_height driver and chain_id = deps.chain_id in
+  let leader = T.leader_of validators ~epoch_id ~round:0 in
+  let _, key = List.find (fun (m, _) -> m.Octra_core.Validator_entry.address = leader.address) keys in
+  let root = N.Text.hash32_hex final.header.proposed_state_root in
+  let clock = get (R.schedule ~chain_id ~origin_ms:Z.zero ~window_ms:(Z.of_int 60000)
+    ~grace_ms:(Z.of_int 120000) ~skew_ms:(Z.of_int 2000) ~windows:4) |> R.finalized_clock in
+  let state = get (R.create clock ~period:0L ~first:0 ~opening:root ~validators) in
+  let message = Octra_core.Reward_ready.prepare_with ~validators ~state ~key ~address:leader.address
+    ~now_ms:(Z.of_int 30000) ~head:{height = Int64.pred epoch_id; root} |> get |> Option.get in
+  let tx = Tx.{from = leader.address; to_ = leader.address; amount = Z.zero; nonce = 1; ou = Z.of_int 1000;
+    timestamp = 30.; signature = ""; public_key = Some (Base64.encode_exn leader.pubkey);
+    op_type = ValidatorReady; message = Some message; encrypted_data = None} in
+  let tx = Octra_core.Tx_signature.sign Octra_core.Tx_signature.Historical tx (Base64.encode_exn (E.priv_to_octets key)) in
+  let hashes = [N.Consensus_epoch_apply_guard.raw32_of_pre_root (Tx.hash tx)] in
+  let header = {final.header with T.epoch_id; creator_addr = leader.address;
+    proto_version = Octra_consensus.C_protocol.version_for_epoch epoch_id; txid_hi = 1L;
+    tx_list_hash = Octra_consensus.C_engine.tx_list_hash_for_header hashes; parent_commit_hash = H.parent_commit_hash_opt None} in
+  let proposal = T.{chain_id; epoch_id; round = 0; valid_round = None; header; tx_hashes = hashes;
+    parent_commit = None; proposer = leader.address; signature = ""} in
+  let proposal = {proposal with signature = E.sign ~key (H.propose_sign_bytes proposal)} in
+  let pid = H.proposal_id header in
+  let vote = T.{chain_id; epoch_id; round = 0; vote_type = Precommit; proposal_id = pid; validator = leader.address; signature = ""} in
+  let vote = {vote with signature = E.sign ~key (H.vote_sign_bytes vote)} in
+  let wire v = Some (Base64.encode_exn (Wire.encode_vote v)) in
+  let record = W.{epoch_id = Int64.to_int epoch_id; round = 0; proposal_id = N.Text.hash32_hex pid;
+    proposed_state_root = N.Text.hash32_hex header.proposed_state_root; txid_hi = header.txid_hi; ts = 30.;
+    validator_addr = leader.address; proposal_b64 = Some (Base64.encode_exn (Wire.encode_propose proposal));
+    vote_b64 = wire vote; tx_hashes = [Tx.hash tx]; txs_json = [Yojson.Safe.to_string (Tx.to_yojson tx)]; receipts_json = []} in
+  W.write_pending_commit deps.data_dir record;
+  let read () = match W.read_pending_commits deps.data_dir with
+    | [row] when row = record -> row | _ -> fail "saved mark record differs" in
+  let restore rules row = (S.pending_runtime {deps with rules} (fun _ ~target_epoch:_ ~reason:_ -> fail "unexpected mark catchup")
+    |> P.node_driver_runtime).restore_pending driver row in
+  let closed = P.Invalid "pending bundle timed rewards not active" in
+  expect "disabled time restored a mark" (restore (boot_rules false) (read ()) = closed);
+  expect "changed vote restored a mark" (restore deps.rules
+    {record with vote_b64 = wire {vote with signature = String.make 64 'x'}} = P.Invalid "pending vote signature invalid");
+  expect "refusal stored a mark" (deps.bundle_runtime.cached_bundle header = None && driver.engine.state.locked_value = None);
+  (match restore deps.rules (read ()) with
+   | P.Restored -> () | P.Invalid why -> fail ("mark recovery: " ^ why) | P.Legacy -> fail "missing mark proposal");
+  expect "recovered mark bundle differs" (deps.bundle_runtime.cached_bundle header = Some ([Tx.hash tx], [tx], []));
+  expect "recovered mark lock differs" (driver.engine.state.locked_value = Some header && read () = record)
+
+let test_boot_clock () =
+  test_clock_profile ();
+  List.iter (fun timed ->
+    test_boot_set ~timed ~weights:([30; 25; 20; 15; 10], check_heads [0; 1; 2] true) false) [false; true];
+  test_boot_set ~timed:true ~weights:([30; 25; 20; 15; 10], check_mark_lock) false
+
+let opening_health dir pin (deps : S.deps) =
+  let module N = Octra_node_runtime in
+  let open Octra_core in
+  let rules = get (N.Opening_release.stopped ~sha256:pin ~head:(Head_manifest.contents dir)
+    (read (Filename.concat dir "opening.json"))) in
+  let s = Option.get (Rule_graph.stopped_parent rules) in
+  let height = s.head.epoch_id and chain_id = Rule_graph.chain_id rules in
+  let epoch = Int64.of_int height and physical = N.Text.hex_to_raw32_lossy in
+  Test_workspace.with_dir "stopped-health" (fun data_dir ->
+    let deps = {deps with data_dir; chain_id; rules; root_to_raw32 = physical;
+      finality = N.Consensus_finality_state.(callbacks (create ()));
+      cached_head = (fun () -> Some s.head); committed_head_epoch = (fun () -> height);
+      committed_epoch_root_raw = (fun _ -> Some (physical s.head.state_root))} in
+    expect_health_set "opening health did not recover its set" deps epoch s.voters;
+    List.iter (fun deps -> expect "unexpected opening voters" (S.health_root_set deps epoch = None))
+      [{deps with chain_id = "elsewhere"}; {deps with state_readable = (fun () -> false)};
+       {deps with committed_head_epoch = (fun () -> height + 1)};
+       {deps with cached_head = (fun () -> Some {s.head with generation = s.head.generation + 1})}];
+    Unix.mkdir (Filename.concat data_dir "finality") 0o700;
+    Out_channel.with_open_bin (Filename.concat data_dir "finality/committed_finalized.json") (fun ch -> output_string ch "{}");
+    expect "invalid journal accepted opening voters" (S.health_root_set deps epoch = None))
+
+let () = if Array.length Sys.argv = 4 && Sys.argv.(1) = "--opening-health" then
+  test_boot_set ~opening_health:(opening_health Sys.argv.(2) Sys.argv.(3)) false
+else if Array.to_list Sys.argv = [Sys.argv.(0); "--clock"] then test_boot_clock () else begin
   List.iter (fun seconds -> assert (Octra_node_runtime.Consensus_post_finalize.stall_seconds
     seconds = float_of_int (max 600 seconds))) [-1; 1; 80; 599; 600; 1200];
   test_recovery_faults ();
@@ -2170,6 +2700,12 @@ let () =
   test_sync_guard ();
   test_seed_fault ();
   test_boot_set ~health:true false;
+  test_boot_clock ();
+  let check deps driver set proof keys =
+    check_pending_weights deps driver keys;
+    check_heads [2; 3; 4; 5; 6] false deps driver set proof keys in
+  test_boot_set ~weights:([30; 30; 8; 8; 8; 8; 8], check) false;
+  test_boot_set ~at:42L ~weights:([30; 30; 8; 8; 8; 8; 8], check_heads [0; 1; 2] true) false;
   test_boot_set false;
   test_boot_set ~root_retry:true false;
   test_boot_set ~recovered:true false;
@@ -2204,3 +2740,4 @@ let () =
   test_health_errors ();
   test_health_reset_link ();
   print_endline "status = pass test = driver_boot"
+end

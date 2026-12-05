@@ -41,6 +41,7 @@ let path_allowed rel =
   && (rel = "HEAD.json"
       || rel = "state_root"
       || rel = Root_win.name
+      || rel = Root_win.opening_name
       || rel = "ledger.dat"
       || String.starts_with ~prefix:"irmin_store/" rel
       || String.starts_with ~prefix:"chaindata/" rel
@@ -87,6 +88,7 @@ let roots = [
   "HEAD.json";
   "state_root";
   Root_win.name;
+  Root_win.opening_name;
   "ledger.dat";
   "irmin_store";
   "chaindata";
@@ -247,11 +249,11 @@ let hex_to_raw32 hh =
   else if String.length raw > 32 then String.sub raw 0 32
   else raw ^ String.make (32 - String.length raw) '\x00'
 
-let check_outcome ~epoch_id receipts txs =
+let check_outcome ?rules ~chain_id ~epoch_id receipts txs =
   match Octra_core.Tx_outcome.decode_final ~confirmed:txs receipts with
   | Error error -> Error ("outcome:" ^ error)
   | Ok partition ->
-    Octra_core.Preverify_receipt_policy.check
+    Octra_core.Preverify_receipt_policy.check ?rules ~chain_id
       ~rejections:partition.rejections
       ~epoch_id
       ~receipts:partition.preverify
@@ -286,21 +288,80 @@ let read_range_txs chaindata ~start_txid ~tx_count =
   in
   collect 0 [] []
 
-let check_range_record ~chain_id ~reward_source ~epoch_id
-    ~(epoch : Octra_core.Epochlog.epoch_header) ~finality ~rows ~receipts =
+let metered_range rules book ~chain_id ~epoch_id rows receipts =
+  let module K = Octra_core in
+  let module T = K.Transaction in
+  let ( let* ) = Result.bind in
+  let epoch = Int64.of_int epoch_id in
+  let* mode = K.Tx_signature.assigned (Some rules) ~chain_id ~epoch in
+  let scope op = Ok (if K.Fee_opening.metered book op then Some mode else None) in
+  let read (hash, json) =
+    let* tx = K.Tx_archive.index_request ~scope ~public_key_of:(fun _ -> None) ~hash ~json in
+    if T.request_id tx <> hash then Error "transaction hash mismatch" else
+    let* () = match tx with T.Exact body -> K.Tx_payload.decode_message body
+      | Budgeted order -> K.Tx_payload.decode_message order in
+    Ok tx in
+  let rec confirmed acc = function
+    | [] -> Ok (List.rev acc)
+    | row :: rest -> let* tx = read row in confirmed (tx :: acc) rest in
+  let* confirmed = confirmed [] rows |> Result.map_error (fun why -> "transaction_invalid:" ^ why) in
+  let outcome =
+    let* notes = K.Tx_outcome.Signed.split receipts in
+    let rec refused = function
+      | [] -> Ok ()
+      | (row : _ K.Tx_outcome.refused) :: rest ->
+        let* _ = read (T.request_id row.tx, T.request_bytes row.tx) in
+        refused rest in
+    let* () = refused notes.rejections in
+    let* inputs = K.Tx_outcome.Signed.merge ~confirmed ~rejections:notes.rejections in
+    let* () = K.Tx_envelope.check_requests rules ~epoch inputs in
+    let exact = function T.Exact tx -> Some tx | Budgeted _ -> None in
+    let rejections = List.filter_map (fun (row : _ K.Tx_outcome.refused) ->
+      Option.map (fun tx -> {row with tx}) (exact row.tx)) notes.rejections in
+    let* () = K.Tx_envelope.check_updates (Some rules) ~epoch rejections in
+    let* () = K.Tx_envelope.check_signed_charges rules ~epoch notes.rejections in
+    K.Preverify_receipt_policy.check ~rules ~chain_id ~epoch_id ~rejections ~receipts:notes.preverify
+      (List.filter_map exact confirmed) in
+  Result.map (fun () -> confirmed) outcome |> Result.map_error (fun why -> "receipt_invalid:" ^ why)
+
+let method_book rules at =
+  let module G = Octra_core.Rule_graph in
+  let ( let* ) = Result.bind in
+  match rules with
+    | Some graph when G.table_started graph ~epoch:at ->
+      if at > Int64.of_int32 Int32.max_int then Error "stored table epoch out of range" else
+      let* book = Octra_core.Fee_opening.at graph ~epoch:(Int64.to_int at) in
+      Ok (Option.bind book (fun book -> if Option.is_some book.Octra_core.Fee_opening.work
+        && at >= Int64.of_int book.plan.activation_epoch then Some (graph, book) else None))
+    | _ -> Ok None
+
+let check_range_record ?rules ?(raw_root = hex_to_raw32) ~chain_id ~reward_source ~epoch_id
+    ~(epoch : Octra_core.Epochlog.epoch_header) ~finality ~rows receipts =
   let open Octra_consensus in
   let hashes, json = List.split rows in
   let ( let* ) = Result.bind in
-  let* txs = decode_range_txs json
-    |> Result.map_error (fun error -> "transaction_invalid:" ^ error) in
-  let* () = check_outcome ~epoch_id receipts txs
-    |> Result.map_error (fun error -> "receipt_invalid:" ^ error) in
+  let* () = if epoch.id = epoch_id && epoch.tx_count = List.length rows then Ok ()
+    else Error "range epoch or count differs" in
+  let* policy = Octra_core.Tx_envelope.quorum_at ?rules ~chain_id (Int64.of_int epoch_id) in
+  let at = Int64.of_int epoch_id in
+  let* priced = if rows = [] && receipts = [] then Ok None else method_book rules at in
+  let* () = match priced with
+    | Some (graph, book) -> Result.map ignore (metered_range graph book ~chain_id ~epoch_id rows receipts)
+    | None ->
+      let* txs = decode_range_txs json |> Result.map_error (fun why -> "transaction_invalid:" ^ why) in
+      let* () = check_outcome ?rules ~chain_id ~epoch_id receipts txs
+        |> Result.map_error (fun why -> "receipt_invalid:" ^ why) in
+      match policy with
+      | Some plan when C_quorum_policy.seatless plan at ->
+        Octra_core.Tx_envelope.check_outcome ?rules ~chain_id ~epoch:at ~receipts txs
+      | _ -> Ok () in
   let* reward = reward_source epoch_id epoch
     |> Result.map_error (fun error -> "reward_source_invalid:" ^ error) in
+  let* previous = Octra_core.Opening_successor.range_root rules ~epoch:at ~raw:raw_root finality epoch.prev_state_root in
   let record = C_codec.{
     epoch_id = Int64.of_int epoch_id;
-    prev_state_root = hex_to_raw32 epoch.prev_state_root;
-    state_root = hex_to_raw32 epoch.state_root;
+    prev_state_root = previous;
+    state_root = raw_root epoch.state_root;
     tx_list_hash = Octra_net.Hash_domain.hash "octra:tx_list:v1" (String.concat "" hashes);
     tx_hashes = hashes;
     txs_json = json;
@@ -313,9 +374,9 @@ let check_range_record ~chain_id ~reward_source ~epoch_id
     finality = Some finality;
   } in
   let expected_txid = Int64.add epoch.start_txid (Int64.of_int (List.length hashes)) in
-  let* _ = C_catchup.verify_record_finality ~chain_id
+  let* _ = C_catchup.verify_record_finality ?policy ~chain_id
     ~expected_validator_set_hash:(C_config.validator_set_hash finality.validator_set)
-    ~expected_txid ~record
+    ~expected_txid record
     |> Result.map_error (fun error -> "finality_invalid:" ^ error) in
   let bytes = List.fold_left (fun sum raw -> sum + 32 + String.length raw) 0 in
   let reward_bytes = Octra_net.Oce1.encode (fun buf -> C_reward_source.encode_into buf reward) in
@@ -368,9 +429,9 @@ let build_range ~on_stop ~chain_id ~data_dir ~chaindata ~reward_source ~read_fin
                        | None -> [])
                     | None -> []
                   in
-                  match check_range_record ~chain_id ~reward_source ~epoch_id:target_int ~epoch:elog
+                  match check_range_record ?rules:chaindata.rules ~chain_id ~reward_source ~epoch_id:target_int ~epoch:elog
                     ~finality ~rows:(List.combine hashes_in_order txs_in_order)
-                    ~receipts:receipts_json with
+                    receipts_json with
                   | Error reason -> halt reason
                   | Ok (record, approx_size) ->
                     if !total_bytes + approx_size > max_bytes && !records <> [] then begin

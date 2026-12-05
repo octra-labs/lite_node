@@ -1,8 +1,8 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-module Contract = Octra_vm.Contract
-module ContractVM = Octra_vm.Contract_vm
+module Program = Octra_vm.Program
+module ProgramVM = Octra_vm.Program_vm
 module Call_plan = Octra_vm.Call_plan
 module Direct_exec = Octra_vm.Direct_exec
 module Multi_exec = Octra_vm.Multi_exec
@@ -19,7 +19,7 @@ type ('value_snapshot, 'program_snapshot) deps = {
   snapshot_program : unit -> 'program_snapshot;
   restore_program : 'program_snapshot -> unit;
   execute_call :
-    ctx:ContractVM.exec_ctx ->
+    ctx:ProgramVM.exec_ctx ->
     depth:int ->
     limit:int option ->
     target:string ->
@@ -27,17 +27,17 @@ type ('value_snapshot, 'program_snapshot) deps = {
     params:Yojson.Safe.t list ->
     caller:string ->
     amount:Z.t ->
-    Contract.exec_result;
+    Program.exec_result;
   deploy_internal :
-    ctx:ContractVM.exec_ctx ->
+    ctx:ProgramVM.exec_ctx ->
     depth:int ->
     limit:int option ->
-    params:ContractVM.v list ->
+    params:ProgramVM.v list ->
     deployer:string ->
     bytecode_raw:string ->
     nonce:int ->
-    (ContractVM.spawn_result, string) result;
-  get_fhe_pubkey : string -> ContractVM.fhe_key option;
+    (ProgramVM.spawn_result, string) result;
+  get_fhe_pubkey : string -> ProgramVM.fhe_key option;
   point_ops : bool;
   math : bool;
   object_cost : bool;
@@ -54,14 +54,14 @@ type ('value_snapshot, 'program_snapshot) deps = {
 }
 
 type deploy_result = {
-  contract_addr : string;
-  receipt : Contract.exec_result;
+  program_addr : string;
+  receipt : Program.exec_result;
 }
 
 type receipt_deps = {
   save :
     tx_hash:string ->
-    contract_addr:string ->
+    program_addr:string ->
     method_name:string ->
     success:bool ->
     effort_used:int ->
@@ -82,18 +82,11 @@ type tx_reject =
 
 type multi_exec_deps = {
   with_debited_fee : Z.t -> (unit -> unit Lwt.t) -> unit Lwt.t;
-  make_ctx : string -> ContractVM.exec_ctx;
+  make_ctx : string -> ProgramVM.exec_ctx;
   balance : string -> Z.t;
   apply_value_effect : Call_plan.value_effect -> unit;
-  execute_call :
-    ctx:ContractVM.exec_ctx ->
-    limit:int ->
-    target:string ->
-    method_name:string ->
-    params:Yojson.Safe.t list ->
-    caller:string ->
-    amount:Z.t ->
-    Contract.exec_result Lwt.t;
+  route : ctx:ProgramVM.exec_ctx -> string -> (Program_spawn.runner, string) result;
+  limit : ProgramVM.exec_ctx -> int;
   save_receipt_raw : tx_hash:string -> json:string -> unit;
   commit_effects : unit -> unit;
   log_success : calls:int -> effort:int -> unit;
@@ -106,27 +99,27 @@ type multi_exec_deps = {
 
 type 'result direct_call_deps = {
   with_debited_fee : Z.t -> (unit -> unit Lwt.t) -> unit Lwt.t;
-  make_ctx : string -> ContractVM.exec_ctx;
+  make_ctx : string -> ProgramVM.exec_ctx;
   balance : string -> Z.t;
   apply_value_effect : Call_plan.value_effect -> unit;
   log_failed : Receipt_view.direct_call_meta -> string -> string -> string -> unit;
   reject_after_fee : Z.t -> string -> string -> unit Lwt.t;
   reject : Call_plan.direct_exec_reject -> unit Lwt.t;
-  exec : ctx:ContractVM.exec_ctx -> Call_plan.direct_exec -> 'result Lwt.t;
-  receipt_of_result : 'result -> Contract.exec_result;
+  exec : ctx:ProgramVM.exec_ctx -> Call_plan.direct_exec -> 'result Lwt.t;
+  receipt_of_result : 'result -> Program.exec_result;
   save : tx_hash:string -> Call_plan.direct_exec -> 'result -> unit;
   ok : Receipt_view.direct_call_meta -> Call_plan.direct_exec -> 'result -> unit Lwt.t;
 }
 
 type circle_call_deps = {
   with_debited_fee : Z.t -> (unit -> unit Lwt.t) -> unit Lwt.t;
-  make_ctx : string -> ContractVM.exec_ctx;
+  make_ctx : string -> ProgramVM.exec_ctx;
   balance : string -> Z.t;
   apply_value_effect : Call_plan.value_effect -> unit;
   log_failed : Receipt_view.direct_call_meta -> string -> string -> string -> unit;
   reject_after_fee : Z.t -> string -> string -> unit Lwt.t;
   reject : Call_plan.direct_exec_reject -> unit Lwt.t;
-  exec : ctx:ContractVM.exec_ctx -> Call_plan.direct_exec -> Circle_exec.call_result Lwt.t;
+  exec : ctx:ProgramVM.exec_ctx -> Call_plan.direct_exec -> Circle_exec.call_result Lwt.t;
   save : tx_hash:string -> Call_plan.direct_exec -> Circle_exec.call_result -> unit;
   commit : Circle_exec.call_result -> (unit, string) result Lwt.t;
   commit_effects : unit -> unit;
@@ -136,23 +129,23 @@ type circle_call_deps = {
 
 type program_call_deps = {
   with_debited_fee : Z.t -> (unit -> unit Lwt.t) -> unit Lwt.t;
-  make_ctx : string -> ContractVM.exec_ctx;
+  make_ctx : string -> ProgramVM.exec_ctx;
   balance : string -> Z.t;
   apply_value_effect : Call_plan.value_effect -> unit;
   log_failed : Receipt_view.direct_call_meta -> string -> string -> string -> unit;
   reject_after_fee : Z.t -> string -> string -> unit Lwt.t;
   reject : Call_plan.direct_exec_reject -> unit Lwt.t;
-  exec : ctx:ContractVM.exec_ctx -> Call_plan.direct_exec -> Contract.exec_result Lwt.t;
-  save : tx_hash:string -> Call_plan.direct_exec -> Contract.exec_result -> unit;
+  exec : ctx:ProgramVM.exec_ctx -> Call_plan.direct_exec -> Program.exec_result Lwt.t;
+  save : tx_hash:string -> Call_plan.direct_exec -> Program.exec_result -> unit;
   commit_effects : unit -> unit;
-  log_ok : Receipt_view.direct_call_meta -> Call_plan.direct_exec -> Contract.exec_result -> unit;
+  log_ok : Receipt_view.direct_call_meta -> Call_plan.direct_exec -> Program.exec_result -> unit;
   confirm : unit -> unit Lwt.t;
 }
 
 type call_runtime = {
   handle_deploy_reject : Call_plan.deploy_reject -> unit Lwt.t;
   with_debited_fee : Z.t -> (unit -> unit Lwt.t) -> unit Lwt.t;
-  make_ctx : string -> ContractVM.exec_ctx;
+  make_ctx : string -> ProgramVM.exec_ctx;
   balance : string -> Z.t;
   apply_value_effect : Call_plan.value_effect -> unit;
   log_failed : Receipt_view.direct_call_meta -> string -> string -> string -> unit;
@@ -170,19 +163,20 @@ type vm_tx_deps = {
   deploy_balance : Transaction.t -> Z.t option;
   deploy_and_save :
     Transaction.t ->
+    spent:int ->
     admitted:Octra_vm.Code_check.t option ->
     params:Yojson.Safe.t list ->
-    bytecode:ContractVM.instr array ->
+    bytecode:ProgramVM.instr array ->
     bytecode_raw:string ->
     deploy_result Lwt.t;
   program_prepare :
     Transaction.t ->
-    (Octra_vm.Program_package.admitted, string) result Lwt.t;
+    (Octra_vm.Program_package.admitted * int, string) result Lwt.t;
   program_record : Transaction.t -> Octra_vm.Program_package.admitted -> (unit, string) result;
   ensure_account : string -> unit;
   circle_exec :
     Transaction.t ->
-    ctx:ContractVM.exec_ctx ->
+    ctx:ProgramVM.exec_ctx ->
     Call_plan.direct_exec ->
     Circle_exec.call_result Lwt.t;
   circle_save :
@@ -203,30 +197,23 @@ type vm_tx_deps = {
     unit;
   program_exec :
     Transaction.t ->
-    ctx:ContractVM.exec_ctx ->
+    ctx:ProgramVM.exec_ctx ->
     Call_plan.direct_exec ->
-    Contract.exec_result Lwt.t;
+    Program.exec_result Lwt.t;
   program_save :
     Transaction.t ->
     tx_hash:string ->
     Call_plan.direct_exec ->
-    Contract.exec_result ->
+    Program.exec_result ->
     unit;
   program_log_ok :
     Transaction.t ->
     Receipt_view.direct_call_meta ->
     Call_plan.direct_exec ->
-    Contract.exec_result ->
+    Program.exec_result ->
     unit;
-  multi_execute_call :
-    ctx:ContractVM.exec_ctx ->
-    limit:int ->
-    target:string ->
-    method_name:string ->
-    params:Yojson.Safe.t list ->
-    caller:string ->
-    amount:Z.t ->
-    Contract.exec_result Lwt.t;
+  multi_route : ctx:ProgramVM.exec_ctx -> string -> (Program_spawn.runner, string) result;
+  rate : Octra_core.Resource_lanes.call_rate;
   save_receipt_raw : tx_hash:string -> json:string -> unit;
   reject_malformed : string -> unit Lwt.t;
   max_multi_exec_calls : int;
@@ -237,6 +224,9 @@ type vm_tx_deps = {
 }
 
 val prepare_program_package :
+  ?capacity:int ->
+  ?rate:Octra_core.Resource_lanes.call_rate ->
+  ?slots:bool ->
   ?scalar_work:bool ->
   ?metered:bool ->
   ?preview:Octra_core.Rule_graph.mode ->
@@ -256,7 +246,7 @@ type live_vm_tx_args = {
   store : Octra_core.Store_irmin.t;
   chaindata : Octra_core.Store_chaindata.t;
   receipt_epoch : unit -> int;
-  ctx_for_hash : string -> ContractVM.exec_ctx;
+  ctx_for_hash : string -> ProgramVM.exec_ctx;
   ensure_account : string -> unit;
   reject_malformed : string -> unit Lwt.t;
   max_multi_exec_calls : int;
@@ -273,7 +263,7 @@ type live_call_runtime_args = {
   reject : tx_reject;
   debit : string -> Z.t -> int -> (unit, string) result;
   tx : Transaction.t;
-  make_ctx : string -> ContractVM.exec_ctx;
+  make_ctx : string -> ProgramVM.exec_ctx;
   balance : string -> Z.t;
   apply_value_effect : Call_plan.value_effect -> unit;
   discard_effects : unit -> unit;
@@ -282,12 +272,12 @@ type live_call_runtime_args = {
   confirm : unit -> unit Lwt.t;
 }
 
-type live_contract_ctx_args = {
+type live_program_ctx_args = {
   value_journal : Octra_vm.Value_journal.t;
   program_journal : Program_journal.t;
   trusted_program_keys : Octra_vm.Program_trust.t;
   store : Octra_core.Store_irmin.t;
-  get_fhe_pubkey : string -> ContractVM.fhe_key option;
+  get_fhe_pubkey : string -> ProgramVM.fhe_key option;
   proof_mode : Octra_core.Rule_graph.mode;
   fhe_work : Octra_core.Rule_graph.mode;
   proof_exec : Octra_core.Rule_graph.mode;
@@ -355,8 +345,11 @@ type live_sender_vm_tx_args = {
 }
 
 val make_live_vm_tx_deps :
-  ?source_create:Octra_core.Rule_graph.mode ->
-  ?spawn_ctx:(Program_spawn.t -> ContractVM.exec_ctx) ->
+  rules:Octra_core.Rule_graph.t option ->
+  receipt_at:(int * float) option ->
+  ?capacity:int ->
+  ?source_create:(unit -> Octra_core.Rule_graph.mode) ->
+  ?spawn_ctx:(Program_spawn.t -> ProgramVM.exec_ctx) ->
   ?metered:bool ->
   ?inspect_mode:Octra_core.Rule_graph.mode ->
   ?records:Octra_core.Rule_graph.mode ->
@@ -372,33 +365,46 @@ val make_live_call_runtime :
   live_call_runtime_args ->
   call_runtime
 
-val make_live_contract_ctx :
+val make_live_program_ctx :
+  rules:Octra_core.Rule_graph.t option ->
   ?spawn:Program_spawn.t ->
+  ?linked:(string * Program_link.caller) ->
+  ?slots:bool ->
   ?scalar_work:bool ->
-  live_contract_ctx_args ->
-  ContractVM.exec_ctx
+  ?checks:Octra_vm.Check_meter.t ->
+  live_program_ctx_args ->
+  ProgramVM.exec_ctx
 
 val live_fhe_pubkey :
   ?registered:bool ->
   Octra_core.Store_irmin.t ->
   string ->
-  ContractVM.fhe_key option
+  ProgramVM.fhe_key option
 
 val make_live_value_effects :
   live_value_effect_args ->
   live_value_effects
 
 val make_live_sender_vm_tx_deps :
-  ?source_create:Octra_core.Rule_graph.mode ->
+  rules:Octra_core.Rule_graph.t option ->
+  receipt_at:(int * float) option ->
+  ?capacity:int ->
+  ?source_create:(unit -> Octra_core.Rule_graph.mode) ->
+  ?slots:bool ->
   ?scalar_work:bool ->
   live_sender_vm_tx_args ->
   vm_tx_deps
 
-val make_contract_ctx :
+val make_program_ctx :
+  ?program_bytes:bool ->
+  ?program_xcalls:bool ->
+  ?archived_image:(address:string -> mode:string -> string -> bool) ->
+  ?slots:bool ->
   ?scalar_work:bool ->
+  ?wallet_keys:bool ->
   ?bytes:Octra_vm.Byte_work.t ->
   ('value_snapshot, 'program_snapshot) deps ->
-  ContractVM.exec_ctx
+  ProgramVM.exec_ctx
 
 val direct_exec_spec_of_tx :
   domain:Receipt_view.direct_call_domain ->
@@ -416,7 +422,7 @@ val run_direct_exec :
   reject_after_fee:(Z.t -> string -> string -> unit Lwt.t) ->
   reject:(Call_plan.direct_exec_reject -> unit Lwt.t) ->
   exec:(Call_plan.direct_exec -> 'a Lwt.t) ->
-  receipt:('a -> Contract.exec_result) ->
+  receipt:('a -> Program.exec_result) ->
   save:(Call_plan.direct_exec -> 'a -> unit) ->
   ok:(Receipt_view.direct_call_meta -> Call_plan.direct_exec -> 'a -> unit Lwt.t) ->
   unit Lwt.t
@@ -439,6 +445,7 @@ val run_program_call_tx :
   unit Lwt.t
 
 val run_program_upgrade_tx :
+  slots:bool ->
   ?scalar_work:bool ->
   ?metered:bool ->
   ?records:Octra_core.Rule_graph.mode ->
@@ -450,10 +457,13 @@ val run_program_upgrade_tx :
   unit Lwt.t
 
 val deployment_spent : bool -> Transaction.t -> int
+val prepare_deployment : rules:Octra_core.Rule_graph.t option -> epoch:int -> store:Octra_core.Store_irmin.t ->
+  journal:Program_journal.t -> scalar:bool -> limit:int -> ordinary:(unit -> (Octra_vm.Program_package.admitted, string) result Lwt.t) ->
+  Transaction.t -> (Octra_vm.Program_package.admitted * int, string) result Lwt.t
 
 val make_circle_call_deps :
   call_runtime ->
-  exec:(ctx:ContractVM.exec_ctx -> Call_plan.direct_exec -> Circle_exec.call_result Lwt.t) ->
+  exec:(ctx:ProgramVM.exec_ctx -> Call_plan.direct_exec -> Circle_exec.call_result Lwt.t) ->
   save:(tx_hash:string -> Call_plan.direct_exec -> Circle_exec.call_result -> unit) ->
   commit:(Circle_exec.call_result -> (unit, string) result Lwt.t) ->
   log_ok:(Receipt_view.direct_call_meta -> Call_plan.direct_exec -> Circle_exec.call_result -> unit) ->
@@ -461,22 +471,15 @@ val make_circle_call_deps :
 
 val make_program_call_deps :
   call_runtime ->
-  exec:(ctx:ContractVM.exec_ctx -> Call_plan.direct_exec -> Contract.exec_result Lwt.t) ->
-  save:(tx_hash:string -> Call_plan.direct_exec -> Contract.exec_result -> unit) ->
-  log_ok:(Receipt_view.direct_call_meta -> Call_plan.direct_exec -> Contract.exec_result -> unit) ->
+  exec:(ctx:ProgramVM.exec_ctx -> Call_plan.direct_exec -> Program.exec_result Lwt.t) ->
+  save:(tx_hash:string -> Call_plan.direct_exec -> Program.exec_result -> unit) ->
+  log_ok:(Receipt_view.direct_call_meta -> Call_plan.direct_exec -> Program.exec_result -> unit) ->
   program_call_deps
 
 val make_multi_exec_deps :
   call_runtime ->
-  execute_call:(
-    ctx:ContractVM.exec_ctx ->
-    limit:int ->
-    target:string ->
-    method_name:string ->
-    params:Yojson.Safe.t list ->
-    caller:string ->
-    amount:Z.t ->
-    Contract.exec_result Lwt.t) ->
+  route:(ctx:ProgramVM.exec_ctx -> string -> (Program_spawn.runner, string) result) ->
+  limit:(ProgramVM.exec_ctx -> int) ->
   save_receipt_raw:(tx_hash:string -> json:string -> unit) ->
   log_success:(calls:int -> effort:int -> unit) ->
   log_failed:(string -> unit) ->
@@ -484,7 +487,7 @@ val make_multi_exec_deps :
   now:(unit -> float) ->
   multi_exec_deps
 
-val run_contract_deploy :
+val run_legacy_deploy :
   trusted_program_keys:Octra_vm.Program_trust.t ->
   point_ops:bool ->
   fee:Z.t ->
@@ -499,7 +502,7 @@ val run_contract_deploy :
   reject_after_fee:(Z.t -> string -> string -> unit Lwt.t) ->
   deploy_and_save:(
     params:Yojson.Safe.t list ->
-    bytecode:ContractVM.instr array ->
+    bytecode:ProgramVM.instr array ->
     bytecode_raw:string ->
     deploy_result Lwt.t) ->
   ensure_account:(string -> unit) ->
@@ -519,7 +522,7 @@ val run_deploy_tx :
   reject_after_fee:(Z.t -> string -> string -> unit Lwt.t) ->
   deploy_and_save:(
     params:Yojson.Safe.t list ->
-    bytecode:ContractVM.instr array ->
+    bytecode:ProgramVM.instr array ->
     bytecode_raw:string ->
     deploy_result Lwt.t) ->
   ensure_account:(string -> unit) ->
@@ -537,7 +540,7 @@ val run_deploy_tx_runtime :
   Transaction.t ->
   deploy_and_save:(
     params:Yojson.Safe.t list ->
-    bytecode:ContractVM.instr array ->
+    bytecode:ProgramVM.instr array ->
     bytecode_raw:string ->
     deploy_result Lwt.t) ->
   ensure_account:(string -> unit) ->
@@ -596,9 +599,9 @@ val save_receipt :
   receipt_deps ->
   ?program:bool ->
   tx_hash:string ->
-  contract_addr:string ->
+  program_addr:string ->
   method_name:string ->
-  Contract.exec_result ->
+  Program.exec_result ->
   unit
 
 val log_deployed : string -> int -> unit
@@ -624,7 +627,7 @@ val log_program_call_ok :
   string ->
   Receipt_view.direct_call_meta ->
   Call_plan.direct_exec ->
-  Contract.exec_result ->
+  Program.exec_result ->
   unit
 
 val log_circle_call_ok :

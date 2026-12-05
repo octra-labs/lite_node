@@ -34,7 +34,7 @@ let message_limit limits tx =
   | Transaction.CircleAssetPut
   | Transaction.CircleAssetPutEncrypted
   | Transaction.CircleSealedSlotPut -> Transaction.circle_asset_message_len
-  | Transaction.ContractCall
+  | Transaction.LegacyCall
   | Transaction.ProgramExec
   | Transaction.MultiExec
   | Transaction.CircleCall
@@ -53,7 +53,7 @@ let message_limit limits tx =
   | Transaction.CircleRelayClaim
   | Transaction.CircleRelayCancel
   | Transaction.CircleIngressCommit
-  | Transaction.ContractDeploy
+  | Transaction.LegacyDeploy
   | Transaction.ProgramDeploy
   | Transaction.CircleDeploy
   | Transaction.CircleProgramUpdate -> limits.message_program_len
@@ -85,9 +85,50 @@ let size_ok ~limits tx =
        ~some:(fun value -> String.length value <= message_limit)
        tx.Transaction.message
 
-let admit ?(limits=standard) tx =
+let bonded_fields ?chain_id ?(cfg = Set_fold.participating) ~marks = function
+  | Some raw when String.length raw <= standard.message_validator_len ->
+    begin match Json_tree.read raw with
+    | `Assoc fields ->
+      let required = ["consensus_pubkey"; "head_epoch"; "state_root"; "chain_id"; "config_hash"; "catchup_head_epoch"] in
+      let hex value = String.for_all (function '0' .. '9' | 'a' .. 'f' -> true | _ -> false) value in
+      let valid name value = match name with
+        | "consensus_pubkey" ->
+          String.length value = 44 && (match Base64.decode value with
+            | Ok key -> String.length key = 32 && Base64.encode_exn key = value
+            | Error _ -> false)
+        | "head_epoch" | "catchup_head_epoch" ->
+          (match Int64.of_string_opt value with
+           | Some epoch -> epoch >= 0L && Int64.to_string epoch = value
+           | None -> false)
+        | "state_root" -> (String.length value = 64 || String.length value = 128) && hex value
+        | "head_proposal_id" | "config_hash" -> String.length value = 64 && hex value
+        | "duty_marks" -> marks && List.mem_assoc "head_proposal_id" fields
+          && Result.is_ok (Set_fold.decode_marks cfg value)
+        | "chain_id" -> value <> "" && String.length value <= Octra_consensus.C_codec.max_chain_id_bytes
+          && Option.fold ~none:true ~some:(String.equal value) chain_id
+        | _ -> false in
+      let rec check seen = function
+        | [] -> List.for_all (fun name -> List.mem name seen) required
+          && List.assoc_opt "head_epoch" fields = List.assoc_opt "catchup_head_epoch" fields
+        | (name, `String value) :: rest when not (List.mem name seen) && valid name value ->
+          check (name :: seen) rest
+        | _ -> false in
+      if check [] fields then Some (List.mem_assoc "duty_marks" fields) else None
+    | _ -> None
+    | exception Yojson.Json_error _ -> None
+    end
+  | _ -> None
+
+let bonded_message ?chain_id ?cfg ?(marks = false) message = Option.is_some (bonded_fields ?chain_id ?cfg ~marks message)
+let paid_claim ?cfg ~chain_id message = bonded_fields ~chain_id ?cfg ~marks:true message = Some true
+
+let admit ?(limits = standard) ?(timed = false) ?cfg ?(marks = false) tx =
   if not (size_ok ~limits tx) then
     Error "encrypted_data or message exceeds size limit"
+  else if timed && tx.Transaction.op_type = Transaction.ValidatorReady then
+    if bonded_message ?cfg ~marks tx.message then Ok ()
+    else if Reward_close.is_close tx.message then Reward_close.decode tx.message |> Result.map (fun _ -> ())
+    else Reward_ready.decode tx.message |> Result.map (fun _ -> ())
   else
     Bft_control_check.validate_message
       tx.Transaction.op_type
@@ -96,7 +137,27 @@ let admit ?(limits=standard) tx =
 let decode_final json =
   Transaction.of_yojson json
 
-let decode_admit ?(limits=standard) json =
-  match decode_final json with
-  | Error _ as error -> error
-  | Ok tx -> Result.map (fun () -> tx) (admit ~limits tx)
+let timed_message tx =
+  tx.Transaction.op_type = Transaction.ValidatorReady
+  && (Result.is_ok (Reward_ready.decode tx.message) || Result.is_ok (Reward_close.decode tx.message))
+
+let decode_message ?(limits = standard) tx = admit ~limits ~timed:(timed_message tx) tx
+
+let read_request ?(limits = standard) ~exact json =
+  let ( let* ) = Result.bind in
+  match json with
+  | `Assoc fields when List.mem_assoc "max_fee" fields || List.mem_assoc "vm_budget" fields ->
+    let* tx = Transaction.read_limits json in
+    let* () = decode_message ~limits tx in
+    Ok (Transaction.Budgeted tx)
+  | _ ->
+    let* tx = exact json in
+    let* () = decode_message ~limits tx in
+    Ok (Transaction.Exact tx)
+
+let exact_request = function
+  | Transaction.Exact tx -> Ok tx
+  | Budgeted _ -> Error "fee order requires metered execution"
+
+let decode_admit ?limits json =
+  Result.bind (read_request ?limits ~exact:decode_final json) exact_request

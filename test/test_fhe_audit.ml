@@ -229,6 +229,63 @@ let tree_values root =
       ~contents:(fun path value rows -> Lwt.return ((path, value) :: rows)) tree [])
     |> List.sort compare)
 
+let test_layers binary tool =
+  let module F = Octra_core.Crypto.FheBalance in
+  let module H = Octra_core.Head_manifest in
+  W.with_dir "cipher-layers" (fun root ->
+    let path = Filename.concat root "irmin_store" in
+    let store = run (S.open_store ~fresh:true path) in
+    let pk, sk = Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (Bytes.make 32 's') in
+    let make n = Pvac_ffi.enc_value_seeded pk sk (Int64.of_int n) (Bytes.make 32 (Char.chr n)) in
+    let six = Pvac_ffi.ct_add pk (Pvac_ffi.ct_add pk (make 1) (make 2)) (make 3) in
+    let eight = Pvac_ffi.ct_add pk six (make 4) in
+    let ten = Pvac_ffi.ct_add pk eight (make 5) in
+    let put name cipher = run (S.set_account store name (account cipher)) in
+    let seal () =
+      let commit = run (S.get_commit_hash store) and state_root = Option.get (run (S.get_head_hash store)) in
+      let head = H.{schema_version; generation = 1; epoch_id = 42; state_root; ledger_state_root = None;
+        irmin_commit = commit; txid_hi = -1L; txlog_seg = None; txlog_off = None; epochlog_off = None;
+        commit_id = "layers"; ts = 1.; quorum_cert_hash = None; epoch_index_hash = None; epoch_index_root = None} in
+      let raw = H.to_json head in
+      write (H.path root) raw;
+      hash raw in
+    let call pin = invoke_args binary root ["--layers"; root; pin] in
+    Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
+      run (S.set_meta store "last_epoch" "42");
+      put "private-first" (Some (F.encode_cipher six));
+      put "private-empty" None;
+      let first = seal () in
+      let result, text = call first in
+      expect "six layer count missing" (result = Unix.WEXITED 0 && contains text "input = 1 refresh = 0 over = 0");
+      put "private-second" (Some (F.encode_cipher eight));
+      put "private-third" (Some (F.encode_cipher ten));
+      List.iter2 (fun name cipher -> put name (Some cipher))
+        ["private-older"; "private-deeper"] (History_images.read tool "--history-depth");
+      put "private-fourth" (Some (F.prefix ^ "AA=="));
+      put "private-zero" (Some "0");
+      put "private-text" (Some "");
+      expect "changed Irmin accepted" (fst (call first) = Unix.WEXITED 1);
+      let pin = seal () in
+      let before = files path in
+      expect "changed HEAD accepted" (fst (call first) = Unix.WEXITED 1);
+      let raw = read (H.path root) in
+      let head = H.of_json raw in
+      List.iter (fun (label, other) ->
+        let changed = H.to_json other in
+        write (H.path root) changed;
+        let status, text = call (hash changed) in
+        expect label (status = Unix.WEXITED 1 && contains text "cipher snapshot differs from HEAD"))
+        ["wrong height accepted", {head with epoch_id = 43};
+         "wrong tree accepted", {head with state_root = String.make 64 'a'}];
+      write (H.path root) raw;
+      let status, text = call pin in
+      expect "layer counts differ" (status = Unix.WEXITED 2 && contains text
+        "accounts = 9 absent = 1 input = 1 refresh = 2 over = 2 unreadable = 3");
+      expect "history counts differ" (contains text "format = historical input = 0 refresh = 1 over = 1");
+      expect "proof counts differ" (contains text "format = proven input = 1 refresh = 1 over = 1");
+      expect "layer report contains account contents" (not (contains text "private-") && not (contains text F.prefix));
+      expect "layer inspection wrote state" (files path = before)))
+
 let test_package binary =
   W.with_dir "fhe-package" (fun root ->
     let source, head = package_source root in
@@ -406,6 +463,7 @@ let () =
   test_absent binary;
   test_readable binary;
   test_root binary;
+  test_layers binary (W.absolute Sys.argv.(2));
   test_package binary;
   test_export_refusal binary;
   test_head_change binary;

@@ -8,7 +8,7 @@ module Rewards = Consensus_epoch_apply_rewards
 
 type meta = {
   emission_remaining : Z.t;
-  prev_supply : Z.t;
+  prev_supply : Z.t option;
   supply_retired : Z.t;
 }
 
@@ -75,7 +75,7 @@ let meta ~supply_retired ~emission_remaining ~total_supply =
         | None ->
           Ok {
             emission_remaining;
-            prev_supply;
+            prev_supply = Some prev_supply;
             supply_retired = Z.zero;
           }
         | Some raw ->
@@ -85,7 +85,7 @@ let meta ~supply_retired ~emission_remaining ~total_supply =
             | Ok retired when Z.sign retired < 0 ->
               Error "negative retired supply"
             | Ok supply_retired ->
-              Ok { emission_remaining; prev_supply; supply_retired }
+              Ok { emission_remaining; prev_supply = Some prev_supply; supply_retired }
           end
       end
 
@@ -126,8 +126,8 @@ let persist_meta deps ~emission ~total ~force_emission plan =
   in
   let* () =
     if Z.gt plan.Epoch_exec.reward_burned Z.zero then
-      deps.set_meta "total_supply" (Z.to_string plan.Epoch_exec.new_total_supply)
-    else set_missing deps "total_supply" total plan.Epoch_exec.new_total_supply
+      deps.set_meta "total_supply" (Z.to_string (Option.get plan.Epoch_exec.new_total_supply))
+    else set_missing deps "total_supply" total (Option.get plan.Epoch_exec.new_total_supply)
   in
   if plan.Epoch_exec.supply_tracking_active || Z.gt plan.reward_burned Z.zero then
     deps.set_meta
@@ -136,18 +136,9 @@ let persist_meta deps ~emission ~total ~force_emission plan =
   else
     Lwt.return_unit
 
-let reward_plan ~validator_count ~confirmed_fees meta =
-  Epoch_exec.build_reward_plan
-    ~fee_burn_active:false
-    ~supply_retired:meta.supply_retired
-    ~validator_count
-    ~emission_remaining:meta.emission_remaining
-    ~confirmed_fees
-    ~prev_supply:meta.prev_supply
-
 let scheduled_reward_plan deps request ~validator_count meta =
   let headroom =
-    Z.sub Octra_core.Denomination.max_supply meta.prev_supply
+    Z.sub Octra_core.Denomination.max_supply (Option.get meta.prev_supply)
   in
   let binding =
     Emission_schedule.bind
@@ -174,24 +165,9 @@ let scheduled_reward_plan deps request ~validator_count meta =
       | Ok base_reward ->
         Result.map
           (fun plan -> plan, binding)
-          (match base_reward with
-           | Some base_reward ->
-             Epoch_exec.build_reward_plan_with_base
-               ~base_reward
-               ~fee_burn_active:binding.Emission_schedule.active
-               ~supply_retired:binding.Emission_schedule.retired
-               ~validator_count
-               ~emission_remaining:binding.Emission_schedule.remaining
-               ~confirmed_fees:request.confirmed_fees
-               ~prev_supply:meta.prev_supply
-           | None ->
-             Epoch_exec.build_reward_plan
-               ~fee_burn_active:binding.Emission_schedule.active
-               ~supply_retired:binding.Emission_schedule.retired
-               ~validator_count
-               ~emission_remaining:binding.Emission_schedule.remaining
-               ~confirmed_fees:request.confirmed_fees
-               ~prev_supply:meta.prev_supply)
+          (Epoch_exec.build_reward_plan_with_base ~base_reward ~fee_burn_active:binding.active
+            ~supply_retired:binding.retired ~validator_count ~emission_remaining:binding.remaining
+            ~confirmed_fees:request.confirmed_fees ~prev_supply:(Option.get meta.prev_supply))
     end
 
 let trace ~env =
@@ -257,8 +233,56 @@ let env ~chain_id ~epoch_id ~epoch_ts ~proposer_addr ~validator_pubkeys
     ready_max_lag;
   }
 
-let run_node deps request =
+let run_timed ~rules ~paid ~apply deps request =
   let open Lwt.Syntax in
+  if not (Z.equal (List.fold_left Z.add Z.zero paid) request.confirmed_fees) then
+    Lwt.fail_with "reward fee receipts differ" else
+  let origin = Octra_core.Opening_funds.assigned rules in
+  let read () =
+    let total = deps.get_meta "total_supply" and retired = deps.get_meta "supply_retired" in
+    let room = deps.get_meta "emission_remaining" in
+    if deps.get_meta Octra_core.Opening_funds.origin <> origin then failwith "footer issuance origin differs";
+    match origin with
+    | None -> meta ~supply_retired:retired ~emission_remaining:room ~total_supply:total |> Octra_core.Reward_payout.unwrap
+    | Some _ ->
+      if total <> None || (retired <> None && retired <> Some "0") then failwith "unexpected numerical supply";
+      let emission_remaining = Octra_core.Reward_epoch.number "emission_remaining" room in
+      if Z.gt emission_remaining Octra_core.Denomination.max_supply then failwith "invalid emission_remaining";
+      {prev_supply = None; emission_remaining; supply_retired = Z.zero} in
+  let before = read () in
+  let env = env ~chain_id:request.chain_id ~epoch_id:request.epoch_id ~epoch_ts:request.epoch_ts
+    ~proposer_addr:request.proposer_addr ~validator_pubkeys:request.validator_pubkeys
+    ~ready_state_root_at:request.ready_state_root_at ~ready_max_lag:request.ready_max_lag in
+  let* result = apply env paid in
+  let after = read () in
+  let total_reward = List.fold_left (fun sum (_, amount) -> Z.add sum amount)
+    Z.zero result.Octra_core.Reward_epoch.amounts in
+  let reward_recipients = List.map (fun (address, amount) -> Epoch_exec.{
+    address; amount;
+    proposer = address = request.proposer_addr && Z.sign result.fees.proposer > 0;
+    validator = address <> request.proposer_addr || Z.gt amount result.fees.proposer;
+  }) result.amounts |> Rewards.recipients in
+  let plan = Epoch_exec.{
+    base_reward = result.issued; fees_burned = result.fees.burned;
+    fees_rewarded = Z.add result.fees.proposer result.fees.security;
+    total_reward; reward_burned = result.burned; excluded = [];
+    proposer_total = result.fees.proposer;
+    each_validator = Z.zero; remainder = Z.zero;
+    new_emission_remaining = after.emission_remaining; new_total_supply = after.prev_supply;
+    new_supply_retired = after.supply_retired; supply_tracking_active = true;
+  } in
+  deps.log (Printf.sprintf "event = timed_reward issued = %s burned = %s paid = %s"
+    (Z.to_string result.issued) (Z.to_string result.burned) (Z.to_string total_reward));
+  Lwt.return {meta = before; plan; reward_recipients}
+
+let run_node ?rules ?timed ?(paid = []) deps request =
+  let open Lwt.Syntax in
+  match Emission_schedule.check_chain ~chain_id:request.chain_id deps.schedule with
+  | Error reason -> Lwt.fail_with reason
+  | Ok () ->
+  match timed with
+  | Some apply -> run_timed ~rules ~paid ~apply deps request
+  | None ->
   let validator_count = List.length request.reward.validators in
   let emission = deps.get_meta "emission_remaining" in
   let total = deps.get_meta "total_supply" in

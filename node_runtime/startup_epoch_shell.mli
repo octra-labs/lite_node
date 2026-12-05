@@ -24,3 +24,5 @@ val current_epoch :
 val run :
   deps ->
   int
+
+val committed : Octra_core.Head_record.t -> Octra_core.Store_irmin.t -> (int, string) result Lwt.t

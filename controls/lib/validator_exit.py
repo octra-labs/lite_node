@@ -126,6 +126,8 @@ def intent(values, wallet, wallet_path, bonded_epoch, url, action):
     binary = Path(values["OCTRA_OPERATOR_CONTROL_BINARY"])
     if sha256_file(binary) != values["OCTRA_OPERATOR_CONTROL_BINARY_HASH"]:
         raise ValidatorError("validator control binary hash mismatch")
+    if action == "request":
+        require_prepare(binary, exit_intent = True)
     result = subprocess.run(
         [str(binary), "--wallet", str(wallet_path), "--exit-intent", action,
          "--chain-id", values["OCTRA_CHAIN_ID"], "--bonded-epoch", str(bonded_epoch)],
@@ -151,17 +153,36 @@ def intent(values, wallet, wallet_path, bonded_epoch, url, action):
         raise ValidatorError("local node has not acknowledged exit intent; nothing submitted")
     return intent_id
 
-def require_prepare(binary):
-    result = subprocess.run([str(binary), "--capabilities"], check=False,
-                            capture_output=True, text=True, timeout=10)
+def require_prepare(binary, *, exit_intent = False):
+    needed = ("prepare_transaction", "tx_domain", "check_payment")
+    if exit_intent:
+        needed += ("exit_intent",)
     try:
+        result = subprocess.run([str(binary), "--capabilities"], check = False,
+            capture_output = True, text = True, timeout = 10)
         value = json.loads(result.stdout)
-    except ValueError as error:
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         raise ValidatorError("control binary lacks safe preparation; update first") from error
-    if result.returncode != 0 or not isinstance(value, dict) or (
-        value.get("prepare_transaction") is not True
-    ):
+    if result.returncode != 0 or not isinstance(value, dict) or any(value.get(k) is not True for k in needed):
         raise ValidatorError("control binary lacks safe preparation; update first")
+
+def verify_payment(values, saved):
+    binary = Path(values["OCTRA_OPERATOR_CONTROL_BINARY"])
+    if sha256_file(binary) != values["OCTRA_OPERATOR_CONTROL_BINARY_HASH"]:
+        raise ValidatorError("validator control binary hash mismatch")
+    try:
+        result = subprocess.run(
+            [str(binary), "--check-payment", "--chain-id", values["OCTRA_CHAIN_ID"],
+             "--rpc", values["OCTRA_OPERATOR_RPC_URL"]],
+            input = json.dumps(saved["tx"], allow_nan = False, separators = (",", ":")),
+            capture_output = True, text = True, timeout = 15,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        raise ValidatorError("saved payment verification unavailable; nothing submitted") from error
+    if result.returncode != 0:
+        raise ValidatorError("saved payment verification refused; check signing profile and record")
+    if result.stdout.strip() != saved["tx_hash"]:
+        raise ValidatorError("saved payment hash differs; nothing submitted")
 
 def outbox_path(values, operation, epoch):
     if not isinstance(operation, str) or operation not in {
@@ -245,6 +266,7 @@ def renew_outbox(path, saved, values, wallet, operation, bonded_epoch, prepare):
         if value != saved:
             raise ValidatorError("renewed transaction reuses hash with different bytes")
         return saved
+    verify_payment(values, value)
     archive = path.with_name(path.stem + "-" + saved["tx_hash"] + ".json")
     if not os.path.lexists(archive):
         copy_private(path, archive)
@@ -568,6 +590,7 @@ def submit(values, wallet, operation, bonded_epoch, url, prepare, *, renew = Fal
         raise ValidatorError(f"invalid account nonce before {label} submission")
     if nonce + 1 != tx["nonce"]:
         raise ValidatorError(f"saved {label} nonce differs from account; inspect before retrying")
+    verify_payment(values, saved)
     if renew:
         saved = renew_outbox(path, saved, values, wallet, operation, bonded_epoch, prepare)
         tx = saved["tx"]

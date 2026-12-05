@@ -223,10 +223,11 @@ let upgrade_log_message = function
       (Octra_consensus.C_config.short row.binary_hash)
       (Octra_consensus.C_config.short row.config_hash)
 
-let standard_profiles ?policy ~chain_id ?program_trust_hash getenv =
-  Consensus_profile.epochs ?policy chain_id
+let standard_profiles ?profile ?policy ~chain_id ?program_trust_hash getenv =
+  let policy = Consensus_profile.peer_policy profile policy in
+  Consensus_profile.epochs ?profile ?policy chain_id
   |> List.map (fun epoch ->
-    let profile_hash = Consensus_profile.hash ?policy ~chain_id ~epoch getenv in
+    let profile_hash = Consensus_profile.peer_hash ?profile ?policy ~chain_id ~epoch getenv in
     let wire_hash =
       Octra_consensus.C_config.network_hash
         ~chain_id
@@ -240,24 +241,22 @@ let standard_profiles ?policy ~chain_id ?program_trust_hash getenv =
       profile_hash;
     })
 
-let startup_config ?eviction_source ~env ~chain_id ~consensus_mode ~current_height ~profile_plan
+let startup_config ?opening ?policy ?eviction_source ~env ~chain_id ~consensus_mode ~current_height ~profile_plan
     ~current_entries ~next_entries ~chain_pending_entries
     ~next_activation_epoch ?program_trust_hash
     ?runtime_profile_hash ?active_raw ?pending_raw () =
-  let base_validator =
-    Validator_config.build_full
-      ~chain_id
-      ~consensus_mode
-      ~current_height
-      ~current_entries
-      ~next_entries
-      ~chain_pending_entries
-      ~next_activation_epoch
-      ~program_trust_hash
-      ~runtime_profile_hash
-  in
+  let ( let* ) = Result.bind in
+  let* base_validator = match opening with
+    | Some set ->
+      let* () = Snapshot_inputs.members current_entries set in
+      let* set = Octra_bootstrap.Sync_anchor.raw_validator_set set in
+      if next_entries <> [] || Option.is_some next_activation_epoch then Error "local validator schedule is not part of opening"
+      else Ok (Validator_config.from_opening ?program_trust_hash ?runtime_profile_hash ~policy
+        ~chain_id ~current_height ~chain_pending_entries set)
+    | None -> Ok (Validator_config.build_full ~policy ~chain_id ~consensus_mode ~current_height
+        ~current_entries ~next_entries ~chain_pending_entries ~next_activation_epoch ~program_trust_hash ~runtime_profile_hash) in
   let validator =
-    Validator_config.bind_persistent_updates
+    Validator_config.bind_persistent_updates ?policy
       ?eviction_source
       ~chain_id
       ~consensus_mode
@@ -310,23 +309,22 @@ let startup_config ?eviction_source ~env ~chain_id ~consensus_mode ~current_heig
         upgrade_logs = upgrade_logs upgrade_plan;
       }
 
-let startup_with_source ?eviction_source ~getenv ~chain_id ~consensus_mode ~current_height
+let startup_with_source ?opening ?profile ?policy ?eviction_source ~getenv ~chain_id ~consensus_mode ~current_height
     ~chain_active_raw ~chain_pending_raw ~chain_pending_entries () =
   let max_head = Int64.of_int (max_int - 1) in
   if Int64.compare current_height (-1L) < 0
      || Int64.compare current_height max_head > 0 then
     Error "current height is outside the supported epoch range"
   else
-  match Consensus_profile.validate getenv with
+  match Consensus_profile.validate ~chain_id getenv with
   | Error error -> Error error
   | Ok () ->
     match Octra_vm.Program_trust.of_env getenv with
     | Error error -> Error (Octra_vm.Program_trust.error_message error)
     | Ok trust ->
       let program_trust_hash = Octra_vm.Program_trust.config_hash trust in
-      let validator_policy =
-        Octra_core.Validator_policy.of_env_exn getenv
-      in
+      let ( let* ) = Result.bind in
+      let* validator_policy = Octra_core.Validator_policy.configured (Consensus_profile.peer_enrollment profile) getenv in
       let env = env_of_getenv getenv in
       let env =
         if Octra_core.Validator_policy.lifecycle_enabled validator_policy then
@@ -334,19 +332,16 @@ let startup_with_source ?eviction_source ~getenv ~chain_id ~consensus_mode ~curr
         else
           env
       in
-      let runtime_profile_hash =
-        Consensus_profile.hash
-          ~chain_id
-          ~epoch:(Int64.to_int (Int64.succ current_height))
-          getenv
-      in
+      let policy = Consensus_profile.peer_policy profile policy in
+      let epoch = Int64.to_int (Int64.succ current_height) in
+      let runtime_profile_hash = Consensus_profile.peer_hash ?profile ?policy ~chain_id ~epoch getenv in
       let profile_plan =
-        standard_profiles
+        standard_profiles ?profile ?policy
           ~chain_id
           ?program_trust_hash
           getenv
       in
-      startup_config
+      startup_config ?opening ?policy
         ?eviction_source
         ~env
         ~chain_id
@@ -504,8 +499,8 @@ let swarm_config (params : swarm_params) =
     best_root_fn = params.best_root_fn;
   }
 
-let create_swarm params =
-  let swarm = Octra_net.P2p_swarm.create (swarm_config params) in
+let create_swarm ?local params =
+  let swarm = Octra_net.P2p_swarm.create ?local (swarm_config params) in
   if params.handshake.validator_pubkeys = [] then
     swarm
   else
@@ -517,7 +512,7 @@ let create_swarm params =
     | Ok () -> swarm
     | Error error -> invalid_arg error
 
-let start_node_swarm deps ~listen_port ~chain_id ~node_addr ~priv_b64
+let start_node_swarm ?local deps ~listen_port ~chain_id ~node_addr ~priv_b64
     ~pub_b64 ~bootstrap_peers ~best_epoch_fn ~best_root_fn
     (startup : startup_config) =
   let params =
@@ -532,7 +527,7 @@ let start_node_swarm deps ~listen_port ~chain_id ~node_addr ~priv_b64
       ~best_root_fn
       startup
   in
-  let swarm = create_swarm params in
+  let swarm = create_swarm ?local params in
   deps.info
     (Printf.sprintf
        "consensus P2P enabled port = %d peers = %d chain = %s"
@@ -542,9 +537,9 @@ let start_node_swarm deps ~listen_port ~chain_id ~node_addr ~priv_b64
   deps.set_swarm swarm;
   { swarm; params }
 
-let node_stack ?eviction_source deps =
+let node_stack ?opening ?profile ?policy ?local ?eviction_source deps =
   match
-    startup_with_source
+    startup_with_source ?opening ?profile ?policy
       ?eviction_source
       ~getenv:deps.getenv
       ~chain_id:deps.chain_id
@@ -564,7 +559,7 @@ let node_stack ?eviction_source deps =
         startup
     in
     let swarm_start =
-      start_node_swarm
+      start_node_swarm ?local
         deps.swarm
         ~listen_port:deps.listen_port
         ~chain_id:deps.chain_id

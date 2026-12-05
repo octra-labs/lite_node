@@ -57,7 +57,7 @@ let apply ~preview epoch (payload, envelope) =
         else E.make_live_backend ~fold store ledger in
       run (backend.begin_batch G.Prior);
       let tx = T.{from = owner;
-        to_ = Octra_vm.Contract.addr_from_code envelope owner 1;
+        to_ = Octra_vm.Program.addr_from_code envelope owner 1;
         amount = Z.zero; nonce = 1; ou = Z.of_int 1_000_000; timestamp = 1.;
         signature = ""; public_key = None; message = Some "[]";
         op_type = ProgramDeploy; encrypted_data = Some (Base64.encode_exn payload)} in
@@ -68,7 +68,7 @@ let apply ~preview epoch (payload, envelope) =
         ~backend ~env ~circle_mode:G.Prior ~wasm_compute_mode:G.Prior
         ~program_trust:Octra_vm.Program_trust.empty ~object_cost:false tx) in
       let account = Option.get (backend.ops.find_opt owner) in
-      let stored = run (S.get_contract_info store tx.to_) in
+      let stored = run (S.get_program_info store tx.to_) in
       result, account.balance, account.nonce, Option.is_some stored))
 
 let outcome = function

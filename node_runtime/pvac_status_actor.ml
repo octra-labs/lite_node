@@ -19,12 +19,11 @@ type stats = {
 type deps = {
   load_pubkey : registered:bool -> addr:string -> string option Lwt.t;
   hash_pubkey : string -> string;
-  classify_cipher : string -> Migration.cipher_class;
-  classify_key : string option -> Migration.key_class;
+  inspect_key : string option -> Migration.material;
 }
 
 type cache_entry = {
-  key_class : Migration.key_class;
+  material : Migration.material;
   touched : int64;
 }
 
@@ -72,7 +71,7 @@ type t = {
 }
 
 type key_decision =
-  | Use_key of Migration.key_class
+  | Use_key of Migration.material
   | Load_key
 
 type cache_space =
@@ -81,8 +80,8 @@ type cache_space =
 
 type loaded_key = {
   key_hash : string option;
-  cipher_class : Migration.cipher_class;
-  key_class : Migration.key_class;
+  status : Migration.status;
+  material : Migration.material;
 }
 
 let request_capacity = 4
@@ -143,16 +142,16 @@ let find_key key state =
   | None -> None, { state with clock }
   | Some entry ->
     let entry = { entry with touched = clock } in
-    Some entry.key_class, {
+    Some entry.material, {
       keys = String_map.add key entry state.keys;
       clock;
     }
 
-let insert_key key key_class state =
+let insert_key key material state =
   let clock = Int64.succ state.clock in
   let keys = String_map.remove key state.keys |> reserve_cache key in
   {
-    keys = String_map.add key { key_class; touched = clock } keys;
+    keys = String_map.add key { material; touched = clock } keys;
     clock;
   }
 
@@ -167,7 +166,7 @@ let query_key (query : query) =
 let decide_key (query : query) state =
   let cached, state = find_key (query_key query) state in
   match cached with
-  | Some key_class -> Use_key key_class, state
+  | Some material -> Use_key material, state
   | None -> Load_key, state
 
 let classify_loaded deps (query : query) pubkey =
@@ -177,22 +176,13 @@ let classify_loaded deps (query : query) pubkey =
     Error Read_failed
   | Some _, None -> Error Read_failed
   | _ ->
-    Ok {
-      key_hash;
-      cipher_class = deps.classify_cipher query.cipher;
-      key_class = deps.classify_key pubkey;
-    }
+    let material = deps.inspect_key pubkey in
+    Ok {key_hash; status = Migration.inspect_cipher ~cap:true query.cipher material; material}
 
-let classify_cipher deps cipher =
-  deps.classify_cipher cipher
-
-let resolve_cached deps (query : query) key_class =
+let resolve_cached (query : query) material =
   let open Lwt.Syntax in
-  let* cipher_class =
-    Lwt_preemptive.detach (classify_cipher deps) query.cipher
-  in
-  Lwt.return
-    (Ok (Migration.status_of_classes cipher_class key_class))
+  let+ status = Lwt_preemptive.detach (Migration.inspect_cipher ~cap:true query.cipher) material in
+  Ok status
 
 let resolve_loaded t (query : query) =
   let open Lwt.Syntax in
@@ -210,16 +200,12 @@ let resolve_loaded t (query : query) =
       match loaded.key_hash with
       | None -> t.state
       | Some hash ->
-        let state = insert_key query_key loaded.key_class t.state in
+        let state = insert_key query_key loaded.material t.state in
         if String.equal query_key (hash_key hash) then state
-        else insert_key (hash_key hash) loaded.key_class state
+        else insert_key (hash_key hash) loaded.material state
     in
     t.state <- state;
-    Lwt.return
-      (Ok
-         (Migration.status_of_classes
-            loaded.cipher_class
-            loaded.key_class))
+    Lwt.return_ok loaded.status
 
 let resolve_query t (query : query) =
   let decision, state =
@@ -227,7 +213,7 @@ let resolve_query t (query : query) =
   in
   t.state <- state;
   match decision with
-  | Use_key key_class -> resolve_cached t.deps query key_class
+  | Use_key material -> resolve_cached query material
   | Load_key -> resolve_loaded t query
 
 let actor_stats t = {

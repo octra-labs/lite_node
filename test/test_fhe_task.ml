@@ -1,7 +1,7 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-module VM = Octra_vm.Contract_vm
+module VM = Octra_vm.Program_vm
 module Q = Octra_vm.Fhe_queue
 module T = Octra_vm.Fhe_task
 module P = Pvac_ffi
@@ -1074,7 +1074,7 @@ program NativeMath {
     let store = Lwt_main.run (S.open_store ~fresh:true path) in
     Fun.protect ~finally:(fun () -> Lwt_main.run (S.close store)) (fun () ->
       let journal = J.create () in
-      let address, result = V.Contract.deploy ~journal ~admitted:checked ~ctx store
+      let address, result = V.Program.deploy ~journal ~admitted:checked ~ctx store
         caller "CUSTOM" [||] package.envelope 0 in
       expect "native program creation refused" result.success;
       V.Program_store.stage store journal;
@@ -1084,7 +1084,7 @@ program NativeMath {
         `String (Base64.encode_exn (P.serialize_cipher cipher |> Bytes.to_string))] in
       let run () =
         let ctx = {ctx with fhe_memory = Some (V.Fhe_memory.create ())} in
-        V.Contract.execute_call_async ~journal ~ctx
+        V.Program.execute_call_async ~journal ~ctx
           ~limit:40_000_000 store address "add" params caller Z.zero in
       let values () = J.storage_entries journal |> List.map (fun (address, table) ->
         address, List.sort compare (Hashtbl.fold (fun key value rows -> (key, value) :: rows) table []))

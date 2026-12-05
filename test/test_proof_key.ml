@@ -2,7 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 module Core = Octra_core
-module VM = Octra_vm.Contract_vm
+module VM = Octra_vm.Program_vm
 module Host = Core.Circle_wasm_host
 module Wire = Core.Circle_wasm_codec
 module Receipt = Core.Circle_hfhe_transcript

@@ -9,6 +9,9 @@ type activation = {
 
 val activation_for_chain : string -> activation option
 
+val select :
+  chain_id:string -> activation:activation option -> epoch_id:int64 -> Epoch_time.rule
+
 val rule_for_epoch :
   chain_id:string ->
   epoch_id:int64 ->

@@ -19,12 +19,10 @@ type deps = {
   env_int : string -> int -> int;
   data_dir : string;
   chain_id : string;
-  sync_validators :
-    unit ->
-    (Octra_consensus.C_types.validator_set, string) result;
-  sync_exporters :
-    unit ->
-    (Octra_consensus.C_types.validator_set, string) result;
+  snapshot : unit -> (Sync_cert.trust, string) result;
+  opening_voters : Octra_consensus.C_types.validator_set option;
+  opening_parent : Octra_consensus.C_types.parent_commit option;
+  opening_signer : Octra_consensus.C_opening_pipe.t option;
   store : Octra_core.Store_irmin.t;
   chaindata : Octra_core.Store_chaindata.t;
   consensus_mode : bool;
@@ -67,7 +65,11 @@ type deps = {
     ?catch_exn:bool ->
     Consensus_proposal.build_preview_request ->
     (Octra_core.Epoch_exec.exec_result, string) result Lwt.t;
+  rules : Octra_core.Rule_graph.t;
+  method_preview : Consensus_proposal.method_preview;
   prepare_at : Consensus_driver_wiring.prepare_at;
+  proposal_fees : Octra_core.Fee_opening.t -> parent:Octra_core.Head_record.t ->
+    (Octra_core.Fee_state.block, string) result Lwt.t;
   apply_catchup_record :
     Consensus_catchup_shell.validated_record ->
     unit Lwt.t;
@@ -117,14 +119,24 @@ let validator_state_height ~committed_head_epoch =
 
 let eviction_source (deps : deps) epoch_id =
   let ( let* ) = Result.bind in
-  let* source = Consensus_parent_commit.create ~chain_id:deps.chain_id
+  let* source = Consensus_parent_commit.create ~rules:deps.rules ~chain_id:deps.chain_id
     ~data_dir:deps.data_dir ~chaindata:deps.chaindata deps.env in
   match deps.cached_head () with
   | None -> Error "validator source durable head is missing"
   | Some head -> Consensus_parent_commit.set_at_head source ~epoch_id head
 
-let start_p2p (deps : deps) =
-  Startup_p2p_shell.start_node
+let start_p2p ?local (deps : deps) =
+  let height = Int64.of_int (deps.committed_head_epoch ()) in
+  let profile = match Consensus_profile.assigned_profile (Some deps.rules) ~chain_id:deps.chain_id ~height deps.env with
+    | Ok value -> value
+    | Error reason -> failwith reason in
+  let opening = if not (Octra_core.Rule_graph.has_table deps.rules) then None else
+    match deps.snapshot () with
+    | Ok trust when trust.chain = deps.chain_id && Option.bind trust.rules Octra_core.Rule_graph.table_hash
+        = Octra_core.Rule_graph.table_hash deps.rules -> Some trust.validators
+    | Ok _ -> failwith "validator opening rules differ"
+    | Error reason -> failwith reason in
+  Startup_p2p_shell.start_node ?opening ?profile ?local
     ~eviction_source:(eviction_source deps)
     Startup_p2p_shell.{
       getenv = deps.env;
@@ -213,6 +225,7 @@ let journal_write (deps : deps) finalize action =
 
 let validator_anchor (deps : deps) =
   Consensus_validator_anchor.{
+    rules = Some deps.rules;
     getenv = deps.env;
     chain_id = deps.chain_id;
     current_height = (fun () -> Int64.of_int (deps.committed_head_epoch ()));
@@ -223,11 +236,13 @@ let validator_anchor (deps : deps) =
         (Octra_consensus.C_relief_log.disk ~data_dir:deps.data_dir) ~through_height);
   }
 
+let select_voters (deps : deps) ?round anchor ~epoch =
+  Consensus_validator_anchor.expected_set ?opening:deps.opening_voters
+    ~eviction_source:(eviction_source deps) ?round anchor ~epoch
+
 let selected_pending ?repair (deps : deps) =
-  Consensus_finality_journal.read_selected ?repair ~chain_id:deps.chain_id
-    ~expected_set:(fun epoch ->
-      Consensus_validator_anchor.expected_set ~eviction_source:(eviction_source deps)
-        (validator_anchor deps) ~epoch)
+  Consensus_finality_journal.read_selected ~rules:deps.rules ?repair ~chain_id:deps.chain_id
+    ~expected_set:(fun epoch -> select_voters deps (validator_anchor deps) ~epoch)
     deps.data_dir
 
 let startup_pending (deps : deps) =
@@ -253,7 +268,7 @@ let startup_pending (deps : deps) =
                   deps
                   record.finalize
                   (fun () ->
-                    Consensus_finality_journal.persist_bundle
+                    Consensus_finality_journal.persist_bundle ~rules:deps.rules
                       deps.data_dir
                       record.finalize
                       bundle)
@@ -273,7 +288,7 @@ let startup_journal (deps : deps) pending =
       drop_invalid_unapplied = (fun ~head_epoch ->
         match selected_pending deps with
         | Ok (Consensus_finality_journal.Invalid _) ->
-          Consensus_finality_journal.drop_invalid_unapplied
+          Consensus_finality_journal.drop_invalid_unapplied ~rules:deps.rules
             deps.data_dir
             ~head:head_epoch
         | Ok Consensus_finality_journal.Missing ->
@@ -286,6 +301,7 @@ let startup_journal (deps : deps) pending =
       head_epoch = deps.committed_head_epoch;
       root_at_epoch = committed_root_at_epoch deps;
       current_root = (fun () -> current_committed_root deps);
+      parent_root = (fun r -> Consensus_parent_commit.parent_root ~rules:deps.rules deps.cached_head r.validator_set r.finalize);
       write_finality = (fun finalize ->
         Consensus_finality_journal.guard deps.data_dir finalize (fun () ->
           Octra_consensus.Finality_log.write
@@ -294,15 +310,15 @@ let startup_journal (deps : deps) pending =
       store_finalized = deps.finality.store_finalized_with_set;
       store_proposer = deps.finality.store_flow_proposer;
       store_expected_root = deps.finality.store_expected_root;
-      store_bundle = deps.bundle_runtime.store_bundle;
-      set_proposal = Consensus_proposal_state.set deps.proposal_state;
+      store_bundle = deps.bundle_runtime.restore_members;
+      set_proposal = Consensus_proposal_state.set_members deps.proposal_state;
       reset_proposal_state = (fun () ->
         Consensus_proposal_state.reset_unsynced deps.proposal_state);
       set_consensus_finalized = (fun finalized ->
         deps.consensus_finalized := finalized);
       clear_state_attested = deps.clear_state_attested;
       commit_journal = (fun ~epoch ~state_root ->
-        Consensus_finality_journal.promote_applied
+        Consensus_finality_journal.promote_applied ~rules:deps.rules
           deps.data_dir
           ~epoch
           ~state_root);
@@ -342,11 +358,9 @@ let startup_backlog ?genesis (deps : deps) pending =
     Consensus_finality_backlog.run
       Consensus_finality_backlog.{
         read_backlog = (fun () ->
-          Consensus_finality_journal.read_replay_backlog
+          Consensus_finality_journal.read_replay_backlog ~rules:deps.rules
             ~chain_id:deps.chain_id
-            ~expected_set:(fun epoch ->
-              Consensus_validator_anchor.expected_set ~eviction_source:(eviction_source deps)
-                (validator_anchor deps) ~epoch)
+            ~expected_set:(fun epoch -> select_voters deps (validator_anchor deps) ~epoch)
             ~head_epoch
             ~head_root
             deps.data_dir);
@@ -358,7 +372,7 @@ let startup_backlog ?genesis (deps : deps) pending =
         store_finalized = deps.finality.store_finalized_with_set;
         store_proposer = deps.finality.store_flow_proposer;
         store_expected_root = deps.finality.store_expected_root;
-        store_bundle = deps.bundle_runtime.store_bundle;
+        store_bundle = deps.bundle_runtime.restore_members;
         set_consensus_finalized = (fun finalized ->
           deps.consensus_finalized := finalized);
         clear_state_attested = deps.clear_state_attested;
@@ -405,22 +419,35 @@ let replay_applied_pending (deps : deps) () =
 let finality_set (deps : deps) epoch =
   if epoch < 0L || epoch = Int64.max_int then Error "historical finality epoch is invalid"
   else
-    Result.bind (Consensus_parent_commit.create ~chain_id:deps.chain_id
+    Result.bind (Consensus_parent_commit.create ~rules:deps.rules ~chain_id:deps.chain_id
       ~data_dir:deps.data_dir ~chaindata:deps.chaindata deps.env) (fun source ->
       Result.bind (Consensus_parent_commit.load source ~epoch_id:(Int64.succ epoch)) (function
         | Some parent -> Ok parent.Octra_consensus.C_types.validator_set
         | None -> Error "historical validator set is missing"))
 
+let finality_policy ?policy (deps : deps) epoch =
+  Consensus_finality_journal.quorum ~rules:deps.rules ?policy ~chain_id:deps.chain_id epoch
+  |> Result.map (Option.value ~default:(Octra_consensus.C_quorum_policy.for_chain deps.chain_id))
+
+let stored_set (deps : deps) height validators =
+  let ( let* ) = Result.bind in
+  let epoch = Int64.of_int height in
+  match deps.opening_parent with
+  | Some parent when parent.certificate.epoch_id = epoch -> Ok parent.validator_set
+  | _ ->
+    let* policy = finality_policy deps epoch in
+    if Octra_consensus.C_quorum_policy.select policy epoch = Octra_consensus.C_quorum_policy.Stake
+    then finality_set deps epoch else Ok validators
+
 let repair_set ?policy (deps : deps) epoch =
-  let policy = Option.value policy
-    ~default:(Octra_consensus.C_quorum_policy.for_chain deps.chain_id) in
+  let ( let* ) = Result.bind in
+  let* policy = finality_policy ?policy deps epoch in
   let current = match !(deps.driver_ref) with
     | Some driver -> Octra_consensus.C_driver.current_height driver
     | None -> Int64.max epoch (Int64.of_int !(deps.current_epoch)) in
   if Octra_consensus.C_quorum_policy.select policy current = Octra_consensus.C_quorum_policy.Stake
   then finality_set deps epoch
-  else Consensus_validator_anchor.expected_set ~eviction_source:(eviction_source deps)
-    (validator_anchor deps) ~epoch
+  else select_voters deps (validator_anchor deps) ~epoch
 
 let attest_committed (deps : deps) validator_set =
   check_conflict deps;
@@ -429,12 +456,8 @@ let attest_committed (deps : deps) validator_set =
         current_committed_root deps with
   | Some entry, Some root ->
     begin
-      let selected =
-        if Octra_consensus.C_quorum_policy.linear_weight
-          ~chain_id:deps.chain_id ~epoch_id:(Int64.of_int head)
-        then finality_set deps (Int64.of_int head) else Ok validator_set in
-      match Result.bind selected (fun validator_set ->
-        Consensus_finality_journal.attested_root
+      match Result.bind (stored_set deps head validator_set) (fun validator_set ->
+        Consensus_finality_journal.attested_root ~rules:deps.rules
           ~chain_id:deps.chain_id
           ~validator_set
           ~head
@@ -475,17 +498,13 @@ let rebind_committed (deps : deps) validator_set =
     | None ->
       false
     | Some entry ->
-      let selected =
-        if Octra_consensus.C_quorum_policy.linear_weight
-          ~chain_id:deps.chain_id ~epoch_id:(Int64.of_int entry.height)
-        then finality_set deps (Int64.of_int entry.height) else Ok validator_set in
-      match selected with
+      match stored_set deps entry.height validator_set with
       | Error reason ->
         Log.warn "finality" "event = finality_journal_rebind status = held reason = %s" reason;
         true
       | Ok validator_set ->
       let proof_needed =
-        Consensus_finality_journal.proof_needed
+        Consensus_finality_journal.proof_needed ~rules:deps.rules
           ~chain_id:deps.chain_id
           ~validator_set
           ~entry
@@ -493,7 +512,7 @@ let rebind_committed (deps : deps) validator_set =
       in
       begin
         match
-          Consensus_finality_journal.rebind_committed
+          Consensus_finality_journal.rebind_committed ~rules:deps.rules
             ~chain_id:deps.chain_id
             ~validator_set
             ~entry
@@ -522,7 +541,7 @@ let repair_finality_proof (deps : deps) validator_set finalize =
   | Some entry ->
     begin
       let result =
-        Consensus_finality_journal.repair_committed
+        Consensus_finality_journal.repair_committed ~rules:deps.rules
           ~chain_id:deps.chain_id
           ~validator_set
           ~entry
@@ -557,7 +576,7 @@ let check_finality_proof (deps : deps) validator_set finalize =
               (Int64.of_int entry.Octra_consensus.Finality_log.height)) ->
     Error "finality proof epoch does not match local finality"
   | Some entry ->
-    Consensus_finality_journal.check_proof
+    Consensus_finality_journal.check_proof ~rules:deps.rules
       ~chain_id:deps.chain_id
       ~validator_set
       ~entry
@@ -568,13 +587,13 @@ let finality_runtime (deps : deps) =
   let keep validator_set finalize =
       let chain = Sync_chain.{data_dir = deps.data_dir; chain_id = deps.chain_id;
         store = deps.store; chaindata = deps.chaindata;
-        read_finality = (fun epoch -> Consensus_finality_journal.read_committed_epoch
+        read_finality = (fun epoch -> Consensus_finality_journal.read_committed_epoch ~rules:deps.rules
           ~chain_id:deps.chain_id ~epoch deps.data_dir);
         certificate_path = (fun () -> State_sync_http.certificate_path ~data_dir:deps.data_dir)} in
       let open Lwt.Syntax in
       let* saved = Sync_chain.keep_relief chain validator_set finalize in
       match saved with Ok () -> Lwt.return_unit | Error reason -> Lwt.fail_with reason in
-  Consensus_finality_runtime.create_node_runtime ~before_apply:keep
+  Consensus_finality_runtime.create_node_runtime ~rules:deps.rules ~before_apply:keep
     Consensus_finality_runtime.{
       data_dir = deps.data_dir;
       bundles = deps.bundle_runtime;
@@ -614,21 +633,24 @@ let fork_repair_runtime (deps : deps) =
       exit_error = deps.exit_error;
     }
 
+let range_set_hash (deps : deps) =
+  let anchor = validator_anchor deps in
+  fun epoch -> Result.map Octra_consensus.C_config.validator_set_hash
+    (select_voters deps anchor ~epoch)
+
+let range_qcs (deps : deps) =
+  let start_txid = deps.next_txid () in
+  Consensus_catchup_shell.check_qcs ~rules:deps.rules ~chain_id:deps.chain_id
+    ~expected_validator_set_hash:(range_set_hash deps) ~start_txid
+
 let run_catchup_to_target (deps : deps) normalize finality_runtime =
   let drain_pending =
     finality_runtime.Consensus_finality_runtime.drain_pending
   in
-  let validator_anchor = validator_anchor deps in
-  Consensus_catchup_shell.node_driver_runner
+  Consensus_catchup_shell.node_driver_runner ~rules:deps.rules ~head:deps.cached_head
     Consensus_catchup_shell.{
       chain_id = deps.chain_id;
-      expected_validator_set_hash = (fun epoch ->
-        Result.map
-          Octra_consensus.C_config.validator_set_hash
-          (Consensus_validator_anchor.expected_set
-             ~eviction_source:(eviction_source deps)
-             validator_anchor
-             ~epoch));
+      expected_validator_set_hash = range_set_hash deps;
       catchup_active = deps.catchup_active;
       queue = deps.catchup_queue;
       committed_head_epoch = deps.committed_head_epoch;
@@ -643,11 +665,11 @@ let run_catchup_to_target (deps : deps) normalize finality_runtime =
         | None -> failwith "catchup finality is missing"
         | Some finality ->
           journal_write deps finality.finalize (fun () ->
-              let saved = Consensus_finality_journal.stage deps.data_dir
+              let saved = Consensus_finality_journal.stage ~rules:deps.rules deps.data_dir
                 ~chain_id:deps.chain_id ~validator_set:finality.validator_set
                 ~bundle:Consensus_finality_journal.{
                   tx_hashes = validated.record.tx_hashes;
-                  txs = validated.parsed_txs;
+                  txs = List.map (fun tx -> Octra_core.Transaction.Exact tx) validated.parsed_txs;
                   receipts_json = validated.record.receipts_json;
                 } finality.finalize in
               let entry =
@@ -656,14 +678,17 @@ let run_catchup_to_target (deps : deps) normalize finality_runtime =
               Octra_consensus.Finality_log.check_write deps.data_dir entry;
               Octra_consensus.Finality_log.write deps.data_dir entry;
               match Consensus_catchup_shell.bind_finality validated saved with
-              | Ok selected -> selected
+              | Ok selected ->
+                if Option.is_some (Octra_core.Rule_graph.first_parent (Some deps.rules) ~epoch:saved.epoch_id) then
+                  deps.finality.store_finalized_with_set ~epoch:(Int64.to_int saved.epoch_id) ~validator_set:finality.validator_set saved;
+                selected
               | Error reason -> failwith reason));
       promote_finality = (fun validated ->
         match validated.record.Octra_consensus.C_codec.finality with
         | None -> failwith "catchup finality is missing"
         | Some finality ->
           journal_write deps finality.finalize (fun () ->
-            Consensus_finality_journal.promote_applied
+            Consensus_finality_journal.promote_applied ~rules:deps.rules
               deps.data_dir
               ~epoch:validated.record.epoch_id
               ~state_root:validated.record.state_root));
@@ -702,9 +727,10 @@ let driver_gates (deps : deps) (p2p : Startup_p2p_shell.node_view) =
       clear_quarantine = deps.clear_quarantine;
     }
 
-let committed_reads ~readable (reads : Consensus_driver_read.deps) =
+let committed_reads ~readable ~root_at (reads : Consensus_driver_read.deps) =
   Consensus_driver_read.{
     reads with
+    root_at = (fun epoch -> if readable () then root_at epoch else None);
     get_epoch_json = (fun epoch ->
       if readable () then reads.get_epoch_json epoch else None);
     epoch_time = (fun epoch ->
@@ -724,11 +750,12 @@ let driver_config (deps : deps) p2p_start p2p gates run_catchup_to_target
     finality_runtime.Consensus_finality_runtime.replay_stashed_while_safe
   in
   let validator_policy =
-    Octra_core.Validator_policy.of_env_exn deps.env
+    let module V = Octra_core.Validator_policy in
+    match V.configured (V.assignment (Some deps.rules)) deps.env with Ok value -> value | Error why -> failwith why
   in
   let parent_commit_source =
     match
-      Consensus_parent_commit.create
+      Consensus_parent_commit.create ~rules:deps.rules
         ~chain_id:deps.chain_id
         ~data_dir:deps.data_dir
         ~chaindata:deps.chaindata
@@ -772,6 +799,9 @@ let driver_config (deps : deps) p2p_start p2p gates run_catchup_to_target
     store_bundle = deps.bundle_runtime.store_bundle;
     driver_ref = deps.driver_ref;
     proposal_preview = deps.proposal_preview;
+    rules = Some deps.rules;
+    proposal_fees = deps.proposal_fees;
+    method_preview = deps.method_preview;
     prepare_at = deps.prepare_at;
     root_to_raw32 = deps.root_to_raw32;
     current_epoch = (fun () -> !(deps.current_epoch));
@@ -790,7 +820,7 @@ let driver_config (deps : deps) p2p_start p2p gates run_catchup_to_target
     apply_finalized;
     replay_stashed_while_safe;
     driver_read_deps =
-      Consensus_driver_read.node_store_deps
+      Consensus_driver_read.node_store_deps ~rules:deps.rules
         ~chain_id:deps.chain_id
         ~chaindata:deps.chaindata
         ~data_dir:deps.data_dir
@@ -807,7 +837,7 @@ let driver_config (deps : deps) p2p_start p2p gates run_catchup_to_target
             header)
         ~cached_head:deps.cached_head
         ~lookup_bundle:deps.bundle_runtime.lookup_raw
-      |> committed_reads ~readable:deps.state_readable;
+      |> committed_reads ~readable:deps.state_readable ~root_at:deps.committed_epoch_root_raw;
     scheduled_validator_set_config = None;
     load_scheduled_validator_set_config =
       p2p_start.Startup_p2p_shell.load_scheduled_validator_set_config;
@@ -822,18 +852,22 @@ let health_root_set (deps : deps) epoch =
           && Some finalize.header.proposed_state_root = root then Some set else None in
     match deps.finality.find_finalized_with_set (Int64.to_int epoch) with
     | Some (finalize, set) -> accept finalize set
-    | None -> match Consensus_finality_journal.read_committed_epoch
+    | None -> match Consensus_finality_journal.read_committed_epoch ~rules:deps.rules
         ~chain_id:deps.chain_id ~epoch deps.data_dir with
       | Consensus_finality_journal.Valid record ->
         accept record.finalize record.validator_set
+      | Consensus_finality_journal.Missing when epoch = Int64.of_int (deps.committed_head_epoch ())
+          && deps.chain_id = Octra_core.Rule_graph.chain_id deps.rules ->
+        Octra_core.Opening_successor.root_set (Some deps.rules) ~epoch ~head:deps.cached_head
+          ~physical:deps.root_to_raw32 root
       | Consensus_finality_journal.Missing | Consensus_finality_journal.Invalid _ -> None
 
 let health_head_time (deps : deps) epoch =
   if not (deps.state_readable ()) then None else
-  match Octra_core.Store_chaindata.get_bound_epoch_header deps.chaindata epoch with
-  | Ok header when Some (deps.root_to_raw32 header.Octra_core.Epochlog.state_root)
-      = deps.committed_epoch_root_raw epoch -> Some header.finalized_at
-  | Ok _ | Error _ -> None
+  Consensus_driver_read.stored_time ~chain_id:deps.chain_id ~data_dir:deps.data_dir ~chaindata:deps.chaindata
+    ~cached_head:deps.cached_head ~epoch ~recorded:(fun header ->
+      if Some (deps.root_to_raw32 header.Octra_core.Epochlog.state_root) = deps.committed_epoch_root_raw epoch
+      then Some header.finalized_at else None)
 
 let health (deps : deps) normalize finality_runtime fork_repair_runtime
     run_catchup_to_target =
@@ -850,26 +884,19 @@ let health (deps : deps) normalize finality_runtime fork_repair_runtime
         && (not (Consensus_runtime_state.quarantine_active deps.runtime_state)
           || Consensus_runtime_state.root_range_recovers
             (Consensus_runtime_state.quarantine_reason deps.runtime_state)) in
-      let epoch_time = Option.map (fun header -> header.Octra_core.Epochlog.finalized_at)
-        (Octra_core.Store_chaindata.get_epoch_header deps.chaindata head) in
       if not (allowed ()) || Option.fold ~none:false
-          ~some:(fun ts -> ts >= deps.now () -. 60.) epoch_time then Lwt.return_unit
+          ~some:(fun ts -> ts >= deps.now () -. 60.) (health_head_time deps head) then Lwt.return_unit
       else
         let io = S.driver_io_of_driver driver in
-        let anchor = validator_anchor deps in
         let query = S.{
+          continuity = S.range_continuity ~rules:deps.rules deps.cached_head;
           env_timeout = (fun () -> Some "8");
           read_query_root = deps.read_local_root_raw;
           range_query = { io.range_query with http_range =
             (fun ~budget ~from_epoch ~max_epochs ~validate ->
               Consensus_join_rpc.http_range ~budget:(min 8. budget)
                 deps.env ~from_epoch ~max_epochs ~validate) };
-          verify_http = S.check_qcs ~chain_id:deps.chain_id
-            ~expected_validator_set_hash:(fun epoch ->
-              Result.map Octra_consensus.C_config.validator_set_hash
-                (Consensus_validator_anchor.expected_set ~eviction_source:(eviction_source deps)
-                  anchor ~epoch))
-            ~start_txid:(deps.next_txid ());
+          verify_http = range_qcs deps;
         } in
         S.probe_range query ~now:deps.now ~head:(Int64.of_int head)
           ~current_head:(fun () -> Int64.of_int (deps.committed_head_epoch ()))
@@ -907,24 +934,29 @@ let health (deps : deps) normalize finality_runtime fork_repair_runtime
     finality = deps.finality;
   }
 
-let pending_runtime (deps : deps) run_catchup_to_target ~epoch =
+let pending_runtime (deps : deps) run_catchup_to_target =
+  let module T = Octra_consensus.C_types in
+  let module P = Consensus_pending_commit_recovery in
   let anchor = validator_anchor deps in
-  Result.map (fun validator_set -> Consensus_pending_commit_recovery.{
+  let select ?round epoch = select_voters deps ?round anchor ~epoch in
+  let threshold epoch =
+    let ( let* ) = Result.bind in
+    let* policy = finality_policy deps epoch in
+    let* set = select epoch in
+    let space = T.space ~policy ~chain_id:deps.chain_id ~epoch_id:epoch set in
+    Ok P.{validator_count = set.n;
+      reached = T.promise_at ~policy ~chain_id:deps.chain_id ~epoch_id:epoch set;
+      level = Octra_consensus.C_measure.promise_text space} in
+  P.{
+    rules = deps.rules;
     data_dir = deps.data_dir;
     query_timeout = 3.0;
     run_catchup_to_target;
     chain_id = deps.chain_id;
-    select_set = (fun ~epoch ~round ->
-      Consensus_validator_anchor.expected_set ~eviction_source:(eviction_source deps)
-        ~round anchor ~epoch);
-    store_bundle = deps.bundle_runtime.store_bundle;
-    validator_count = validator_set.Octra_consensus.C_types.n;
-    reached = (fun responders ->
-      Octra_consensus.C_types.promise_at ~chain_id:deps.chain_id ~epoch_id:epoch
-        validator_set responders);
-    level = Octra_consensus.C_measure.promise_text
-      (Octra_consensus.C_types.space ~chain_id:deps.chain_id ~epoch_id:epoch validator_set);
-  }) (Consensus_validator_anchor.expected_set ~eviction_source:(eviction_source deps) anchor ~epoch)
+    select_set = (fun ~epoch ~round -> select ~round epoch);
+    store_bundle = deps.bundle_runtime.restore_members;
+    threshold;
+  }
 
 let durable_start_height (deps : deps) =
   let current = Int64.of_int !(deps.current_epoch) in
@@ -959,8 +991,7 @@ let seed_finality (deps : deps) (p2p : Startup_p2p_shell.node_view) =
       ~head
       ~root
       ~txid
-      ~trusted:deps.sync_validators
-      ~exporters:deps.sync_exporters
+      ~authority:deps.snapshot
       ~active:p2p.active_vs
   with
   | Ok Sync_finality.Missing
@@ -1010,12 +1041,12 @@ let resume_fork (deps : deps) =
         journal_committed = (fun () ->
           Consensus_finality_journal.committed deps.data_dir);
         committed_for = (fun entry ->
-          Consensus_finality_journal.committed_for
+          Consensus_finality_journal.committed_for ~rules:deps.rules
             ~chain_id:deps.chain_id
             ~entry
             deps.data_dir);
         rewind_journal = (fun entry ->
-          Consensus_finality_journal.rewind_committed
+          Consensus_finality_journal.rewind_committed ~rules:deps.rules
             ~chain_id:deps.chain_id
             ~entry
             deps.data_dir);
@@ -1058,14 +1089,15 @@ let run_driver (deps : deps) p2p_start p2p normalize finality_runtime
     failwith reason
   in
   let stake_set =
-    match Consensus_validator_anchor.stake_set
+    match Consensus_validator_anchor.stake_set ?opening:deps.opening_voters
       ~eviction_source:(eviction_source deps)
       (validator_anchor deps) ~epoch:start_height with
     | Ok selected -> selected
     | Error reason -> refuse reason
   in
+  let policy = match finality_policy deps start_height with Ok value -> value | Error reason -> refuse reason in
   let start_set =
-    Octra_consensus.C_types.validator_set_for_epoch
+    Octra_consensus.C_types.validator_set_for_epoch ~policy
       ~chain_id:deps.chain_id
       ~epoch_id:start_height
       stake_set
@@ -1076,11 +1108,15 @@ let run_driver (deps : deps) p2p_start p2p normalize finality_runtime
   let p2p = {p2p with Startup_p2p_shell.stake_vs = stake_set; active_vs = start_set} in
   let resolve epoch =
     if epoch = start_height then
-      Consensus_validator_anchor.expected_set ~eviction_source:(eviction_source deps)
-        (validator_anchor deps) ~epoch
+      select_voters deps (validator_anchor deps) ~epoch
     else repair_set deps epoch in
   let set_epoch = validator_set_epoch ~height:start_height p2p.validator_config in
-  ignore (Consensus_driver_launch_shell.run ~resolve ?set_epoch
+  let time_for = match Octra_core.Rule_graph.proposal_clock (Some deps.rules) ~chain_id:deps.chain_id with
+    | Ok select -> select
+    | Error reason -> refuse reason in
+  let opening_height = Option.map Octra_core.Rule_graph.successor_height
+    (Octra_core.Rule_graph.stopped_parent deps.rules) in
+  ignore (Consensus_driver_launch_shell.run ~policy ?opening_height ?opening_signer:deps.opening_signer ~time_for ~resolve ?set_epoch
     Consensus_driver_launch_shell.{
       driver_config =
         driver_config deps p2p_start p2p gates run_catchup_to_target
@@ -1102,9 +1138,7 @@ let run_driver (deps : deps) p2p_start p2p normalize finality_runtime
       health =
         health deps normalize finality_runtime fork_repair
           run_catchup_to_target;
-      pending = (match pending_runtime deps run_catchup_to_target ~epoch:start_height with
-        | Ok saved -> saved
-        | Error reason -> refuse reason);
+      pending = pending_runtime deps run_catchup_to_target;
       recovery_pending = (fun () ->
         Consensus_finality_journal.pending deps.data_dir);
       replay_pending = replay_applied_pending deps;
@@ -1167,12 +1201,12 @@ let root_replay (deps : deps) need =
     then Error "recovery certificate does not extend head"
     else Ok true
 
-let start ?genesis (deps : deps) =
+let start ?genesis ?local (deps : deps) =
   let () = resume_fork deps in
   if not (enabled deps.consensus_port) then
     Log.info "init" "event = consensus_p2p_disabled reason = no_port"
   else
-    let p2p_start = start_p2p deps in
+    let p2p_start = start_p2p ?local deps in
     let p2p = p2p_start.view in
     if deps.consensus_mode then
       let () = seed_finality deps p2p in
@@ -1204,7 +1238,7 @@ let start ?genesis (deps : deps) =
         run_catchup_to_target
         finality_proof_needed
 
-let run ?genesis (deps : deps) =
+let run ?genesis ?local (deps : deps) =
   try
   let head = deps.committed_head_epoch () in
   match
@@ -1212,7 +1246,7 @@ let run ?genesis (deps : deps) =
       ~limit:(Consensus_health_wiring.snapshot_policy_threshold ~getenv:deps.env)
       (Sync_mark.read ~data_dir:deps.data_dir ~chain:deps.chain_id)
   with
-  | Ok None -> start ?genesis deps
+  | Ok None -> start ?genesis ?local deps
   | Ok (Some need) ->
       deps.clear_state_attested ();
       deps.mark_quarantine
@@ -1224,7 +1258,7 @@ let run ?genesis (deps : deps) =
          Log.warn "init"
            "event = sync_recovery status = replay cause = root epoch = %d head = %d"
            need.epoch head;
-         start ?genesis deps
+         start ?genesis ?local deps
        | Ok false | Error _ ->
          let reason = match replay with Error reason -> reason | _ -> "snapshot required" in
          Log.warn "init"

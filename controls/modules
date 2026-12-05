@@ -175,10 +175,10 @@ lib/core/crypto.ml
 lib/core/denomination.ml
 lib/core/emission_policy.ml
 lib/core/emission_schedule.ml
-lib/core/epoch_boundary.ml
 lib/core/epoch_commit_marker.ml
 lib/core/epoch_exec.ml
 lib/core/epoch_index_commitment.ml
+lib/core/epoch_parent.ml
 lib/core/epochlog.ml
 lib/core/error.ml
 lib/core/fee_policy.ml
@@ -284,7 +284,9 @@ lib/vm/compiler/oct_lex.ml
 lib/vm/compiler/oct_parse.ml
 lib/vm/policy/opcode_inventory.ml
 lib/vm/policy/opcode_policy.ml
-lib/vm/rpc/contract_rpc.ml
+lib/vm/program.ml
+lib/vm/program_vm.ml
+lib/vm/rpc/program_rpc.ml
 lib/vm/rpc/token_rpc_actor.ml
 lib/vm/rpc/token_rpc_actor.mli
 lib/vm/rpc/token_rpc_policy.ml
@@ -293,8 +295,8 @@ lib/vm/runtime/code_check.ml
 lib/vm/runtime/code_check.mli
 lib/vm/runtime/call_plan.ml
 lib/vm/runtime/call_plan.mli
-lib/vm/runtime/contract.ml
-lib/vm/runtime/contract_vm.ml
+lib/vm/machine/program.ml
+lib/vm/machine/program_vm.ml
 lib/vm/runtime/cost.ml
 lib/vm/runtime/cost.mli
 lib/vm/runtime/direct_exec.ml

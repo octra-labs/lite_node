@@ -68,7 +68,8 @@ let rpc ~chain_id ~epoch name params =
     chaindata_read = skip;
     no_ctx = skip;
     json0_read = skip;
-    compile_read = compile_at ~chain_id ~epoch;
+    compile_read = compile_params_at ~chain_id ~epoch;
+    compile_files_read = compile_files_at ~chain_id ~epoch;
     program_info = unused;
     program_list = unused;
     program_call = unused;
@@ -128,10 +129,10 @@ let run_image ?(value = 7) image =
     | Ok value -> Octra_vm.Code_check.code value
     | Error _ -> failwith "program decode failed"
   in
-  let state = Octra_vm.Contract.setup_call_state ~caller:"caller" ~address:"program"
+  let state = Octra_vm.Program.setup_call_state ~caller:"caller" ~address:"program"
     ~value:Z.zero ~storage_tbl:(Hashtbl.create 1) ~method_name:"run" ~params:[] () in
-  let result = Octra_vm.Contract.run_from_dispatcher state code in
-  expect (result.success && result.return_value = Some (Octra_vm.Contract_vm.VInt (Z.of_int value)))
+  let result = Octra_vm.Program.run_from_dispatcher state code in
+  expect (result.success && result.return_value = Some (Octra_vm.Program_vm.VInt (Z.of_int value)))
     "scoped program result differs"
 
 let check_branches () =
@@ -218,7 +219,7 @@ program Loop {
           code_hash = Digestif.SHA256.(digest_string compiled.envelope |> to_hex);
           version = "1"; owner = "owner"; ctype = "CUSTOM"; check = "source";
         } in
-        begin match Octra_vm.Contract_rpc.verify_compilation ~main:"entry.aml"
+        begin match Octra_vm.Program_rpc.verify_compilation ~slots:false ~main:"entry.aml"
             ~meta:(Some meta) ~source:body ~files_json:None with
         | Ok results ->
           expect (List.exists (fun (bytes, _) -> bytes = compiled.envelope) results)

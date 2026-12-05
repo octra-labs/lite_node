@@ -250,7 +250,7 @@ let test_slot_cancel () =
 let test_proof_wait () =
   let module W = Core.Pvac_verify_worker in
   let held, release = Lwt.task () in
-  let busy = Core.Compute_pool.run_async W.proof_channel Required (fun () -> held) in
+  let busy = List.init W.capacity (fun _ -> Core.Compute_pool.run_async W.proof_channel Required (fun () -> held)) in
   let now = ref 0. in
   let pending = Work.select ~clock:(fun () -> !now) ~limit:0.5 ~running:(fun () -> true)
     (fun () -> Work.run ~hash:"proof-wait" (fun () -> Work.interrupt (fun () ->
@@ -264,7 +264,7 @@ let test_proof_wait () =
     need (Lwt.is_sleeping pending) "proof queue charged execution";
     Lwt.wakeup_later release ();
     pending) (fun () -> Lwt.cancel held; Lwt.cancel pending;
-      Lwt.catch (fun () -> Lwt.map ignore busy)
+      Lwt.catch (fun () -> Lwt.map ignore (Lwt.all busy))
         (function Lwt.Canceled -> Lwt.return_unit | error -> Lwt.fail error))) in
   need (match W.classified_outcome_result result with
     | Error (W.Proof_rejected _) -> true | _ -> false) "proof wait lost verification";

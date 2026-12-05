@@ -51,7 +51,7 @@ let hex_of_raw value =
     value;
   Bytes.unsafe_to_string output
 
-let create ~chain_id ~epoch ~state_root ~ledger_state_root ~txid_hi
+let create ~rules ~chain_id ~epoch ~state_root ~ledger_state_root ~txid_hi
     ~config_hash ~validator_set_hash ~epoch_index_hash ~epoch_index_root
     ~parent_commit =
   if chain_id = "" || String.length chain_id > max_chain_id_bytes then
@@ -101,7 +101,8 @@ let create ~chain_id ~epoch ~state_root ~ledger_state_root ~txid_hi
     then
       Error "history floor validator set differs"
     else
-      match C_parent.validate expected parent_commit with
+      let* policy = Rule_graph.quorum_at ?rules ~chain_id (Int64.of_int epoch) in
+      match C_parent.validate ?policy expected parent_commit with
       | C_parent.Invalid reason ->
           Error ("history floor parent commit is invalid: " ^ reason)
       | C_parent.Valid ->
@@ -147,7 +148,7 @@ let raw t =
 let to_string t =
   Base64.encode_exn (raw t)
 
-let of_string encoded =
+let of_string ?rules encoded =
   let* bytes = protect (fun () -> Base64.decode_exn encoded) in
   if Base64.encode_exn bytes <> encoded then
     Error "history floor encoding is not exact"
@@ -158,12 +159,12 @@ let of_string encoded =
           O.decode
             (fun cursor ->
               let chain_id =
-                O.get_string_bounded ~max:max_chain_id_bytes cursor
+                O.get_string_limited ~max:max_chain_id_bytes cursor
               in
               let epoch = O.get_u64 cursor in
               let state_root = O.get_hash32 cursor |> hex_of_raw in
               let ledger_state_root =
-                O.get_string_bounded ~max:max_root_bytes cursor
+                O.get_string_limited ~max:max_root_bytes cursor
               in
               let txid_hi = O.get_u64 cursor in
               let config_hash = O.get_hash32 cursor |> hex_of_raw in
@@ -171,7 +172,7 @@ let of_string encoded =
               let epoch_index_hash = O.get_hash32 cursor |> hex_of_raw in
               let epoch_index_root = O.get_hash32 cursor |> hex_of_raw in
               let parent_commit =
-                O.get_bytes_bounded ~max:max_parent_bytes cursor
+                O.get_bytes_limited ~max:max_parent_bytes cursor
                 |> C_parent.decode
               in
               chain_id,
@@ -194,7 +195,7 @@ let of_string encoded =
       Error "history floor epoch exceeds platform limit"
     else
       let* value =
-        create
+        create ~rules
           ~chain_id
           ~epoch:(Int64.to_int epoch)
           ~state_root

@@ -246,7 +246,7 @@ let proof_plan cell kind fields =
     begin
       match fields.zero_proof, fields.range_proof, amount with
       | Some proof, None, Some commitment ->
-        Ok (P.Circle_bound_zero, proof, commitment, commitment)
+        Ok (P.Circle_keyed_zero, proof, commitment, commitment)
       | _ -> Error "zero proof and amount commitment are required"
     end
   | Range_v1
@@ -351,8 +351,8 @@ let prepare ~store ~ledger ~current_epoch tx =
                     then
                       Lwt.return_error "circle key policy is not live"
                     else
-                      let* bound = Ledger.pvac_key_is_bound ledger tx.from in
-                      if not bound then
+                      let* linked = Ledger.pvac_key_is_linked ledger tx.from in
+                      if not linked then
                         Lwt.return_error "pvac key is not consensus bound"
                       else
                         let* pubkey = Ledger.get_pvac_pubkey ledger tx.from in

@@ -142,6 +142,24 @@ void sample(const char* path) {
 
 int main(int argc, char** argv) {
     try {
+        const bool images = argc == 4 && std::string(argv[1]) == "--wallet-images";
+        if (images || (argc == 4 && std::string(argv[1]) == "--wallet-terms")) {
+            pvac::Params params;
+            if (!images) params.x_col_wt /= 2;
+            const uint8_t seed[32] = {83};
+            pvac::PubKey key;
+            pvac::SecKey secret;
+            pvac::keygen_from_seed(params, key, secret, seed);
+            const auto save = [](const char* path, const std::vector<uint8_t>& bytes) {
+                std::ofstream out(path, std::ios::binary);
+                out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                out.close();
+                check(out.good(), "wallet sample write failed");
+            };
+            save(argv[2], pvac_ser::serialize_pubkey(key));
+            save(argv[3], images ? pvac_ser::serialize_pubkey_raw(key) : pvac_ser::serialize_seckey(secret));
+            return 0;
+        }
         series_cases();
         if (argc == 2) sample(argv[1]);
         else check(argc == 1, "invalid arguments");

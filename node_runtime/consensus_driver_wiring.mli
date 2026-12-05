@@ -5,6 +5,12 @@ module Transaction = Octra_core.Transaction
 
 type prepare_at = int64 -> (Consensus_proposal.prepare option, string) result
 
+type market = {
+  read : Octra_core.Head_record.t -> (Octra_core.Fee_state.block, string) result Lwt.t;
+  queue : Octra_core.Fee_state.block -> ?circles:bool -> unit -> Transaction.t list;
+  members : Octra_core.Fee_state.block -> ?circles:bool -> unit -> Transaction.request list;
+}
+
 type gates = {
   consensus_mode : unit -> bool;
   voting : unit -> bool;
@@ -98,28 +104,32 @@ type standard_adapters = {
   read_prev_ledger_root : unit -> string option Lwt.t;
   staging_txs : unit -> Octra_core.Transaction.t list;
   staging_epoch_txs : ?circles:bool -> unit -> Octra_core.Transaction.t list;
+  proposal_members : ?circles:bool -> unit -> Octra_core.Transaction.request list;
   staging_total : unit -> int;
   proposer : unit -> string;
   evict_preview : ?epoch:int64 -> Octra_core.Transaction.t -> unit;
   hold_preview : epoch:int64 -> Octra_core.Transaction.t -> unit;
   head_txid_hi : unit -> int64 option;
-  set_proposal : Octra_core.Transaction.t list -> string list -> unit;
+  set_proposal : Octra_core.Transaction.request list -> string list -> unit;
   current_tx_hashes : unit -> string list;
   mark_unsynced : unit -> unit;
   write_pending : Octra_core.Wal.pending_commit -> unit;
 }
 
-type 'a proposal_preview_runtime = {
+type ('tx, 'a) preview_runtime = {
   chain_id : string;
+  rules : Octra_core.Rule_graph.t;
   ready_state_root_at : int -> string option Lwt.t;
   ready_max_lag : int;
   warn : string -> unit;
   run_preview :
-    Consensus_proposal.build_preview_request ->
+    'tx Consensus_proposal.preview_request ->
     reward:Consensus_reward_attribution.t ->
     env:Octra_core.Epoch_exec.env ->
     ('a, string) result Lwt.t;
 }
+
+type 'a proposal_preview_runtime = (Transaction.t, 'a) preview_runtime
 
 type deps = {
   chain_id : string;
@@ -177,7 +187,7 @@ type deps = {
   cached_head : unit -> Octra_core.Head_manifest.t option;
   proposer : unit -> string;
   head_txid_hi : unit -> int64 option;
-  set_proposal : Transaction.t list -> string list -> unit;
+  set_proposal : Transaction.request list -> string list -> unit;
   current_tx_hashes : unit -> string list;
   mark_unsynced : unit -> unit;
   write_pending : Octra_core.Wal.pending_commit -> unit;
@@ -263,6 +273,10 @@ type config_with_standard_input = {
 }
 
 type node_driver_config_runtime = {
+  proposal_fees : Octra_core.Fee_opening.t -> parent:Octra_core.Head_record.t ->
+    (Octra_core.Fee_state.block, string) result Lwt.t;
+  rules : Octra_core.Rule_graph.t option;
+  method_preview : Consensus_proposal.method_preview;
   prepare_at : prepare_at;
   standard : node_standard_adapter_runtime;
   chain_id : string;
@@ -346,6 +360,8 @@ val normalize_next_epoch_for_head :
   unit
 
 val node_standard_adapters :
+  ?rules:Octra_core.Rule_graph.t ->
+  ?fees:Octra_core.Fee_state.block ->
   ?parent:(epoch_id:int64 -> (Octra_consensus.C_types.parent_commit option, string) result) ->
   node_standard_adapter_runtime ->
   standard_adapters
@@ -356,6 +372,13 @@ val preview_with_optional_catch :
   (unit -> ('a, string) result Lwt.t) ->
   ('a, string) result Lwt.t
 
+val preview_inputs :
+  'tx Octra_core.Epoch_exec.input_form ->
+  ('tx, 'a) preview_runtime ->
+  ?catch_exn:bool ->
+  'tx Consensus_proposal.preview_request ->
+  ('a, string) result Lwt.t
+
 val node_proposal_preview :
   'a proposal_preview_runtime ->
   ?catch_exn:bool ->
@@ -363,12 +386,18 @@ val node_proposal_preview :
   ('a, string) result Lwt.t
 
 val config :
+  ?methods:Consensus_proposal.method_vote ->
+  ?rules:Octra_core.Rule_graph.t ->
+  ?market:market ->
   ?private_slots:Octra_core.Private_slots.limits ->
   ?prepare_at:prepare_at ->
   deps ->
   Octra_consensus.C_driver.config
 
 val config_with_standard :
+  ?methods:Consensus_proposal.method_vote ->
+  ?rules:Octra_core.Rule_graph.t ->
+  ?market:market ->
   ?private_slots:Octra_core.Private_slots.limits ->
   ?prepare_at:prepare_at ->
   config_with_standard_input ->

@@ -63,7 +63,7 @@ let capture store ledger =
   L.get_pvac_kat ledger address, run (S.get_account store address),
   L.get_total_supply ledger
 
-let execute ?preverify ?(owner_mode = G.Active) ?(fail_flush = false)
+let execute ?preverify ?(owner_mode = G.Active) ?(fail_flush = false) ?(keyed = false)
     ?(cipher_mode = G.Prior)
     ~math ~epoch store ledger admitted tx =
   let backend = E.make_live_backend ~proof_mode:G.Active ~math
@@ -73,7 +73,7 @@ let execute ?preverify ?(owner_mode = G.Active) ?(fail_flush = false)
   let backend = if fail_flush then
     {backend with E.flush_dirty = (fun () -> Lwt.fail_with "migration flush interrupted")}
     else backend in
-  let transition = PT.create ~registered:false ~keyed:false ~math ~preverify ~ledger ~epoch_id:epoch
+  let transition = PT.create ~rules:None ~registered:false ~keyed ~math ~preverify ~ledger ~epoch_id:epoch
     ~owner_migration_mode:owner_mode ~proof_mode:G.Active ~field_policy:PL.Unique_fields
     ~cipher_mode
     ~result_policy:Octra_core.Private_result_policy.Recoverable
@@ -87,8 +87,8 @@ let execute ?preverify ?(owner_mode = G.Active) ?(fail_flush = false)
   | None -> run (E.run ~backend ~env ~txs:[tx] ~process_tx)
   | Some preverify -> run (E.run_checked ~preverify ~backend ~env ~txs:[tx] ~process_tx)
 
-let preverify ?(cipher_mode = G.Prior) ~math ~epoch ledger admitted tx =
-  run (W.run ~registered:false ~keyed:false ~math ~cipher_mode ~field_policy:PL.Unique_fields ~strict:true ~ledger
+let preverify ?(cipher_mode = G.Prior) ?(keyed = false) ~math ~epoch ledger admitted tx =
+  run (W.run ~registered:false ~keyed ~math ~cipher_mode ~field_policy:PL.Unique_fields ~strict:true ~ledger
     ~legacy_replay:(A.decision admitted ~epoch) tx)
 
 let refused ?reason ~math ~epoch store ledger admitted name tx =
@@ -115,7 +115,7 @@ let test_apply math =
   let old_key = P.serialize_pubkey old_pk |> raw in
   let old_status = M.status_of_state ~cap:true ~cipher:source ~pubkey:(Some old_key) in
   check "historical profile selected"
-    (old_status.cipher_class = M.V3 && old_status.key_class = M.Historical
+    (old_status.cipher_class = M.Proven_cipher && old_status.key_class = M.Historical
      && M.needs_history_migration old_status);
   check "historical amount" (FB.get_balance old_pk old_sk source = Ok (Z.of_int 3));
   let pk, sk = P.keygen_from_seed (P.default_params ()) (bytes '\003') in
@@ -211,35 +211,66 @@ let test_apply math =
       check "migration restart amount" (FB.get_balance pk sk cipher = Ok (Z.of_int 3))));
   Printf.printf "event = migration_apply math = %b status = pass\n%!" math
 
-let test_recovery tool =
-  let channel = Unix.open_process_args_in tool [|tool; "--history"|] in
-  let images = Fun.protect ~finally:(fun () ->
-    check "image generator exit" (Unix.close_process_in channel = Unix.WEXITED 0))
-    (fun () -> [input_line channel; input_line channel]) in
-  let decode hex =
-    let bytes = String.init (String.length hex / 2) (fun index ->
-      Char.chr (int_of_string ("0x" ^ String.sub hex (2 * index) 2))) in
-    "hfhe_v1|" ^ Base64.encode_exn bytes in
+let test_recovery input =
+  let old_pk, old_sk, old_key, deep = match input with
+    | `Stream ->
+      let item () =
+        let n = read_int () in
+        if n <= 0 || n > 64 * 1024 * 1024 then failwith "invalid test input size";
+        really_input_string stdin n in
+      let pk = item () in
+      let sk = P.deserialize_seckey (Bytes.of_string (item ())) in
+      let cipher () = FB.prefix ^ Base64.encode_exn (item ()) in
+      let eight = cipher () in
+      let ten = cipher () in
+      begin match input_char stdin with
+      | _ -> failwith "extra test input"
+      | exception End_of_file -> ()
+      end;
+      P.deserialize_pubkey (Bytes.of_string pk), sk, pk, [eight; ten]
+    | `Suite tool | `Depth tool ->
+      let pk, sk = P.keygen_from_seed (P.default_params ()) (bytes '\062') in
+      pk, sk, raw (P.serialize_pubkey pk), History_images.read tool "--history-depth" in
+  List.iter2 (fun cipher n ->
+    check "historical source layers" (FB.cipher_base_layers ~cap:true cipher = Ok n);
+    check "historical source amount" (FB.get_balance old_pk old_sk cipher = Ok (Z.of_int 3)))
+    deep [8; 10];
   let pk, sk = P.keygen_from_seed (P.default_params ()) (bytes '\065') in
   let key = P.serialize_pubkey pk |> raw in
   let blind = Bytes.make 32 '\000' in
-  let payload amount =
-    let ct = P.enc_value_seeded pk sk amount (bytes '\066') in
-    let proof = P.make_zero_proof_bound ~keyed:false ~math:true pk sk ct amount blind in
+  let statement keyed amount blind seed =
+    let ct = P.enc_value_seeded pk sk amount (bytes seed) in
+    let proof = P.make_zero_proof_bound ~keyed ~math:true pk sk ct amount blind in
+    `String (FB.encode_cipher ct), `String (FB.encode_zero_proof proof) in
+  let owner =
+    let ct, proof = statement true 0L (Octra_core.Pvac_registry.owner_blinding address) '\068' in
+    ["owner_cipher", ct; "owner_proof", proof] in
+  let payload keyed amount =
+    let ct, proof = statement keyed amount blind '\066' in
     ["migration_mode", `String "public_history";
      "new_pubkey", `String (Base64.encode_exn key);
      "aes_kat", `String (Octra_core.Pvac_registry.expected_kat ());
-     "new_cipher", `String (FB.encode_cipher ct);
-     "new_zero_proof", `String (FB.encode_zero_proof proof);
+     "new_cipher", ct;
+     "new_zero_proof", proof;
      "amount_commitment", `String (P.pedersen_commit_amount amount blind |> b64);
      "amount_blinding", `String (b64 blind)] in
-  let good = payload 3L in
-  let inflated = payload 4L in
-  let zero = replace "migration_mode" (`String "verified_zero_reset") (payload 0L) in
+  let payments keyed =
+    let fields amount = payload keyed amount @ (if keyed then owner else []) in
+    fields 3L, fields 4L, replace "migration_mode" (`String "verified_zero_reset") (fields 0L) in
+  let shallow = lazy (payments false) and layered = lazy (payments true) in
   let proven = FB.encode_cipher (P.enc_value_seeded pk sk 3L (bytes '\067')) in
-  List.iteri (fun index source ->
+  let cases kind images = List.map (fun src -> kind, src) images in
+  let cases =
+    let extended = cases `Layered deep in
+    match input with
+    | `Stream | `Depth _ -> extended
+    | `Suite tool -> cases `Public (History_images.read tool "--history") @ [`Missing, proven; `Commitment, proven] @ extended in
+  List.iter (fun (kind, source) ->
+    let keyed = kind = `Layered in
+    let execute = execute ~keyed and preverify = preverify ~keyed in
+    let good, inflated, zero = Lazy.force (if keyed then layered else shallow) in
     let fields payload =
-      if index = 3 then
+      if kind = `Commitment then
         payload |> List.remove_assoc "amount_blinding"
         |> replace "migration_mode" (`String "commitment_history")
       else payload in
@@ -252,7 +283,7 @@ let test_recovery tool =
           let ledger = L.create store in
           L.add_account_with_pubkey ledger address funds public |> get;
           L.update_enc_balance ledger address source |> get;
-          if present then run (L.set_pvac_pubkey ledger address key);
+          if present then run (L.set_pvac_pubkey ledger address old_key);
           run (L.flush_dirty_lwt ledger);
           run (S.set_meta store "total_supply" "1000003");
           run (S.set_meta store "emission_remaining" "0");
@@ -260,7 +291,7 @@ let test_recovery tool =
           let root = I.folded_state_root ~ledger_state_root:head
             ~epoch_index_root:I.genesis_root in
           let verdict =
-            if index = 3 then R.{audit_class = Hidden_witness;
+            if kind = `Commitment then R.{audit_class = Hidden_witness;
               can_public_migrate = false; public_net = None;
               commitment_net = Some (P.pedersen_commit_amount 3L blind |> b64);
               blockers = []; effects = []; reason = "verified commitment history"}
@@ -288,11 +319,12 @@ let test_recovery tool =
               (state () = before) in
           check_bad "missing record" (A.disabled ~chain_id) good;
           check_bad "inflated amount" records inflated;
+          if keyed then check_bad "missing owner" records (List.remove_assoc "owner_proof" good);
           check_bad "zero replacement" records zero;
           let wrong = A.create ~chain_id ~snapshot_epoch:0 ~state_root:root
             ~activation_epoch:1 [{record with source_cipher_hash = digest "other"}] |> get in
           check_bad "wrong source" wrong good;
-          if index = 2 && not present then begin
+          if kind = `Missing && not present then begin
             let result = execute ~cipher_mode:G.Prior ~math:true ~epoch:1
               store ledger records (transaction good) |> get in
             check "prior missing key refused" (result.artifacts.confirmed = []);
@@ -300,7 +332,17 @@ let test_recovery tool =
               (state () = before)
           end;
           let tx = transaction good in
-          if index = 2 then begin
+          if not present then begin
+            let inactive = execute ~owner_mode:G.Prior ~cipher_mode:G.Active ~math:true ~epoch:1
+              store ledger records tx |> get in
+            check "inactive migration leaves keyless account untouched"
+              (inactive.artifacts.confirmed = [] && List.length inactive.artifacts.rejected = 1 && state () = before)
+          end;
+          begin match preverify ~cipher_mode:G.Active ~math:true ~epoch:1 ledger records tx with
+          | W.Ready _ -> ()
+          | W.Skip e | W.Defer e -> failwith ("record proof refused: " ^ e)
+          end;
+          if kind = `Missing then begin
             let head = run (S.get_head_hash store) in
             let interrupted = execute ~cipher_mode:G.Active ~math:true ~epoch:1
               ~fail_flush:true store ledger records tx in
@@ -325,9 +367,58 @@ let test_recovery tool =
             store ledger records (transaction ~nonce:2 good) |> get in
           check "record cannot apply twice" (repeated.artifacts.confirmed = []);
           check "repeat keeps funds" (capture store ledger = after))))
-      (if index >= 2 then [false] else [false; true]))
-    (List.map decode images @ [proven; proven]);
+      (match kind with `Missing | `Commitment -> [false] | `Public | `Layered -> [false; true])) cases;
   Printf.printf "event = history_recovery status = pass\n%!"
+
+let test_record_source () =
+  let pk, sk = P.keygen_from_seed (P.default_params ()) (bytes 'u') in
+  let encrypt amount seed = P.enc_value_seeded pk sk amount (bytes seed) in
+  let source = FB.encode_cipher (encrypt 3L 's') and other = FB.encode_cipher (encrypt 3L 't') in
+  check "independent source encodings" (source <> other &&
+    List.for_all (fun cipher -> FB.get_balance pk sk cipher = Ok (Z.of_int 3)) [source; other]);
+  let blind = bytes '\003' in
+  let commitment = P.pedersen_commit_amount 3L blind |> b64 in
+  let ct = encrypt 3L 'n' and zero = encrypt 0L 'o' in
+  let proof ct amount blind =
+    FB.encode_zero_proof (P.make_zero_proof_bound ~keyed:true ~math:true pk sk ct amount blind) in
+  let tx = transaction [
+    "migration_mode", `String "commitment_history"; "new_pubkey", `String (b64 (P.serialize_pubkey pk));
+    "aes_kat", `String (Octra_core.Pvac_registry.expected_kat ());
+    "owner_cipher", `String (FB.encode_cipher zero);
+    "owner_proof", `String (proof zero 0L (Octra_core.Pvac_registry.owner_blinding address));
+    "new_cipher", `String (FB.encode_cipher ct); "new_zero_proof", `String (proof ct 3L blind);
+    "amount_commitment", `String commitment] in
+  Test_workspace.with_dir "record_source" (fun dir ->
+    let store = run (S.open_store (Filename.concat dir "store")) in
+    Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
+      let ledger = L.create store in
+      L.add_account_with_pubkey ledger address funds public |> get;
+      L.update_enc_balance ledger address source |> get;
+      run (L.flush_dirty_lwt ledger);
+      let root = I.folded_state_root ~ledger_state_root:(Option.get (run (S.get_head_hash store)))
+        ~epoch_index_root:I.genesis_root in
+      let admitted = records ~root ~cipher:source commitment in
+      let inspect change =
+        let seen = ref [] in
+        let lookup ~address ~cipher =
+          seen := (address, cipher) :: !seen;
+          let result = A.decision admitted ~epoch:1 ~address ~cipher in
+          if change then L.update_enc_balance ledger address other |> get;
+          result in
+        let verdict = run (W.run ~registered:true ~keyed:true ~math:true ~cipher_mode:G.Active
+          ~field_policy:PL.Unique_fields ~strict:true ~ledger ~legacy_replay:lookup tx) in
+        check "one history read for the selected source" (!seen = [address, source]);
+        verdict in
+      begin match inspect false with
+      | W.Ready _ -> ()
+      | W.Skip reason | W.Defer reason -> failwith ("unchanged record: " ^ reason)
+      end;
+      check "changed record source must defer" (inspect true = W.Defer "key_switch_source_changed");
+      let row = Option.get (L.find_opt ledger address) in
+      check "source check did not write funds" (row.encrypted_balance = Some other &&
+        Z.equal row.balance funds && row.nonce = 0 &&
+        run (L.get_pvac_pubkey ~registered:true ledger address) = None)));
+  Printf.printf "event = record_source unchanged = ready changed = defer known_raw = 3\n%!"
 
 let test_zero () =
   let old_pk, old_sk = P.keygen_from_seed (P.default_params ()) (bytes '\101') in
@@ -421,10 +512,14 @@ let test_zero () =
 let () =
   Mirage_crypto_rng_unix.use_default ();
   if Array.length Sys.argv = 2 && Sys.argv.(1) = "--zero" then test_zero ()
+  else if Array.length Sys.argv = 2 && Sys.argv.(1) = "--record-source" then test_record_source ()
+  else if Array.length Sys.argv = 2 && Sys.argv.(1) = "--history-stream" then test_recovery `Stream
+  else if Array.length Sys.argv = 3 && Sys.argv.(2) = "--history-depth" then
+    test_recovery (`Depth Sys.argv.(1))
   else begin
     if Array.length Sys.argv = 2 then List.iter test_apply [false; true]
     else if Array.length Sys.argv <> 3 || Sys.argv.(2) <> "--history" then
       failwith "migration_apply: expected image tool and optional --history";
-    test_recovery Sys.argv.(1);
+    test_recovery (`Suite Sys.argv.(1));
     test_zero ()
   end

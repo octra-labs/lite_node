@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include "pvac/pvac.hpp"
 #include "pvac/core/pvac_compress.hpp"
+#include "pvac/crypto/balance_key.hpp"
 
 namespace pvac_ser {
 
@@ -195,10 +196,12 @@ struct Reader {
         return pt;
     }
 
-    pvac::BitVec bitvec() {
+    pvac::BitVec bitvec(size_t bits = 0) {
         pvac::BitVec bv;
         bv.nbits = u64();
         size_t nw = u64();
+        if (bits && bv.nbits != bits)
+            fail("wallet public key profile differs");
         if (!failed && bv.nbits > MAX_BITVEC_BITS)
             fail("pvac_ser: bitvec too large");
         check_count(nw, 8);
@@ -606,32 +609,45 @@ inline std::vector<uint8_t> serialize_pubkey(const pvac::PubKey& pk, bool compre
     return pvac::compress::pack(raw);
 }
 
+inline size_t balance_key_size() {
+    static const size_t frame = serialize_pubkey_raw(pvac::PubKey{}).size();
+    const auto& p = pvac::balance_terms;
+    const size_t column = 16 + 8 * ((p.m_bits + 63) / 64);
+    return frame + p.n_bits * column + 8 * p.m_bits + 16 * p.B;
+}
+
 inline bool deserialize_pubkey_raw_checked(
     const uint8_t* data,
     size_t len,
     pvac::PubKey& pk,
-    std::string& error) {
+    std::string& error, const pvac::Params* terms = nullptr) {
     Reader r(data, len);
     uint8_t ver = r.header(TAG_PUBKEY);
+    const bool has_proof_profile = ver >= VERSION_V5;
     pk = pvac::PubKey();
     if (!r.failed) {
         pk.prm = read_params(r);
+        if (terms && (!has_proof_profile || !pvac::legacy_params_equal(pk.prm, *terms)))
+            r.fail("wallet public key profile differs");
         pk.canon_tag = r.u64();
 
         size_t nH = r.u64();
+        if (terms && nH != static_cast<size_t>(terms->n_bits)) r.fail("wallet public key profile differs");
         r.check_count(nH, 8);
         if (!r.failed) {
             pk.H.resize(nH);
-            for (size_t i = 0; i < nH; ++i) pk.H[i] = r.bitvec();
+            for (size_t i = 0; i < nH && !r.failed; ++i) pk.H[i] = r.bitvec(terms ? terms->m_bits : 0);
         }
 
         size_t np = r.u64();
+        if (terms && np != static_cast<size_t>(terms->m_bits)) r.fail("wallet public key profile differs");
         r.check_count(np, 4);
         if (!r.failed) {
             pk.ubk.perm.resize(np);
             for (size_t i = 0; i < np; ++i) pk.ubk.perm[i] = r.i32();
         }
         size_t ni = r.u64();
+        if (terms && ni != static_cast<size_t>(terms->m_bits)) r.fail("wallet public key profile differs");
         r.check_count(ni, 4);
         if (!r.failed) {
             pk.ubk.inv.resize(ni);
@@ -642,6 +658,7 @@ inline bool deserialize_pubkey_raw_checked(
         pk.omega_B = r.fp();
 
         size_t ng = r.u64();
+        if (terms && ng != static_cast<size_t>(terms->B)) r.fail("wallet public key profile differs");
         r.check_count(ng, 16);
         if (!r.failed) {
             pk.powg_B.resize(ng);
@@ -650,7 +667,7 @@ inline bool deserialize_pubkey_raw_checked(
 
         if (ver >= VERSION_V3)
             pk.circuit_prf_key_commit = r.rist_point();
-        if (ver >= VERSION_V5)
+        if (has_proof_profile)
             pk.circuit_prf_profile =
                 static_cast<pvac::CircuitPrfProfile>(r.u8());
         else
@@ -684,14 +701,30 @@ inline bool deserialize_pubkey_checked(
     const uint8_t* data,
     size_t len,
     pvac::PubKey& pk,
-    std::string& error) {
+    std::string& error, bool balance = false) {
+    const auto* terms = balance ? &pvac::balance_terms : nullptr;
     if (pvac::compress::is_packed(data, len)) {
+        if (balance && (len < 5 || ((uint32_t(data[1]) << 24) | (uint32_t(data[2]) << 16) |
+                (uint32_t(data[3]) << 8) | data[4]) != balance_key_size())) {
+            error = "wallet public key size differs";
+            return false;
+        }
         std::vector<uint8_t> raw;
         if (!pvac::compress::unpack_checked(data, len, raw, error))
             return false;
-        return deserialize_pubkey_raw_checked(raw.data(), raw.size(), pk, error);
+        if (!deserialize_pubkey_raw_checked(raw.data(), raw.size(), pk, error, terms)) return false;
+    } else {
+        if (balance && len != balance_key_size()) {
+            error = "wallet public key size differs";
+            return false;
+        }
+        if (!deserialize_pubkey_raw_checked(data, len, pk, error, terms)) return false;
     }
-    return deserialize_pubkey_raw_checked(data, len, pk, error);
+    if (balance && !pvac::balance_key(pk)) {
+        error = "wallet public key profile differs";
+        return false;
+    }
+    return true;
 }
 
 inline pvac::PubKey deserialize_pubkey(const uint8_t* data, size_t len) {

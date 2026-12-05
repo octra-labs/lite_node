@@ -4,8 +4,8 @@
 module D = Octra_vm.Direct_exec
 module C = Octra_vm.Call_plan
 module R = Octra_vm.Receipt_view
-module VM = Octra_vm.Contract_vm
-module Contract = Octra_vm.Contract
+module VM = Octra_vm.Program_vm
+module Program = Octra_vm.Program
 module A = Octra_node_runtime.Epoch_atomic
 module S = Octra_node_runtime.Startup_process_shell
 
@@ -28,7 +28,7 @@ let spec ?(method_name = Some "run") ?(params_json = Some "[]") ?(amount = Z.zer
     ou = Z.of_int 10;
   }
 
-let receipt ?(success = true) ?error () : Contract.exec_result =
+let receipt ?(success = true) ?error () : Program.exec_result =
   {
     success;
     return_value = Some (VM.VString "ok");

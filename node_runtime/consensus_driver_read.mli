@@ -3,6 +3,7 @@
 
 type deps = {
   chain_id : string;
+  root_at : int -> string option;
   get_epoch_json : int -> string option;
   epoch_time : int -> float option;
   get_tx_by_txid : int64 -> (string * string) option;
@@ -115,6 +116,7 @@ val bundle :
   Consensus_bundle_cache.encoded option
 
 val catchup_range :
+  ?rules:Octra_core.Rule_graph.t ->
   deps ->
   from_epoch:int64 ->
   max_epochs:int ->
@@ -126,7 +128,13 @@ val node_deps :
   node_readers ->
   deps
 
+val stored_time :
+  chain_id:string -> data_dir:string -> chaindata:Octra_core.Store_chaindata.t ->
+  cached_head:(unit -> Octra_core.Head_manifest.t option) -> epoch:int ->
+  recorded:(Octra_core.Epochlog.epoch_header -> float option) -> float option
+
 val node_store_deps :
+  rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   chaindata:Octra_core.Store_chaindata.t ->
   data_dir:string ->
@@ -140,10 +148,12 @@ val node_store_deps :
   deps
 
 val node_root_deps :
+  ?received:Octra_core.Head_manifest.t ->
   node_root_readers ->
   node_root_deps
 
 val node_store_root_deps :
+  received:Octra_core.Head_manifest.t option ->
   chaindata:Octra_core.Store_chaindata.t ->
   store:Octra_core.Store_irmin.t ->
   current_epoch:(unit -> int) ->

@@ -673,7 +673,7 @@ let create ~limits ~deps =
   let t = {
     limits;
     deps;
-    state = Owner.create limits.Resource_compute_provider_config.lanes;
+    state = Owner.create ~memory_bytes:limits.memory_bytes limits.lanes;
     data = Queue.create ();
     control = Queue.create ();
     ready = Lwt_condition.create ();

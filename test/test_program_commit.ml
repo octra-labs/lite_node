@@ -26,7 +26,7 @@ let key, public, owner = identity 180
 let _, payee_public, payee = identity 181
 let _, leader_public, leader = identity 182
 let package = compile source
-let address = V.Contract.addr_from_code package.envelope owner 1
+let address = V.Program.addr_from_code package.envelope owner 1
 let path dir name = Filename.concat dir name
 
 let with_stores dir action =
@@ -79,7 +79,7 @@ let prepare dir =
     let parent_commit = Source_proposal.parent epoch state_root (now +. 10.) in
     let validator_set_hash = Octra_consensus.C_config.validator_set_hash parent_commit.validator_set
       |> Octra_bootstrap.State_sync_checkpoint.raw_to_hex in
-    let floor = C.History_floor.create ~chain_id:chain ~epoch ~state_root ~ledger_state_root:ledger_root
+    let floor = C.History_floor.create ~rules:None ~chain_id:chain ~epoch ~state_root ~ledger_state_root:ledger_root
       ~txid_hi:0L ~config_hash:(String.make 64 'a') ~validator_set_hash
       ~epoch_index_hash:epoch_hash ~epoch_index_root:epoch_root ~parent_commit |> unwrap in
     D.seed_history_floor chaindata floor |> unwrap;
@@ -112,14 +112,14 @@ let begin_apply ~store ~chaindata ~ledger ~head ~env receipts =
     begin_chaindata_batch = (fun () -> D.begin_batch chaindata);
     ledger_hash = (fun () -> C.Ledger.hash ledger);
     cached_head = (fun () -> Some head);
-    expected_prev_root = (fun _ -> Some head.Head.state_root);
+    expected_prev_root = (fun _ _ -> Ok (Some head.Head.state_root));
     check_execution = (fun epoch head -> Consensus_profile.check_execution_parent
       ~chain_id:chain ~epoch ~store ~head Sys.getenv_opt);
     fatal = failwith; require_sync = (fun _ -> failwith "paid start needs sync");
     exit = (fun () -> failwith "paid preflight exited")} in
   let epoch_env = Consensus_epoch_apply_env.{chain_id = chain;
     current_epoch = (fun () -> env.E.epoch_id); epoch_ts = (fun _ -> Some env.epoch_ts);
-    driver = (fun () -> None); validator_fallback = (fun _ -> env.validator_pubkeys);
+    driver = (fun () -> None); validator_default = (fun _ -> env.validator_pubkeys);
     ready_state_root_at = (fun _ -> Lwt.return_none); ready_max_lag = 0} in
   run (Start.run Start.{source; preflight; epoch_env; now = (fun () -> env.epoch_ts);
     staging_size = (fun () -> 0); clear_spent_nonces = (fun () -> ());
@@ -129,6 +129,8 @@ let begin_apply ~store ~chaindata ~ledger ~head ~env receipts =
 
 let apply dir phase =
   with_stores dir (fun store chaindata ledger ->
+    let reported () = Yojson.Safe.Util.(C.Metrics.get_metrics () |> member "total_fees_collected") in
+    let initial_fees = C.Metrics.global_stats.total_fees in
     let now = clock dir in
     let head = Option.get (Head.load dir) in
     let tx = refused_tx dir in
@@ -168,7 +170,7 @@ let apply dir phase =
       max_fhe_per_epoch = 8; max_stealth_per_epoch = 8; max_stealth_defer = 0;
       stealth_inline_verify_allowed = false; fhe_in_epoch_counter = ref 0; stealth_in_epoch_counter = ref 0;
       stealth_defer_count = Hashtbl.create 1; pending_tx_saves = pending; total_tx_count = count;
-      confirmed_fees = fees; processed_hashes = started.processed_hashes;
+      confirmed_fees = fees; paid_fees = started.paid_fees; processed_hashes = started.processed_hashes;
       short = Fun.id; log_shared = (fun ~tx_count:_ -> ());
       fatal = failwith; exit = (fun () -> failwith "paid commit exited"); notify_new_account = ignore;
       notify_confirmed = (fun _ _ -> ()); notify_rejected = (fun _ _ -> ());
@@ -179,6 +181,11 @@ let apply dir phase =
     need "paid commit fee differs" (!fees = tx.ou);
     need "paid refusal hash missing" (!(started.processed_hashes) = [T.hash tx]);
     let owner_after = C.Ledger.find ledger owner in
+    let debit = Z.sub owner_before.balance owner_after.balance in
+    let check_fees amount =
+      need "reported Program fees differ from committed debit"
+        (reported () = `String (C.Denomination.format_balance (Z.add initial_fees amount))) in
+    check_fees Z.zero;
     need "paid refusal debit differs" (owner_after.balance = Z.sub owner_before.balance tx.ou
       && owner_after.nonce = owner_before.nonce + 1);
     List.iter (fun (addr, before) ->
@@ -188,7 +195,7 @@ let apply dir phase =
       (Consensus_epoch_apply_sender.save_live_rejections ~chaindata ~epoch_id:env.epoch_id
         ~ts:env.epoch_ts ~processed_hashes:started.processed_hashes
         ~notify_rejected:(fun _ _ -> ()) started.epoch_rejections = Ok ());
-    let plan = E.build_reward_plan ~fee_burn_active:false ~supply_retired:Z.zero
+    let plan = Octra_core.Epoch_exec.build_reward_plan_with_base ~base_reward:Z.zero ~fee_burn_active:false ~supply_retired:Z.zero
       ~validator_count:(List.length reward.validators) ~emission_remaining:Z.zero
       ~confirmed_fees:!fees ~prev_supply:(Z.of_string (Option.get (run (S.get_meta store "total_supply")))) |> unwrap in
     run (E.apply_epoch_footer_with_reward ~reward ~backend ~env ~plan);
@@ -210,6 +217,7 @@ let apply dir phase =
       confirmed_fees = !fees; plan; reward_recipients;
       reward_source = Consensus_reward_attribution.to_source reward |> unwrap;
       epoch_receipts_json = receipts; commit_id = "paid-commit"; prev_generation = head.generation;
+      prior_epoch = head.epoch_id;
       planned_txid_hi = index.planned_txid_hi; epoch_index_hash = index.epoch_index_hash;
       epoch_index_root = index.epoch_index_root; progress = Commit.commit_progress ()} in
     let deps = Commit.{data_dir = dir; store; ledger; chaindata; trace = ignore;
@@ -217,14 +225,19 @@ let apply dir phase =
     let effects = Commit.live_commit_effects deps in
     let effects = {effects with Commit.chaos = (fun at ->
       if at = phase then begin
+        check_fees (if at = "after_head_write" then debit else Z.zero);
         Printf.printf "event = paid_commit kill = %s\n%!" at;
         Unix.kill (Unix.getpid ()) Sys.sigkill
       end)} in
     run (Commit.run_commit_effects effects commit);
+    check_fees debit;
+    let written = Option.get (C.Epochlog.get chaindata.epochlog env.epoch_id) in
+    need "reported Program debit differs from disk" (Z.equal (Z.of_string written.fees_total) debit);
     need "commit kill phase absent" (phase = "none"))
 
 let recover dir accepted =
   with_stores dir (fun store chaindata ledger ->
+    let boot_fees = C.Metrics.global_stats.total_fees in
     let recover () =
       let result = run (C.Startup_recovery.recover ~data_dir:dir ~chaindata ~store) in
       need "paid recovery checks failed" (result.boundary_ok && result.eic_ok && result.eic_errors = []);
@@ -241,7 +254,7 @@ let recover dir accepted =
       C.Tx_staging.clear ();
       let hash = T.hash (refused_tx dir) in
       need "paid recovery rejected record differs" (Option.is_some (D.get_rejected_tx chaindata hash) = accepted);
-      need "paid recovery program receipt differs" (Option.is_some (D.get_contract_receipt_raw chaindata ~tx_hash:hash) = accepted);
+      need "paid recovery program receipt differs" (Option.is_some (D.get_program_receipt_raw chaindata ~tx_hash:hash) = accepted);
       if accepted then begin
         let receipts = match C.Preverify_receipt_store.read dir ~epoch_id:(epoch + 1) with
           | Some receipts -> receipts | None -> failwith "paid recovery outcome receipt missing" in
@@ -255,6 +268,7 @@ let recover dir accepted =
       head in
     let first = recover () in
     need "paid recovery repeat changed HEAD" (recover () = first);
+    need "cold inspection collected a historical fee" (Z.equal C.Metrics.global_stats.total_fees boot_fees);
     save (path dir "result.json") (`Assoc ["status", `String "passed"; "accepted", `Bool accepted;
       "repeat", `Bool true; "deployment_ready", `Bool false]))
 

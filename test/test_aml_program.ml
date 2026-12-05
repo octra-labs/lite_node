@@ -9,7 +9,7 @@ module Prior = Octra_vm.Prior_compile
 module Program = Octra_vm.Aml_program
 module Sess = Octra_vm.C_sess
 module Source = Octra_vm.Aml_source
-module Vm = Octra_vm.Contract_vm
+module Vm = Octra_vm.Program_vm
 
 let fail name = failwith name
 

@@ -109,7 +109,7 @@ let run path =
       | "outbox_status" -> Read.outbox_status ?snapshot store ~circle_id ~intent_id:id ~current_epoch:epoch
       | "ingress_packet" -> Read.ingress_packet ?snapshot store ~circle_id ~intent_id:id
       | _ -> assert false in
-    let read ?snapshot name id epoch = V.Contract.run_s (load ?snapshot name id epoch) in
+    let read ?snapshot name id epoch = V.Program.run_s (load ?snapshot name id epoch) in
     let routes = Read.dispatch Read.{
       store_read = (fun action params store -> action store params);
       epoch_read = (fun action params store -> action store params ~current_epoch:!clock);
@@ -125,8 +125,8 @@ let run path =
       "outbox_status", "OutboxStatus";
       "ingress_packet", "IngressPacket";
     ] in
-    let commit reason = V.Contract.run_s (S.commit_epoch_batch store reason) in
-    let capture () = V.Contract.run_s (S.capture_read_snapshot store) |> Result.get_ok in
+    let commit reason = V.Program.run_s (S.commit_epoch_batch store reason) in
+    let capture () = V.Program.run_s (S.capture_read_snapshot store) |> Result.get_ok in
     let member name result = Yojson.Safe.Util.member name (Result.get_ok result) in
     let resolution reason actor_id = C.{
       intent_id;
@@ -141,8 +141,8 @@ let run path =
     List.iter (fun (name, alias) ->
       List.iter (fun route ->
         clock := 51;
-        V.Contract.run_s (put 50 first);
-        V.Contract.run_s (S.commit_epoch_batch store "transport seed");
+        V.Program.run_s (put 50 first);
+        V.Program.run_s (S.commit_epoch_batch store "transport seed");
         let saved = read name intent_id 51 in
         expect "transport saved control failed" (Result.is_ok saved);
         expect "transport saved RPC failed" (query route (signed first name intent_id) = saved);
@@ -157,26 +157,26 @@ let run path =
           expect "transport RPC used external clock" (query route (signed first name intent_id) = saved))
           [-1; 999];
         clock := 51;
-        V.Contract.run_s (put 80 first);
+        V.Program.run_s (put 80 first);
         expect "transport live control did not change data" (read name intent_id 51 <> saved);
         let snapshot = capture () in
         expect "transport direct snapshot read pending data" (read ~snapshot name intent_id 51 = saved);
         expect "transport RPC read pending root" (query route (signed first name intent_id) = saved);
         S.abort_epoch_batch store;
-        V.Contract.run_s (put 80 second);
+        V.Program.run_s (put 80 second);
         expect "transport RPC refused saved owner" (query route (signed first name intent_id) = saved);
         expect "transport RPC accepted pending owner" (Result.is_error
           (query route (signed second name intent_id)));
-        V.Contract.run_s (S.commit_epoch_batch store "transport next");
+        V.Program.run_s (S.commit_epoch_batch store "transport next");
         clock := 81;
         let next = read name intent_id 81 in
-        V.Contract.run_s (put 90 first);
+        V.Program.run_s (put 90 first);
         expect "transport RPC reused old owner" (Result.is_error
           (query route (signed first name intent_id)));
         expect "transport RPC missed committed data"
           (query route (signed second name intent_id) = next);
         S.abort_epoch_batch store;
-        V.Contract.run_s (put 50 first);
+        V.Program.run_s (put 50 first);
         commit "transport race seed";
         let snapshot = capture () in
         let changed = Read.with_owner_subject_auth ~snapshot store (signed first name intent_id)
@@ -185,14 +185,14 @@ let run path =
             let* () = put 80 second in
             let* () = S.commit_epoch_batch store "transport race commit" in
             load ~snapshot name id 51) in
-        expect "transport read crossed commit after owner check" (V.Contract.run_s changed = saved);
+        expect "transport read crossed commit after owner check" (V.Program.run_s changed = saved);
         expect "transport race did not commit" (read name intent_id 51 <> saved);
         List.iter (fun public ->
           expect "public transport RPC disclosed data" (Result.is_error
             (query public (`List [`String circle_id; `String intent_id]))))
           ["circle_" ^ name; "octra_circle" ^ alias])
         ["circle_" ^ name ^ "_auth"; "octra_circle" ^ alias ^ "Auth"]) cases;
-    V.Contract.run_s (put 50 first);
+    V.Program.run_s (put 50 first);
     commit "transport policy seed";
     let saved = read "outbox_status" intent_id 51 in
     expect "transport quorum control failed" (member "claim_ready" saved = `Bool true);
@@ -205,8 +205,8 @@ let run path =
     expect "transport key expiry control failed" (member "delivery_key_state"
       (read "outbox_status" intent_id 110) = `String "expired");
     List.iter (fun change ->
-      V.Contract.run_s (S.begin_epoch_batch store);
-      V.Contract.run_s (change ());
+      V.Program.run_s (S.begin_epoch_batch store);
+      V.Program.run_s (change ());
       expect "transport policy live control did not change" (read "outbox_status" intent_id 51 <> saved);
       List.iter (fun route ->
         expect "transport RPC mixed policy roots"
@@ -220,32 +220,32 @@ let run path =
         (fun () -> stable (Key.revoked_key key_id) "true");
       ];
     let snapshot = capture () in
-    V.Contract.run_s (put 80 first);
+    V.Program.run_s (put 80 first);
     expect "transport intent default missed batch"
-      (V.Contract.run_s (S.get_circle_outbox_intent store circle_id intent_id) = Some (intent 80));
+      (V.Program.run_s (S.get_circle_outbox_intent store circle_id intent_id) = Some (intent 80));
     expect "transport intent snapshot missed root"
-      (V.Contract.run_s (S.get_circle_outbox_intent ~snapshot store circle_id intent_id) = Some (intent 50));
+      (V.Program.run_s (S.get_circle_outbox_intent ~snapshot store circle_id intent_id) = Some (intent 50));
     expect "transport packet default missed batch"
-      (V.Contract.run_s (S.get_circle_ingress_packet store circle_id intent_id) = Some (packet 80));
+      (V.Program.run_s (S.get_circle_ingress_packet store circle_id intent_id) = Some (packet 80));
     expect "transport packet snapshot missed root"
-      (V.Contract.run_s (S.get_circle_ingress_packet ~snapshot store circle_id intent_id) = Some (packet 50));
-    V.Contract.run_s (S.save_circle_outbox_resolution store circle_id (resolution C.Owner_cancelled (Some owner)));
+      (V.Program.run_s (S.get_circle_ingress_packet ~snapshot store circle_id intent_id) = Some (packet 50));
+    V.Program.run_s (S.save_circle_outbox_resolution store circle_id (resolution C.Owner_cancelled (Some owner)));
     let module State = Octra_core.Circle_transport_state in
     expect "transport resolution default missed batch"
-      (V.Contract.run_s (State.get_outbox_resolution store circle_id intent_id) = Some (resolution C.Owner_cancelled (Some owner)));
+      (V.Program.run_s (State.get_outbox_resolution store circle_id intent_id) = Some (resolution C.Owner_cancelled (Some owner)));
     expect "transport resolution snapshot missed root"
-      (V.Contract.run_s (State.get_outbox_resolution ~snapshot store circle_id intent_id) = None);
-    V.Contract.run_s (stable (Key.revoked_key key_id) "true");
-    expect "transport key default missed batch" ((V.Contract.run_s
+      (V.Program.run_s (State.get_outbox_resolution ~snapshot store circle_id intent_id) = None);
+    V.Program.run_s (stable (Key.revoked_key key_id) "true");
+    expect "transport key default missed batch" ((V.Program.run_s
       (State.delivery_key_status store circle_id 51 (intent 80))).state = Octra_core.Circle_key_state.Revoked);
-    expect "transport key snapshot missed root" ((V.Contract.run_s
+    expect "transport key snapshot missed root" ((V.Program.run_s
       (State.delivery_key_status ~snapshot store circle_id 51 (intent 50))).state = Octra_core.Circle_key_state.Live);
     S.abort_epoch_batch store;
     List.iter (fun status ->
-      V.Contract.run_s (S.begin_epoch_batch store);
-      V.Contract.run_s (S.set_circle_outbox_status store circle_id intent_id status);
-      V.Contract.run_s (S.save_circle_outbox_resolution store circle_id (resolution C.Owner_cancelled (Some owner)));
-      V.Contract.run_s (stable (Key.revoked_key key_id) "true");
+      V.Program.run_s (S.begin_epoch_batch store);
+      V.Program.run_s (S.set_circle_outbox_status store circle_id intent_id status);
+      V.Program.run_s (S.save_circle_outbox_resolution store circle_id (resolution C.Owner_cancelled (Some owner)));
+      V.Program.run_s (stable (Key.revoked_key key_id) "true");
       commit "transport terminal state";
       let saved = read "outbox_status" intent_id 51 in
       expect "transport terminal precedence changed" (member "status" saved = `String (C.string_of_outbox_status status));
@@ -254,10 +254,10 @@ let run path =
           (query route (signed first "outbox_status" intent_id) = saved))
         ["circle_outbox_status_auth"; "octra_circleOutboxStatusAuth"]) [C.Fulfilled; C.Cancelled];
     List.iter (fun (fields, state) ->
-      V.Contract.run_s (put 50 first);
+      V.Program.run_s (put 50 first);
       let data = Hashtbl.create 4 in
       List.iter (fun (key, value) -> Hashtbl.add data key value) fields;
-      V.Contract.run_s (S.save_circle_stable_storage store circle_id data) |> ignore;
+      V.Program.run_s (S.save_circle_stable_storage store circle_id data) |> ignore;
       commit "transport key policy";
       let saved = read "outbox_status" intent_id 51 in
       expect "transport key option changed state" (member "delivery_key_state" saved = `String state);
@@ -272,9 +272,9 @@ let run path =
         [Key.revoked_key key_id, "true"], "revoked";
         [Key.activate_after_key key_id, "52"], "scheduled";
       ];
-    V.Contract.run_s (put 50 first);
-    V.Contract.run_s (S.save_circle_outbox_intent store circle_id {(intent 50) with delivery_key_id = None});
-    V.Contract.run_s (stable (Key.erased_key key_id) "true");
+    V.Program.run_s (put 50 first);
+    V.Program.run_s (S.save_circle_outbox_intent store circle_id {(intent 50) with delivery_key_id = None});
+    V.Program.run_s (stable (Key.erased_key key_id) "true");
     commit "transport no delivery key";
     let saved = read "outbox_status" intent_id 51 in
     expect "transport absent key changed state" (member "delivery_key_state" saved = `String "live");
@@ -283,12 +283,12 @@ let run path =
       expect "transport RPC changed absent key"
         (query route (signed first "outbox_status" intent_id) = saved))
       ["circle_outbox_status_auth"; "octra_circleOutboxStatusAuth"];
-    V.Contract.run_s (put 50 first);
+    V.Program.run_s (put 50 first);
     let raw = " Parcel | Case/01 " in
-    V.Contract.run_s (S.save_circle_outbox_intent store circle_id {(intent 50) with intent_id = raw});
-    V.Contract.run_s (S.set_circle_outbox_status store circle_id raw C.Claimed);
-    V.Contract.run_s (S.save_circle_outbox_claim store circle_id {(claim 50 owner) with intent_id = raw});
-    V.Contract.run_s (S.save_circle_ingress_packet store circle_id {(packet 50) with intent_id = raw});
+    V.Program.run_s (S.save_circle_outbox_intent store circle_id {(intent 50) with intent_id = raw});
+    V.Program.run_s (S.set_circle_outbox_status store circle_id raw C.Claimed);
+    V.Program.run_s (S.save_circle_outbox_claim store circle_id {(claim 50 owner) with intent_id = raw});
+    V.Program.run_s (S.save_circle_ingress_packet store circle_id {(packet 50) with intent_id = raw});
     commit "transport raw subject";
     List.iter (fun (name, alias) ->
       let saved = read name raw 51 in
@@ -308,8 +308,8 @@ let run path =
           (query route (signed ~subject:(String.trim raw) first name raw))))
         ["circle_" ^ name ^ "_auth"; "octra_circle" ^ alias ^ "Auth"]) cases;
     List.iter (fun epoch ->
-      V.Contract.run_s (S.begin_epoch_batch store);
-      V.Contract.run_s (S.set_meta store "last_epoch" epoch);
+      V.Program.run_s (S.begin_epoch_batch store);
+      V.Program.run_s (S.set_meta store "last_epoch" epoch);
       commit "transport epoch metadata";
       List.iter (fun (name, alias) ->
         List.iter (fun route ->
@@ -321,8 +321,8 @@ let run path =
             expect "transport RPC accepted invalid policy epoch" (Result.is_error result))
           ["circle_" ^ name ^ "_auth"; "octra_circle" ^ alias ^ "Auth"]) cases)
       ["invalid"; "-1"; Int64.to_string Int64.max_int];
-    V.Contract.run_s (S.begin_epoch_batch store);
-    V.Contract.run_s (S.remove_path store ["meta"; "last_epoch"]);
+    V.Program.run_s (S.begin_epoch_batch store);
+    V.Program.run_s (S.remove_path store ["meta"; "last_epoch"]);
     commit "transport missing epoch";
     List.iter (fun (name, alias) ->
       List.iter (fun route ->

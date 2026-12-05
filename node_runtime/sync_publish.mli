@@ -11,6 +11,8 @@ type prepared = {
 }
 
 type deps = {
+  rules : Octra_core.Rule_graph.t option;
+  migration : string option;
   data_dir : string;
   chain_id : string;
   store : Octra_core.Store_irmin.t;
@@ -46,6 +48,7 @@ val epoch_head :
   (Octra_core.Head_manifest.t, string) result Lwt.t
 
 val prepare :
+  ?policy:Octra_consensus.C_quorum_policy.t ->
   chain_id:string ->
   config_hash:string ->
   trusted_validator_set:Octra_consensus.C_types.validator_set ->
@@ -93,12 +96,27 @@ val exporter_wallet :
   (unit, string) result
 
 val capture_epochs :
+  ?changes:int64 list ->
   target:int64 ->
   Octra_core.Head_manifest.t option ->
   int64 list
 
+type received
+
+val capture : deps -> force:bool -> Octra_consensus.C_types.validator_set -> int64 -> (int64, string) result Lwt.t
+
+val opening_parent : ?received:received -> ?later:int64 option Lazy.t -> head:int64 ->
+  read:(int64 -> Consensus_finality_journal.read_result) ->
+  saved:(int64 -> (Octra_consensus.C_types.parent_commit, string) result) ->
+  int64 -> (Octra_consensus.C_types.parent_commit, string) result
+
+val parent_reader : ?received:received -> rules:Octra_core.Rule_graph.t -> data_dir:string -> head:int64 -> plan:Octra_core.Rule_graph.activation ->
+  read:(int64 -> Consensus_finality_journal.read_result) ->
+  (unit -> (Octra_bootstrap.State_sync_manifest.certificate, string) result Lwt.t) ->
+  (int64 -> (Octra_consensus.C_types.parent_commit, string) result) Lwt.t
+
 val cycle_event :
-  chain_id:string -> epoch:int64 -> Octra_bootstrap.Sync_cycle.event
+  rules:Octra_core.Rule_graph.t option -> chain_id:string -> epoch:int64 -> Octra_bootstrap.Sync_cycle.event
 
 val monitor_capture :
   deps -> prepared -> string ->

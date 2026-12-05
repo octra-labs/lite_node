@@ -30,7 +30,7 @@ type recovered = {
   proposal : C_types.propose;
   vote : C_types.vote;
   tx_hashes : string list;
-  txs : Transaction.t list;
+  txs : Transaction.request list;
   receipts_json : string list;
 }
 
@@ -91,7 +91,7 @@ let decide ~validator_count ~reached ~level ~promised_root_raw responses =
       level;
     }
 
-let recover_record ~chain_id ~validator_set pending =
+let recover_record ?rules ~chain_id ~validator_set pending =
   match pending.Wal.proposal_b64, pending.vote_b64 with
   | None, _
   | _, None ->
@@ -126,12 +126,7 @@ let recover_record ~chain_id ~validator_set pending =
         | Some pubkey -> C_hash.verify_vote ~pubkey_raw:pubkey vote
         | None -> false
       in
-      let response : C_driver.bundle_response_record = {
-        responder_addr = "pending_commit";
-        tx_hashes = pending.tx_hashes;
-        txs_json = pending.txs_json;
-        receipts_json = pending.receipts_json;
-      } in
+
       if proposal.epoch_id <> Int64.of_int pending.epoch_id then
         Error "pending proposal epoch mismatch"
       else if proposal.round <> pending.round then
@@ -149,6 +144,8 @@ let recover_record ~chain_id ~validator_set pending =
         Error "pending state root mismatch"
       else if proposal.header.txid_hi <> pending.txid_hi then
         Error "pending txid mismatch"
+      else if C_hash.parent_commit_hash_opt proposal.parent_commit <> proposal.header.parent_commit_hash then
+        Error "pending parent commit mismatch"
       else if not proposer_signature_valid then
         Error "pending proposal signature invalid"
       else if vote.chain_id <> chain_id then
@@ -168,20 +165,16 @@ let recover_record ~chain_id ~validator_set pending =
       else if proposal_hashes <> pending.tx_hashes then
         Error "pending proposal bundle mismatch"
       else
-        match
-          Consensus_bundle_validation.finalized
-            ~header:proposal.header
-            response
-        with
-        | Error error -> Error ("pending bundle " ^ error)
-        | Ok accepted ->
-          Ok {
-            proposal;
-            vote;
-            tx_hashes = accepted.tx_hashes;
-            txs = accepted.txs;
-            receipts_json = accepted.receipts_json;
-          }
+        let ( let* ) = Result.bind in
+        let* () = match Octra_core.Rule_graph.first_parent rules ~epoch:proposal.epoch_id with
+          | None -> Ok ()
+          | Some s when proposal.parent_commit = None && C_types.same_voting_set validator_set s.voters ->
+            Octra_core.Opening_successor.header s proposal.header
+          | Some _ -> Error "opening pending voter set or parent differs" in
+        let* txs = Consensus_bundle_validation.certified ?rules ~header:proposal.header
+          (proposal_hashes, pending.txs_json, pending.receipts_json)
+          |> Result.map_error (fun why -> "pending bundle " ^ why) in
+        Ok {proposal; vote; tx_hashes = proposal_hashes; txs; receipts_json = pending.receipts_json}
     with exn ->
       Error (Printexc.to_string exn)
 
@@ -194,6 +187,12 @@ type deps = {
   run_catchup_to_target : target_epoch:int64 -> reason:string -> unit Lwt.t;
   delete_pending_commit : epoch_id:int -> round:int -> unit;
   restore_pending : Wal.pending_commit -> restore_result;
+}
+
+type threshold = {
+  validator_count : int;
+  reached : string list -> bool;
+  level : string;
 }
 
 type 'driver driver_runtime = {
@@ -210,12 +209,11 @@ type 'driver driver_runtime = {
     unit Lwt.t;
   delete_pending_commit : epoch_id:int -> round:int -> unit;
   restore_pending : 'driver -> Wal.pending_commit -> restore_result;
-  validator_count : int;
-  reached : string list -> bool;
-  level : string;
+  threshold : int64 -> (threshold, string) result;
 }
 
 type node_driver_runtime = {
+  rules : Octra_core.Rule_graph.t;
   data_dir : string;
   query_timeout : float;
   run_catchup_to_target :
@@ -228,12 +226,10 @@ type node_driver_runtime = {
   store_bundle :
     proposal_id:string ->
     tx_hashes:string list ->
-    txs:Transaction.t list ->
+    txs:Transaction.request list ->
     receipts_json:string list ->
     unit;
-  validator_count : int;
-  reached : string list -> bool;
-  level : string;
+  threshold : int64 -> (threshold, string) result;
 }
 
 let driver_runtime
@@ -243,9 +239,7 @@ let driver_runtime
     ~run_catchup_to_target
     ~delete_pending_commit
     ~restore_pending
-    ~validator_count
-    ~reached
-    ~level =
+    ~threshold =
   {
     read_pending_commits;
     head;
@@ -253,9 +247,7 @@ let driver_runtime
     run_catchup_to_target;
     delete_pending_commit;
     restore_pending;
-    validator_count;
-    reached;
-    level;
+    threshold;
   }
 
 let node_driver_runtime runtime =
@@ -277,11 +269,13 @@ let node_driver_runtime runtime =
       | _, None ->
         Legacy
       | Some _, Some _ ->
+        if Option.is_some (Octra_core.Rule_graph.first_parent (Some runtime.rules) ~epoch:(Int64.of_int pending.epoch_id))
+          && driver.C_driver.config.my_addr <> pending.validator_addr then Invalid "opening pending signer differs" else
         match
           Result.bind
             (runtime.select_set ~epoch:(Int64.of_int pending.epoch_id) ~round:pending.round)
             (fun validator_set -> recover_record
-              ~chain_id:runtime.chain_id ~validator_set pending)
+              ~rules:runtime.rules ~chain_id:runtime.chain_id ~validator_set pending)
         with
         | Error error ->
           Invalid error
@@ -299,9 +293,7 @@ let node_driver_runtime runtime =
             | Error error -> Invalid error
           with exn ->
             Invalid (Printexc.to_string exn))
-    ~validator_count:runtime.validator_count
-    ~reached:runtime.reached
-    ~level:runtime.level
+    ~threshold:runtime.threshold
 
 let head_epoch_of_manifest = function
   | Some head -> head.Head_manifest.epoch_id
@@ -388,7 +380,7 @@ let run_pending (deps : deps) ~validator_count ~reached ~level p =
   | Inconclusive { agreed; peers; responses; level } ->
     run_inconclusive p ~agreed ~peers ~responses ~level
 
-let run_once (deps : deps) ~validator_count ~reached ~level =
+let run_once (deps : deps) ~threshold =
   match unresolved deps with
   | Error error -> hold_unreadable error
   | Ok (_, pending) when pending = [] -> Lwt.return_true
@@ -437,6 +429,10 @@ let run_once (deps : deps) ~validator_count ~reached ~level =
           "event = pending_commit_recovery action = query_peers records = %d head = %d reason = legacy_record"
           (List.length pending)
           head;
+        let* {validator_count; reached; level} =
+          match threshold (Int64.of_int expected_epoch) with
+          | Ok value -> Lwt.return value
+          | Error reason -> Lwt.fail (Store_fault reason) in
         let* () =
           Lwt_list.iter_s
             (run_pending deps ~validator_count ~reached ~level)
@@ -449,6 +445,4 @@ let run_once (deps : deps) ~validator_count ~reached ~level =
 let run_with_driver runtime driver =
   run_once
     (deps_of_driver_runtime runtime driver)
-    ~validator_count:runtime.validator_count
-    ~reached:runtime.reached
-    ~level:runtime.level
+    ~threshold:runtime.threshold

@@ -3,14 +3,14 @@
 
 open Lwt.Syntax
 
-module Contract = Octra_vm.Contract
-module ContractVM = Octra_vm.Contract_vm
+module Program = Octra_vm.Program
+module ProgramVM = Octra_vm.Program_vm
 module Fhe = Octra_vm.Fhe_task
 
 exception Execution_unavailable of string
 
 type call_result = {
-  receipt : Contract.exec_result;
+  receipt : Program.exec_result;
   storage_tbl : (string, string) Hashtbl.t;
   baseline_storage_tbl : (string, string) Hashtbl.t;
   spawns : Octra_core.Circle_wasm_host.spawn list;
@@ -32,7 +32,7 @@ and hfhe_binding = {
 }
 
 type runtime_hfhe_details = {
-  exec_ctx : ContractVM.exec_ctx;
+  exec_ctx : ProgramVM.exec_ctx;
   calls : bool;
   policy : Octra_core.Circle_hfhe_policy.t;
   owner : string;
@@ -308,7 +308,7 @@ let preview_cache_key ?(inspect_mode = Octra_core.Rule_graph.Prior)
   trusted, circle_id ^ "|" ^ caller ^ "|" ^ prompt_csv
     ^ (if math then "|math" else "") ^ (if keyed then "|proof_key" else "") ^ policy ^ "|" ^ scope
 
-let preview_scope (ctx : ContractVM.exec_ctx) (info : Octra_core.Circles.circle_info) =
+let preview_scope (ctx : ProgramVM.exec_ctx) (info : Octra_core.Circles.circle_info) =
   String.concat ":" [info.code_hash; Int64.to_string info.version; info.stable_root;
     ctx.tree_hash; string_of_int ctx.current_epoch]
 
@@ -335,17 +335,17 @@ let preview_cache_lookup key n_tokens =
     None
 
 let preview_receipt result_csv = {
-  Contract.success = true;
-  return_value = Some (ContractVM.VString result_csv);
+  Program.success = true;
+  return_value = Some (ProgramVM.VString result_csv);
   effort_used = 0;
   events = [];
   error = None;
   storage_writes = 0;
 }
 
-let preview_result_csv (receipt : Contract.exec_result) =
+let preview_result_csv (receipt : Program.exec_result) =
   match receipt.success, receipt.return_value with
-  | true, Some (ContractVM.VString value) ->
+  | true, Some (ProgramVM.VString value) ->
     Some value
   | _ ->
     None
@@ -369,7 +369,7 @@ let load_wasm_view_storage_cached ?snapshot store circle_id stable_root =
     end
 
 let failed_receipt error = {
-  Contract.success = false;
+  Program.success = false;
   return_value = None;
   effort_used = 0;
   events = [];
@@ -396,6 +396,11 @@ let failed_call_result error = {
     transcript = [];
   };
 }
+
+let bind_refusal ~program_result ~checks link transcript result =
+  if program_result || (Option.is_some checks && transcript <> []) then
+    {result with hfhe_binding = link transcript}
+  else result
 
 let hash_json domain value =
   Digestif.SHA256.digest_string
@@ -469,12 +474,12 @@ let receipt_mode = function
   | Octra_core.Circle_hfhe_transcript.Capture
   | Octra_core.Circle_hfhe_transcript.Consume _ -> true
 
-let without_hfhe_verifiers (ctx : ContractVM.exec_ctx) =
+let without_hfhe_verifiers (ctx : ProgramVM.exec_ctx) =
   let allow = ctx.allow_fhe_capability in
   {
     ctx with
     allow_fhe_capability = function
-      | ContractVM.Fhe_verify_zero_cap
+      | ProgramVM.Fhe_verify_zero_cap
       | Fhe_verify_range_cap
       | Fhe_verify_bound_cap -> false
       | capability -> allow capability;
@@ -500,11 +505,11 @@ let wasm_view_method_timing_enabled method_name =
 let vm_response_value ~active ~used ~limit = function
   | None -> Ok None, used
   | Some Octra_core.Circle_wasm_codec.Resp_null ->
-    Ok (Some (ContractVM.VString "")), used
+    Ok (Some (ProgramVM.VString "")), used
   | Some (Octra_core.Circle_wasm_codec.Resp_bool value) ->
-    Ok (Some (ContractVM.VBool value)), used
+    Ok (Some (ProgramVM.VBool value)), used
   | Some (Octra_core.Circle_wasm_codec.Resp_string value) ->
-    Ok (Some (ContractVM.VString value)), used
+    Ok (Some (ProgramVM.VString value)), used
   | Some (Octra_core.Circle_wasm_codec.Resp_int value) ->
     if active && not (Octra_vm.Scalar_work.text_ok value) then
       Error "wasm response integer text exceeds limit", used
@@ -519,7 +524,7 @@ let vm_response_value ~active ~used ~limit = function
           let number = Z.of_string value in
           if active && not (Octra_vm.Scalar_work.valid number) then
             Error "wasm response integer width exceeds limit"
-          else Ok (Some (ContractVM.VInt number))
+          else Ok (Some (ProgramVM.VInt number))
         with Invalid_argument _ | Failure _ -> Error "wasm response integer is invalid" in
         result, used
 
@@ -664,7 +669,7 @@ let runtime_key_policy_live ?snapshot store circle_id current_epoch key_id_opt =
   | None ->
     Lwt.return false
 
-let restrict_runtime_exec_ctx ?(calls = false) (ctx : ContractVM.exec_ctx) =
+let restrict_runtime_exec_ctx ?(calls = false) (ctx : ProgramVM.exec_ctx) =
   let ctx = if calls && ctx.proof_exec = Octra_core.Rule_graph.Active then ctx
     else {
       ctx with
@@ -676,12 +681,13 @@ let restrict_runtime_exec_ctx ?(calls = false) (ctx : ContractVM.exec_ctx) =
     ctx with
     deploy_contract = (fun _ _ _ _ _ -> Error "circle runtime spawn disabled");
     deploy_async = (fun _ _ _ _ _ -> Lwt.return (Error "circle runtime spawn disabled"));
+    checks = None;
   }
 
-let check_call_storage before storage (ctx : ContractVM.exec_ctx) =
+let check_call_storage before storage (ctx : ProgramVM.exec_ctx) =
   if ctx.proof_exec <> Octra_core.Rule_graph.Active then ctx
   else {ctx with call_async = (fun caller target method_name params scope ->
-    let limit = Option.value ~default:1_000_000 scope.ContractVM.limit in
+    let limit = Option.value ~default:1_000_000 scope.ProgramVM.limit in
     let cost = Z.add (Octra_vm.Program_journal.storage_effort before)
       (Octra_vm.Program_journal.storage_effort storage) in
     match Octra_vm.Cost.charge_z ~used:0 ~cost ~limit with
@@ -693,21 +699,21 @@ let check_call_storage before storage (ctx : ContractVM.exec_ctx) =
       | Ok () ->
         let* result = ctx.call_async caller target method_name params
           {scope with limit = Some (limit - spent)} in
-        Lwt.return (Result.map (fun (result : ContractVM.subcall_result) ->
+        Lwt.return (Result.map (fun (result : ProgramVM.subcall_result) ->
           {result with effort_used = spent + result.effort_used}) result))}
 
 let with_circle_spawn ctx circle_id caller spawns =
-  let resource_errors = ctx.ContractVM.proof_exec = Octra_core.Rule_graph.Active in
+  let resource_errors = ctx.ProgramVM.proof_exec = Octra_core.Rule_graph.Active in
   let prepare_spawn parent payload_json spawn_nonce params =
     if not (String.equal parent circle_id) then
       Error "circle spawn parent mismatch"
-    else if String.equal ctx.ContractVM.tx_hash "" then
+    else if String.equal ctx.ProgramVM.tx_hash "" then
       Error "circle spawn requires transaction hash"
     else if spawn_nonce >= spawn_cap then
       Error "circle spawn cap exceeded"
     else
       match params with
-      | [ContractVM.VString owner_raw] ->
+      | [ProgramVM.VString owner_raw] ->
         begin
           match Octra_core.Circles.spawn_owner_of_string owner_raw with
           | Error error -> Error error
@@ -741,7 +747,7 @@ let with_circle_spawn ctx circle_id caller spawns =
                     in
                     Ok
                       (spawn, {
-                        ContractVM.spawned_addr = prepared.circle_id;
+                        ProgramVM.spawned_addr = prepared.circle_id;
                         effort_used = 0;
                         events = [];
                       })
@@ -757,7 +763,7 @@ let with_circle_spawn ctx circle_id caller spawns =
     record (prepare_spawn parent payload (List.length !spawns) params) in
   {
     ctx with
-    ContractVM.deploy_contract;
+    ProgramVM.deploy_contract;
     deploy_async = (fun parent payload _nonce _scope params ->
       let count = List.length !spawns in
       let run () = prepare_spawn parent payload count params in
@@ -766,7 +772,7 @@ let with_circle_spawn ctx circle_id caller spawns =
       Lwt.return (record result));
   }
 
-let empty_runtime_hfhe_details (ctx : ContractVM.exec_ctx) owner = {
+let empty_runtime_hfhe_details (ctx : ProgramVM.exec_ctx) owner = {
   calls = false;
   exec_ctx =
     {
@@ -781,7 +787,7 @@ let empty_runtime_hfhe_details (ctx : ContractVM.exec_ctx) owner = {
 }
 
 let load_runtime_hfhe_ctx ?snapshot ?(receipt_linked = false)
-    (ctx : ContractVM.exec_ctx) store circle_id caller =
+    (ctx : ProgramVM.exec_ctx) store circle_id caller =
   let* info_opt = Octra_core.Store_irmin.get_circle_info ?snapshot store circle_id in
   match info_opt with
   | None ->
@@ -831,7 +837,7 @@ let load_runtime_hfhe_ctx ?snapshot ?(receipt_linked = false)
         None
     in
     let allow_fhe_capability = function
-      | ContractVM.Fhe_load_pk_cap ->
+      | ProgramVM.Fhe_load_pk_cap ->
         key_policy_satisfied
       | Fhe_encrypt_cap ->
         key_policy_satisfied
@@ -916,62 +922,62 @@ let load_runtime_hfhe_ctx ?snapshot ?(receipt_linked = false)
          active_relay;
        })
 
-let wasm_hfhe_caps_of_runtime_ctx ?(has_active_keypair = false) (ctx : ContractVM.exec_ctx) =
+let wasm_hfhe_caps_of_runtime_ctx ?(has_active_keypair = false) (ctx : ProgramVM.exec_ctx) =
   let caps = ref [] in
   let add flag name =
     if flag then
       caps := name :: !caps in
   add
-    (ctx.allow_fhe_capability ContractVM.Fhe_load_pk_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_pubkey_serde_cap)
+    (ctx.allow_fhe_capability ProgramVM.Fhe_load_pk_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_pubkey_serde_cap)
     "fhe_load_pk";
   add
     (has_active_keypair
-     && ctx.allow_fhe_capability ContractVM.Fhe_encrypt_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_cipher_serde_cap)
+     && ctx.allow_fhe_capability ProgramVM.Fhe_encrypt_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_cipher_serde_cap)
     "fhe_encrypt";
   add
     (has_active_keypair
-     && ctx.allow_fhe_capability ContractVM.Fhe_decrypt_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_cipher_serde_cap)
+     && ctx.allow_fhe_capability ProgramVM.Fhe_decrypt_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_cipher_serde_cap)
     "fhe_decrypt";
   add
-    (ctx.allow_fhe_capability ContractVM.Fhe_cipher_arithmetic_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_pubkey_serde_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_cipher_serde_cap)
+    (ctx.allow_fhe_capability ProgramVM.Fhe_cipher_arithmetic_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_pubkey_serde_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_cipher_serde_cap)
     "fhe_cipher_arithmetic";
   add
-    (ctx.allow_fhe_capability ContractVM.Fhe_commit_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_pubkey_serde_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_cipher_serde_cap)
+    (ctx.allow_fhe_capability ProgramVM.Fhe_commit_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_pubkey_serde_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_cipher_serde_cap)
     "fhe_commit";
-  add (ctx.allow_fhe_capability ContractVM.Fhe_pedersen_cap) "fhe_pedersen";
+  add (ctx.allow_fhe_capability ProgramVM.Fhe_pedersen_cap) "fhe_pedersen";
   add
-    (ctx.allow_fhe_capability ContractVM.Fhe_verify_zero_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_pubkey_serde_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_cipher_serde_cap)
+    (ctx.allow_fhe_capability ProgramVM.Fhe_verify_zero_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_pubkey_serde_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_cipher_serde_cap)
     "fhe_verify_zero";
   add
-    (ctx.allow_fhe_capability ContractVM.Fhe_verify_range_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_pubkey_serde_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_cipher_serde_cap)
+    (ctx.allow_fhe_capability ProgramVM.Fhe_verify_range_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_pubkey_serde_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_cipher_serde_cap)
     "fhe_verify_range";
   add
-    (ctx.allow_fhe_capability ContractVM.Fhe_verify_bound_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_pubkey_serde_cap
-     && ctx.allow_fhe_capability ContractVM.Fhe_cipher_serde_cap)
+    (ctx.allow_fhe_capability ProgramVM.Fhe_verify_bound_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_pubkey_serde_cap
+     && ctx.allow_fhe_capability ProgramVM.Fhe_cipher_serde_cap)
     "fhe_verify_bound";
   List.rev !caps
 
 let wasm_pubkeys
-    (ctx : ContractVM.exec_ctx)
+    (ctx : ProgramVM.exec_ctx)
     (policy : Octra_core.Circle_hfhe_policy.t)
     ~owner
     ~caller
     ~active_relay =
   let load_pk_string_allowed =
-    ctx.allow_fhe_capability ContractVM.Fhe_load_pk_cap
-    && ctx.allow_fhe_capability ContractVM.Fhe_pubkey_serde_cap in
+    ctx.allow_fhe_capability ProgramVM.Fhe_load_pk_cap
+    && ctx.allow_fhe_capability ProgramVM.Fhe_pubkey_serde_cap in
   if not load_pk_string_allowed then
     []
   else
@@ -1011,10 +1017,10 @@ let wasm_pubkeys
       unique
 
 let wasm_active_key
-    (ctx : ContractVM.exec_ctx) =
+    (ctx : ProgramVM.exec_ctx) =
   let key_ops_allowed =
-    ctx.allow_fhe_capability ContractVM.Fhe_encrypt_cap
-    || ctx.allow_fhe_capability ContractVM.Fhe_decrypt_cap in
+    ctx.allow_fhe_capability ProgramVM.Fhe_encrypt_cap
+    || ctx.allow_fhe_capability ProgramVM.Fhe_decrypt_cap in
   match ctx.circle_hfhe_key_id with
   | None ->
     None
@@ -1038,10 +1044,10 @@ let wasm_key_effort active public =
         (M.key_effort ~active:true (Z.of_int (String.length secret))) in
   let total = List.fold_left (fun total (_, source) ->
     let read, write = match source with
-      | ContractVM.Key_value key ->
+      | ProgramVM.Key_value key ->
         let cost = M.key_write_effort ~active:true key in
         cost, cost
-      | Key_bytes raw ->
+      | Key_bytes raw | Opening_bytes raw ->
         M.key_read_effort ~active:true raw,
         Option.bind (M.key_image raw) (M.key_effort ~active:true) in
     add (add total read) write) total public in
@@ -1052,8 +1058,9 @@ let wasm_keys ~limit ~view ~circle_id runtime caller =
   let ctx = runtime.exec_ctx in
   let active = wasm_active_key ctx in
   let public = wasm_pubkeys ctx runtime.policy
-    ~owner:runtime.owner ~caller ~active_relay:runtime.active_relay in
-  let charged = view || ctx.proof_exec = Octra_core.Rule_graph.Active in
+    ~owner:runtime.owner ~caller ~active_relay:runtime.active_relay
+    |> List.map (fun (address, source) -> address, ProgramVM.key_source ctx.wallet_keys source) in
+  let charged = view || ctx.wallet_keys || ctx.proof_exec = Octra_core.Rule_graph.Active in
   let cost = if charged
     then wasm_key_effort active public else Some 0 in
   match cost with
@@ -1061,7 +1068,7 @@ let wasm_keys ~limit ~view ~circle_id runtime caller =
   | Some cost when charged && cost > limit -> Lwt.return (Error "wasm key effort exceeds limit")
   | Some cost ->
   let public = List.filter (fun (_, source) ->
-    ContractVM.key_allowed ?memory:ctx.fhe_memory source) public in
+    ProgramVM.key_allowed ?memory:ctx.fhe_memory source) public in
   match active, public with
   | None, [] -> Lwt.return (Ok ([], None, cost))
   | _ ->
@@ -1071,7 +1078,7 @@ let wasm_keys ~limit ~view ~circle_id runtime caller =
     if deadline <= now then raise (Octra_core.Exec_resource.Unavailable Host);
     let ticket = Octra_vm.Proof_wait.{
       request = "circle_keys";
-      generation = ContractVM.deterministic_seed [
+      generation = ProgramVM.deterministic_seed [
         circle_id; caller; ctx.tree_hash; ctx.tx_hash; string_of_int ctx.current_epoch;
       ] |> Bytes.to_string;
     } in
@@ -1094,8 +1101,9 @@ let wasm_keys ~limit ~view ~circle_id runtime caller =
         Lwt.return_some (id, public, secret) in
     let* public = Lwt_list.filter_map_s (fun (address, source) ->
       let* decoded = match source with
-        | ContractVM.Key_value key -> Lwt.return (Ok (Fhe.Key key))
-        | Key_bytes raw -> run (Fhe.Load_key raw) in
+        | ProgramVM.Key_value key -> Lwt.return (Ok (Fhe.Key key))
+        | Key_bytes raw -> run (ProgramVM.load_request ctx.wallet_keys raw)
+        | Opening_bytes raw -> run (Fhe.Load_key raw) in
       match decoded with
       | Ok (Fhe.Key key) ->
         let* encoded = encode (Fhe.Write_key key) in
@@ -1106,17 +1114,17 @@ let wasm_keys ~limit ~view ~circle_id runtime caller =
 
 let prepare_octb_call ~calls ~ctx ~depth ~limit ~caller ~address ~value ~method_name ~params
     ~bytecode ~profile ~storage_tbl =
-  let ctx = {ctx with ContractVM.async_exec = true} in
-  let fixed = Contract.fix_jumps bytecode in
-  match Contract.extract_method_target fixed method_name with
+  let ctx = {ctx with ProgramVM.async_exec = true} in
+  let fixed = Program.fix_jumps bytecode in
+  match Program.extract_method_target fixed method_name with
   | None -> Error "method not found"
   | Some target ->
-    match Contract.runtime_params ~scalar_work:ctx.scalar_work profile target params with
+    match Program.runtime_params ~scalar_work:ctx.scalar_work profile target params with
     | Error error -> Error (Octra_vm.Program_input.error_message error)
     | Ok values ->
-      let storage_kinds = if calls then Contract.storage_kinds profile else [] in
-      Ok (fixed, Contract.setup_call_state_values
-        ~ctx ~depth ~limit ~strict_values:(Contract.strict_values profile)
+      let storage_kinds = if calls then Program.storage_kinds profile else [] in
+      Ok (fixed, Program.setup_call_state_values
+        ~ctx ~depth ~limit ~strict_values:(Program.strict_values profile)
         ~storage_kinds
         ~caller ~address ~value ~storage_tbl
         ~method_name ~params:values ())
@@ -1129,16 +1137,16 @@ let run_octb ?running state fixed =
     ready
   in
   Lwt.catch
-    (fun () -> Contract.run_fixed_async ~running state fixed)
+    (fun () -> Program.run_fixed_async ~running state fixed)
     (function
-      | Octra_core.Exec_resource.Unavailable _ when state.ContractVM.is_view && !stopped ->
+      | Octra_core.Exec_resource.Unavailable _ when state.ProgramVM.is_view && !stopped ->
         Lwt.return {
-          Contract.success = false;
+          Program.success = false;
           return_value = None;
           effort_used = state.effort_used;
           events = List.rev !(state.logs);
           error = Some "execution reverted";
-          storage_writes = Contract.count_storage_writes state;
+          storage_writes = Program.count_storage_writes state;
         }
       | error -> Lwt.fail error)
 
@@ -1225,7 +1233,7 @@ let entry_work ?snapshot ~active ~limit store address params =
   if not active then Lwt.return_some 0 else
   let* encoded = Octra_core.Store_irmin.get_circle_program_code_b64 ?snapshot store address in
   let encoded = Option.map (fun value -> "", value) encoded in
-  match Contract.call_work ~active ~limit ~spent:0 encoded params with
+  match Program.call_work ~active ~limit ~spent:0 encoded params with
   | None -> Lwt.return_none
   | Some spent ->
     let cost = match encoded with
@@ -1238,7 +1246,7 @@ let entry_work ?snapshot ~active ~limit store address params =
     Lwt.return (Option.bind cost (fun cost ->
       Octra_vm.Cost.charge_z ~used:spent ~cost ~limit))
 
-let rec execute_view_call_with_execution execution ?snapshot ?running ?(trusted = []) ?(ctx = ContractVM.default_ctx) ?(depth = 0) ?(limit = 2_000_000_000)
+let rec execute_view_call_with_execution execution ?origin ?snapshot ?running ?(trusted = []) ?(ctx = ProgramVM.default_ctx) ?(depth = 0) ?(limit = 2_000_000_000)
     ?(inspect_mode = Octra_core.Rule_graph.Prior)
     store circle_id method_name params caller =
   let* input_work = entry_work ?snapshot ~active:ctx.scalar_work ~limit store circle_id params in
@@ -1265,10 +1273,10 @@ let rec execute_view_call_with_execution execution ?snapshot ?running ?(trusted 
         | None -> 0.0
         | Some started_at -> Unix.gettimeofday () -. started_at in
       let outcome =
-        if receipt.Contract.success then
+        if receipt.Program.success then
           "ok"
         else
-          Option.value ~default:"execution reverted" receipt.Contract.error in
+          Option.value ~default:"execution reverted" receipt.Program.error in
       let phases =
         List.rev !timing_phases
         |> List.map (fun (label, secs) -> Printf.sprintf "%s:%.3fs" label secs)
@@ -1284,7 +1292,7 @@ let rec execute_view_call_with_execution execution ?snapshot ?running ?(trusted 
     end;
     Lwt.return {receipt with effort_used = receipt.effort_used + input_work} in
   let* loaded_result =
-    Circle_program.load ?snapshot ~optional:true ~trusted ~point_ops:ctx.point_ops
+    Circle_program.load ?origin ?snapshot ~optional:true ~trusted ~point_ops:ctx.point_ops
       ~float_mode:ctx.wasm_float ~inspect_mode ~table_mode:ctx.proof_key store circle_id in
   timing_mark "load_program";
   match loaded_result with
@@ -1295,7 +1303,7 @@ let rec execute_view_call_with_execution execution ?snapshot ?running ?(trusted 
     let declared_execution =
       match loaded.code with
       | Circle_program.Octb _ -> Circle_program.Standard
-      | Circle_program.Wasm_v1 wasm ->
+      | Circle_program.Wasm wasm ->
         Circle_program.execution_for_method wasm.methods method_name
     in
     begin
@@ -1338,14 +1346,14 @@ let rec execute_view_call_with_execution execution ?snapshot ?running ?(trusted 
                       ~storage_tbl:storage_copy with
                   | Error error -> finish (failed_receipt error)
                   | Ok (fixed, state) ->
-                    state.ContractVM.is_view <- true;
+                    state.ProgramVM.is_view <- true;
                     let* receipt = run_octb ?running state fixed in
                     timing_mark "run_dispatcher";
                     finish receipt
                 end
             end
         end
-      | Circle_program.Wasm_v1 wasm ->
+      | Circle_program.Wasm wasm ->
         let* storage_result =
           load_wasm_view_storage_cached ?snapshot store circle_id loaded.info.stable_root in
         timing_mark "load_storage";
@@ -1455,18 +1463,18 @@ let rec execute_view_call_with_execution execution ?snapshot ?running ?(trusted 
                                 List.map
                                   (fun event ->
                                     {
-                                      ContractVM.contract = circle_id;
+                                      ProgramVM.contract = circle_id;
                                       depth;
                                       event = event.Octra_core.Circle_wasm_host.topic;
-                                      values = [ContractVM.VString event.data];
+                                      values = [ProgramVM.VString event.data];
                                     })
                                   result.events in
                               let output = match return_value with
                                 | None -> Some used
-                                | Some value -> ContractVM.output_work runtime_hfhe.exec_ctx
+                                | Some value -> ProgramVM.output_work runtime_hfhe.exec_ctx
                                   ~used ~limit value in
                               finish {
-                                Contract.success = result.success && Option.is_some output;
+                                Program.success = result.success && Option.is_some output;
                                 return_value = if Option.is_some output then return_value else None;
                                 effort_used = Option.value ~default:limit output;
                                 events;
@@ -1484,7 +1492,7 @@ let rec execute_view_call_with_execution execution ?snapshot ?running ?(trusted 
     end
     end
 
-and maybe_prefetch_preview ~scope ~trusted ?snapshot ?running ?(ctx = ContractVM.default_ctx) ?(depth = 0) ?(limit = 2_000_000_000)
+and maybe_prefetch_preview ~scope ~trusted ?origin ?snapshot ?running ?(ctx = ProgramVM.default_ctx) ?(depth = 0) ?(limit = 2_000_000_000)
     ?(inspect_mode = Octra_core.Rule_graph.Prior)
     store circle_id caller prompt_csv prompt_tokens delivered_csv =
   if Option.is_some running then () else
@@ -1514,6 +1522,7 @@ and maybe_prefetch_preview ~scope ~trusted ?snapshot ?running ?(ctx = ContractVM
               let* receipt =
                 execute_view_call_with_execution
                   Circle_program.Standard
+                  ?origin
                   ?snapshot
                   ~inspect_mode
                   ~trusted
@@ -1536,13 +1545,14 @@ and maybe_prefetch_preview ~scope ~trusted ?snapshot ?running ?(ctx = ContractVM
               Lwt.return_unit))
       end
 
-and execute_view_call ?snapshot ?running ?(trusted = []) ?(ctx = ContractVM.default_ctx) ?(depth = 0) ?(limit = 2_000_000_000)
+and execute_view_call ?origin ?snapshot ?running ?(trusted = []) ?(ctx = ProgramVM.default_ctx) ?(depth = 0) ?(limit = 2_000_000_000)
     ?(inspect_mode = Octra_core.Rule_graph.Prior)
     store circle_id method_name params caller =
   match preview_request_of_call method_name params with
   | None ->
     execute_view_call_with_execution
       Circle_program.Standard
+      ?origin
       ?snapshot
       ~inspect_mode
       ?running
@@ -1556,7 +1566,7 @@ and execute_view_call ?snapshot ?running ?(trusted = []) ?(ctx = ContractVM.defa
       params
       caller
   | Some (prompt_csv, prompt_tokens, n_tokens) ->
-    let* loaded = Circle_program.load ?snapshot ~optional:true ~inspect_mode
+    let* loaded = Circle_program.load ?origin ?snapshot ~optional:true ~inspect_mode
       ~table_mode:ctx.proof_key ~trusted ~point_ops:ctx.point_ops
       ~float_mode:ctx.wasm_float store circle_id in
     begin match loaded with
@@ -1569,6 +1579,7 @@ and execute_view_call ?snapshot ?running ?(trusted = []) ?(ctx = ContractVM.defa
       | Some result_csv ->
         maybe_prefetch_preview
           ~scope
+          ?origin
           ?snapshot
           ~inspect_mode
           ~trusted
@@ -1587,6 +1598,7 @@ and execute_view_call ?snapshot ?running ?(trusted = []) ?(ctx = ContractVM.defa
         let* receipt =
           execute_view_call_with_execution
             Circle_program.Standard
+            ?origin
             ?snapshot
             ~inspect_mode
             ?running
@@ -1606,6 +1618,7 @@ and execute_view_call ?snapshot ?running ?(trusted = []) ?(ctx = ContractVM.defa
             preview_cache_store cache_key result_csv;
             maybe_prefetch_preview
               ~scope
+              ?origin
               ?snapshot
               ~inspect_mode
               ~trusted
@@ -1626,11 +1639,12 @@ and execute_view_call ?snapshot ?running ?(trusted = []) ?(ctx = ContractVM.defa
     end
     end
 
-let execute_view_call_direct ?snapshot ?(trusted = []) ?(ctx = ContractVM.default_ctx) ?(depth = 0) ?(limit = 2_000_000_000)
+let execute_view_call_direct ?origin ?snapshot ?(trusted = []) ?(ctx = ProgramVM.default_ctx) ?(depth = 0) ?(limit = 2_000_000_000)
     ?(inspect_mode = Octra_core.Rule_graph.Prior)
     store circle_id method_name params caller =
   execute_view_call_with_execution
     Circle_program.Standard
+    ?origin
     ?snapshot
     ~inspect_mode
     ~trusted
@@ -1643,11 +1657,12 @@ let execute_view_call_direct ?snapshot ?(trusted = []) ?(ctx = ContractVM.defaul
     params
     caller
 
-let execute_compute_view_call ?snapshot ?(trusted = []) ?(ctx = ContractVM.default_ctx) ?(depth = 0) ?(limit = 2_000_000_000)
+let execute_compute_view_call ?origin ?snapshot ?(trusted = []) ?(ctx = ProgramVM.default_ctx) ?(depth = 0) ?(limit = 2_000_000_000)
     ?(inspect_mode = Octra_core.Rule_graph.Prior)
     store circle_id method_name params caller =
   execute_view_call_with_execution
     Circle_program.Compute
+    ?origin
     ?snapshot
     ~inspect_mode
     ~trusted
@@ -1660,7 +1675,7 @@ let execute_compute_view_call ?snapshot ?(trusted = []) ?(ctx = ContractVM.defau
     params
     caller
 
-let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?(depth = 0)
+let execute_call_body ?origin ?(trusted = []) ?journal ?(ctx = ProgramVM.default_ctx) ?(depth = 0)
     ?(limit = 1_000_000)
     ?(hfhe_strict = false)
     ?(hfhe_mode = Octra_core.Circle_hfhe_transcript.Direct)
@@ -1669,8 +1684,11 @@ let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?
     ?(inspect_mode = Octra_core.Rule_graph.Prior)
     ?(program_result = false)
     store circle_id method_name params caller value =
+  let initial_cut = Circle_checks.cut ctx.checks in
+  let grant limit = max 0 (limit - (Circle_checks.cut ctx.checks - initial_cut)) in
   let* loaded_result =
     Circle_program.load
+      ?origin
       ~trusted ~point_ops:ctx.point_ops ~manifest_profile
       ~float_mode:ctx.wasm_float ~inspect_mode ~table_mode:ctx.proof_key store circle_id in
   match loaded_result with
@@ -1683,14 +1701,14 @@ let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?
     let declared_execution =
       match loaded.code with
       | Circle_program.Octb _ -> Circle_program.Standard
-      | Circle_program.Wasm_v1 wasm ->
+      | Circle_program.Wasm wasm ->
         Circle_program.execution_for_method wasm.methods method_name
     in
     if declared_execution = Circle_program.Compute then
       Lwt.return (failed_call_result "circle compute method cannot execute as update")
     else
     let limit = match loaded.code with
-      | Circle_program.Wasm_v1 _ when ctx.proof_exec = Octra_core.Rule_graph.Active ->
+      | Circle_program.Wasm _ when ctx.proof_exec = Octra_core.Rule_graph.Active ->
         wasm_fuel_limit limit
       | _ -> limit in
     let staged = match journal, ctx.proof_exec with
@@ -1747,7 +1765,7 @@ let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?
                 in
                 let exec_ctx =
                   with_circle_spawn
-                    runtime_ctx
+                    {runtime_ctx with checks = ctx.checks}
                     circle_id
                     caller
                     spawns
@@ -1770,8 +1788,9 @@ let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?
                   | Error error -> Lwt.return (failed_call_result error)
                   | Ok (fixed, state) ->
                     let* receipt = run_octb state fixed in
+                    let limit = grant limit in
                     let receipt = if not priced then receipt else
-                      let work = if receipt.Contract.success then
+                      let work = if receipt.Program.success then
                         Z.add (Octra_vm.Program_journal.storage_effort storage_tbl)
                           (Octra_vm.Program_journal.write_effort storage_tbl)
                       else Z.zero in
@@ -1802,7 +1821,7 @@ let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?
                     }
                 end
             end
-          | Circle_program.Wasm_v1 wasm ->
+          | Circle_program.Wasm wasm ->
             begin
               let* runtime_ctx_result =
                 if wasm_method_needs_hfhe method_name then
@@ -1871,6 +1890,9 @@ let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?
                           let call = if calls then Some (Wasm_call.dispatch
                             ~ctx ~depth ~address:circle_id ~value ~storage:storage_tbl ~events:nested)
                             else None in
+                          let call = match ctx.checks with
+                            | None -> call
+                            | Some meter -> Option.map (Circle_checks.subcall meter) call in
                           let linked transcript =
                             hfhe_binding
                               loaded
@@ -1884,11 +1906,10 @@ let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?
                                  hfhe_active_key)
                               transcript in
                           let refused effort error transcript =
-                            let result = rejected effort error in
-                            if program_result then {result with hfhe_binding = linked transcript}
-                            else result in
+                            bind_refusal ~program_result ~checks:ctx.checks linked transcript (rejected effort error) in
                           let* wasm_result =
-                            Octra_core.Circle_wasm_host.execute
+                            Octra_core.Circle_wasm_host.execute_checked
+                              ~check:(Option.map Circle_checks.budget ctx.checks)
                               ~inspect_mode
                               ~table_mode:runtime_hfhe.exec_ctx.proof_key
                               ~proof_mode:runtime_hfhe.exec_ctx.proof_exec
@@ -1914,6 +1935,7 @@ let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?
                               ~fuel_limit:(wasm_fuel_limit wasm_limit)
                               ~is_view:false
                               ~update_policy:(update_policy || calls) in
+                          let limit = grant limit in
                           begin
                             match wasm_result with
                             | Error (Octra_core.Circle_wasm_host.Rejected e) ->
@@ -1921,7 +1943,9 @@ let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?
                             | Error (Octra_core.Circle_wasm_host.Refused (e, transcript)) ->
                               Lwt.return (refused limit e transcript)
                             | Error (Octra_core.Circle_wasm_host.Unavailable e) ->
-                              Lwt.fail (Execution_unavailable e)
+                              if Option.is_some ctx.checks then
+                                Lwt.fail (Octra_core.Exec_resource.Unavailable Host)
+                              else Lwt.fail (Execution_unavailable e)
                             | Ok result ->
                               let response, used = vm_response_value ~active:ctx.scalar_work
                                 ~used:(spent + result.effort_used) ~limit result.response_value in
@@ -1933,20 +1957,20 @@ let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?
                                   List.map
                                     (fun event ->
                                       {
-                                        ContractVM.contract = circle_id;
+                                        ProgramVM.contract = circle_id;
                                         depth;
                                         event = event.Octra_core.Circle_wasm_host.topic;
-                                        values = [ContractVM.VString event.data];
+                                        values = [ProgramVM.VString event.data];
                                       })
                                     result.events in
                                 let event_work = List.fold_left (fun work event ->
                                   Option.bind work (fun used ->
-                                    ContractVM.event_work ctx ~used ~limit event))
+                                    ProgramVM.event_work ctx ~used ~limit event))
                                   (Some used) own_events in
                                 let output = Option.bind event_work (fun used ->
                                   match return_value with
                                   | None -> Some used
-                                  | Some value -> ContractVM.output_work ctx ~used ~limit value) in
+                                  | Some value -> ProgramVM.output_work ctx ~used ~limit value) in
                                 let events = if Option.is_none event_work then []
                                   else Wasm_call.merge_events own_events !nested in
                                 if result.success && priced then begin
@@ -1960,7 +1984,7 @@ let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?
                                 let effort = Option.bind output (fun used ->
                                   Octra_vm.Cost.charge_z ~used ~cost:work ~limit) in
                                 let receipt = {
-                                  Contract.success = result.success && Option.is_some effort;
+                                  Program.success = result.success && Option.is_some effort;
                                   return_value = if Option.is_some output then return_value else None;
                                   effort_used = Option.value ~default:limit effort;
                                   events;
@@ -1992,7 +2016,35 @@ let execute_call_body ?(trusted = []) ?journal ?(ctx = ContractVM.default_ctx) ?
         end
     end
 
-let execute_call ?trusted ?journal ?(ctx = ContractVM.default_ctx) ?depth
+let child_outcome rules epoch result =
+  let module Rights = Octra_core.Tx_envelope in
+  let rule = function Ok value -> value
+    | Error fault -> raise (Execution_unavailable (Octra_core.Rule_graph.fault_message fault)) in
+  match rules, result.spawns with
+  | Some graph, _ :: _ when result.receipt.success && rule (Rights.child_fees graph ~epoch) ->
+    let rec images check = function
+      | [] -> Ok ()
+      | (spawn : Octra_core.Circle_wasm_host.spawn) :: rest ->
+        let raw = spawn.payload_json in
+        if String.length raw > Octra_core.Circle_deploy.spawn_payload_json_cap then Ok () else
+        begin match Octra_core.Json_tree.read_plain raw with
+        | json -> Result.bind (check json) (fun () -> images check rest)
+        | exception Yojson.Json_error _ -> Ok ()
+        end in
+    let allowed = match Rights.child_image (Some (graph, Int64.of_int epoch)) with
+      | Error (`Denied reason) -> Error reason
+      | Error (`Rule fault) -> rule (Error fault)
+      | Ok None -> Ok ()
+      | Ok (Some check) -> images check result.spawns in
+    begin match allowed with
+    | Ok () -> result
+    | Error reason ->
+      let denied = failed_call_result reason in
+      {denied with receipt = {denied.receipt with effort_used = result.receipt.effort_used}; hfhe_binding = result.hfhe_binding}
+    end
+  | _ -> result
+
+let execute_call ?rules ?origin ?trusted ?journal ?(ctx = ProgramVM.default_ctx) ?depth
     ?(limit = 1_000_000) ?hfhe_strict ?hfhe_mode ?update_policy ?manifest_profile ?inspect_mode
     ?program_result
     store circle_id method_name params caller value =
@@ -2002,9 +2054,16 @@ let execute_call ?trusted ?journal ?(ctx = ContractVM.default_ctx) ?depth
     let result = failed_call_result "circle input effort exceeds limit" in
     Lwt.return {result with receipt = {result.receipt with effort_used = limit}}
   | Some input_work ->
-    let* result = execute_call_body ?trusted ?journal ~ctx ?depth ~limit:(limit - input_work)
+    let origin = match rules with
+      | None -> origin
+      | Some graph -> match Octra_core.Circle_origin.at graph ~epoch:ctx.current_epoch with
+        | Ok reader -> reader
+        | Error fault -> raise (Execution_unavailable (Octra_core.Rule_graph.fault_message fault)) in
+    let* result = Circle_checks.with_receipt ctx.tx_hash (fun () ->
+      execute_call_body ?origin ?trusted ?journal ~ctx ?depth ~limit:(limit - input_work)
       ?hfhe_strict ?hfhe_mode ?update_policy ?manifest_profile ?inspect_mode ?program_result
-      store circle_id method_name params caller value in
+      store circle_id method_name params caller value) in
+    let result = child_outcome rules ctx.current_epoch result in
     Lwt.return {result with receipt =
       {result.receipt with effort_used = result.receipt.effort_used + input_work}}
 
@@ -2054,6 +2113,7 @@ let commit_call_result
     ?(float_mode = Octra_core.Rule_graph.Prior)
     ?(inspect_mode = Octra_core.Rule_graph.Prior)
     ~table_mode
+    ~at
     ~proof_mode
     store
     circle_id
@@ -2062,7 +2122,7 @@ let commit_call_result
   match info_opt with
   | None -> Lwt.return (Error "circle not found")
   | Some info ->
-    if not t.receipt.Contract.success then
+    if not t.receipt.Program.success then
       Lwt.return (Error "circle call failed")
     else begin
       match
@@ -2091,9 +2151,12 @@ let commit_call_result
           if spawn.Octra_core.Circle_wasm_host.spawn_nonce <> idx then
             Lwt.return (Error ("circle spawn nonce mismatch"))
           else
-            match Octra_core.Circle_deploy.decode_spawn_payload_json
-                ~resource_errors:t.calls spawn.payload_json with
-            | Error (_code, reason) ->
+            let right = Octra_core.Tx_envelope.child_image at |> Result.map_error (function
+              | `Rule fault -> Octra_core.Rule_graph.fault_message fault | `Denied reason -> reason) in
+            match Result.bind right (fun check ->
+              Octra_core.Circle_deploy.decode_spawn_payload_json ?check ~resource_errors:t.calls spawn.payload_json
+              |> Result.map_error snd) with
+            | Error reason ->
               Lwt.return (Error reason)
             | Ok payload ->
               let src =

@@ -290,6 +290,55 @@ let with_store root f =
   let* store = S.open_store ~readonly:true (Filename.concat root "irmin_store") in
   Lwt.finalize (fun () -> f store) (fun () -> S.close store)
 
+type sizes = {input : int; refresh : int; over : int}
+type layer_counts = {absent : int; proven : sizes; history : sizes; unreadable : int}
+
+let count_layers tree counts (addr, _) =
+  let module F = Octra_core.Crypto.FheBalance in
+  let+ row = inspect tree addr in
+  match row with
+  | Ok (_, _, {encrypted_balance = None; _}) -> {counts with absent = counts.absent + 1}
+  | Ok (_, _, {encrypted_balance = Some cipher; _}) when F.is_fhe_cipher cipher ->
+    let module M = Octra_core.Pvac_migration in
+    begin match F.cipher_base_layers ~cap:true cipher with
+    | Ok n when n >= 0 ->
+      let inc sizes =
+        if n <= F.private_input_base_limit then {sizes with input = sizes.input + 1}
+        else if n <= F.refresh_source_base_limit then {sizes with refresh = sizes.refresh + 1}
+        else {sizes with over = sizes.over + 1} in
+      begin match M.classify_cipher ~cap:true cipher with
+      | M.Proven_cipher -> {counts with proven = inc counts.proven}
+      | M.Legacy_hfhe -> {counts with history = inc counts.history}
+      | M.Empty | M.Foreign | M.Malformed _ -> {counts with unreadable = counts.unreadable + 1}
+      end
+    | Ok _ | Error _ -> {counts with unreadable = counts.unreadable + 1}
+    end
+  | Ok _ | Error _ -> {counts with unreadable = counts.unreadable + 1}
+
+let layers source pin =
+  let root = directory source in
+  let raw, head = head_read root pin in
+  ignore (directory (Filename.concat root "irmin_store"));
+  with_store root (fun store ->
+    let* saved = S.capture_read_snapshot store in
+    let snap = match saved with Ok snap -> snap | Error reason -> raise (Refused reason) in
+    require (Some snap.commit_hash = head.irmin_commit && snap.state_root = Head.ledger_state_root head
+      && snap.epoch_id = Int64.of_int head.epoch_id) "cipher snapshot differs from HEAD";
+    let* kind = S.Store.Tree.kind snap.tree ["accounts"] in
+    require (kind = Some `Node) "cipher accounts directory missing";
+    let* rows = S.Store.Tree.list snap.tree ["accounts"] in
+    let zero = {input = 0; refresh = 0; over = 0} in
+    let* c = Lwt_list.fold_left_s (count_layers snap.tree) {absent = 0; proven = zero; history = zero; unreadable = 0} rows in
+    let* commit = S.get_commit_hash store in
+    require (commit = head.irmin_commit && fst (head_read root pin) = raw) "cipher source changed during inspection";
+    let refresh = c.proven.refresh + c.history.refresh and over = c.proven.over + c.history.over in
+    log "event = cipher_layers head = %s accounts = %d absent = %d input = %d refresh = %d over = %d unreadable = %d proofs = not_checked"
+      pin (List.length rows) c.absent (c.proven.input + c.history.input) refresh over c.unreadable;
+    List.iter (fun (name, sizes) ->
+      log "event = cipher_form format = %s input = %d refresh = %d over = %d"
+        name sizes.input sizes.refresh sizes.over) ["historical", c.history; "proven", c.proven];
+    Lwt.return (if refresh = 0 && over = 0 && c.unreadable = 0 then 0 else 2))
+
 let entry_json row = `Assoc [
   "path", `String row.path; "bytes", `String (Int64.to_string row.size);
   "sha256", (match row.sha256 with None -> `Null | Some value -> `String value)]
@@ -462,10 +511,11 @@ let export source target pin =
 
 let main () =
   match Array.to_list Sys.argv with
+  | [_; "--layers"; source; pin] -> layers source pin
   | [_; "--export"; source; target; pin] -> export source target pin
   | [_; "--verify"; target; pin] -> verify target pin
   | [_; _] -> audit ()
-  | _ -> Lwt.fail (Refused "usage: fhe_audit <data-directory> | --export <offline-data> <new-output> <head-sha256> | --verify <state-package> <manifest-sha256>")
+  | _ -> Lwt.fail (Refused "usage: fhe_audit <data-directory> | --layers <offline-data> <head-sha256> | --export <offline-data> <new-output> <head-sha256> | --verify <state-package> <manifest-sha256>")
 
 let () =
   let code =

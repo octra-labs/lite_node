@@ -64,7 +64,11 @@ let open_index_map resources readonly card ~key ~value ~name env =
   else
     Lmdb.Map.create card ~key ~value ~name env) Lmdb_handle.close
 
-let open_index ?(readonly = false) ?(reader_lock = false) path =
+let reap_readers env =
+  let count = Lmdb.Env.reader_check env in
+  if count > 0 then Octra_log.info "store" "event = reader_release slots = %d" count
+
+let open_env ~readonly ~reader_lock path =
   if not (Sys.file_exists path) && readonly then
     failwith "chaindata index: read-only directory is missing"
   else if not (Sys.file_exists path) then begin
@@ -93,15 +97,30 @@ let open_index ?(readonly = false) ?(reader_lock = false) path =
         path
   in
   let resources = Store_scope.create ~release:(fun () -> Lmdb.Env.close env) in
+  resources, env
+
+let open_hashes resources readonly env =
+  open_index_map resources readonly Lmdb.Map.Nodup
+    ~key:Lmdb.Conv.string ~value:Lmdb.Conv.string ~name:"tx_loc" env
+
+let open_ids resources readonly env =
+  open_index_map resources readonly Lmdb.Map.Nodup
+    ~key:Lmdb.Conv.int64_be ~value:Lmdb.Conv.string ~name:"txid_loc" env
+
+let open_meta resources readonly env =
+  open_index_map resources readonly Lmdb.Map.Nodup
+    ~key:Lmdb.Conv.string ~value:Lmdb.Conv.string ~name:"meta" env
+
+let open_index ?(readonly = false) ?(reader_lock = false) path =
+  let resources, env = open_env ~readonly ~reader_lock path in
   Store_scope.guard resources (fun () ->
-  let tx_loc = open_index_map resources readonly Lmdb.Map.Nodup
-    ~key:Lmdb.Conv.string ~value:Lmdb.Conv.string ~name:"tx_loc" env in
+  if not readonly then reap_readers env;
+  let tx_loc = open_hashes resources readonly env in
   let addr_tx = open_index_map resources readonly Lmdb.Map.Dup
     ~key:Lmdb.Conv.string ~value:Lmdb.Conv.int64_be ~name:"addr_tx" env in
   let addr_recent = open_index_map resources readonly Lmdb.Map.Nodup
     ~key:Lmdb.Conv.string ~value:Lmdb.Conv.string ~name:"addr_recent" env in
-  let txid_loc = open_index_map resources readonly Lmdb.Map.Nodup
-    ~key:Lmdb.Conv.int64_be ~value:Lmdb.Conv.string ~name:"txid_loc" env in
+  let txid_loc = open_ids resources readonly env in
   let epoch_meta = open_index_map resources readonly Lmdb.Map.Nodup
     ~key:Lmdb.Conv.int32_be ~value:Lmdb.Conv.string ~name:"epoch_meta" env in
   let rejected = open_index_map resources readonly Lmdb.Map.Nodup
@@ -112,8 +131,7 @@ let open_index ?(readonly = false) ?(reader_lock = false) path =
     ~key:Lmdb.Conv.int32_be ~value:Lmdb.Conv.string ~name:"rej_epoch" env in
   let receipts = open_index_map resources readonly Lmdb.Map.Nodup
     ~key:Lmdb.Conv.string ~value:Lmdb.Conv.string ~name:"receipts" env in
-  let meta = open_index_map resources readonly Lmdb.Map.Nodup
-    ~key:Lmdb.Conv.string ~value:Lmdb.Conv.string ~name:"meta" env in
+  let meta = open_meta resources readonly env in
   Store_scope.acquire resources (fun () -> ()) (fun () -> if not readonly then Lmdb.Env.sync env);
   {
     resources;
@@ -236,7 +254,13 @@ let empty_batch () =
 let begin_write t =
   t.batch <- Some (empty_batch ())
 
+exception Rebuild_has_receipts
+
+let protect_receipts ?txn t =
+  if (Lmdb.Map.stat ?txn t.receipts).entries <> 0 then raise Rebuild_has_receipts
+
 let begin_rebuild_write t =
+  protect_receipts t;
   let b = empty_batch () in
   b.clear_rebuild_tables <- true;
   t.batch <- Some b
@@ -386,6 +410,7 @@ let commit_write ?anchor t =
             Some (Aux_index.with_write aux ~previous ~target ~writes action) in
         transaction (fun txn ->
           if b.clear_rebuild_tables then begin
+            protect_receipts ~txn t;
             Lmdb.Map.drop ~txn ~delete:false t.tx_loc;
             Lmdb.Map.drop ~txn ~delete:false t.txid_loc;
             Lmdb.Map.drop ~txn ~delete:false t.epoch_meta;
@@ -394,7 +419,6 @@ let commit_write ?anchor t =
             Lmdb.Map.drop ~txn ~delete:false t.rejected;
             Lmdb.Map.drop ~txn ~delete:false t.rej_addr;
             Lmdb.Map.drop ~txn ~delete:false t.rej_epoch;
-            Lmdb.Map.drop ~txn ~delete:false t.receipts;
             Lmdb.Map.drop ~txn ~delete:false t.meta
           end;
           List.iter (fun tw ->
@@ -452,7 +476,8 @@ let commit_write ?anchor t =
             Lmdb.Map.set t.epoch_meta ~txn (Int32.of_int eid) json
           ) b.epochs
         )
-      with e ->
+      with Rebuild_has_receipts -> raise Rebuild_has_receipts
+      | e ->
         let msg = Printf.sprintf "LMDB commit failed: %s" (Printexc.to_string e) in
         Octra_log.fatal "chaindata"
           "event = commit_failed error = %s"
@@ -482,13 +507,15 @@ let get_tx_loc t hash =
   | Not_found -> None
   | _ -> None
 
-let get_tx_loc_raw t hash =
+let read_tx_loc map hash =
   try
-    let v = copy (Lmdb.Map.get t.tx_loc hash) in
+    let v = copy (Lmdb.Map.get map hash) in
     Some (decode_tx_loc v)
   with
   | Not_found -> None
   | _ -> None
+
+let get_tx_loc_raw t hash = read_tx_loc t.tx_loc hash
 
 let get_txid_loc t txid =
   try
@@ -507,6 +534,15 @@ let get_txid_loc_raw t txid =
   with
   | Not_found -> None
   | _ -> None
+
+let txid_span t txid =
+  try
+    let raw = copy (Lmdb.Map.get t.txid_loc txid) in
+    if String.length raw <> 16 then Error "transaction boundary row differs" else
+    let seg_id, offset, len = decode_txid_loc raw in
+    if encode_txid_loc ~seg_id ~offset ~len <> raw then Error "transaction boundary offset differs"
+    else Ok (Some (seg_id, offset, len))
+  with Not_found -> Ok None | exn -> Error ("transaction boundary read failed: " ^ Printexc.to_string exn)
 
 let addr_txids_rev t addr ~limit ~offset =
   try
@@ -701,9 +737,11 @@ let get_receipt t tx_hash =
   try Some (copy (Lmdb.Map.get t.receipts tx_hash))
   with Not_found -> None
 
-let get_meta t key =
-  try Some (copy (Lmdb.Map.get t.meta key))
+let read_meta map key =
+  try Some (copy (Lmdb.Map.get map key))
   with Not_found -> None
+
+let get_meta t key = read_meta t.meta key
 
 let get_meta_string t key = get_meta t key
 
@@ -717,7 +755,7 @@ let get_meta_int64 t key =
   | None -> None
   | Some s -> (try Some (Int64.of_string s) with _ -> None)
 
-let cleanup_after_epoch ?(metadata = []) ?head t ~max_epoch ~start_txid_inflight ~tx_count_inflight:_ =
+let cleanup_after_epoch ?(metadata = []) ?head ?(keep_recent = false) t ~max_epoch ~start_txid_inflight ~tx_count_inflight:_ =
   if t.readonly then invalid_arg "chaindata index is read-only";
   if Option.fold ~none:false ~some:(fun (value : Aux_delta.anchor) -> value.epoch <> max_epoch) head then
     invalid_arg "auxiliary cut HEAD epoch differs";
@@ -745,7 +783,9 @@ let cleanup_after_epoch ?(metadata = []) ?head t ~max_epoch ~start_txid_inflight
         List.iter (fun (epoch, _) -> Lmdb.Map.remove t.epoch_meta ~txn epoch) epochs;
         List.iter (fun (txid, _) -> Lmdb.Map.remove t.txid_loc ~txn txid) txids;
         List.iter (fun (addr, txid) -> Lmdb.Map.remove t.addr_tx ~txn ~value:txid addr) addresses;
-        drop_addr_recent_txn t txn;
+        (if keep_recent then List.iter (fun (addr, _) ->
+          try Lmdb.Map.remove t.addr_recent ~txn addr with Not_found -> ()) addresses
+        else drop_addr_recent_txn t txn);
         Aux_index.apply_restore aux txn ~head;
         List.iter (fun (key, value) -> Lmdb.Map.set t.meta ~txn key value) metadata;
         List.length hashes, List.length epochs, List.length addresses, List.length txids)

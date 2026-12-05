@@ -749,7 +749,7 @@ class UpgradeProfileTest(unittest.TestCase):
             config = Path(directory) / "node.env"
             values = {**VALUES, "OCTRA_DATA_DIR": str(Path(directory) / "data")}
             sup = {**SUP, "config": config}
-            state = {**STATE, "head_epoch": 1_654_002, "lag": None}
+            state = {**STATE, "head_epoch": 1_654_002, "head_root": "a" * 64, "lag": None}
             remember = upgrade.remember_plan
             with effects([state] * 5) as calls, mock.patch.object(upgrade, "git_release", return_value = {
                     "repo_head": MARKER["public_commit"], "upstream_head": MARKER["public_commit"],
@@ -759,7 +759,7 @@ class UpgradeProfileTest(unittest.TestCase):
                     upgrade.make(MARKER["chain_id"], "range", 1_654_003, 1_654_002, target)
                     if target is not None else None)
                 calls["sync_head"].side_effect = [{"head": 1_686_600, "snapshot": 1_686_500,
-                    "native": {"head": 1_686_600, "local": state["head_epoch"]}}, None]
+                    "native": {"head": 1_686_600, "local": state["head_epoch"], "root": state["head_root"]}}, None]
                 calls["sync_wait"].side_effect = ValidatorError("signed snapshot metadata is unavailable")
                 self.assertEqual(upgrade.diagnose(ROOT, sup, values, MARKER), 2)
                 self.assertEqual(emit.call_args.kwargs["reason"], "signed_snapshot_required")

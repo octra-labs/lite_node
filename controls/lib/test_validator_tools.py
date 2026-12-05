@@ -4,6 +4,7 @@
 import base64
 import sync_tip
 import validator_config
+from mainnet_start import PROGRAMS as START_PROGRAMS
 import datetime
 import hashlib
 import json
@@ -20,6 +21,8 @@ import unittest
 from test_sync_tip import SyncTipTest
 from test_sync_start import SyncStartTest
 from pathlib import Path
+from urllib.parse import urlunsplit
+from validator_common import sha256_file
 from multiprocessing import get_context
 from unittest import mock
 from test_validator_exit import ValidatorExitTest
@@ -135,7 +138,6 @@ from validator_rejoin import place_floor
 from validator_rejoin import prepared_floor
 from validator_rejoin import rejoin
 from validator_rejoin import online_entry
-from validator_rejoin import peer_head
 from validator_rejoin import positive_seconds
 from validator_rejoin import rpc_call
 from validator_rejoin import round_alignment
@@ -3271,7 +3273,7 @@ class ValidatorToolsTest(unittest.TestCase):
             }),
         )
 
-    def test_rejoin_head_invalid(self):
+    def test_peer_head_values(self):
         payload = {
             "peers": [
                 {"head_epoch": "41", "age_sec": 1},
@@ -3280,8 +3282,8 @@ class ValidatorToolsTest(unittest.TestCase):
                 {},
             ],
         }
-        self.assertEqual(peer_head(payload), 41)
-        self.assertIsNone(peer_head({"peers": []}))
+        self.assertEqual(recent_heads(payload), [41, 39])
+        self.assertEqual(recent_heads({"peers": []}), [])
 
     def test_peer_head_age(self):
         rows = [{"head_epoch": 41, "age_sec": age} for age in
@@ -3291,8 +3293,6 @@ class ValidatorToolsTest(unittest.TestCase):
         rows += [None, [], {}, {"head_epoch": 41}]
         payload = {"peers": rows}
         self.assertEqual(recent_heads(payload), [])
-        self.assertIsNone(peer_head(payload))
-        self.assertIsNone(upgrade_tool.peer_head(payload))
         self.assertEqual(peer_lags(payload, 44)["peer_max_lag"], "unavailable")
 
     def test_peer_head_and_round(self):
@@ -3304,8 +3304,7 @@ class ValidatorToolsTest(unittest.TestCase):
             ],
             "round_peers": [{"epoch_id": "44", "round": 0, "age_sec": 1}],
         }
-        self.assertEqual(peer_head(payload), 41)
-        self.assertEqual(upgrade_tool.peer_head(payload), 41)
+        self.assertEqual(recent_heads(payload), [41])
         self.assertEqual(peer_lags(payload, 44), {
             "peer_heads_recent": 1,
             "peer_heads_unknown": 2,
@@ -3410,8 +3409,9 @@ class ValidatorToolsTest(unittest.TestCase):
             "waiting_round",
         )
 
-    def test_snapshot_vote_ready(self):
+    def test_snapshot_without_target(self):
         values = {
+            "OCTRA_CHAIN_ID": "test",
             "OCTRA_OPERATOR_PM2_NAME": "octra-test",
             "OCTRA_API_PORT": "8080",
         }
@@ -3433,9 +3433,9 @@ class ValidatorToolsTest(unittest.TestCase):
         with mock.patch("validator_rejoin.pm2_entries", return_value=entries):
             with mock.patch("validator_rejoin.data_pids", return_value=[17]):
                 with mock.patch("validator_rejoin.running_binary", return_value=WORK):
-                    with mock.patch("validator_rejoin.rpc_status", return_value={"head_epoch": "41"}):
+                    with mock.patch("validator_rejoin.rpc_status", return_value={"head_epoch": "41", "state_root": "a" * 64}):
                         with mock.patch("validator_rejoin.rpc_method", return_value=peers):
-                            self.assertEqual(snapshot(values, WORK)["state"], "synced")
+                            self.assertEqual(snapshot(values, WORK)["state"], "waiting_peers")
 
     def test_rejoin_vote_conflict(self):
         values = {"OCTRA_OPERATOR_ROLE": "validator"}
@@ -4385,7 +4385,7 @@ class ValidatorToolsTest(unittest.TestCase):
         values = {"OCTRA_OPERATOR_ROLE": "observer"}
         self.assertEqual(promotion_readiness(values, WORK), "pending")
         (WORK / "ready_to_vote.json").write_text("{}\n", encoding="utf-8")
-        self.assertEqual(promotion_readiness(values, WORK), "ready")
+        self.assertEqual(promotion_readiness(values, WORK), "invalid")
 
     def test_validator_active_marker(self):
         values = {"OCTRA_OPERATOR_ROLE": "validator"}
@@ -4398,7 +4398,7 @@ class ValidatorToolsTest(unittest.TestCase):
         }
         self.assertEqual(promotion_readiness(values, WORK), "pending")
         (WORK / "ready_to_vote.json").write_text("{}\n", encoding="utf-8")
-        self.assertEqual(promotion_readiness(values, WORK), "ready")
+        self.assertEqual(promotion_readiness(values, WORK), "invalid")
 
     def test_validator_chain_ready(self):
         values = {
@@ -4406,7 +4406,104 @@ class ValidatorToolsTest(unittest.TestCase):
             "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH": "100",
             "OCTRA_VALIDATOR_READY_STRICT": "1",
         }
-        self.assertEqual(promotion_readiness(values, WORK), "not_required")
+        self.assertEqual(promotion_readiness(values, WORK), "unknown")
+        for head, expected in [(98, "pending"), (99, "not_required"), (100, "not_required")]:
+            (WORK / "HEAD.json").write_text(json.dumps({"epoch_id": head, "state_root": "3" * 64, "txid_hi": 500}))
+            self.assertEqual(promotion_readiness(values, WORK), expected)
+
+    def test_guard_join(self):
+        data, config, wallet, _ = self.recovery_identity(".keys/join")
+        local = parse_env(config)
+        bundle = Path(local["OCTRA_OPERATOR_NETWORK_BUNDLE"])
+        net = parse_env(bundle)
+        net["OCTRA_VALIDATOR_READY_STRICT"] = "1"
+        program = data.parent / "program"
+        program.write_bytes(b"guard checks file identity")
+        program.chmod(0o700)
+        for key in ["OCTRA_PVAC_VERIFY_WORKER", "OCTRA_OPERATOR_CONTROL_BINARY"]:
+            local[key] = str(program)
+            local[key + "_HASH"] = sha256_file(program)
+        local["OCTRA_OPERATOR_BINARY"] = str(program)
+        local["OCTRA_BINARY_HASH"] = sha256_file(program)
+        def guard(head, role, reason):
+            (data / "HEAD.json").write_text(json.dumps({"epoch_id": head, "state_root": "3" * 64, "txid_hi": 500}))
+            write_env(bundle, net)
+            write_env(config, {**local, **net, "OCTRA_OPERATOR_NETWORK_SHA256": sha256_file(bundle),
+                "OCTRA_OPERATOR_ROLE": role, "OCTRA_CONSENSUS_MODE": "bft" if role == "validator" else "observer"})
+            cmd = [sys.executable, str(CONFIG_ROOT / "controls/lib/validator_guard.py"), "--config", str(config)]
+            env = {k: v for k, v in os.environ.items() if not k.startswith("OCTRA_")}
+            got = subprocess.run(cmd, env = env, capture_output = True, text = True, timeout = 10)
+            self.assertEqual(got.returncode, 0 if reason is None else 1, got.stdout + got.stderr)
+            self.assertIn(reason or "status = ready", got.stdout)
+        guard(198, "validator", "validator identity is not active")
+        guard(198, "observer", None)
+        guard(199, "validator", None)
+        guard(200, "validator", None)
+        guard(200.5, "validator", "invalid checkpoint HEAD.json")
+        entries = net["OCTRA_VALIDATORS"].split(",")
+        entries[0] = wallet["address"] + ":" + wallet["pub"]
+        net["OCTRA_VALIDATORS"] = ",".join(entries)
+        guard(198, "validator", "ready-to-vote marker is invalid")
+        def signed(epoch, root, records):
+            message = "|".join(["octra:observer-ready:v1", net["OCTRA_CHAIN_ID"], wallet["address"],
+                str(epoch), root, str(records)])
+            signature = SigningKey(base64.b64decode(wallet["priv"])).sign(message.encode()).signature
+            return {"version": "octra-observer-ready", "status": "observer_ready", "chain_id": net["OCTRA_CHAIN_ID"],
+                "validator": wallet["address"], "validator_pubkey": wallet["pub"], "state_root": root,
+                "ready_epoch": str(epoch), "catchup_records_verified": records, "sign_payload": message,
+                "signature": base64.b64encode(signature).decode("ascii")}
+        marker = signed(198, "3" * 64, 1)
+        path = data / "ready_to_vote.json"
+        path.write_text(json.dumps(marker))
+        guard(198, "validator", None)
+        self.assertEqual(promotion_readiness(parse_env(config), data), "ready")
+        guard(197, "validator", "ready-to-vote marker differs from local head")
+        path.write_text(json.dumps({**marker, "signature": base64.b64encode(bytes(64)).decode("ascii")}))
+        guard(198, "validator", "ready-to-vote marker is invalid")
+        path.write_text(json.dumps({**marker, "ready_epoch": 197}))
+        guard(198, "validator", "ready-to-vote marker is invalid")
+        self.assertEqual(promotion_readiness(parse_env(config), data), "invalid")
+        for epoch, root, count, reason in [
+            (198, "4" * 64, 1, "differs from local head"), (99, "4" * 64, 1, "differs from checkpoint"),
+            (98, "3" * 64, 1, "predates checkpoint"), (198, "3" * 64, 0, "fields are invalid"),
+            (198, "3" * 64, "1", "fields are invalid"), (99, "3" * 64, 1, None)]:
+            path.write_text(json.dumps(signed(epoch, root, count)))
+            guard(198, "validator", reason)
+        net["OCTRA_VALIDATOR_READY_STRICT"] = "yes"
+        guard(198, "validator", "invalid strict readiness flag")
+        guard(200, "observer", "invalid strict readiness flag")
+        guard(200, "validator", "invalid strict readiness flag")
+        self.assertEqual(promotion_readiness(parse_env(config), data), "unknown")
+
+    def test_config_rpc(self):
+        data, config, _, _ = self.recovery_identity(".keys/rpc")
+        values = parse_env(config)
+        binary = str(data.parent / "state_sync_client")
+        base = ["validator_config", "--yes", "--name", "test", "--role", "observer", "--api-port", "19811",
+            "--advertise", "127.0.0.1:19000", "--data-dir", str(data), "--network", values["OCTRA_OPERATOR_NETWORK_BUNDLE"],
+            "--network-sha", values["OCTRA_OPERATOR_NETWORK_SHA256"], "--binary", binary,
+            "--control-binary", binary, "--sync-binary", binary, "--worker", binary]
+        own = urlunsplit(("http", "127.0.0.1:19811", "/rpc", "", ""))
+        other = urlunsplit(("https", "operator.example", "/rpc", "", ""))
+        for args, expected in [([], own), (["--rpc", other], other)]:
+            output = data.parent / ("explicit.env" if args else "default.env")
+            with mock.patch.object(validator_config, "ROOT", data.parent), mock.patch.object(
+                validator_config, "missing_runtime", return_value = []), mock.patch.object(
+                sys, "argv", base + ["--config", str(output)] + args):
+                validator_config.main()
+            self.assertEqual(parse_env(output)["OCTRA_OPERATOR_RPC_URL"], expected)
+        bundle = Path(values["OCTRA_OPERATOR_NETWORK_BUNDLE"])
+        net = parse_env(bundle)
+        net["OCTRA_CHAIN_ID"] = "octra-devnet-9871-cluster"
+        write_env(bundle, net)
+        base[base.index("--network-sha") + 1] = sha256_file(bundle)
+        output = data.parent / "public.env"
+        with mock.patch.object(validator_config, "ROOT", data.parent), mock.patch.object(
+            validator_config, "missing_runtime", return_value = []), mock.patch.object(
+            sys, "argv", base + ["--config", str(output)]):
+            validator_config.main()
+        self.assertEqual(parse_env(output)["OCTRA_OPERATOR_RPC_URL"],
+            urlunsplit(("https", "devnet.octrascan.io", "/rpc", "", "")))
 
     def test_snapshot_atomic(self):
         values = network_values()
@@ -5131,9 +5228,10 @@ class ValidatorToolsTest(unittest.TestCase):
         shutil.copyfile(gate, controls / "check.sh")
         for path in source.glob("*.py"):
             (modules / path.name).write_text("")
-        for name in ("measure_gate.sh", "measure_sites.txt", "print_style_gate.sh"):
+        for name in ("fee_gate.sh", "fee_sites.txt", "measure_gate.sh", "measure_sites.txt", "print_style_gate.sh"):
             shutil.copyfile(source.parent / name, controls / name)
-        shutil.copyfile(source / "measure_scan.py", modules / "measure_scan.py")
+        for name in ("fee_scan.py", "measure_scan.py"):
+            shutil.copyfile(source / name, modules / name)
         for area in ("lib", "node_runtime", "bin", "net", "circle_runtime"):
             (WORK / area).mkdir(exist_ok = True)
             for path in (source.parents[1] / area).rglob("*.ml*"):
@@ -5291,6 +5389,36 @@ class ValidatorToolsTest(unittest.TestCase):
             command[command.index("--migration-root") + 1],
             "2" * 64,
         )
+
+    def test_sync_signers(self):
+        values = network_values()
+        members = values["OCTRA_VALIDATORS"].split(",")
+        exporters = [values["OCTRA_STATE_SYNC_EXPORTERS"], ":".join(identity())]
+
+        def command(chain, voters, writers):
+            config = {**values, "OCTRA_CHAIN_ID": chain, "OCTRA_VALIDATORS": ",".join(voters),
+                "OCTRA_STATE_SYNC_EXPORTERS": ",".join(writers)}
+            return sync_client_command(WORK / "client", WORK / "stage", config, ["http://127.0.0.1"], 2, 2)
+
+        devnet = values["OCTRA_CHAIN_ID"]
+        mainnet = "octra-mainnet"
+        for count in [4, 5, 6]:
+            voters = (members + [":".join(identity())])[:count]
+            args = command(mainnet, voters, exporters)
+            self.assertEqual([args[i + 1] for i, value in enumerate(args) if value == "--validator"], voters)
+            self.assertEqual([args[i + 1] for i, value in enumerate(args) if value == "--exporter"], exporters)
+            if count != 5:
+                with self.assertRaisesRegex(ValidatorError, "exactly five identities"):
+                    command(devnet, voters, exporters[:1])
+        self.assertEqual(command(devnet, members, exporters[:1]).count("--exporter"), 1)
+        for voters, writers, reason in [
+            (members, exporters[:1], "two exporter identities"),
+            (members, exporters[:1] * 2, "duplicate validator identity"),
+            ([members[0], members[0]], exporters, "duplicate validator identity"),
+            ([members[0].split(":")[0] + ":" + members[1].split(":")[1]], exporters, "mismatch"),
+        ]:
+            with self.assertRaisesRegex(ValidatorError, reason):
+                command(mainnet, voters, writers)
 
     def test_sync_epoch(self):
         command = sync_client_command(
@@ -5685,6 +5813,76 @@ class ValidatorToolsTest(unittest.TestCase):
 
         return data, config, wallet, install
 
+    def test_recovery_stages_for_signer(self):
+        data, config, _, _ = self.recovery_identity("voter-snapshot")
+        (data / "vote_log").mkdir()
+        floor = data / "vote_log/floor"
+        floor.write_bytes(b"99\n")
+        head = data / "HEAD.json"
+        before = data.stat().st_ino, head.read_bytes(), floor.stat().st_ino
+        stage = data.parent / "stage/snapshots" / ("a" * 64)
+        received = stage / "data"
+        def download(command, **options):
+            self.assertTrue(data.exists(), "prior moved before download")
+            self.assertEqual((data.stat().st_ino, head.read_bytes(), floor.stat().st_ino), before)
+            values = parse_env(config)
+            (received / "irmin_store").mkdir(parents=True)
+            (received / "chaindata").mkdir()
+            (received / "HEAD.json").write_text(json.dumps({
+                "epoch_id": 101, "state_root": "4" * 64, "txid_hi": "501"}))
+            (stage / "snapshot_verified.json").write_text(json.dumps({
+                "version": "octra-state-sync-verified", "status": "snapshot_verified",
+                "voting": False, "chain_id": values["OCTRA_CHAIN_ID"],
+                "config_hash": values["OCTRA_CONSENSUS_CONFIG_HASH"],
+                "snapshot_epoch": "101", "manifest_hash": stage.name}))
+            self.assertEqual(command[command.index("--min-epoch") + 1], "100")
+        with mock.patch("validator_config.run", side_effect=download) as native, \
+                mock.patch("validator_recover.pm2_entries", return_value=[]):
+            with self.assertRaisesRegex(ValidatorError, "snapshot staged.*local vote journal"):
+                recover(config, replace_state=True)
+            native.assert_called_once()
+        self.assertEqual((data.stat().st_ino, head.read_bytes(), floor.stat().st_ino), before)
+        self.assertEqual(floor.read_bytes(), b"99\n")
+        self.assertTrue((stage / "snapshot_verified.json").is_file())
+        self.assertFalse((received / "wallet.json").exists())
+        self.assertFalse((received / "vote_log").exists())
+        with mock.patch("validator_recover.pm2_entries", return_value=[]):
+            for name, reason in (("vote_log", "vote journal"), ("wallet.json", "local operator state"),
+                    ("validator-control", "local operator state")):
+                with self.subTest(name=name), mock.patch("validator_config.run"):
+                    stray = received / name
+                    stray.touch()
+                    with self.assertRaisesRegex(ValidatorError, reason):
+                        recover(config, replace_state=True)
+                    self.assertTrue(stray.exists())
+                    stray.unlink()
+            with mock.patch("validator_config.run"), \
+                    mock.patch("validator_recover.sync_head", return_value={"head": 102, "snapshot": 102}):
+                with self.assertRaisesRegex(ValidatorError, "below required epoch"):
+                    recover(config, replace_state=True, min_epoch=102)
+            with mock.patch("validator_config.run", side_effect=ValidatorError("snapshot unavailable")):
+                with self.assertRaisesRegex(ValidatorError, "snapshot unavailable"):
+                    recover(config, replace_state=True)
+        self.assertEqual((data.stat().st_ino, head.read_bytes(), floor.stat().st_ino), before)
+        self.assertFalse(list(data.parent.glob(data.name + ".prior-*")))
+
+    def test_sync_keeps_staged_votes(self):
+        stage = WORK / "stage"
+        snapshot = stage / "snapshots" / ("a" * 64)
+        journal = snapshot / "data/vote_log"
+        journal.mkdir(parents=True)
+        (journal / "floor").write_bytes(b"101\n")
+        for name in ("snapshot_verified.json", "certificate.json"):
+            (snapshot / name).write_text("{}")
+        target = WORK / "target"
+        target.mkdir()
+        inode = target.stat().st_ino
+        with self.assertRaisesRegex(ValidatorError, "snapshot contains a vote journal"):
+            install_verified_snapshot(snapshot, target)
+        self.assertEqual(target.stat().st_ino, inode)
+        prune_sync(stage)
+        self.assertEqual((journal / "floor").read_bytes(), b"101\n")
+
     def test_recovery_identity(self):
         data, config, wallet, install = self.recovery_identity("identity")
         with (
@@ -5888,6 +6086,60 @@ class ValidatorToolsTest(unittest.TestCase):
                         recover(config, prior = selected, replace_state = case == "replace")
                 self.assertFalse(data.exists())
                 self.assertEqual((saved / "validator-control/exit.json").read_bytes(), expected)
+
+    def test_recovery_incomplete_signer(self):
+        for name in ("journal", "identity"):
+            with self.subTest(name=name):
+                data, config, _, _ = self.recovery_identity("incomplete-" + name)
+                saved = preserved_state_path(data, 99)
+                data.replace(saved)
+                data.mkdir()
+                if name == "journal":
+                    (data / "vote_log").mkdir()
+                    marker = data / "vote_log/floor"
+                    marker.write_bytes(b"101\n")
+                    reason = "vote journal"
+                else:
+                    marker = data / "wallet.json"
+                    marker.write_bytes((saved / "wallet.json").read_bytes())
+                    reason = "current state has an identity"
+                before = marker.read_bytes()
+                with mock.patch("validator_recover.pm2_entries", return_value=[]):
+                    with self.assertRaisesRegex(ValidatorError, reason):
+                        recover(config, prior=saved)
+                self.assertEqual(marker.read_bytes(), before)
+                self.assertTrue((saved / "HEAD.json").is_file())
+                self.assertFalse(list(data.parent.glob(data.name + ".rejected-*")))
+
+    def test_store_keeps_signer_journal(self):
+        for suffix in ("", ".removing-42"):
+            with self.subTest(suffix=suffix):
+                data, _, identity, _ = self.recovery_identity("retain" + suffix)
+                saved = data.with_name(data.name + ".prior-99" + suffix)
+                data.replace(saved)
+                (saved / "vote_log").mkdir()
+                floor = saved / "vote_log/floor"
+                floor.write_bytes(b"99\n")
+                with mock.patch("validator_store.pm2_entries", return_value=[]):
+                    self.assertEqual(remove_prior(data, identity), (0, 0, 1))
+                self.assertEqual(floor.read_bytes(), b"99\n")
+                self.assertTrue((saved / "wallet.json").is_file())
+
+    def test_recovery_journal_at_rollback(self):
+        data, config, _, _ = self.recovery_identity("rollback")
+        def interrupted(*_, **options):
+            (data / "vote_log").mkdir(parents=True)
+            (data / "vote_log/floor").write_bytes(b"101\n")
+            raise ValidatorError("installation interrupted")
+        with (
+            mock.patch("validator_recover.pm2_entries", return_value=[]),
+            mock.patch("validator_recover.sync_snapshot", side_effect=interrupted),
+        ):
+            with self.assertRaisesRegex(ValidatorError, "vote journal"):
+                recover(config, replace_state=True)
+        self.assertEqual((data / "vote_log/floor").read_bytes(), b"101\n")
+        self.assertTrue((preserved_state_path(data, 99) / "wallet.json").is_file())
+        self.assertFalse(list(data.parent.glob(data.name + ".rejected-*")))
 
     def test_recovery_prior_lock(self):
         from validator_exit import command_lock
@@ -6325,15 +6577,34 @@ class ValidatorToolsTest(unittest.TestCase):
             "octra_state_sync_manifest.exe",
             "bft_control_tx.exe",
             "vote_floor.exe",
+            "check_store.exe",
         ]
+        missing = "check_store.exe"
+        points = b"public proof points"
 
         def run_build(command, cwd=WORK, env=None):
             commands.append((command, cwd, env))
             if "dune" in command:
                 target = WORK / "_build/default/bin"
-                target.mkdir(parents=True)
-                for name in names:
-                    (target / name).write_bytes(name.encode("ascii"))
+                target.mkdir(parents = True, exist_ok = True)
+                for arg in command:
+                    if arg.startswith("bin/") and arg.endswith(".exe"):
+                        name = Path(arg).name
+                        if name != missing:
+                            (target / name).write_bytes(name.encode("ascii"))
+                if "bin/proof_points.img" in command and missing != "check_store.exe":
+                    path = target / "proof_points.img"
+                    if missing == "wrong":
+                        path.write_bytes(points[:-1])
+                    elif missing == "link":
+                        path.unlink(missing_ok = True)
+                        saved = target / "saved.img"
+                        saved.write_bytes(points)
+                        path.symlink_to(saved)
+                    elif missing is None:
+                        if path.is_symlink():
+                            path.unlink()
+                        path.write_bytes(points)
 
         def run_probe(command, **_):
             if command == ["opam", "switch", "list", "--short"]:
@@ -6365,7 +6636,16 @@ class ValidatorToolsTest(unittest.TestCase):
                                 "validator_config.run",
                                 side_effect=run_build,
                             ):
-                                build_node()
+                                with self.assertRaisesRegex(ValidatorError, r"source build artifact is missing: check_store\.exe$"):
+                                    build_node()
+                                with mock.patch.object(validator_config, "POINT_FILE_SHA256",
+                                    hashlib.sha256(points).hexdigest()):
+                                    for missing, why in (("proof_points.img", "missing"), ("wrong", "digest"), ("link", "is not regular")):
+                                        with self.subTest(image = missing), self.assertRaisesRegex(ValidatorError, "proof point file " + why):
+                                            build_node()
+                                    missing = None
+                                    commands.clear()
+                                    build_node()
         command_values = [command for command, _, _ in commands]
         refresh = next(command for command in command_values if command[:2] == ["opam", "update"])
         install = next(command for command in command_values if command[:2] == ["opam", "install"])
@@ -6383,12 +6663,14 @@ class ValidatorToolsTest(unittest.TestCase):
         self.assertNotIn("runtest", build)
         self.assertNotIn("@runtest", build)
         self.assertIn(str(WORK / "controls/lib/gc_build.py"), build)
+        self.assertIn("bin/proof_points.img", build)
         self.assertLess(build.index("python3"), build.index("dune"))
         self.assertEqual(
             [arg for arg in build if arg.endswith(".exe")],
             [f"bin/{name}" for name in names],
         )
         self.assertEqual(build_env["OCTRA_SRC_ROOT"], str(WORK))
+        self.assertLessEqual(set(START_PROGRAMS.values()), {Path(arg).name for arg in build if arg.endswith(".exe")})
         self.assertTrue((WORK / "mcl/obj").is_dir())
         self.assertTrue((WORK / "mcl/lib").is_dir())
         for name in names:
@@ -6412,6 +6694,7 @@ class ValidatorToolsTest(unittest.TestCase):
             "octra_state_sync_manifest.exe",
             "bft_control_tx.exe",
             "vote_floor.exe",
+            "check_store.exe",
         ]
         commands = []
 
@@ -6422,6 +6705,8 @@ class ValidatorToolsTest(unittest.TestCase):
                 target.mkdir(parents=True)
                 for name in names:
                     (target / name).write_bytes(name.encode("ascii"))
+                if "bin/proof_points.img" in command:
+                    (target / "proof_points.img").write_bytes(b"switch points")
 
         def run_probe(command, **_):
             if command == ["opam", "switch", "list", "--short"]:
@@ -6434,6 +6719,7 @@ class ValidatorToolsTest(unittest.TestCase):
             "validator_config",
             ROOT=WORK,
             OPAM_SWITCH=switch,
+            POINT_FILE_SHA256=hashlib.sha256(b"switch points").hexdigest(),
         ):
             with mock.patch("validator_config.sys.platform", "linux"):
                 with mock.patch(
@@ -6488,6 +6774,9 @@ class ValidatorToolsTest(unittest.TestCase):
 
     def test_gc_keep_validation(self):
         self.assertEqual(validate_gc_keep({}), 8192)
+        self.assertIsNone(validate_gc_keep({"OCTRA_GC_KEEP_EPOCHS": "all", "OCTRA_CONSENSUS_MODE": "observer"}))
+        with self.assertRaises(ValidatorError):
+            validate_gc_keep({"OCTRA_GC_KEEP_EPOCHS": "all", "OCTRA_CONSENSUS_MODE": "bft"})
         self.assertEqual(
             validate_gc_keep({"OCTRA_GC_KEEP_EPOCHS": "4096"}),
             4096,
@@ -6500,6 +6789,9 @@ class ValidatorToolsTest(unittest.TestCase):
         built = CONFIG_ROOT / "_build/default/bin/bft_control_tx.exe"
         packaged = CONFIG_ROOT / "artifacts/bft_control_tx.exe"
         binary = built if built.is_file() else packaged
+        if json.loads((CONFIG_ROOT / "node_runtime/opening_pins.json").read_bytes()) is not None:
+            binary = CONFIG_ROOT / "_build/default/test/prior_control.exe"
+            self.assertTrue(binary.is_file(), "prior operator missing")
         if not binary.is_file():
             self.skipTest("bft_control_tx is not built")
         if binary.read_bytes()[:4] == b"\x7fELF" and sys.platform != "linux":
@@ -6514,7 +6806,7 @@ class ValidatorToolsTest(unittest.TestCase):
                 "--rpc",
                 "http://127.0.0.1:1/rpc",
                 "--chain-id",
-                "octra-devnet-test",
+                "octra-devnet-9871-cluster",
                 "--op",
                 "validator_bond",
                 "--amount",
@@ -6532,7 +6824,7 @@ class ValidatorToolsTest(unittest.TestCase):
         public_key = base64.b64decode(wallet["pub"])
         fields = [
             b"octra:validator_bond:v1",
-            b"octra-devnet-test",
+            b"octra-devnet-9871-cluster",
             wallet["address"].encode("ascii"),
             b"1000000",
             b"7",

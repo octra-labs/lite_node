@@ -179,18 +179,18 @@ let put_step buffer (step : step) =
 let get_step cursor =
   let source = match O.get_u8 cursor with
     | 3 ->
-      let wire = O.get_bytes_bounded ~max:C_relief_log.max_wire_bytes cursor in
+      let wire = O.get_bytes_limited ~max:C_relief_log.max_wire_bytes cursor in
       (match C_relief_log.decode wire with
        | Ok mark -> Relief mark
        | Error reason -> failwith reason)
     | tag -> source_of_u8 tag in
   let finalize =
-    O.get_bytes_bounded ~max:max_finalize_bytes cursor
+    O.get_bytes_limited ~max:max_finalize_bytes cursor
     |> C_codec.decode_finalize
   in
-  let ledger_state_root = O.get_string_bounded ~max:max_root_bytes cursor in
-  let epoch_index_root = O.get_string_bounded ~max:max_root_bytes cursor in
-  let update = O.get_bytes_bounded ~max:(max max_update_bytes max_eviction_update_bytes) cursor in
+  let ledger_state_root = O.get_string_limited ~max:max_root_bytes cursor in
+  let epoch_index_root = O.get_string_limited ~max:max_root_bytes cursor in
+  let update = O.get_bytes_limited ~max:(max max_update_bytes max_eviction_update_bytes) cursor in
   let future = future_eviction source finalize update in
   if String.length update > max_update_bytes && not future then
     failwith "validator transition update exceeds legacy size limit";
@@ -218,14 +218,14 @@ let decode encoded =
         O.decode
           (fun cursor ->
             let steps =
-              O.get_list_bounded ~max:max_steps get_step cursor
+              O.get_list_limited ~max:max_steps get_step cursor
             in
             let finalize =
-              O.get_bytes_bounded ~max:max_finalize_bytes cursor
+              O.get_bytes_limited ~max:max_finalize_bytes cursor
               |> C_codec.decode_finalize
             in
             let validator_set =
-              O.get_bytes_bounded ~max:(set_size_limit steps) cursor
+              O.get_bytes_limited ~max:(set_size_limit steps) cursor
               |> C_codec.decode_validator_set
             in
             { steps; finalize; validator_set; stake = None })

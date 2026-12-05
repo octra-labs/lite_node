@@ -117,28 +117,33 @@ let check_admits requests =
   if count > max_admits then Error (admit_error count)
   else Ok requests
 
-let parse_body body =
+let body_json body =
   if String.length body > max_body_size then
     Error parse_error
   else
-    match (try Some (Yojson.Safe.from_string body) with _ -> None) with
-    | None -> Error parse_error
-    | Some (`List batch) ->
-        if List.length batch > max_batch_size then
-          Error (invalid_params (Printf.sprintf "batch size %d exceeds limit %d" (List.length batch) max_batch_size))
-        else
-          let requests = List.map parse_single batch in
-          (match check_admits requests with
-           | Error error -> Error error
-           | Ok checked -> Ok (`Batch checked))
-    | Some json ->
-        (match parse_single json with
-         | Ok req ->
-           let count = admit_count req in
-           if count > max_admits then
-             Error (admit_error count)
-           else Ok (`Single req)
-         | Error e -> Error e)
+    match Octra_net.Json_depth.check body with
+    | Error why -> Error {parse_error with data = Some (`String why)}
+    | Ok () -> Option.to_result ~none:parse_error (try Some (Yojson.Safe.from_string body) with _ -> None)
+
+let parse_body body =
+  match body_json body with
+  | Error error -> Error error
+  | Ok (`List batch) ->
+      if List.length batch > max_batch_size then
+        Error (invalid_params (Printf.sprintf "batch size %d exceeds limit %d" (List.length batch) max_batch_size))
+      else
+        let requests = List.map parse_single batch in
+        (match check_admits requests with
+         | Error error -> Error error
+         | Ok checked -> Ok (`Batch checked))
+  | Ok json ->
+      (match parse_single json with
+       | Ok req ->
+         let count = admit_count req in
+         if count > max_admits then
+           Error (admit_error count)
+         else Ok (`Single req)
+       | Error e -> Error e)
 
 let param_string params idx =
   match params with

@@ -6,7 +6,7 @@ type effects = {
   begin_chaindata_batch : unit -> unit;
   ledger_hash : unit -> string Lwt.t;
   cached_head : unit -> Octra_core.Head_manifest.t option;
-  expected_prev_root : int -> string option;
+  expected_prev_root : int -> Octra_core.Head_manifest.t option -> (string option, string) result;
   check_execution : int -> Octra_core.Head_manifest.t option -> (unit, string) result Lwt.t;
   fatal : string -> unit;
   require_sync : Sync_need.t -> unit;
@@ -37,3 +37,7 @@ val run :
   effects ->
   request ->
   result Lwt.t
+
+val store_batch :
+  ?opening:Opening_frame.t -> rules:Octra_core.Rule_graph.t -> epoch:int ->
+  head:(unit -> Octra_core.Head_record.t option) -> Octra_core.Ledger.t -> Octra_core.Store_irmin.t -> unit Lwt.t

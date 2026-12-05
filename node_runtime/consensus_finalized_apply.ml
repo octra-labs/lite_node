@@ -22,24 +22,21 @@ type deps = {
     Consensus_finality_journal.bundle ->
     unit;
   chaos_after_finality_log : unit -> unit;
-  cached_bundle : proposal_id:string -> bool;
   cached_bundle_data :
-    proposal_id:string ->
-    (string list * Octra_core.Transaction.t list * string list) option;
-  cached_bundle_len : proposal_id:string -> int;
+    C_types.epoch_header ->
+    (string list * Octra_core.Transaction.request list * string list) option;
   header_has_empty_bundle : C_types.epoch_header -> bool;
   store_empty_bundle : C_types.epoch_header -> unit;
   query_bundle :
-    epoch_id:int64 ->
-    proposal_id:string ->
+    C_types.epoch_header ->
     validate:(C_driver.bundle_response_record -> bool) ->
     C_driver.bundle_response_record option Lwt.t;
   store_accepted_bundle :
     proposal_id:string ->
-    Bundle_fetch.accepted ->
+    Bundle_fetch.certified ->
     unit;
   sleep : float -> unit Lwt.t;
-  range_bundle : C_types.epoch_header -> timeout:float -> Bundle_fetch.accepted option Lwt.t;
+  range_bundle : C_types.epoch_header -> timeout:float -> Bundle_fetch.certified option Lwt.t;
   bundle_wait_timeout_seconds : float;
   bundle_wait_expired : epoch_id:int64 -> unit;
   post_finalize : epoch_id:int64 -> proposed_root:string -> Consensus_post_finalize.result Lwt.t;
@@ -59,20 +56,18 @@ type node_deps = {
     Consensus_finality_journal.bundle ->
     unit;
   chaos_after_finality_log : unit -> unit;
-  cached_bundle : proposal_id:string -> bool;
   cached_bundle_data :
-    proposal_id:string ->
-    (string list * Octra_core.Transaction.t list * string list) option;
-  cached_bundle_len : proposal_id:string -> int;
-  wait_bundle : proposal_id:string -> unit Lwt.t;
+    C_types.epoch_header ->
+    (string list * Octra_core.Transaction.request list * string list) option;
+  wait_bundle : C_types.epoch_header -> unit Lwt.t;
   header_has_empty_bundle : C_types.epoch_header -> bool;
   store_empty_bundle : C_types.epoch_header -> unit;
   driver : unit -> C_driver.t option;
-  set_proposal : Octra_core.Transaction.t list -> string list -> unit;
+  set_proposal : Octra_core.Transaction.request list -> string list -> unit;
   store_proposal_bundle :
     proposal_id:string ->
     tx_hashes:string list ->
-    txs:Octra_core.Transaction.t list ->
+    txs:Octra_core.Transaction.request list ->
     receipts_json:string list ->
     unit;
   sleep : float -> unit Lwt.t;
@@ -81,19 +76,24 @@ type node_deps = {
   post_finalize : epoch_id:int64 -> proposed_root:string -> Consensus_post_finalize.result Lwt.t;
 }
 
-let range_payload ~(header : C_types.epoch_header) (response : C_driver.catchup_range_response_record) =
+let peer_body ?rules ~header (reply : C_driver.bundle_response_record) =
+  let tx_hashes = List.map Text.hash32_hex reply.tx_hashes and receipts_json = reply.receipts_json in
+  Bundle_validation.certified ?rules ~header (tx_hashes, reply.txs_json, receipts_json)
+  |> Result.map (fun txs -> Consensus_finality_journal.{tx_hashes; txs; receipts_json})
+
+let range_payload ?rules ~(header : C_types.epoch_header) (response : C_driver.catchup_range_response_record) =
   match response.status, response.records with
   | "ok", [record] when record.epoch_id = header.C_types.epoch_id ->
     let bundle = C_driver.{ responder_addr = response.responder_addr;
       tx_hashes = record.tx_hashes; txs_json = record.txs_json;
       receipts_json = record.receipts_json } in
-    Result.to_option (Bundle_validation.finalized ~header bundle)
+    Result.to_option (peer_body ?rules ~header bundle)
     |> Option.map (fun bundle -> Bundle_fetch.{ responder_addr = response.responder_addr; bundle })
   | _ -> None
 
-let range_bundle input header ~timeout =
+let range_bundle ?rules input header ~timeout =
   let open Lwt.Syntax in
-  let validate response = Option.is_some (range_payload ~header response) in
+  let validate response = Option.is_some (range_payload ?rules ~header response) in
   let from_epoch = header.C_types.epoch_id in
   let peer = match input.driver () with
     | None -> Lwt.return_none
@@ -105,11 +105,11 @@ let range_bundle input header ~timeout =
       ~from_epoch ~max_epochs:1 ~validate in
   let read () =
     let* response = Consensus_catchup_shell.first_success ~sleep:input.sleep [peer; http] in
-    Lwt.return (Option.bind response (range_payload ~header)) in
+    Lwt.return (Option.bind response (range_payload ?rules ~header)) in
   Lwt.catch (fun () -> Lwt_unix.with_timeout timeout read)
     (function Lwt_unix.Timeout -> Lwt.return_none | exn -> Lwt.fail exn)
 
-let node_deps input =
+let node_deps ?rules input =
   {
     check_finality = input.check_finality;
     finish_applied = input.finish_applied;
@@ -118,24 +118,22 @@ let node_deps input =
     store_proposer = input.store_proposer;
     persist_finality_bundle = input.persist_finality_bundle;
     chaos_after_finality_log = input.chaos_after_finality_log;
-    cached_bundle = input.cached_bundle;
     cached_bundle_data = input.cached_bundle_data;
-    cached_bundle_len = input.cached_bundle_len;
     header_has_empty_bundle = input.header_has_empty_bundle;
     store_empty_bundle = input.store_empty_bundle;
-    query_bundle = (fun ~epoch_id ~proposal_id ~validate ->
+    query_bundle = (fun header ~validate ->
       match input.driver () with
       | None -> Lwt.return_none
       | Some driver ->
         let query =
           C_driver.query_bundle
             driver
-            ~epoch_id
-            ~proposal_id
+            ~epoch_id:header.C_types.epoch_id
+            ~proposal_id:(C_hash.proposal_id header)
             ~timeout_seconds:5.0
             ~validate
         in
-        Bundle_fetch.join ~ready:(input.wait_bundle ~proposal_id) query);
+        Bundle_fetch.join ~ready:(input.wait_bundle header) query);
     store_accepted_bundle = (fun ~proposal_id accepted ->
       let bundle = accepted.Bundle_fetch.bundle in
       input.set_proposal bundle.txs bundle.tx_hashes;
@@ -145,29 +143,26 @@ let node_deps input =
         ~txs:bundle.txs
         ~receipts_json:bundle.receipts_json);
     sleep = input.sleep;
-    range_bundle = range_bundle input;
+    range_bundle = range_bundle ?rules input;
     bundle_wait_timeout_seconds = input.bundle_wait_timeout_seconds;
     bundle_wait_expired = input.bundle_wait_expired;
     post_finalize = input.post_finalize;
   }
 
-let bundle_deps (deps : deps) header proposal_id =
+let bundle_deps ?rules (deps : deps) header proposal_id =
   Bundle_fetch.{
     cached_bundle = (fun () ->
-      deps.cached_bundle ~proposal_id);
+      Option.is_some (deps.cached_bundle_data header));
     header_has_empty_bundle = (fun () ->
       deps.header_has_empty_bundle header);
     store_empty_bundle = (fun () ->
       deps.store_empty_bundle header);
     validate_bundle = (fun response ->
-      match Bundle_validation.finalized ~header response with
+      match peer_body ?rules ~header response with
       | Ok bundle -> Some bundle
       | Error _ -> None);
     query_bundle = (fun ~validate ->
-      deps.query_bundle
-        ~epoch_id:header.C_types.epoch_id
-        ~proposal_id
-        ~validate);
+      deps.query_bundle header ~validate);
     store_accepted_bundle = (fun accepted ->
       deps.store_accepted_bundle ~proposal_id accepted);
   }
@@ -179,8 +174,8 @@ let journal_bundle tx_hashes txs receipts_json =
     receipts_json;
   }
 
-let persist_available_bundle (deps : deps) finalize proposal_id =
-  match deps.cached_bundle_data ~proposal_id with
+let persist_available_bundle (deps : deps) finalize =
+  match deps.cached_bundle_data finalize.C_types.header with
   | Some (tx_hashes, txs, receipts_json) ->
     deps.persist_finality_bundle
       finalize
@@ -189,12 +184,11 @@ let persist_available_bundle (deps : deps) finalize proposal_id =
   | None ->
     false
 
-let check_cached_bundle (deps : deps) finalize =
-  let proposal_id = C_hash.proposal_id finalize.C_types.header in
-  match deps.cached_bundle_data ~proposal_id with
+let check_cached_bundle ?rules (deps : deps) finalize =
+  match deps.cached_bundle_data finalize.C_types.header with
   | None -> ()
   | Some (hashes, txs, receipts) ->
-    match Consensus_finality_journal.validate_bundle finalize
+    match Consensus_finality_journal.validate_bundle ?rules finalize
             (journal_bundle hashes txs receipts) with
     | Ok () -> ()
     | Error reason -> failwith reason
@@ -202,7 +196,7 @@ let check_cached_bundle (deps : deps) finalize =
 let seconds () =
   Int64.to_float (Mtime_clock.elapsed_ns ()) /. 1e9
 
-let rec await_bundle ?(ranged = false) (deps : deps) header proposal_id delay deadline =
+let rec await_bundle ?rules ?(ranged = false) (deps : deps) header proposal_id delay deadline =
   let open Lwt.Syntax in
   let remaining = deadline -. seconds () in
   let* state =
@@ -212,7 +206,7 @@ let rec await_bundle ?(ranged = false) (deps : deps) header proposal_id delay de
         (fun () ->
           Lwt_unix.with_timeout remaining (fun () ->
             Bundle_fetch.ensure_finalized
-              (bundle_deps deps header proposal_id)
+              (bundle_deps ?rules deps header proposal_id)
               ~epoch_id:header.C_types.epoch_id))
         (function
           | Lwt_unix.Timeout -> Lwt.return Bundle_fetch.Finalized_deferred
@@ -232,12 +226,12 @@ let rec await_bundle ?(ranged = false) (deps : deps) header proposal_id delay de
     end else if not ranged then begin
       let* accepted = deps.range_bundle header ~timeout:(min 10. remaining) in
       Option.iter (deps.store_accepted_bundle ~proposal_id) accepted;
-      if deps.cached_bundle ~proposal_id then Lwt.return_true
-      else await_bundle ~ranged:true deps header proposal_id delay deadline
+      if Option.is_some (deps.cached_bundle_data header) then Lwt.return_true
+      else await_bundle ?rules ~ranged:true deps header proposal_id delay deadline
     end else
       let wait = min delay remaining in
       let* () = deps.sleep wait in
-      await_bundle
+      await_bundle ?rules
         ~ranged
         deps
         header
@@ -245,9 +239,9 @@ let rec await_bundle ?(ranged = false) (deps : deps) header proposal_id delay de
         (min 5.0 (delay *. 2.0))
         deadline
 
-let run (deps : deps) ~validator_set finalize =
+let run ?rules (deps : deps) ~validator_set finalize =
   let open Lwt.Syntax in
-  check_cached_bundle deps finalize;
+  check_cached_bundle ?rules deps finalize;
   deps.check_finality finalize;
   if deps.finish_applied finalize then Lwt.return Consensus_post_finalize.Applied else
   let finalize = deps.persist_finality_certificate ~validator_set finalize in
@@ -256,7 +250,7 @@ let run (deps : deps) ~validator_set finalize =
   let round = finalize.C_types.commit_round in
   let proposal_id = C_hash.proposal_id header in
   let bundle_persisted =
-    persist_available_bundle deps finalize proposal_id
+    persist_available_bundle deps finalize
   in
   deps.write_finality finalize;
   deps.chaos_after_finality_log ();
@@ -264,9 +258,9 @@ let run (deps : deps) ~validator_set finalize =
     "event = finalized_certificate epoch = %Ld round = %d txs = %d"
     header.C_types.epoch_id
     round
-    (deps.cached_bundle_len ~proposal_id);
+    (Option.fold ~none:0 ~some:(fun (_, txs, _) -> List.length txs) (deps.cached_bundle_data header));
   let waiting =
-    await_bundle
+    await_bundle ?rules
       deps
       header
       proposal_id
@@ -287,10 +281,10 @@ let run (deps : deps) ~validator_set finalize =
     Lwt.return (Consensus_post_finalize.Deferred
       ("finalized_bundle_unavailable:" ^ Int64.to_string header.C_types.epoch_id))
   else begin
-  check_cached_bundle deps finalize;
+  check_cached_bundle ?rules deps finalize;
   if
     not bundle_persisted
-    && not (persist_available_bundle deps finalize proposal_id)
+    && not (persist_available_bundle deps finalize)
   then
     failwith "finalized bundle ready without cached data";
   deps.post_finalize

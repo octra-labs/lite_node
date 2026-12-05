@@ -20,18 +20,6 @@ val certificate_path :
   data_dir:string ->
   string
 
-val exporter_set :
-  unit ->
-  (Octra_consensus.C_types.validator_set, string) result
-
-val configured_validator_set :
-  unit ->
-  (Octra_consensus.C_types.validator_set, string) result
-
-val configured_config_hash :
-  unit ->
-  (string, string) result
-
 val shutdown : unit -> unit Lwt.t
 
 val read_body :
@@ -39,46 +27,45 @@ val read_body :
   (string, string) result Lwt.t
 
 val handle_manifest :
+  authority:(unit -> (Sync_cert.trust, string) result) ->
   data_dir:string ->
   chain_id:string ->
-  config_hash:string ->
-  validator_set:Octra_consensus.C_types.validator_set ->
   current_epoch:int ref ->
   (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t
 
 val handle_head :
+  authority:(unit -> (Sync_cert.trust, string) result) ->
   data_dir:string ->
   chain_id:string ->
-  config_hash:string ->
-  validator_set:Octra_consensus.C_types.validator_set ->
   current_epoch:int ref ->
   (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t
 
 val handle_chunk :
+  authority:(unit -> (Sync_cert.trust, string) result) ->
   data_dir:string ->
   chain_id:string ->
-  config_hash:string ->
-  validator_set:Octra_consensus.C_types.validator_set ->
   (string * string list) list ->
   (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t
 
 val handle_range :
+  ?rules:Octra_core.Rule_graph.t ->
   ranges:Sync_range.t ->
   validator_set:Octra_consensus.C_types.validator_set ->
   (string * string list) list ->
   (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t
 
 val handle :
+  ?rules:Octra_core.Rule_graph.t ->
+  authority:(unit -> (Sync_cert.trust, string) result) ->
   data_dir:string ->
   ledger:Octra_core.Ledger.t ->
   tree_ref:Octra_core.Tree.t ref ->
   validator:string ->
   chain_id:string ->
-  config_hash:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
   current_epoch:int ref ->
   ranges:Sync_range.t ->
-  encrypted_supply:(unit -> Z.t) ->
+  supply:Supply_read.reader ->
   Cohttp.Request.t ->
   Cohttp_lwt.Body.t ->
   (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t

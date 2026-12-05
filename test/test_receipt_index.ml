@@ -164,7 +164,7 @@ let ledger_cases () =
           ~output_hash:(W.bound_output_hash tx state "ok")) in
       let ra, rb = wrong a, wrong b in
       let check label gate txs expected =
-        expect label (run (P.check_bound ledger gate txs) = expected) in
+        expect label (run (P.check_unpaid ledger gate txs) = expected) in
       check "honest state path refused" (P.create [receipt b; receipt a]) [a; b] (Ok ());
       let call = {a with T.op_type = CircleCall} in
       let circle = R.{snapshot_hash = W.state_hash root;

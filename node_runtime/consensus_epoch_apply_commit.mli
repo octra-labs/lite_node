@@ -14,7 +14,7 @@ type effects = {
   failure :
     rollback:(unit -> bool) ->
     Consensus_epoch_commit.failure_effects;
-  log_boundary : Consensus_epoch_commit.boundary_log -> unit;
+  log_parent : Consensus_epoch_commit.parent_log -> unit;
   refuse : epoch_id:int -> head_epoch:int -> unit Lwt.t;
 }
 
@@ -36,11 +36,11 @@ type input = {
   validators : int;
   validators_sha : string;
   ordered_txs_count : int;
-  confirmed_txs : Octra_core.Transaction.t list;
+  confirmed_txs : Octra_core.Transaction.request list;
   confirmed_count : int;
   confirmed_fees : Z.t;
   plan : Octra_core.Epoch_exec.reward_plan;
-  prev_supply : Z.t;
+  prev_supply : Z.t option;
   emission_remaining : Z.t;
   reward_recipients : Octra_core.Epochlog.reward_recipient list;
   reward_source : Octra_consensus.C_types.reward_source;

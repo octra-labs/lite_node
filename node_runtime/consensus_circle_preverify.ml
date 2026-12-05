@@ -81,7 +81,7 @@ let run runtime ~pre_state_hash ~pre_state_root tx =
     let* result = Lwt.catch
       (fun () ->
         let* preview =
-          State_preview.with_preview
+          State_preview.with_preview ~rules:runtime.rules
             ~base_store:runtime.store
             ~base_ledger:runtime.ledger
             ~proof_mode
@@ -90,7 +90,7 @@ let run runtime ~pre_state_hash ~pre_state_root tx =
               Result.map
                 (fun ctx -> { ctx with Epoch_exec.account_mode;
                   fhe_work; wasm_float; proof_exec; proof_key; vm_bytes })
-                (Epoch_exec.prior_fold epoch))
+                (Set_rule.key_fold runtime.rules epoch))
             ~epoch_id:env.epoch_id
             ~proposal_id
             ~expected_prev_root:pre_state_root

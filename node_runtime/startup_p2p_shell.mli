@@ -140,6 +140,10 @@ val node_stack_deps :
   P2p_config.node_stack_deps
 
 val build :
+  ?opening:Octra_consensus.C_types.validator_set ->
+  ?profile:Consensus_profile.peer_profile ->
+  ?policy:Octra_consensus.C_quorum_policy.t ->
+  ?local:Octra_net.P2p_advertise.t ->
   ?eviction_source:(int64 -> (Octra_consensus.C_types.validator_set, string) result) ->
   deps ->
   network ->
@@ -163,6 +167,10 @@ val stack_view :
   node_view
 
 val build_node_view :
+  ?opening:Octra_consensus.C_types.validator_set ->
+  ?profile:Consensus_profile.peer_profile ->
+  ?policy:Octra_consensus.C_quorum_policy.t ->
+  ?local:Octra_net.P2p_advertise.t ->
   ?eviction_source:(int64 -> (Octra_consensus.C_types.validator_set, string) result) ->
   node_request ->
   (node_view, string) result
@@ -172,6 +180,7 @@ val request_of_runtime :
   node_request
 
 val admit_validator_startup :
+  ?enrollment:Octra_core.Validator_policy.t ->
   check_deps ->
   address:string ->
   voting:bool ->
@@ -198,6 +207,10 @@ val load_runtime_persistent_update :
   Octra_consensus.C_driver.scheduled_validator_set_config option Lwt.t
 
 val start_node :
+  ?opening:Octra_consensus.C_types.validator_set ->
+  ?profile:Consensus_profile.peer_profile ->
+  ?policy:Octra_consensus.C_quorum_policy.t ->
+  ?local:Octra_net.P2p_advertise.t ->
   ?eviction_source:(int64 -> (Octra_consensus.C_types.validator_set, string) result) ->
   node_start_runtime ->
   node_start

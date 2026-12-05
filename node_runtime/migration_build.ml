@@ -24,7 +24,7 @@ type request = {
 let ( let* ) = Result.bind
 let require value reason = if value then Ok () else Error reason
 
-let read request =
+let read ~rules request =
   try
     let checkpoint = request.certificate.Octra_bootstrap.State_sync_manifest.checkpoint in
     let* () = require
@@ -39,11 +39,11 @@ let read request =
     let* () = require (request.max_txs >= 0 && request.max_records >= 0)
       "migration record limits invalid" in
     let read_finality epoch =
-      match Journal.read_committed_epoch ~chain_id:request.chain_id ~epoch request.data_dir with
+      match Journal.read_committed_epoch ?rules ~chain_id:request.chain_id ~epoch request.data_dir with
       | Journal.Valid record -> Ok record.finalize
       | Journal.Missing -> Error "migration committed finality missing"
       | Journal.Invalid reason -> Error reason in
-    let* chain = Chain.read ~chain_id:request.chain_id ~config_hash:request.config_hash
+    let* chain = Chain.read ~rules ~chain_id:request.chain_id ~config_hash:request.config_hash
       ~validator_set:request.validator_set ~exporter_set:request.exporter_set
       ~certificate:request.certificate ~first_epoch:request.first_epoch
       ~max_epochs:request.max_epochs ~read_finality in
@@ -54,7 +54,7 @@ let read request =
       path in
     let store = Lwt_main.run (Store.open_store ~readonly:true (path "irmin_store")) in
     Fun.protect ~finally:(fun () -> Lwt_main.run (Store.close store)) (fun () ->
-      let archive = Archive.open_chaindata ~readonly:true (path "chaindata") in
+      let archive = Archive.open_chaindata ?rules ~readonly:true (path "chaindata") in
       Fun.protect ~finally:(fun () -> Archive.close archive) (fun () ->
         let rec collect totals = function
           | [] -> Chain.check chain ~activation_epoch:request.activation_epoch (List.rev totals)

@@ -290,7 +290,7 @@ let test_circle_tx_code () =
       let result = Result.get_ok (Tx_view.transaction_lookup_response
         ~decode_message ~hash lookup) in
       check "lookup" result)
-      [Tx_view.Lookup_pending tx; Tx_view.Lookup_confirmed (19, original)];
+      [Tx_view.Lookup_pending (Exact tx); Tx_view.Lookup_confirmed (19, original)];
     check "staging" (Tx_view.staging_row ~decode_message tx);
     let pending = Tx_view.rest_pending ~hash ~fields in
     check "REST pending" pending;
@@ -371,7 +371,7 @@ let test_public_calls () =
         let row = Result.get_ok (Tx_view.transaction_lookup_response
           ~decode_message:Octra_node_runtime.Text.decode_message_if_hex ~hash lookup) in
         check row)
-        [Tx_view.Lookup_pending tx; Tx_view.Lookup_confirmed (19, raw)];
+        [Tx_view.Lookup_pending (Exact tx); Tx_view.Lookup_confirmed (19, raw)];
       let confirmed = Tx_view.rest_confirmed ~hash ~epoch:19 ~tx_json:raw ~fields in
       check confirmed;
       check (member "parsed_tx" confirmed);
@@ -389,8 +389,8 @@ let test_public_calls () =
         && Transaction.verify parsed public_key -> ()
       | _ -> fail "public transaction hash could not be checked")
       [message; Octra_node_runtime.Text.raw_to_hex message])
-    [Transaction.ContractCall; Transaction.ProgramExec; Transaction.MultiExec;
-     Transaction.ContractDeploy; Transaction.ProgramDeploy]
+    [Transaction.LegacyCall; Transaction.ProgramExec; Transaction.MultiExec;
+     Transaction.LegacyDeploy; Transaction.ProgramDeploy]
 
 let test_private_views () =
   let module R = Octra_node_runtime.Rpc_view in
@@ -409,7 +409,7 @@ let test_private_views () =
       let row = Result.get_ok (Tx_view.transaction_lookup_response
         ~decode_message:Fun.id ~hash lookup) in
       if member "message" row <> `Null then fail "private lookup exposed payload")
-      [Tx_view.Lookup_pending tx; Tx_view.Lookup_confirmed (19, raw)];
+      [Tx_view.Lookup_pending (Exact tx); Tx_view.Lookup_confirmed (19, raw)];
     if Transaction.hash tx <> hash
        || Yojson.Safe.to_string (Transaction.to_yojson tx) <> raw then
       fail "private projection changed signed bytes") [
@@ -437,17 +437,17 @@ let test_transaction_lookup_response () =
   let tx = sample_tx Transaction.Standard in
   let selected =
     Tx_view.transaction_lookup
-      ~pending:(Some tx)
+      ~pending:(Some (Exact tx))
       ~confirmed:(Some (9, "{}"))
       ~rejected:None
       ~dropped:None
   in
   begin
     match selected with
-    | Tx_view.Lookup_pending selected_tx when selected_tx.Transaction.nonce = tx.Transaction.nonce -> ()
+    | Tx_view.Lookup_pending (Exact selected_tx) when selected_tx.Transaction.nonce = tx.Transaction.nonce -> ()
     | _ -> fail "lookup precedence pending"
   end;
-  let pending = lookup_response "h1" (Tx_view.Lookup_pending tx) in
+  let pending = lookup_response "h1" (Tx_view.Lookup_pending (Exact tx)) in
   if string_field "status" pending <> "pending" then fail "lookup pending status";
   if string_field "tx_hash" pending <> "h1" then fail "lookup pending hash";
   let tx_json = Yojson.Safe.to_string (Transaction.to_yojson tx) in
@@ -645,7 +645,7 @@ let test_check_semantics () =
     (Tx_view.semantic_check (sample_tx ~amount:Z.zero Transaction.Standard));
   expect_error "zero-only op amount"
     "amount must be zero for this operation"
-    (Tx_view.semantic_check (sample_tx Transaction.ContractDeploy));
+    (Tx_view.semantic_check (sample_tx Transaction.LegacyDeploy));
   expect_ok "program exec payable"
     (Tx_view.semantic_check (sample_tx Transaction.ProgramExec));
   expect_error "multi exec amount"
@@ -1112,8 +1112,8 @@ let test_deep_message () =
       expect_payload_ok "deep message"
         (Lwt_main.run (Tx_view.payload_check ~limits:{ payload_limits with
           message_program_len = 10_000_000 } tx)))
-    [Transaction.ContractCall; Transaction.ProgramExec; Transaction.MultiExec;
-     Transaction.ContractDeploy; Transaction.ProgramDeploy; Transaction.CircleCall]
+    [Transaction.LegacyCall; Transaction.ProgramExec; Transaction.MultiExec;
+     Transaction.LegacyDeploy; Transaction.ProgramDeploy; Transaction.CircleCall]
 
 let pre_route_ok tx =
   Tx_view.pre_route_check
@@ -1712,7 +1712,8 @@ let test_runtime_profiles () =
   let chain_id = "octra-devnet-9871-cluster" in
   List.iter (fun epoch ->
     let hash = P.hash ~chain_id ~epoch Sys.getenv_opt in
-    let result = Lwt_main.run (S.runtime_version ~chain_id ~epoch
+    let result = Lwt_main.run (S.runtime_version ~profile:None ~chain_id ~epoch
+      ~signing:Octra_core.Tx_signature.Historical
       ~validator_address:"validator" ~program_trust_hash:None
       ~runtime_profile_hash:(Some hash)
       ~validator_set_ref:(ref (Octra_consensus.C_types.make_validator_set []))
@@ -1726,7 +1727,28 @@ let test_runtime_profiles () =
     if selected <> Some (Octra_node_runtime.Text.raw_to_hex hash) then fail "runtime schedule differs")
     [1_614_499; 1_614_500; 1_654_002; 1_662_999; 1_663_000; 1_688_733; 1_688_734]
 
+let test_fee_quote () =
+  let module Pool = Octra_core.Tx_staging in
+  let module Rpc = Octra_node_runtime.Rest_read_rpc in
+  let saved = !(Pool.total_ou) and z = Z.of_int in
+  Fun.protect ~finally:(fun () -> Pool.total_ou := saved) (fun () ->
+    List.iter (fun (usage, factor) ->
+      Pool.total_ou := Z.cdiv (Z.mul Pool.max_ou (z usage)) (z 100);
+      List.iter (fun floor -> List.iter (fun (op, base, heavy) ->
+        let params = `List [`String (Transaction.op_type_to_string op)] in
+        let quoted = Lwt_main.run (Rpc.recommended_fee ~params ~stealth_floor:(z floor)) |> Result.get_ok in
+        let price = Z.of_string (string_field "minimum" quoted) in
+        let expected = if heavy then max floor (base * factor) else base * factor in
+        if not (Z.equal price (z expected)) then fail "quoted minimum differs from required price";
+        let check ou =
+          let tx = sample_tx ~ou op in
+          Tx_view.staging_submit_check ~min_ou:(z floor) ~min_relay_fee:(Pool.min_relay_fee tx) tx in
+        if Result.is_error (check price) || Result.is_ok (check (Z.pred price)) then fail "quote is not first accepted price")
+        Transaction.[Standard, 1000, false; EncryptOp, 3000, true; DecryptOp, 3000, true]) [5000; 11731])
+      [0, 1; 50, 1; 79, 1; 80, 2; 94, 2; 95, 5; 100, 5])
+
 let test_default () =
+  test_fee_quote ();
   test_runtime_profiles ();
   test_circle_tx_code ();
   test_public_calls ();

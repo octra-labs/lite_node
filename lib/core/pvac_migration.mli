@@ -3,7 +3,7 @@
 
 type cipher_class =
   | Empty
-  | V3
+  | Proven_cipher
   | Legacy_hfhe
   | Foreign
   | Malformed of string
@@ -14,9 +14,11 @@ type key_class =
   | Missing
   | Malformed_key of string
 
+type material = Without_source of key_class | Historical_commitment
+
 type route =
   | Direct_key_switch
-  | Bound_migration
+  | Keyed_migration
   | History_migration
   | Blocked
 
@@ -25,11 +27,16 @@ type status = {
   key_class : key_class;
   route : route;
   reason : string;
+  source_commitment : bool;
+  source_shape : bool;
 }
 
 val classify_cipher : ?cap:bool -> string -> cipher_class
 
 val classify_key : string option -> key_class
+val inspect_key : string option -> material
+val inspect_cipher : cap:bool -> string -> material -> status
+val status_of_material : cipher_class -> material -> status
 
 val status_of_classes :
   cipher_class ->
@@ -50,7 +57,7 @@ val route_to_string : route -> string
 
 val can_key_switch : status -> bool
 
-val can_bound_migrate : status -> bool
+val can_keyed_migrate : status -> bool
 
 val needs_history_migration : status -> bool
 

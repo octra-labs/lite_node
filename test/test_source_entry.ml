@@ -63,8 +63,8 @@ let flow folder plan engine label =
   let pool = compile source in
   let params = plan |> member "params" |> to_list in
   need "pool parameter count" (List.length params = 18);
-  let parent = V.Contract.addr_from_code factory.envelope owner 1 in
-  let child = V.Contract.addr_from_code pool.envelope parent 0 in
+  let parent = V.Program.addr_from_code factory.envelope owner 1 in
+  let child = V.Program.addr_from_code pool.envelope parent 0 in
   let timestamp = plan |> member "test_time" |> to_float in
   let env = environment timestamp owner in
   let store = run (S.open_store ~fresh:true (Filename.concat path "store")) in
@@ -100,7 +100,7 @@ let flow folder plan engine label =
       ~operation:T.ProgramDeploy ~payload:(Base64.encode_exn factory.package) ~params:(`List [`String owner]) |> sign key in
     let signatures = signature_cases ledger env deploy in
     let deploy_receipt = submit ~success:true deploy in
-    let parent_meta = run (S.get_contract_meta store parent) |> Option.get in
+    let parent_meta = run (S.get_program_meta store parent) |> Option.get in
     need "factory source metadata" (parent_meta.check = "source" && parent_meta.version = "2.0 AML-preview");
     need "factory operator differs" (List.assoc "operator" (fields store parent) = owner);
     need "factory record missing" (Option.is_some (run (S.read store (V.Program_record.key parent))));
@@ -136,7 +136,7 @@ let flow folder plan engine label =
       `Null
     end else submit ~success:(label = "pool") tx in
     if label = "pool" then begin
-      let meta = run (S.get_contract_meta store child) |> Option.get in
+      let meta = run (S.get_program_meta store child) |> Option.get in
       need "pool metadata differs" (meta.check = "source" && meta.version = "2.0 AML-preview" && meta.owner = parent);
       need "pool record missing" (Option.is_some (run (S.read store (V.Program_record.key child))));
       let storage = fields store child in
@@ -150,10 +150,10 @@ let flow folder plan engine label =
       let repeat = sign key {tx with T.nonce = 3; signature = ""} in
       ignore (submit ~success:false repeat);
       need "repeat changed pool" (fields store child = storage);
-      need "repeat changed owner" ((run (S.get_contract_meta store child) |> Option.get).owner = parent)
+      need "repeat changed owner" ((run (S.get_program_meta store child) |> Option.get).owner = parent)
     end else begin
       need "failed creation retained parent writes" (fields store parent = before);
-      need "failed creation retained child" (run (S.get_contract_meta store child) = None);
+      need "failed creation retained child" (run (S.get_program_meta store child) = None);
       need "failed creation retained record" (run (S.read store (V.Program_record.key child)) = None);
       if not host then begin
         let account = Option.get (C.Ledger.find_opt ledger caller) in

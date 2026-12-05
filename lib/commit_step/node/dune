@@ -1,0 +1,4 @@
+(library
+ (name node_commit_step)
+ (implements commit_step)
+ (libraries octra_core))

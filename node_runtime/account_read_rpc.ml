@@ -34,6 +34,8 @@ type 'handler dispatch_adapters = {
     (addr:string -> account:Ledger.account -> rpc_result Lwt.t) ->
     'handler;
   pvac_migration_status : 'handler;
+  archived_pvac_pubkey : 'handler;
+  pvac_status : 'handler;
   account : 'handler;
   supply : 'handler;
   total_transactions : 'handler;
@@ -100,36 +102,11 @@ let public_key ledger ~params =
 let validate_address ~params =
   Lwt.return (Account_rpc.validate_address params)
 
-let supply_meta = function
-  | None -> Ok Z.zero
-  | Some raw ->
-    try
-      let value = Z.of_string raw in
-      if Z.sign value < 0 then Error ()
-      else Ok value
-    with _ ->
-      Error ()
-
-let supply store ledger ~encrypted =
-  let open Lwt.Syntax in
-  let* emission =
-    Octra_core.Store_irmin.get_meta store "emission_remaining"
-  in
-  let* retired =
-    Octra_core.Store_irmin.get_meta store
-      Octra_core.Emission_schedule.retired_key
-  in
-  match supply_meta emission, supply_meta retired with
-  | Ok emission_remaining, Ok retired_supply ->
-    ok
-      (Account_rpc.supply
-         ~true_total:(Ledger.get_total_supply ledger)
-         ~encrypted
-         ~max_supply:(Ledger.get_max_supply ())
-         ~emission_remaining
-         ~retired_supply)
-  | _ ->
-    Lwt.return_error Rpc.supply_violation
+let supply read = Supply_read.rpc read (function
+  | Supply_read.{public; hidden; funds = Ok (emission_remaining, retired_supply)} ->
+    ok (Account_rpc.supply ~true_total:public ~encrypted:hidden ~max_supply:(Ledger.get_max_supply ())
+      ~emission_remaining ~retired_supply)
+  | _ -> Lwt.return_error Rpc.supply_violation)
 
 let total_transactions ~confirmed =
   ok
@@ -142,18 +119,57 @@ let pvac_pubkey ~registered store ~addr =
   let* pk_opt = Octra_core.Store_irmin.get_pvac_pubkey ~registered store addr in
   ok (Rpc_view.pvac_pubkey ~addr pk_opt)
 
-let pvac_status ~registered store ~addr =
+let payment_rules rules ~chain_id ~epoch =
+  let module G = Octra_core.Rule_graph in
+  let ( let* ) = Result.bind in
+  let* table = G.table_at ~rules ~chain_id (Int64.of_int epoch) in
+  match table with
+  | None -> Ok `Null
+  | Some graph ->
+    let* timed = Octra_core.Reward_profile.active table ~chain_id ~epoch in
+    let* debit = G.public_debit graph ~epoch |> Result.map_error G.fault_message in
+    let* entry = G.wallet_entry graph ~epoch |> Result.map_error G.fault_message in
+    let outputs = if timed then G.wallet_outputs graph ~epoch else None in
+    Ok (`Assoc [
+      "chain_id", `String chain_id;
+      "epoch", `Int epoch;
+      "public_debit", `Bool (timed && debit = G.Active);
+      "wallet_entry", `Bool (timed && entry = G.Active);
+      "wallet_outputs", `Bool (Option.is_some outputs);
+      "first_output", (match outputs with None -> `Null | Some origin -> `String (Int64.to_string origin.first));
+    ])
+
+let pvac_status ~rules ~chain_id ~epoch store ~params =
+  let module G = Octra_core.Rule_graph in
   let open Lwt.Syntax in
-  let* pk_opt = Octra_core.Store_irmin.get_pvac_pubkey ~registered store addr in
-  let* canonical_binding = Octra_core.Store_irmin.pvac_is_bound store addr in
-  ok
-    (Rpc_view.pvac_status
-       ~addr
-       (Octra_core.Pvac_registry.status_of_blob
-          ~canonical_binding
-          pk_opt))
+  Rpc_read_adapters.with_address params (fun addr ->
+    match payment_rules rules ~chain_id ~epoch, G.program_inputs rules ~epoch with
+    | Error reason, _ -> Lwt.return_error (Rpc.err (-32005) reason None)
+    | _, Error fault -> Lwt.return_error (Rpc.err (-32005) (G.fault_message fault) None)
+    | Ok payments, Ok mode ->
+      let* key = Octra_core.Store_irmin.get_pvac_pubkey ~registered:(mode = G.Active) store addr in
+      let* linked = Octra_core.Store_irmin.pvac_is_linked store addr in
+      let status = Octra_core.Pvac_registry.status_of_blob ~key_linked:linked key in
+      ok (Rpc_view.pvac_status ~payments ~addr status))
+
+let entry_offer graph store ~epoch addr =
+  let module C = Octra_core in
+  let module G = C.Rule_graph in
+  let open Lwt.Syntax in
+  match graph with
+  | Some rules when G.chain_id rules = "octra-mainnet" && G.wallet_entry rules ~epoch = Ok G.Active ->
+    let chain_id = G.chain_id rules and height = Int64.of_int epoch in
+    (match C.Reward_profile.active graph ~chain_id ~epoch, C.Tx_signature.assigned graph ~chain_id ~epoch:height with
+    | Ok true, Ok signing ->
+      let+ pinned = C.Wallet_entry.pin store ~head:C.Head_manifest.get_cached ~epoch:height addr in
+      (match pinned with
+      | Ok current when current height -> Some (chain_id, snd (C.Tx_signature.report signing))
+      | _ -> None)
+    | _ -> Lwt.return_none)
+  | _ -> Lwt.return_none
 
 let pvac_migration_status
+    ~bft_rules
     ~registered
     ~keyed
     status_actor
@@ -186,8 +202,10 @@ let pvac_migration_status
     Lwt.return_error
       (Rpc.err (-32005) "pvac migration status unavailable" None)
   | Ok status ->
+    let* entry = if keyed && math && key_hash = None && account.Ledger.encrypted_balance = None
+      then entry_offer bft_rules store ~epoch addr else Lwt.return_none in
     ok
-      (Rpc_view.pvac_migration_status ~keyed
+      (Rpc_view.pvac_migration_status ?entry ~bft_rules ~keyed
          ~addr
          ~cipher
          ~epoch
@@ -456,7 +474,8 @@ let public_dispatch adapters =
 let pvac_dispatch adapters =
   [
     "octra_pvacPubkey", adapters.store_address_lwt_read pvac_pubkey;
-    "octra_pvacStatus", adapters.store_address_lwt_read pvac_status;
+    "octra_archivedPvacPubkey", adapters.archived_pvac_pubkey;
+    "octra_pvacStatus", adapters.pvac_status;
     "octra_pvacMigrationStatus", adapters.pvac_migration_status;
     "octra_encryptedCipher", adapters.account_lwt_read encrypted_cipher;
     "octra_encryptedBalance", adapters.store_ledger_address_lwt_read encrypted_balance;

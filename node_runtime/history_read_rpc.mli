@@ -25,6 +25,7 @@ val lookup_confirmed_tx :
 val transaction :
   find_drop:(string -> Octra_core.Tx_drop.row option) ->
   ?account_nonce:(string -> int option) ->
+  ?fits:(Octra_core.Transaction.t -> bool) ->
   Octra_core.Store_chaindata.t ->
   params:Yojson.Safe.t ->
   rpc_result

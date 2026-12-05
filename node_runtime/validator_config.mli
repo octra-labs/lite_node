@@ -151,6 +151,7 @@ val startup_check :
   startup_event list
 
 val node_startup_check :
+  ?enrollment:Octra_core.Validator_policy.t ->
   getenv:(string -> string option) ->
   activation_epoch:(unit -> int64 option) ->
   address:string ->
@@ -175,7 +176,13 @@ val build :
   program_trust_hash:string option ->
   t
 
+val from_opening :
+  ?program_trust_hash:string -> ?runtime_profile_hash:string ->
+  policy:Octra_consensus.C_quorum_policy.t option -> chain_id:string -> current_height:int64 ->
+  chain_pending_entries:string list -> Octra_consensus.C_types.validator_set -> t
+
 val build_full :
+  policy:Octra_consensus.C_quorum_policy.t option ->
   chain_id:string ->
   consensus_mode:bool ->
   current_height:int64 ->

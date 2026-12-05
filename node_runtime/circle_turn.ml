@@ -21,7 +21,7 @@ let previous ~chain_id ~epoch ~lookup parent =
        || header.chain_id <> chain_id || H.proposal_id header <> cert.proposal_id
     then None
     else if header.tx_list_hash = tx_root [] then Some false
-    else match lookup cert.proposal_id with
+    else match lookup header with
       | Some txs when tx_root txs = header.tx_list_hash ->
         Some (List.exists Octra_core.Preverify_worker.snapshot_transition txs)
       | Some _ | None -> None

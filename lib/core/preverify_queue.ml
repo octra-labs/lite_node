@@ -23,6 +23,7 @@ type receipt = {
 }
 
 type t = {
+  private_work : int option;
   budgets : Resource_lanes.lane -> Resource_lanes.budget;
   items : item list;
   used : (Resource_lanes.lane * Resource_lanes.used) list;
@@ -33,7 +34,8 @@ type admit =
   | Duplicate
   | Rejected of string
 
-let create ?(budgets=Resource_lanes.default_budget) () = {
+let create ?private_work ?(budgets = Resource_lanes.default_budget) () = {
+  private_work;
   budgets;
   items = [];
   used = List.map (fun lane -> lane, Resource_lanes.zero) Resource_lanes.all;
@@ -67,7 +69,7 @@ let admit ?now t tx =
     if mem hash t then Duplicate
     else
       let lane = Resource_lanes.of_op tx.Transaction.op_type in
-      let cost = Resource_lanes.cost tx in
+      let cost = Resource_lanes.cost ?private_work:t.private_work tx in
       let next = Resource_lanes.add (used t lane) cost in
       match Resource_lanes.over (t.budgets lane) next with
       | Some reason -> Rejected reason

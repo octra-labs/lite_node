@@ -25,6 +25,13 @@ let current_epoch = function
   | Files last -> last + 1
   | Genesis -> 0
 
+let committed (head : Octra_core.Head_record.t) store =
+  let open Lwt.Syntax in
+  let* last = Octra_core.Store_irmin.get_meta store "last_epoch" in
+  let+ current = Octra_core.Store_irmin.get_meta store "current_epoch" in
+  Result.map (fun () -> head.epoch_id + 1)
+    (Octra_core.Epoch_exec.check_execution_epochs ~epoch:head.epoch_id ~last ~current)
+
 let log_source = function
   | Meta last ->
     Octra_log.info "init" "last epoch source = db epoch = %d" last

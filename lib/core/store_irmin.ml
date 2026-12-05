@@ -14,6 +14,7 @@ end
 module KV = Irmin_pack_unix.KV(Conf)
 module Store = KV.Make(Irmin.Contents.String)
 module Int_set = Set.Make(Int)
+module Files = Map.Make(String)
 
 type tag_index = {
   ids : Int_set.t;
@@ -116,6 +117,7 @@ type t = {
   tag_lock : Lwt_mutex.t;
   store_path : string;
   pvac_dir : string;
+  view_files : string option Files.t ref option;
   state_root_file : string;
 }
 
@@ -277,6 +279,7 @@ let open_store ?(fresh = false) ?(readonly = false) ?(sync = true) ?(gc_wait_sec
     tag_lock = Lwt_mutex.create ();
     store_path = path;
     pvac_dir = pvac_dir_of_store_path path;
+    view_files = None;
     state_root_file = state_root_file_of_store_path path;
   }) (fun error ->
     let* () = Store.Repo.close repo in
@@ -491,14 +494,16 @@ let account_from find find_tree addr data =
         end
     end
 
-let get_balance ?snapshot t addr =
-  let* raw = read ?snapshot t (account_data_path addr) in
+let balance_from find addr =
+  let* raw = find (account_data_path addr) in
   match raw with
   | None -> Lwt.return Z.zero
   | Some raw ->
     match Account_pack.balance raw with
     | Ok balance -> Lwt.return balance
     | Error _ -> Lwt.fail (Exec_resource.Unavailable Host)
+
+let get_balance ?snapshot t addr = balance_from (read ?snapshot t) addr
 
 let get_account t addr =
   let* v = read t (account_data_path addr) in
@@ -604,12 +609,19 @@ let snapshot_matches ?index_root ~state_root actual_root =
       if root = String.lowercase_ascii state_root then Ok ()
       else Error "store snapshot root differs"
 
-let capture_read_snapshot_at ?index_root t ~epoch_id ~state_root =
+let capture_read_snapshot_at ?index_root ?unbranched_commit t ~epoch_id ~state_root =
   if epoch_id < 0L || epoch_id > Int64.of_int max_int then
     Lwt.return (Error "store snapshot epoch refused")
   else
     let branch = Printf.sprintf "epoch_%Ld" epoch_id in
     let* commit_opt = Store.Branch.find t.repo branch in
+    let* commit_opt = match commit_opt, unbranched_commit with
+      | None, Some expected ->
+        let+ current = Store.Head.find t.store in
+        (match current with
+         | Some commit when Irmin.Type.to_string Store.Hash.t (Store.Commit.hash commit) = expected -> current
+         | _ -> None)
+      | _ -> Lwt.return commit_opt in
     match commit_opt with
     | None -> Lwt.return (Error "store snapshot branch missing")
     | Some commit ->
@@ -995,6 +1007,19 @@ let pvac_hash blob =
 let pvac_hash_path addr =
   ["pvac_hashes"; addr]
 
+let opening_key_path addr = ["pvac_hashes"; "opening"; addr]
+
+let key_digest s =
+  String.length s = 64 && String.for_all (function '0'..'9' | 'a'..'f' -> true | _ -> false) s
+
+let key_leaf ?snapshot t path =
+  let* sub = read_tree ?snapshot t path in
+  match sub with
+  | None -> Lwt.return_none
+  | Some tree ->
+    let+ value = Store.Tree.find tree [] in
+    match value with Some _ -> value | None -> raise (Exec_resource.Unavailable Host)
+
 let pvac_legacy_path t addr =
   Filename.concat t.pvac_dir (addr ^ ".pk")
 
@@ -1019,13 +1044,21 @@ let read_file path =
 
 let pvac_write_id = ref 0
 
+let file_source t path =
+  match Option.bind t.view_files (fun files -> Files.find_opt path !files) with
+  | Some stored -> `View stored
+  | None -> `Disk path
+
+let key_file t path read =
+  match file_source t path with `View stored -> stored | `Disk file -> read file
+
 let fsync_dir path =
   let fd = Unix.openfile path [Unix.O_RDONLY] 0 in
   Fun.protect
     ~finally:(fun () -> Unix.close fd)
     (fun () -> Unix.fsync fd)
 
-let write_blob t hash blob =
+let write_blob_file t hash blob =
   ensure_pvac_dir t;
   let dir = pvac_blob_dir t in
   ensure_dir dir;
@@ -1057,34 +1090,56 @@ let write_blob t hash blob =
       cleanup ();
       raise e
 
-let get_pvac_hash t addr =
-  let* value = read t (pvac_hash_path addr) in
+let write_blob t hash blob =
+  match t.view_files with
+  | None -> write_blob_file t hash blob
+  | Some files ->
+    let path = pvac_blob_path t hash in
+    match key_file t path read_file with
+    | None -> files := Files.add path (Some blob) !files
+    | Some current when String.equal blob current -> ()
+    | Some _ -> failwith "pvac blob hash collision"
+
+let get_pvac_hash ?tree t addr =
+  let path = pvac_hash_path addr in
+  let* value = match tree with None -> read t path | Some root -> read_value root path in
   match value with
   | Some "none"
   | None -> Lwt.return_none
   | Some hash -> Lwt.return_some hash
 
-let pvac_is_bound t addr =
+let pvac_is_linked t addr =
   let* value = read t (pvac_hash_path addr) in
   match value with
   | Some hash when hash <> "none" -> Lwt.return true
   | Some _
   | None -> Lwt.return false
 
-let get_pvac_pubkey ?snapshot ?(registered = false) t addr =
+let read_pvac_key ?snapshot ?(registered = false) ?opening ~stored ~local t addr =
+  let published = Option.is_some opening in
+  let registered = registered || published in
   let unavailable reason =
     match snapshot, registered with
     | None, false -> Lwt.fail_with reason
     | Some _, _ | None, true -> Lwt.fail (Exec_resource.Unavailable Host)
   in
-  let* hash = read ?snapshot t (pvac_hash_path addr) in
+  let* hash = if published then key_leaf ?snapshot t (pvac_hash_path addr)
+    else read ?snapshot t (pvac_hash_path addr) in
+  let* hash, decode = match hash, opening with
+    | None, Some reader ->
+      let+ value = key_leaf ?snapshot t (opening_key_path addr) in
+      if Option.fold ~none:false ~some:(fun s -> not (key_digest s)) value then
+        raise (Exec_resource.Unavailable Host);
+      value, reader
+    | _ -> Lwt.return (hash, stored) in
   match hash with
   | Some "none" -> Lwt.return_none
+  | Some hash when published && not (key_digest hash) -> unavailable "invalid public key reference"
   | Some hash ->
     begin
-      match read_file (pvac_blob_path t hash) with
+      match key_file t (pvac_blob_path t hash) read_file with
       | Some blob when String.equal (pvac_hash blob) hash ->
-        Lwt.return_some blob
+        Lwt.return_some (decode hash blob)
       | Some _ ->
         unavailable "pvac blob hash mismatch"
       | None ->
@@ -1094,7 +1149,35 @@ let get_pvac_pubkey ?snapshot ?(registered = false) t addr =
   | None ->
     match read_file (pvac_legacy_path t addr), snapshot with
     | Some _, Some _ -> Lwt.fail (Exec_resource.Unavailable Host)
-    | value, _ -> Lwt.return value
+    | value, _ -> Lwt.return (Option.map local value)
+
+let get_pvac_pubkey ?snapshot ?registered t addr =
+  read_pvac_key ?snapshot ?registered ~stored:(fun _ blob -> blob) ~local:Fun.id t addr
+
+let read_program_key ?snapshot ~wallet ~opening t addr =
+  read_pvac_key ?snapshot ~opening:(fun _ -> opening) ~stored:(fun _ -> wallet) ~local:wallet t addr
+
+let program_pubkey ?snapshot t addr =
+  read_program_key ?snapshot ~wallet:Fun.id ~opening:Fun.id t addr
+
+let store_opening_key t ~address ~digest blob =
+  if not (Crypto.Address.is_valid_address address && pvac_hash blob = digest) then
+    invalid_arg "opening public key address or digest differs";
+  let path = opening_key_path address in
+  let* keys = read_tree t ["pvac_hashes"] in
+  let* () = match keys with
+    | None -> Lwt.return_unit
+    | Some tree ->
+      let* root = Store.Tree.kind tree [] in
+      let+ dir = Store.Tree.kind tree ["opening"] in
+      if root <> Some `Node || dir = Some `Contents then invalid_arg "public key directory expected" in
+  let* wallet = key_leaf t (pvac_hash_path address) in
+  let* prior = key_leaf t path in
+  match wallet, prior with
+  | Some key, None when key = digest -> write_blob t digest blob; Lwt.return_unit
+  | None, Some key when key = digest -> write_blob t digest blob; Lwt.return_unit
+  | None, None -> write_blob t digest blob; write t path digest
+  | _ -> Lwt.fail_with "opening public key conflicts with state"
 
 let set_pvac_pubkey t addr pk_blob =
   let hash = pvac_hash pk_blob in
@@ -1103,7 +1186,7 @@ let set_pvac_pubkey t addr pk_blob =
 
 let kat_path t addr = Filename.concat t.pvac_dir (addr ^ ".kat")
 
-let set_pvac_kat t addr kat_hex =
+let write_kat t addr kat_hex =
   ensure_pvac_dir t;
   let path = kat_path t addr in
   incr pvac_write_id;
@@ -1120,14 +1203,21 @@ let set_pvac_kat t addr kat_hex =
       Unix.rename staged path;
       fsync_dir t.pvac_dir)
 
-let remove_pvac_kat t addr =
-  try
-    Unix.unlink (kat_path t addr);
-    fsync_dir t.pvac_dir
-  with Unix.Unix_error (Unix.ENOENT, _, _) -> ()
+let set_pvac_kat t addr kat_hex =
+  match t.view_files with
+  | Some files -> files := Files.add (kat_path t addr) (Some kat_hex) !files
+  | None -> write_kat t addr kat_hex
 
-let get_pvac_kat t addr =
-  let p = kat_path t addr in
+let remove_pvac_kat t addr =
+  match t.view_files with
+  | Some files -> files := Files.add (kat_path t addr) None !files
+  | None ->
+    try
+      Unix.unlink (kat_path t addr);
+      fsync_dir t.pvac_dir
+    with Unix.Unix_error (Unix.ENOENT, _, _) -> ()
+
+let read_kat p =
   if Sys.file_exists p then
     try
       let ic = open_in p in
@@ -1137,6 +1227,8 @@ let get_pvac_kat t addr =
     with _ -> None
   else
     None
+
+let get_pvac_kat t addr = key_file t (kat_path t addr) read_kat
 
 let delete_pvac_pubkey t addr =
   write t (pvac_hash_path addr) "none"
@@ -1175,6 +1267,17 @@ let next_stealth_id t =
   t.stealth_counter := next;
   let* () = write t ["index"; "stealth_counter"] (Int64.to_string next) in
   Lwt.return id
+
+let check_output_slot t ~first =
+  let* counter = read_tree t ["index"; "stealth_counter"] in
+  let* value = match counter with
+    | None -> Lwt.return_some "0"
+    | Some tree -> Store.Tree.find tree [] in
+  match Option.bind value Int64.of_string_opt with
+  | Some id when value = Some (Int64.to_string id) && id >= first && Rule_graph.valid_output id ->
+    let* occupied = read_tree t ["stealth"; Int64.to_string id] in
+    Lwt.return (if Option.is_none occupied then Ok () else Error "new output number is occupied")
+  | _ -> Lwt.return_error "new output number differs from opening"
 
 let insert_stealth_output t ~stealth_tag ~eph_pub ~enc_amount ~amount
     ~epoch_id ~tx_hash ~sender_addr ~claim_pub ~delta_cipher_stored
@@ -1409,7 +1512,7 @@ let get_unclaimed_stealth_amount t =
 let load_bytecode ?snapshot t addr =
   read ?snapshot t ["contracts"; addr; "bytecode"]
 
-let load_contract_storage ?snapshot t addr =
+let load_program_storage ?snapshot t addr =
   let tbl = Hashtbl.create 100 in
   let* tree_opt = read_tree ?snapshot t ["contracts"; addr; "storage"] in
   let* () = match tree_opt with
@@ -1429,8 +1532,8 @@ let sorted_storage_pairs storage_tbl =
   Hashtbl.fold (fun k v acc -> (k, v) :: acc) storage_tbl []
   |> List.sort (fun (left, _) (right, _) -> String.compare left right)
 
-let save_contract_storage t addr storage_tbl =
-  let* current_tbl = load_contract_storage t addr in
+let save_program_storage t addr storage_tbl =
+  let* current_tbl = load_program_storage t addr in
   let removals =
     Hashtbl.fold
       (fun key _ acc ->
@@ -1455,7 +1558,7 @@ let save_contract_storage t addr storage_tbl =
     (fun (key, value) -> write t ["contracts"; addr; "storage"; key] value)
     writes
 
-type contract_meta = {
+type program_meta = {
   address : string;
   code_hash : string;
   version : string;
@@ -1464,7 +1567,7 @@ type contract_meta = {
   check : string;
 }
 
-let contract_meta_json meta =
+let program_meta_json meta =
   Yojson.Safe.to_string (`Assoc [
     "address", `String meta.address;
     "code_hash", `String meta.code_hash;
@@ -1474,42 +1577,42 @@ let contract_meta_json meta =
     "admission", `String meta.check;
   ])
 
-let deploy_contract t ~address ~code_hash ~version ~owner ~ctype ~check
+let deploy_program t ~address ~code_hash ~version ~owner ~ctype ~check
     ~bytecode_b64 =
   let meta =
-    contract_meta_json { address; code_hash; version; owner; ctype; check } in
+    program_meta_json { address; code_hash; version; owner; ctype; check } in
   let* () = write t ["contracts"; address; "meta"] meta in
   write t ["contracts"; address; "bytecode"] bytecode_b64
 
-let contract_exists t addr =
+let program_exists t addr =
   let* v = read t ["contracts"; addr; "meta"] in
   Lwt.return (v <> None)
 
-let save_contract_abi t addr abi_json =
+let save_program_abi t addr abi_json =
   write t ["contracts"; addr; "abi"] abi_json
 
-let get_contract_abi t addr =
+let get_program_abi t addr =
   read t ["contracts"; addr; "abi"]
 
-let save_contract_source t addr source =
+let save_program_source t addr source =
   write t ["contracts"; addr; "source"] source
 
-let get_contract_source t addr =
+let get_program_source t addr =
   read t ["contracts"; addr; "source"]
 
-let save_contract_verification t addr verification_json =
+let save_program_verification t addr verification_json =
   write t ["contracts"; addr; "verification"] verification_json
 
-let get_contract_verification t addr =
+let get_program_verification t addr =
   read t ["contracts"; addr; "verification"]
 
-let save_contract_certificate t addr certificate_json =
+let save_program_certificate t addr certificate_json =
   write t ["contracts"; addr; "certificate"] certificate_json
 
-let get_contract_certificate t addr =
+let get_program_certificate t addr =
   read t ["contracts"; addr; "certificate"]
 
-let get_contract_meta ?snapshot t addr =
+let get_program_meta ?snapshot t addr =
   let* v = read ?snapshot t ["contracts"; addr; "meta"] in
   match v with
   | None -> Lwt.return_none
@@ -1533,8 +1636,8 @@ let get_contract_meta ?snapshot t addr =
        }
      with _ -> Lwt.return_none)
 
-let get_contract_info t addr =
-  let* meta = get_contract_meta t addr in
+let get_program_info t addr =
+  let* meta = get_program_meta t addr in
   Lwt.return
     (Option.map
        (fun meta ->
@@ -1544,9 +1647,9 @@ let get_contract_info t addr =
          meta.owner)
        meta)
 
-let upgrade_contract t ~address ~expected_code_hash ~code_hash ~version
+let upgrade_program t ~address ~expected_code_hash ~code_hash ~version
     ~owner ~ctype ~check ~bytecode_b64 =
-  let* current = get_contract_meta t address in
+  let* current = get_program_meta t address in
   match current with
   | None ->
     Lwt.return_error "program not found"
@@ -1556,14 +1659,14 @@ let upgrade_contract t ~address ~expected_code_hash ~code_hash ~version
     Lwt.return_error "program code hash changed"
   | Some _ ->
     let meta =
-      contract_meta_json
+      program_meta_json
         { address; code_hash; version; owner; ctype; check }
     in
     let* () = write t ["contracts"; address; "meta"] meta in
     let* () = write t ["contracts"; address; "bytecode"] bytecode_b64 in
     Lwt.return_ok ()
 
-let list_contracts t =
+let list_programs t =
   let* tree_opt = read_tree t ["contracts"] in
   match tree_opt with
   | None -> Lwt.return []
@@ -1575,12 +1678,12 @@ let list_contracts t =
     ) entries in
     Lwt.return addrs
 
-type contract_page = {
+type program_page = {
   addresses : string list;
   more : bool;
 }
 
-let list_contracts_page t ~offset ~limit =
+let list_programs_page t ~offset ~limit =
   let* tree_opt = read_tree t ["contracts"] in
   match tree_opt with
   | None -> Lwt.return { addresses = []; more = false }
@@ -1601,15 +1704,15 @@ let list_contracts_page t ~offset ~limit =
     in
     Lwt.return { addresses = first limit [] addresses; more }
 
-let read_contract_storage_key t addr key =
+let read_program_storage_key t addr key =
   read t ["contracts"; addr; "storage"; key]
 
-type contract_storage_page = {
+type program_storage_page = {
   entries : (string * string) list;
   more : bool;
 }
 
-let list_contract_storage_page ?snapshot t addr ~limit ~value_limit =
+let list_program_storage_page ?snapshot t addr ~limit ~value_limit =
   let* tree_opt = read_tree ?snapshot t ["contracts"; addr; "storage"] in
   match tree_opt with
   | None -> Lwt.return { entries = []; more = false }
@@ -2383,90 +2486,84 @@ type integrity_result = {
 
 let root_fault_prefix = "event = saved_root_mismatch "
 
+let inspect_accounts head_tree account_read =
+  let find = Store.Tree.find head_tree in
+  let find_tree = Store.Tree.find_tree head_tree in
+  let* accounts = find_tree ["accounts"] in
+  match accounts with
+  | None -> Lwt.return (0, 0, ["accounts subtree missing"])
+  | Some tree ->
+    Store.Tree.fold ~depth:(`Eq 2) ~contents:(fun path raw (sampled, count, errors as totals) ->
+      match path with
+      | [addr; "data"] ->
+        let error kind reason =
+          let fault = Printf.sprintf "account %s: %s decode failed: %s" addr kind reason in
+          Lwt.return (sampled + 1, count, fault :: errors) in
+        (match Account_pack.data raw with
+         | Error reason -> error "json" reason
+         | Ok data ->
+           let* account = account_from find find_tree addr data in
+           match account with
+           | Error reason -> error "storage" reason
+           | Ok account ->
+             if addr <> "" then account_read addr account;
+             Lwt.return (sampled + 1, count + 1, errors))
+      | _ -> Lwt.return totals) tree (0, 0, [])
+
+let inspect_head t commit (sampled, count, faults) =
+  let tree = Store.Commit.tree commit in
+  let head_hash = Irmin.Type.to_string Store.Hash.t (Store.Tree.hash tree) in
+  let* epoch = Store.Tree.find tree ["meta"; "last_epoch"] in
+  let faults = match epoch with
+    | None -> "meta/last_epoch missing" :: faults
+    | Some value when Option.is_none (int_of_string_opt value) ->
+      ("meta/last_epoch corrupt: " ^ value) :: faults
+    | Some _ -> faults in
+  let saved_root =
+    if Sys.file_exists t.state_root_file then begin
+      let input = open_in_bin t.state_root_file in
+      Some (Fun.protect ~finally:(fun () -> close_in input) (fun () -> input_line input))
+    end else None in
+  let faults = match saved_root with
+    | Some expected when expected <> head_hash ->
+      Printf.sprintf "%ssaved = %s actual = %s" root_fault_prefix expected head_hash :: faults
+    | _ -> faults in
+  Lwt.return {ok = faults = []; head_hash; accounts_sampled = sampled; accounts_ok = count;
+    errors = List.rev faults}
+
+let missing_head = {ok = false; head_hash = ""; accounts_sampled = 0; accounts_ok = 0;
+  errors = ["event = store_integrity reason = head_missing"]}
+
 let verify_integrity t =
-  let errors = ref [] in
-  let err msg = errors := msg :: !errors in
-  let* head_opt = Store.Head.find t.store in
-  match head_opt with
-  | None ->
-    Lwt.return { ok = false; head_hash = ""; accounts_sampled = 0;
-                 accounts_ok = 0; errors = ["event = store_integrity reason = head_missing"] }
+  let* head = Store.Head.find t.store in
+  match head with
+  | None -> Lwt.return missing_head
   | Some commit ->
-    let head_tree = Store.Commit.tree commit in
-    let head_hash =
-      Irmin.Type.to_string Store.Hash.t
-        (Store.Tree.hash head_tree)
-    in
-    let* tree_exists = read_tree t ["accounts"] in
-    (if tree_exists = None then err "accounts subtree missing");
-    let sampled = ref 0 in
-    let ok_count = ref 0 in
-    let* () = match tree_exists with
-      | None -> Lwt.return_unit
-      | Some tree ->
-        Store.Tree.fold
-          ~depth:(`Eq 2)
-          ~contents:(fun path value () ->
-            let leaf = List.nth_opt path (List.length path - 1) in
-            if leaf = Some "data" then begin
-              incr sampled;
-              let addr =
-                if List.length path >= 2 then
-                  List.nth path (List.length path - 2)
-                else
-                  "?"
-              in
-              match Account_pack.data value with
-              | Error error ->
-                err (Printf.sprintf "account %s: json decode failed: %s" addr error);
-                Lwt.return_unit
-              | Ok data ->
-                let* account =
-                  account_from
-                    (Store.Tree.find head_tree)
-                    (Store.Tree.find_tree head_tree)
-                    addr
-                    data
-                in
-                begin
-                  match account with
-                  | Ok _ -> incr ok_count
-                  | Error error ->
-                    err
-                      (Printf.sprintf
-                         "account %s: storage decode failed: %s"
-                         addr
-                         error)
-                end;
-                Lwt.return_unit
-            end else
-              Lwt.return_unit)
-          tree () in
-    let* meta_ok =
-      let* v = read t ["meta"; "last_epoch"] in
-      match v with
-      | Some s ->
-        (try ignore (int_of_string s); Lwt.return true
-         with _ -> err (Printf.sprintf "meta/last_epoch corrupt: %s" s); Lwt.return false)
-      | None -> err "meta/last_epoch missing"; Lwt.return false
-    in
-    ignore meta_ok;
-    let saved_root =
-      if Sys.file_exists t.state_root_file then
-        let ic = open_in_bin t.state_root_file in
-        let s = input_line ic in
-        close_in ic; Some s
-      else
-        None
-    in
-    (match saved_root with
-     | Some expected when expected <> head_hash ->
-       err (Printf.sprintf "%ssaved = %s actual = %s" root_fault_prefix expected head_hash)
-     | _ -> ());
-    let final_errors = List.rev !errors in
-    Lwt.return { ok = (final_errors = []); head_hash;
-                 accounts_sampled = !sampled; accounts_ok = !ok_count;
-                 errors = final_errors }
+    let* result = inspect_accounts (Store.Commit.tree commit) (fun _ _ -> ()) in
+    inspect_head t commit result
+
+let startup_accounts t build =
+  let load = function
+    | None -> Lwt.return ((0, 0, []), build [])
+    | Some commit ->
+      let rows = ref [] in
+      let* (sampled, count, faults as result) = inspect_accounts (Store.Commit.tree commit)
+        (fun addr account -> rows := (addr, account) :: !rows) in
+      if sampled <> count then failwith (List.hd faults);
+      Lwt.return (result, build (List.rev !rows)) in
+  let key = Option.map (fun commit -> Irmin.Type.to_string Store.Hash.t (Store.Commit.hash commit)) in
+  let* before = Store.Head.find t.store in
+  let identity = key before in
+  let* (checked, first) = load before in
+  let verify () =
+    let* head = Store.Head.find t.store in
+    match head with
+    | None -> Lwt.return (missing_head, first)
+    | Some commit ->
+      let* result, ledger = if key head = identity then Lwt.return (checked, first) else load head in
+      let* report = inspect_head t commit result in
+      Lwt.return (report, ledger) in
+  Lwt.return (first, verify)
 
 let save_state_root t =
   let* h = state_hash t in
@@ -2537,38 +2634,56 @@ let iter_subtree t path f =
         Lwt.return_unit)
       tree ()
 
+let public_refs dir each = match dir with
+  | None -> Lwt.return_unit
+  | Some tree ->
+    let* kind = Store.Tree.kind tree [] in
+    if kind <> Some `Node then invalid_arg "public key directory expected";
+    let* rows = Store.Tree.seq tree [] in
+    let rec next rows = match rows () with
+      | Seq.Nil -> Lwt.return_unit
+      | Seq.Cons ((address, entry), rest) ->
+        let* value = Store.Tree.find entry [] in
+        (match value with
+         | Some hash when Crypto.Address.is_valid_address address && key_digest hash -> each address hash
+         | _ -> invalid_arg "invalid opening key reference");
+        next rest in
+    next rows
+
 type pvac_blob_check = {
-  bound : int;
+  keyed : int;
   missing : string list;
   corrupt : string list;
 }
 
 let inspect_pvac_blobs t =
-  let bound = ref 0 in
+  let keyed = ref 0 in
   let missing = ref [] in
   let corrupt = ref [] in
-  let* () =
-    iter_subtree t ["pvac_hashes"] (fun addr hash ->
+  let inspect wallet addr hash =
       if hash <> "none" then begin
-        incr bound;
-        match read_file (pvac_blob_path t hash) with
+        if wallet then incr keyed;
+        if not (key_digest hash) then corrupt := addr :: !corrupt else
+        match key_file t (pvac_blob_path t hash) read_file with
         | None -> missing := addr :: !missing
         | Some blob when String.equal (pvac_hash blob) hash -> ()
         | Some _ -> corrupt := addr :: !corrupt
-      end)
-  in
+      end in
+  let* () = iter_subtree t ["pvac_hashes"] (inspect true) in
+  let* dir = read_tree t ["pvac_hashes"; "opening"] in
+  let* () = public_refs dir (inspect false) in
   Lwt.return {
-    bound = !bound;
+    keyed = !keyed;
     missing = List.sort String.compare !missing;
     corrupt = List.sort String.compare !corrupt;
   }
 
-let bound_pvac_hashes t =
+let registered_pvac_hashes t =
   let hashes = ref [] in
-  let* () =
-    iter_subtree t ["pvac_hashes"] (fun _ hash ->
-      if hash <> "none" then hashes := hash :: !hashes)
-  in
+  let add _ hash = if hash <> "none" then hashes := hash :: !hashes in
+  let* () = iter_subtree t ["pvac_hashes"] add in
+  let* dir = read_tree t ["pvac_hashes"; "opening"] in
+  let* () = public_refs dir add in
   Lwt.return (List.sort_uniq String.compare !hashes)
 
 type bulk_tree = Store.tree
@@ -2809,13 +2924,6 @@ let epoch_tag_stats t =
   Lwt_mutex.with_lock t.tag_lock (fun () ->
     Lwt.return (t.tags.count, t.tags.min_epoch, t.tags.max_epoch))
 
-let pack_gc_status t =
-  Lwt_mutex.with_lock t.tag_lock (fun () ->
-    Lwt.return
-      (t.split_epoch, Store.Gc.is_allowed t.repo,
-       t.gc_planning || not (Store.Gc.is_finished t.repo),
-       Option.map (fun size -> size.need) t.gc_need))
-
 type gc_start =
   | Gc_started of { floor : int; removed : int }
   | Gc_split of int
@@ -2832,16 +2940,17 @@ let gc_keep_max = 65_536
 
 let gc_keep_epochs_of env =
   match env "OCTRA_GC_KEEP_EPOCHS" with
-  | None -> Ok gc_keep_default
+  | None -> Ok (Some gc_keep_default)
+  | Some "all" -> Ok None
   | Some raw ->
     begin
       match int_of_string_opt (String.trim raw) with
       | Some value when value >= gc_keep_min && value <= gc_keep_max ->
-        Ok value
+        Ok (Some value)
       | _ ->
         Error
           (Printf.sprintf
-             "OCTRA_GC_KEEP_EPOCHS must be in %d..%d"
+             "OCTRA_GC_KEEP_EPOCHS must be all or in %d..%d"
              gc_keep_min
              gc_keep_max)
     end
@@ -2852,6 +2961,13 @@ let gc_keep_epochs =
   | Error reason -> invalid_arg reason
 
 let gc_reserve = Int64.shift_left 1L 33
+
+let pack_gc_status t =
+  Lwt_mutex.with_lock t.tag_lock (fun () ->
+    Lwt.return
+      (t.split_epoch, Option.is_some gc_keep_epochs && Store.Gc.is_allowed t.repo,
+       t.gc_planning || not (Store.Gc.is_finished t.repo),
+       Option.map (fun size -> size.need) t.gc_need))
 
 external disk_free : string -> int64 = "octra_disk_free"
 
@@ -3264,12 +3380,12 @@ let remove_tags_before t floor =
   loop 0 (Int_set.to_seq t.tags.ids)
 
 let cleanup_old_tags t current_epoch =
-  let floor = current_epoch - gc_keep_epochs in
-  if floor <= 0 then Lwt.return_unit
-  else
+  match gc_keep_epochs with
+  | Some keep when current_epoch > keep ->
     Lwt_mutex.with_lock t.tag_lock (fun () ->
-      let* _ = remove_tags_before t floor in
+      let* _ = remove_tags_before t (current_epoch - keep) in
       Lwt.return_unit)
+  | _ -> Lwt.return_unit
 
 let gc_done repo epoch result =
   log_gc_debt "settled" repo;
@@ -3393,7 +3509,7 @@ let collect_pack_at ?free ?(measure = measure_pack) t ~keep current_epoch =
     (fun () ->
       if t.gc_closed then Lwt.return (Gc_error "GC store is closed")
       else if current_epoch <= 0 then Lwt.return (Gc_missing current_epoch)
-      else if not (Store.Gc.is_allowed t.repo) then Lwt.return Gc_off
+      else if Option.is_none gc_keep_epochs || not (Store.Gc.is_allowed t.repo) then Lwt.return Gc_off
       else if not (Store.Gc.is_finished t.repo) then Lwt.return Gc_busy
       else
         let* plan = collect_plan t ~keep current_epoch in
@@ -3429,7 +3545,9 @@ let collect_pack_at ?free ?(measure = measure_pack) t ~keep current_epoch =
       Lwt.return (Gc_error (Printexc.to_string exn)))
 
 let collect_pack t current_epoch =
-  collect_pack_at t ~keep:gc_keep_epochs current_epoch
+  match gc_keep_epochs with
+  | None -> Lwt.return Gc_off
+  | Some keep -> collect_pack_at t ~keep current_epoch
 
 let wait_pack_gc t =
   let rec planned () =
@@ -3444,3 +3562,11 @@ let wait_pack_gc t =
   match result with
   | Ok _ -> Lwt.return_ok ()
   | Error (`Msg reason) -> Lwt.return_error reason
+
+let get_contract_meta = get_program_meta
+let load_contract_storage = load_program_storage
+let save_contract_storage = save_program_storage
+let contract_exists = program_exists
+let save_contract_abi = save_program_abi
+let deploy_contract = deploy_program
+let upgrade_contract = upgrade_program

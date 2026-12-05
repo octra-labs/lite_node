@@ -30,6 +30,8 @@ type 'handler dispatch_adapters = {
     (addr:string -> account:Octra_core.Ledger.account -> rpc_result Lwt.t) ->
     'handler;
   pvac_migration_status : 'handler;
+  archived_pvac_pubkey : 'handler;
+  pvac_status : 'handler;
   account : 'handler;
   supply : 'handler;
   total_transactions : 'handler;
@@ -54,11 +56,7 @@ val validate_address :
   params:Yojson.Safe.t ->
   rpc_result Lwt.t
 
-val supply :
-  Octra_core.Store_irmin.t ->
-  Octra_core.Ledger.t ->
-  encrypted:Z.t ->
-  rpc_result Lwt.t
+val supply : Supply_read.reader -> rpc_result Lwt.t
 
 val total_transactions :
   confirmed:int ->
@@ -71,12 +69,15 @@ val pvac_pubkey :
   rpc_result Lwt.t
 
 val pvac_status :
-  registered:bool ->
+  rules:Octra_core.Rule_graph.t ->
+  chain_id:string ->
+  epoch:int ->
   Octra_core.Store_irmin.t ->
-  addr:string ->
+  params:Yojson.Safe.t ->
   rpc_result Lwt.t
 
 val pvac_migration_status :
+  bft_rules:Octra_core.Rule_graph.t option ->
   registered:bool ->
   keyed:bool ->
   Pvac_status_actor.t ->

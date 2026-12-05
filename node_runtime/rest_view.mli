@@ -217,6 +217,11 @@ val staging_ou_rest_response :
   capacity:Z.t ->
   Yojson.Safe.t
 
+val read_nonnegative_int : Yojson.Safe.t -> int option
+
+val least_fee : Yojson.Safe.t -> Octra_core.Transaction.op_type -> int option -> (Z.t, string) result
+val signed_fee : Yojson.Safe.t -> Octra_core.Transaction.op_type -> int option -> (Z.t, string) result
+
 val recommended_fee_response :
   params:Yojson.Safe.t ->
   is_heavy:(Octra_core.Transaction.t -> bool) ->
@@ -226,7 +231,7 @@ val recommended_fee_response :
   capacity:Z.t ->
   usage_pct:int ->
   staging_size:int ->
-  Yojson.Safe.t
+  (Yojson.Safe.t, string) result
 
 val recommended_fee_jitter :
   get_int:(string -> int -> int) ->

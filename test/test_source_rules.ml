@@ -3,7 +3,7 @@
 
 module C = Octra_core
 module V = Octra_vm
-module VM = V.Contract_vm
+module VM = V.Program_vm
 module R = C.Rule_graph
 module S = C.Store_irmin
 
@@ -18,7 +18,7 @@ let base58 value =
       encode quotient (String.make 1 alphabet.[Z.to_int digit] ^ result) in
   "oct" ^ encode value ""
 
-let receipt success effort error : V.Contract.exec_result = {
+let receipt success effort error : V.Program.exec_result = {
   success; effort_used = effort; error; return_value = None; events = []; storage_writes = 0;
 }
 
@@ -65,7 +65,8 @@ let () =
       proof_exec = R.Active; fhe_work = R.Active; async_exec = true;
       byte_work = Some (V.Byte_work.create V.Byte_work.consensus_limits)} in
     List.iter (fun (mode, input, success) ->
-      let result = run (Program_spawn.run ~mode ~metered:true ~ctx ~tx:input ~call
+      let result = run (Program_spawn.run ~table:None ~historical:(fun () -> mode) ~metered:true
+        ~rate:Octra_core.Resource_lanes.Declared ~ctx ~tx:input ~call
         ~rules:(fun () -> failwith "ordinary call resolved creation rules")
         ~make_ctx:(fun _ -> failwith "ordinary call prepared creation")
         ~exec:(fun ~ctx:_ ~limit:_ ~params ->
@@ -73,13 +74,13 @@ let () =
           Lwt.return (receipt true 0 None))) in
       need "ordinary call status changed" (result.success = success))
       [R.Prior, tx, true; R.Active, {tx with message = Some "[]"}, true;
-       R.Active, {tx with op_type = C.Transaction.ContractCall}, true;
+       R.Active, {tx with op_type = C.Transaction.LegacyCall}, true;
        R.Active, {tx with message = Some "{\"program_create\":1,\"params\":[]}"}, false];
     let check name ?(deployer = parent) ?(depth = 1) ?(nonce = 0)
         ?(params = [VM.VInt Z.one]) ?(context = ctx) ?(collision = false) ?(stored = false)
         ?(repeat = false) ?(excess = false) ?(program = R.Active) ?(records = R.Active) expected =
       let journal = V.Program_journal.create () in
-      let address = V.Contract.addr_from_code compiled.envelope deployer nonce in
+      let address = V.Program.addr_from_code compiled.envelope deployer nonce in
       if collision || stored then begin
         V.Program_journal.add_deploy journal {address; code_hash = "occupied";
           bytecode_b64 = Base64.encode_exn compiled.envelope; owner = parent;
@@ -93,7 +94,8 @@ let () =
       end;
       let before = V.Program_journal.snapshot journal in
       let checked = ref None and called = ref false in
-      let result = run (Program_spawn.run ~mode:R.Active ~metered:true ~ctx:context
+      let result = run (Program_spawn.run ~table:None ~historical:(fun () -> R.Active) ~metered:true
+        ~rate:Octra_core.Resource_lanes.Declared ~ctx:context
         ~rules:(fun () -> program, records) ~tx ~call
         ~make_ctx:(fun value -> checked := Some value; context)
         ~exec:(fun ~ctx ~limit ~params:_ ->

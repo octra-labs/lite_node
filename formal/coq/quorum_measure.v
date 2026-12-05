@@ -391,6 +391,258 @@ Example live_limits :
   [false; true; false; true; false; true; false; true; false].
 Proof. vm_compute. reflexivity. Qed.
 
+Section SavedVotes.
+
+Variable cursor : Z.
+Variable saved : nat -> Z.
+Variable available : nat -> bool.
+
+Definition supports (send : nat -> bool) i := (cursor <=? saved i) || send i.
+
+Fixpoint mass (select : nat -> bool) (rows : list seat) :=
+  match rows with
+  | [] => 0
+  | (i, w) :: rest => (if select i then w else 0) + mass select rest
+  end.
+
+Lemma mass_parts select rows :
+  mass select rows + mass (fun i => negb (select i)) rows = mass (fun _ => true) rows.
+Proof.
+  induction rows as [|[i w] rest IH]; cbn; [lia|].
+  destruct (select i); cbn; lia.
+Qed.
+
+Lemma mass_mono left right rows :
+  Forall (fun row => 0 <= snd row) rows ->
+  (forall i, left i = true -> right i = true) ->
+  mass left rows <= mass right rows.
+Proof.
+  intros funded keep. induction funded as [|[i w] rest W F IH]; cbn in *; [lia|].
+  specialize (keep i). destruct (left i), (right i); intuition lia.
+Qed.
+
+Theorem closing_room rows :
+  Forall (fun row => 0 <= snd row) rows -> 0 < mass (fun _ => true) rows ->
+  ((exists send, (forall i, send i = true -> available i = true) /\
+    quota (mass (fun _ => true) rows) <= mass (supports send) rows) <->
+    3 * mass (fun i => negb (supports available i)) rows < mass (fun _ => true) rows).
+Proof.
+  intros funded positive.
+  rewrite <- (fault_level _ _ positive).
+  pose proof (mass_parts (supports available) rows) as parts.
+  split.
+  - intros [send [keep enough]].
+    assert (mass (supports send) rows <= mass (supports available) rows).
+    { apply mass_mono; [exact funded|]. intros i. unfold supports.
+      rewrite !Bool.orb_true_iff. intros [prior|fresh].
+      - left. exact prior.
+      - right. apply keep. exact fresh. }
+    lia.
+  - intros room. exists available. split; [auto|lia].
+Qed.
+
+End SavedVotes.
+
+Definition funded_seat (p q : Z) (old funded : seat) :=
+  fst old = fst funded /\ p * snd funded = q * snd old.
+
+Fixpoint backed_factor (limit : Z) (rows : list (Z * Z)) : Z :=
+  match rows with
+  | [] => limit
+  | (unit, bond) :: rest => backed_factor (Z.min limit (bond / unit)) rest
+  end.
+
+Theorem backed_factor_limit rows limit n :
+  Forall (fun row => 0 < fst row) rows ->
+  (n <= backed_factor limit rows <->
+   n <= limit /\ Forall (fun row => n * fst row <= snd row) rows).
+Proof.
+  revert limit. induction rows as [|[unit bond] rest IH]; intros limit valid.
+  - cbn. split; [intro; split; [assumption|constructor]|tauto].
+  - inversion valid as [|? ? positive good]; subst. cbn in positive |- *.
+    rewrite IH by exact good. rewrite Z.min_glb_iff.
+    assert (bond_iff : n <= bond / unit <-> n * unit <= bond).
+    { pose proof (Z.div_mod bond unit ltac:(lia)).
+      pose proof (Z.mod_pos_bound bond unit positive). split; intro; nia. }
+    rewrite bond_iff. split.
+    + intros [[upper fit] others]. split; [assumption|constructor; assumption].
+    + intros [upper all]. inversion all; subst. cbn in *. tauto.
+Qed.
+
+Lemma founder_mass p q rows funded vote :
+  Forall2 (funded_seat p q) rows funded ->
+  p * mass vote funded = q * mass vote rows.
+Proof.
+  intros match_rows. induction match_rows as [|[a w] [b v] rest next pair pairs IH].
+  - cbn. ring.
+  - unfold funded_seat in pair. cbn in pair. destruct pair as [id weight]. subst b.
+    cbn. destruct (vote a); rewrite !Z.mul_add_distr_l; lia.
+Qed.
+
+Theorem founder_quota p q rows funded vote :
+  0 < p -> 0 < q -> Forall2 (funded_seat p q) rows funded ->
+  0 < mass (fun _ => true) rows -> 0 < mass (fun _ => true) funded ->
+  (quota (mass (fun _ => true) rows) <= mass vote rows <->
+   quota (mass (fun _ => true) funded) <= mass vote funded).
+Proof.
+  intros P Q aligned old_pos new_pos.
+  pose proof (founder_mass p q rows funded vote aligned) as votes.
+  pose proof (founder_mass p q rows funded (fun _ => true) aligned) as totals.
+  pose proof (quota_range _ old_pos) as old_range.
+  pose proof (quota_range _ new_pos) as new_range.
+  split; intros enough; apply quota_least; try assumption.
+  - apply (proj2 (Z.mul_lt_mono_pos_l _ _ _ P)).
+    assert (q * (2 * mass (fun _ => true) rows) < q * (3 * mass vote rows))
+      by (apply Z.mul_lt_mono_pos_l; lia).
+    nia.
+  - apply (proj2 (Z.mul_lt_mono_pos_l _ _ _ Q)).
+    assert (p * (2 * mass (fun _ => true) funded) < p * (3 * mass vote funded))
+      by (apply Z.mul_lt_mono_pos_l; lia).
+    nia.
+Qed.
+
+Example saved_weight :
+  let rows := [(0%nat, 160000); (1%nat, 80000); (2%nat, 80000); (3%nat, 80000)] in
+  let saved i := if Nat.eqb i 0 then 4 else 0 in
+  let send i := Nat.eqb i 1 || Nat.eqb i 2 in
+  (mass (supports 4 saved send) rows, mass (supports 5 saved send) rows,
+    mass (supports 4 saved (fun i => Nat.eqb i 0 || send i)) rows) =
+    (320000, 160000, 320000).
+Proof. vm_compute. reflexivity. Qed.
+
+Lemma voter_overlap left right rows :
+  Forall (fun row => 0 <= snd row) rows ->
+  mass left rows + mass right rows <=
+    mass (fun _ => true) rows + mass (fun i => left i && right i) rows.
+Proof.
+  intros funded. induction funded as [|[i w] rest W F IH]; cbn in *; [lia|].
+  destruct (left i), (right i); cbn; lia.
+Qed.
+
+Theorem closing_overlap left right rows :
+  let total := mass (fun _ => true) rows in
+  Forall (fun row => 0 <= snd row) rows -> 0 < total ->
+  quota total <= mass left rows -> quota total <= mass right rows ->
+  total < 3 * mass (fun i => left i && right i) rows.
+Proof.
+  intros total weights positive L R.
+  pose proof (voter_overlap left right rows weights).
+  pose proof (quota_range total positive).
+  unfold total in *. lia.
+Qed.
+
+Lemma retained_mass (keep vote : nat -> bool) rows :
+  mass vote (filter (fun row : seat => keep (fst row)) rows) =
+  mass (fun i => keep i && vote i) rows.
+Proof.
+  induction rows as [|[i w] rest IH]; cbn; [reflexivity|].
+  destruct (keep i); cbn; lia.
+Qed.
+
+Theorem eviction_overlap (keep prior next : nat -> bool) rows :
+  let total := mass (fun _ => true) rows in
+  let kept := mass keep rows in
+  let removed := mass (fun i => negb (keep i)) rows in
+  let common := mass (fun i => prior i && (keep i && next i)) rows in
+  Forall (fun row => 0 <= snd row) rows -> 0 < total -> 0 < kept ->
+  quota total <= mass prior rows ->
+  quota kept <= mass next (filter (fun row : seat => keep (fst row)) rows) ->
+  total < 3 * common + 2 * removed.
+Proof.
+  intros total kept removed common weights T K old enough.
+  rewrite retained_mass in enough.
+  pose proof (voter_overlap prior (fun i => keep i && next i) rows weights).
+  pose proof (mass_parts (fun _ => 0) keep keep rows).
+  pose proof (quota_range total T). pose proof (quota_range kept K).
+  unfold total, kept, removed, common in *. lia.
+Qed.
+
+Print Assumptions eviction_overlap.
+
+Fixpoint serving_since (opening : nat) (history : list bool) : nat :=
+  match history with
+  | [] => opening
+  | same :: earlier =>
+    if same then serving_since opening earlier else (opening + S (length earlier))%nat
+  end.
+
+Fixpoint unchanged_steps (history : list bool) : nat :=
+  match history with
+  | true :: earlier => S (unchanged_steps earlier)
+  | _ => O
+  end.
+
+Theorem serving_span opening history :
+  (serving_since opening history + unchanged_steps history = opening + length history)%nat.
+Proof.
+  induction history as [|same earlier IH]; simpl; [lia|].
+  destruct same; simpl; lia.
+Qed.
+
+Print Assumptions serving_span.
+Print Assumptions closing_overlap.
+
+Section BondStep.
+Variables prior next : Z.
+Definition shift (row : Z * Z) := snd row * prior - fst row * next.
+Definition gained (rows : list (Z * Z)) :=
+  fold_right (fun row sum => Z.max 0 (shift row) + sum) 0 rows.
+Fixpoint chosen (field : Z * Z -> Z) (rows : list (Z * Z)) (mask : list bool) : Z :=
+  match rows, mask with
+  | row :: rest, take :: takes => (if take then field row else 0) + chosen field rest takes
+  | _, _ => 0
+  end.
+
+Lemma gained_nonnegative rows : 0 <= gained rows.
+Proof. induction rows; simpl; [lia|]. pose proof (Z.le_max_l 0 (shift a)). lia. Qed.
+
+Lemma group_gain rows mask :
+  chosen snd rows mask * prior - chosen fst rows mask * next <= gained rows.
+Proof.
+  revert mask. induction rows as [|row rows IH]; intros [|take mask]; simpl; try lia.
+  - pose proof (gained_nonnegative (row :: rows)). simpl in *. lia.
+  - specialize (IH mask). pose proof (Z.le_max_l 0 (shift row)).
+    pose proof (Z.le_max_r 0 (shift row)). destruct take; unfold shift in *; nia.
+Qed.
+
+Lemma group_attains_gain rows :
+  let mask := map (fun row => 0 <? shift row) rows in
+  chosen snd rows mask * prior - chosen fst rows mask * next = gained rows.
+Proof.
+  induction rows as [|row rows IH]; simpl; [ring|].
+  destruct (0 <? shift row) eqn:S.
+  - apply Z.ltb_lt in S. rewrite Z.max_r by lia. unfold shift in *. nia.
+  - apply Z.ltb_ge in S. rewrite Z.max_l by lia. rewrite !Z.add_0_l. exact IH.
+Qed.
+
+Theorem bond_step_minority rows mask :
+  0 < prior -> 0 < next -> 3 * gained rows < prior * next ->
+  3 * chosen fst rows mask <= prior -> 3 * chosen snd rows mask < 2 * next.
+Proof.
+  intros P N step was. pose proof (group_gain rows mask).
+  assert (3 * chosen fst rows mask * next <= prior * next) by (apply Z.mul_le_mono_nonneg_r; lia).
+  nia.
+Qed.
+End BondStep.
+
+Theorem added_weight_share (prior added held received : Z) :
+  0 < prior -> 0 <= added -> 2 * added < prior ->
+  0 <= held -> 0 <= received <= added ->
+  3 * ((held + received) * prior - held * (prior + added)) < prior * (prior + added).
+Proof.
+  intros P A step H R.
+  assert (received * prior <= added * prior) by (apply Z.mul_le_mono_nonneg_r; lia).
+  assert (2 * added * prior < prior * prior) by (apply Z.mul_lt_mono_pos_r; lia).
+  pose proof (Z.mul_nonneg_nonneg held added H A). nia.
+Qed.
+
+Print Assumptions added_weight_share.
+
+Print Assumptions group_gain.
+Print Assumptions group_attains_gain.
+Print Assumptions bond_step_minority.
+Print Assumptions closing_room.
+
 Print Assumptions seatless_blind.
 Print Assumptions seatless_levels.
 Print Assumptions seatless_guard.

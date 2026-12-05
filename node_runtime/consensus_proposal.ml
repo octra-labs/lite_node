@@ -3,14 +3,15 @@
 
 module Transaction = Octra_core.Transaction
 module String_map = Map.Make (String)
+module Fees = Octra_core.Fee_state
 
-type limits = {
+type limits = Proposal_budget.limits = {
   max_txs : int;
   max_bytes : int;
   max_ou : Z.t;
 }
 
-type totals = {
+type totals = Proposal_budget.totals = {
   count : int;
   bytes : int;
   ou : Z.t;
@@ -108,9 +109,14 @@ type build_preview_status =
     }
   | Build_preview_error of string
 
+type 'a confirmed = {items : 'a list; ids : string list}
+
+let identify id items = {items; ids = List.map id items}
+let confirmed_txs items = identify Transaction.hash items
+let confirmed_members items = identify Transaction.request_id items
+
 type build_preview_plan = {
-  final_txs : Transaction.t list;
-  final_hashes : string list;
+  members : Transaction.t confirmed;
   rejected_hashes : string list;
   proposed_state_root : string;
   preview_consensus_root : string option;
@@ -133,27 +139,31 @@ type tx_hash_check =
   | Tx_hash_ok of string list
   | Tx_hash_mismatch
 
-type proposal_envelope = {
+type 'a authored = {
   header : Octra_consensus.C_types.epoch_header;
   parent_commit : Octra_consensus.C_types.parent_commit option;
   proposal_id : string;
   txid_hi : int64;
   tx_hashes : string list;
-  txs : Transaction.t list;
+  txs : 'a list;
   receipts_json : string list;
-  frozen_bundle : Consensus_bundle_cache.frozen;
+  frozen_bundle : 'a Consensus_bundle_cache.frozen_block;
 }
 
-type frozen_proposal = {
+type proposal_envelope = Transaction.t authored
+
+type 'a saved_proposal = {
   header : Octra_consensus.C_types.epoch_header;
   tx_hashes : string list;
-  txs : Transaction.t list;
+  txs : 'a list;
   receipts_json : string list;
   proposal_id : string;
   proposal_id_short : string;
 }
 
-type build_preview_request = {
+type frozen_proposal = Transaction.t saved_proposal
+
+type 'tx preview_request = {
   epoch_id : int64;
   epoch_ts : float;
   proposal_id : string;
@@ -163,8 +173,10 @@ type build_preview_request = {
   proposer : string;
   validator_pubkeys : (string * string) list;
   preverify : Octra_core.Preverify_commit.t;
-  txs : Transaction.t list;
+  txs : 'tx list;
 }
+
+type build_preview_request = Transaction.t preview_request
 
 type prepared = {
   execution : Octra_core.Epoch_exec.exec_result;
@@ -173,7 +185,16 @@ type prepared = {
 
 type prepare = build_preview_request -> (prepared, string) result Lwt.t
 
-type make_proposal_deps = {
+type method_preview = Transaction.request preview_request ->
+  (Transaction.request Octra_core.Epoch_exec.executed * Octra_core.Preverify_commit.t, string) result Lwt.t
+
+type method_vote = {
+  lookup : string -> Consensus_bundle_cache.encoded option;
+  capture : method_preview;
+  remember : proposal_id:string -> tx_hashes:string list -> txs:Transaction.request list -> receipts_json:string list -> unit;
+}
+
+type 'a author_deps = {
   current : unit -> bool;
   start_height : int64 -> unit Lwt.t;
   current_epoch : unit -> int;
@@ -186,14 +207,9 @@ type make_proposal_deps = {
   parent_commit :
     epoch_id:int64 ->
     (Octra_consensus.C_types.parent_commit option, string) result;
-  parent_txs : string -> Transaction.t list option;
-  frozen_bundle : string -> Consensus_bundle_cache.frozen option;
-  store_bundle :
-    proposal_id:string ->
-    tx_hashes:string list ->
-    txs:Transaction.t list ->
-    receipts_json:string list ->
-    unit;
+  parent_txs : Octra_consensus.C_types.epoch_header -> Transaction.t list option;
+  frozen_bundle : string -> 'a Consensus_bundle_cache.frozen_block option;
+  publish_bundle : 'a Consensus_bundle_cache.frozen_block -> (unit, string) result;
   staging_txs : ?circles:bool -> unit -> Transaction.t list;
   evict_preview : ?epoch:int64 -> Transaction.t -> unit;
   hold_preview : epoch:int64 -> Transaction.t -> unit;
@@ -211,12 +227,14 @@ type make_proposal_deps = {
     (Octra_core.Epoch_exec.exec_result, string) result Lwt.t;
   prev_eic_root : unit -> string;
   next_txid : unit -> int64;
-  set_proposal : Transaction.t list -> string list -> unit;
+  set_proposal : 'a list -> string list -> unit;
   head_txid_hi : unit -> int64 option;
-  freeze : string -> Consensus_bundle_cache.frozen -> unit;
+  freeze : string -> 'a Consensus_bundle_cache.frozen_block -> unit;
   now : unit -> float;
   previous_epoch_ts : int64 -> float option;
 }
+
+type make_proposal_deps = Transaction.t author_deps
 
 type verify_proposal_deps = {
   current : unit -> bool;
@@ -238,7 +256,7 @@ type verify_proposal_deps = {
   prev_root_wait_delay_seconds : float;
   quarantine_mismatch_threshold : int;
   staging_txs : unit -> Transaction.t list;
-  cached_bundle : proposal_id:string -> Consensus_bundle_fetch.proposal_bundle option;
+  cached_bundle : header:Octra_consensus.C_types.epoch_header -> Consensus_bundle_fetch.proposal_bundle option;
   validate_preverify_once :
     state_root:string ->
     tx_hashes:string list ->
@@ -266,6 +284,7 @@ type verify_proposal_deps = {
   verify_tx_signature : signing:Octra_core.Tx_signature.t -> Transaction.t -> pubkey:string -> bool;
   validator_pubkeys : int64 -> (string * string) list;
   read_local_ledger_root : unit -> string Lwt.t;
+  read_opening_ledger_root : unit -> string option Lwt.t;
   preview :
     build_preview_request ->
     (Octra_core.Epoch_exec.exec_result, string) result Lwt.t;
@@ -288,7 +307,7 @@ type before_precommit_deps = {
   cached_bundle : string -> Consensus_bundle_cache.encoded option;
   sync_bundle :
     tx_hashes:string list ->
-    txs:Transaction.t list ->
+    txs:Transaction.request list ->
     receipts_json:string list ->
     unit;
   mark_unsynced : unit -> unit;
@@ -304,7 +323,7 @@ type precommit_sync_plan =
   | Precommit_sync_decoded of {
       pid_short : string;
       tx_hashes : string list;
-      txs : Transaction.t list;
+      txs : Transaction.request list;
       receipts_json : string list;
     }
   | Precommit_sync_decode_failed of {
@@ -366,22 +385,9 @@ let limits ~max_txs ~max_bytes ~max_ou =
     max_ou;
   }
 
-let wire_size tx =
-  String.length (Yojson.Safe.to_string (Transaction.to_yojson tx))
-
-let totals txs =
-  let bytes, ou =
-    List.fold_left
-      (fun (bytes, ou) tx ->
-         bytes + wire_size tx, Z.add ou (Transaction.ou_cost tx))
-      (0, Z.zero)
-      txs
-  in
-  {
-    count = List.length txs;
-    bytes;
-    ou;
-  }
+let exact tx = Transaction.Exact tx
+let wire_size tx = Proposal_budget.wire_size (exact tx)
+let totals ?private_work txs = Proposal_budget.totals ?private_work ~member:exact txs
 
 let select_staged ~hash_tx ~hashes txs =
   let index =
@@ -395,36 +401,13 @@ let select_staged ~hash_tx ~hashes txs =
   in
   List.filter_map (fun hash -> String_map.find_opt hash index) hashes
 
-let within_limits ~limits txs =
-  let t = totals txs in
-  t.count <= limits.max_txs
-  && t.bytes <= limits.max_bytes
-  && Z.leq t.ou limits.max_ou
+let fits = Proposal_budget.fits
 
-let cap ~limits txs =
-  let rec loop count bytes ou acc skipped = function
-    | [] ->
-      {
-        txs = List.rev acc;
-        skipped;
-        totals = { count; bytes; ou };
-      }
-    | tx :: rest ->
-      let next_count = count + 1 in
-      let next_bytes = bytes + wire_size tx in
-      let next_ou = Z.add ou (Transaction.ou_cost tx) in
-      if next_count > limits.max_txs
-         || next_bytes > limits.max_bytes
-         || Z.gt next_ou limits.max_ou then
-        {
-          txs = List.rev acc;
-          skipped = skipped + 1 + List.length rest;
-          totals = { count; bytes; ou };
-        }
-      else
-        loop next_count next_bytes next_ou (tx :: acc) skipped rest
-  in
-  loop 0 0 Z.zero [] 0 txs
+let within_limits ?private_work ~limits txs = fits limits (totals ?private_work txs)
+
+let cap ?private_work ~limits txs =
+  let txs, skipped, totals = Proposal_budget.select ?private_work ~limits ~member:exact txs in
+  {txs; skipped; totals}
 
 let first_three render items =
   items
@@ -437,21 +420,27 @@ let first_three render items =
   |> List.rev
   |> String.concat ","
 
-let first_disabled_bft_tx txs =
+let first_disabled_bft_tx ?rules ~chain_id ~epoch txs =
   List.find_opt
     (fun tx ->
        not
-         (Transaction.bft_consensus_admits_op
-            tx.Transaction.op_type))
+         (Octra_core.Tx_envelope.permits_tx ?rules ~chain_id ~epoch tx))
     txs
 
-let first_underpriced_tx txs =
-  List.find_opt
-    (fun tx ->
-       Z.lt tx.Transaction.ou (Transaction.ou_cost tx))
-    txs
+let short n s = String.sub s 0 (min n (String.length s))
 
-let precheck ~ordered ~run_many txs =
+let rec check_prices fees = function
+  | [] -> Ok ()
+  | tx :: rest ->
+    let required = match fees with None -> Ok (Transaction.ou_cost tx) | Some block -> Fees.required block tx in
+    match required with
+    | Error reason -> Error (Invalid_tx_envelope reason)
+    | Ok required when Z.lt tx.Transaction.ou required ->
+      Error (Underpriced_transaction {hash = short 12 (Transaction.hash tx);
+        op_type = Transaction.op_type_to_string tx.op_type; provided = tx.ou; required})
+    | Ok _ -> check_prices fees rest
+
+let precheck ?(calls = Octra_core.Rule_graph.Prior) ?private_work ~rate ~ordered ~run_many txs =
   if not ordered then run_many txs
   else
     let module Worker = Octra_core.Preverify_worker in
@@ -466,7 +455,7 @@ let precheck ~ordered ~run_many txs =
       String_map.empty batch.ready in
     let isolated = List.exists (fun (item : Worker.ready) ->
       Worker.snapshot_transition item.tx) batch.ready in
-    let gate = Octra_core.Preverify_commit.create [] in
+    let gate = Octra_core.Preverify_commit.create ~calls ?private_work ~rate [] in
     let rec select used ready skipped = function
       | [] ->
         let ready = List.rev ready in
@@ -506,8 +495,8 @@ let prepared_batch txs (prepared : prepared) =
   }) txs in
   Worker.{ ready; skipped = [] }
 
-let local_preverify_bundle ~run_many ~tx_hashes txs =
-  match first_disabled_bft_tx txs with
+let local_preverify_bundle ?rules ~chain_id ~epoch ~run_many ~tx_hashes txs =
+  match first_disabled_bft_tx ?rules ~chain_id ~epoch txs with
   | Some tx ->
     Lwt.return {
       batch = { Octra_core.Preverify_worker.ready = []; skipped = [] };
@@ -541,7 +530,7 @@ let capture_local (prepare : prepare) (request : build_preview_request)
   let module Worker = Octra_core.Preverify_worker in
   let hashes = List.map Transaction.hash request.txs in
   let receipts = Worker.receipts_for_hashes local.batch.ready hashes in
-  let request = { request with preverify = Octra_core.Preverify_commit.create receipts } in
+  let request = { request with preverify = {request.preverify with receipts} } in
   let open Lwt.Syntax in
   let+ result = Lwt.catch (fun () -> prepare request) (function
     | Octra_core.Exec_resource.Exhausted (hash, resource) ->
@@ -570,7 +559,21 @@ let check_local_bundle ~expected_hashes
       else
         Ok received
 
-let build_preverify ?private_slots ~run_many ~limits txs =
+let payment_slots ?rules ~chain_id ~epoch prior =
+  let module G = Octra_core.Rule_graph in
+  Result.bind (G.table_at ?rules ~chain_id epoch) (fun graph ->
+    let selected = Option.fold ~none:(Ok None)
+      ~some:(fun graph -> Octra_core.Private_slots.assigned graph ~epoch:(Int64.to_int epoch)) graph in
+    Result.map (function
+      | Some (slots, _) -> Some slots
+      | None when G.tx_envelope_at ~chain_id ~epoch = G.Active -> prior
+      | None -> None) selected)
+
+let payment_keys rules ~chain_id ~epoch =
+  Result.bind (Octra_core.Rule_graph.table_at ?rules ~chain_id epoch) (Option.fold ~none:(Ok None) ~some:(fun graph ->
+    Result.map (fun slots -> Option.bind slots snd) (Octra_core.Private_slots.assigned graph ~epoch:(Int64.to_int epoch))))
+
+let build_preverify ?private_work ?private_slots ?keys ~run_many ~limits txs =
   let open Lwt.Syntax in
   let heavy_count =
     List.fold_left
@@ -583,8 +586,8 @@ let build_preverify ?private_slots ~run_many ~limits txs =
   let ready_txs = Octra_core.Preverify_worker.txs batch in
   let ready_txs = match private_slots with
     | None -> ready_txs
-    | Some limits -> Octra_core.Private_slots.select ~limits ~inputs:txs ~ready:ready_txs in
-  let capped = cap ~limits ready_txs in
+    | Some limits -> Octra_core.Private_slots.choose ~keys ~limits ~inputs:txs ~ready:ready_txs in
+  let capped = cap ?private_work ~limits ready_txs in
   let txs = capped.txs in
   let tx_hashes = List.map Transaction.hash txs in
   let receipts =
@@ -613,9 +616,6 @@ let receipt_root_matches ~header receipts_json =
   Octra_consensus.C_hash.receipt_root receipts_json =
   header.Octra_consensus.C_types.receipt_root
 
-let short n s =
-  String.sub s 0 (min n (String.length s))
-
 let invalid_signature deps ~signing tx =
   match deps.public_key_for_tx tx with
   | None ->
@@ -636,10 +636,11 @@ let invalid_signature deps ~signing tx =
 let verify_signatures deps ~signing txs =
   List.find_map (invalid_signature deps ~signing) txs
 
-let verify_bundle deps ~limits ~header ~expected_tx_count txs receipts_json =
+let verify_bundle ?rules ?fees deps ~limits ~header ~expected_tx_count txs receipts_json =
   let have = List.length txs in
   if have <> expected_tx_count then
     Error (Missing_txs { have; need = expected_tx_count })
+  else if not (Consensus_bundle_validation.fee_parent rules fees header) then Error (Invalid_tx_envelope "verification fee parent differs")
   else if not (receipt_root_matches ~header receipts_json) then
     Error Receipt_root_mismatch
   else
@@ -654,16 +655,10 @@ let verify_bundle deps ~limits ~header ~expected_tx_count txs receipts_json =
       | Error error -> Error (Receipt_decode_failed error)
       | Ok inputs ->
     let ( let* ) = Result.bind in
-    let* () = Octra_core.Tx_envelope.check_epoch
-      ~chain_id:header.Octra_consensus.C_types.chain_id ~epoch:header.epoch_id
-      inputs
+    let* () = Consensus_bundle_validation.check_inputs ?rules ~historical_charges:true
+      ~header ~rejections:artifacts.rejections inputs
       |> Result.map_error (fun error -> Invalid_tx_envelope error) in
-    let height = Int64.to_int (Int64.min (Int64.of_int max_int) header.epoch_id) in
-    let* () = Octra_core.Tx_envelope.check_charged
-      (Octra_core.Rule_graph.vm_bytes_at ~chain_id:header.chain_id ~epoch:height)
-      ~program:(Octra_core.Rule_graph.program_result_at ~chain_id:header.chain_id ~epoch:height)
-      artifacts.rejections |> Result.map_error (fun error -> Invalid_tx_envelope error) in
-    match first_disabled_bft_tx inputs with
+    match first_disabled_bft_tx ?rules ~chain_id:header.chain_id ~epoch:header.epoch_id inputs with
     | Some tx ->
       Error
         (Disabled_operation {
@@ -671,32 +666,25 @@ let verify_bundle deps ~limits ~header ~expected_tx_count txs receipts_json =
            op_type = Transaction.op_type_to_string tx.Transaction.op_type;
          })
     | None ->
-      match first_underpriced_tx inputs with
-      | Some tx ->
-        Error
-          (Underpriced_transaction {
-             hash = short 12 (Transaction.hash tx);
-             op_type =
-               Transaction.op_type_to_string tx.Transaction.op_type;
-             provided = tx.Transaction.ou;
-             required = Transaction.ou_cost tx;
-           })
-      | None ->
+      let* () = check_prices fees inputs in
         match
           Octra_core.Preverify_commit.receipts_of_strings artifacts.preverify
         with
         | Error e -> Error (Receipt_decode_failed e)
         | Ok receipts ->
-          let preverify = Octra_core.Preverify_commit.create receipts in
+          let* calls, private_work, rate = Octra_core.Fee_opening.gate_terms ?rules ~chain_id:header.chain_id header.epoch_id
+            |> Result.map_error (fun error -> Preverify_gate_failed error) in
+          let preverify = Octra_core.Preverify_commit.create ~calls ?private_work ~rate receipts in
           let executed = Octra_core.Tx_outcome.executed ~confirmed:txs artifacts.rejections in
           match Octra_core.Preverify_commit.check preverify executed with
           | Error e -> Error (Preverify_gate_failed e)
           | Ok () ->
-            if not (within_limits ~limits inputs) then
-              Error (Bundle_limit { totals = totals inputs; limits })
+            let totals = totals ?private_work inputs in
+            if not (fits limits totals) then Error (Bundle_limit { totals; limits })
             else
-              match verify_signatures deps ~signing:(Octra_core.Tx_signature.at
-                ~chain_id:header.chain_id ~epoch:header.epoch_id) inputs with
+              let* signing = Octra_core.Tx_signature.assigned rules ~chain_id:header.chain_id ~epoch:header.epoch_id
+                |> Result.map_error (fun why -> Invalid_tx_envelope why) in
+              match verify_signatures deps ~signing inputs with
               | Some bad -> Error bad
               | None ->
                 Ok {
@@ -917,8 +905,7 @@ let build_preview_plan ~root_to_raw32 ~epoch_id ~start_txid ~prev_eic_root
   match preview with
   | Build_preview_error e ->
     {
-      final_txs = [];
-      final_hashes = [];
+      members = confirmed_txs [];
       rejected_hashes = [];
       proposed_state_root = fallback_ledger_root;
       preview_consensus_root = None;
@@ -926,20 +913,19 @@ let build_preview_plan ~root_to_raw32 ~epoch_id ~start_txid ~prev_eic_root
     }
   | Build_preview_ok { confirmed; rejected = _ :: _ as rejected; _ } ->
     {
-      final_txs = confirmed;
-      final_hashes = List.map Transaction.hash confirmed;
+      members = confirmed_txs confirmed;
       rejected_hashes = List.map Transaction.hash rejected;
       proposed_state_root = fallback_ledger_root;
       preview_consensus_root = None;
       preview_error = Some "preview_rejected_transactions";
     }
   | Build_preview_ok { post_state_root; confirmed; rejected } ->
-    let final_hashes = List.map Transaction.hash confirmed in
+    let members = confirmed_txs confirmed in
     let rejected_hashes = List.map Transaction.hash rejected in
     let preview_eic_root =
       preview_eic_root
         ~epoch_id
-        ~tx_hashes:final_hashes
+        ~tx_hashes:members.ids
         ~start_txid
         ~prev_eic_root
     in
@@ -957,8 +943,7 @@ let build_preview_plan ~root_to_raw32 ~epoch_id ~start_txid ~prev_eic_root
         ~epoch_index_root:preview_eic_root
     in
     {
-      final_txs = confirmed;
-      final_hashes;
+      members;
       rejected_hashes;
       proposed_state_root = root_to_raw32 consensus_root;
       preview_consensus_root = Some consensus_root;
@@ -994,7 +979,7 @@ let build_preview_output ~root_to_raw32 ~epoch_id ~start_txid ~prev_eic_root
       ~input_txs
       ~preview:(build_preview_status_of_result preview_result)
   in
-  let executed = Octra_core.Tx_outcome.executed ~confirmed:plan.final_txs rejections in
+  let executed = Octra_core.Tx_outcome.executed ~confirmed:plan.members.items rejections in
   {
     plan;
     executed;
@@ -1057,24 +1042,9 @@ let verify_preview_partition ~inputs ~confirmed ~rejections = function
   | Stdlib.Error error -> Error ("preview_failed:" ^ error)
   | Stdlib.Ok result ->
     let artifacts = result.Octra_core.Epoch_exec.artifacts in
-    let actual_confirmed = List.map fst artifacts.confirmed in
-    if
-      List.map Transaction.hash actual_confirmed
-      <> List.map Transaction.hash confirmed
-    then
-      Error "preview_confirmed_mismatch"
-    else
-      match
-        Octra_core.Tx_outcome.build
-          ~charged:(List.filter_map (fun (r : Octra_core.Epoch_exec.tx_reject) ->
-            if r.charged then Some r.tx else None) artifacts.rejected)
-          ~inputs
-          (rejection_tuples artifacts.rejected)
-      with
-      | Error error -> Error ("preview_outcome_invalid:" ^ error)
-      | Ok actual ->
-        if Octra_core.Tx_outcome.equal actual rejections then Ok ()
-        else Error "preview_rejection_mismatch"
+    Octra_core.Tx_outcome.verify_replay ~inputs ~confirmed ~rejections ~observed:(List.map fst artifacts.confirmed)
+      ~charged:(List.filter_map (fun (r : Octra_core.Epoch_exec.tx_reject) -> if r.charged then Some r.tx else None) artifacts.rejected)
+      (rejection_tuples artifacts.rejected)
 
 let preview_moved ~prior ~result =
   let rows (value : Octra_core.Epoch_exec.exec_result) =
@@ -1243,7 +1213,7 @@ let proposal_id_short proposal_id =
 let sha256_raw_hex raw =
   Digestif.SHA256.to_hex (Digestif.SHA256.of_raw_string raw)
 
-let frozen_proposal (frozen : Consensus_bundle_cache.frozen) =
+let frozen_proposal (frozen : _ Consensus_bundle_cache.frozen_block) =
   let header = frozen.header in
   let proposal_id = Octra_consensus.C_hash.proposal_id header in
   {
@@ -1255,7 +1225,31 @@ let frozen_proposal (frozen : Consensus_bundle_cache.frozen) =
     proposal_id_short = proposal_id_short proposal_id;
   }
 
-let log_frozen_proposal ~epoch_id ~round (frozen : frozen_proposal) =
+let frozen_inputs_ok ?rules ~member ~chain_id ~epoch (frozen : _ saved_proposal) =
+  let module B = Consensus_bundle_validation in
+  let ( let* ) = Result.bind in
+  let identity = frozen.header.chain_id = chain_id && frozen.header.epoch_id = epoch in
+  let check () =
+    let* book = Octra_bootstrap.State_sync.method_book rules epoch in
+    match book with
+    | None when chain_id <> "octra-mainnet" ->
+      if List.for_all (fun item -> match member item with Transaction.Exact _ -> true | Budgeted _ -> false) frozen.txs
+      then Ok () else Error "saved proposal requires Program pricing"
+    | _ when not identity -> Error "saved proposal height or chain differs"
+    | Some (graph, _) ->
+      let items = List.map member frozen.txs in
+      let* wire = B.read_requests ~header:frozen.header
+        (frozen.tx_hashes, List.map Transaction.request_bytes items, frozen.receipts_json) in
+      B.check_priced graph frozen.header wire
+    | None ->
+      let confirmed = List.filter_map (fun item -> Result.to_option (Octra_core.Tx_payload.exact_request (member item))) frozen.txs in
+      let* () = if List.compare_lengths confirmed frozen.txs = 0 then Ok () else Error "saved proposal requires Program pricing" in
+      let* parts = Octra_core.Tx_outcome.split_admit frozen.receipts_json in
+      let* inputs = Octra_core.Tx_outcome.merge ~confirmed ~rejections:parts.rejections in
+      B.check_inputs ?rules ~historical_charges:true ~header:frozen.header ~rejections:parts.rejections inputs in
+  Result.is_ok (check ())
+
+let log_frozen_proposal ~epoch_id ~round (frozen : _ saved_proposal) =
   Octra_log.info "consensus"
     "make_proposal epoch = %Ld round = %d using frozen bundle txs = %d pid = %s"
     epoch_id
@@ -1308,7 +1302,7 @@ let build_header ~chain_id ~epoch_id ~prev_state_root ~final_hashes
   }
 
 let build_proposal_envelope ~chain_id ~epoch_id ~prev_state_root
-    ~final_hashes ~final_txs ~receipts_json ~proposed_state_root
+    ~members ~receipts_json ~proposed_state_root
     ~creator_addr ~next_txid ~head_txid_hi ~parent_commit ~ts =
   let proto_version =
     Octra_consensus.C_protocol.version_for_epoch epoch_id
@@ -1332,7 +1326,7 @@ let build_proposal_envelope ~chain_id ~epoch_id ~prev_state_root
       ~chain_id
       ~epoch_id
       ~prev_state_root
-      ~final_hashes
+      ~final_hashes:members.ids
       ~receipts_json
       ~proposed_state_root
       ~creator_addr
@@ -1346,17 +1340,21 @@ let build_proposal_envelope ~chain_id ~epoch_id ~prev_state_root
     parent_commit;
     proposal_id = Octra_consensus.C_hash.proposal_id header;
     txid_hi = header.Octra_consensus.C_types.txid_hi;
-    tx_hashes = final_hashes;
-    txs = final_txs;
+    tx_hashes = members.ids;
+    txs = members.items;
     receipts_json;
     frozen_bundle =
       {
         Consensus_bundle_cache.header = header;
-        tx_hashes = final_hashes;
-        txs = final_txs;
+        tx_hashes = members.ids;
+        txs = members.items;
         receipts_json;
       };
   }
+
+let sync_steps ~pid_short ~current_tx_hashes tx_hashes txs receipts_json =
+  if current_tx_hashes = tx_hashes then Precommit_sync_current
+  else Precommit_sync_decoded {pid_short; tx_hashes; txs; receipts_json}
 
 let precommit_sync_plan ~proposal_id ~current_tx_hashes ~cached_bundle =
   let pid_short = proposal_id_short proposal_id in
@@ -1366,15 +1364,7 @@ let precommit_sync_plan ~proposal_id ~current_tx_hashes ~cached_bundle =
   | Some raw ->
     match Consensus_bundle_cache.decode raw with
     | Ok bundle ->
-      if current_tx_hashes = bundle.tx_hashes then
-        Precommit_sync_current
-      else
-        Precommit_sync_decoded {
-          pid_short;
-          tx_hashes = bundle.tx_hashes;
-          txs = bundle.txs;
-          receipts_json = bundle.receipts_json;
-        }
+      sync_steps ~pid_short ~current_tx_hashes bundle.tx_hashes (List.map exact bundle.txs) bundle.receipts_json
     | Error error ->
       Precommit_sync_decode_failed {
         pid_short;
@@ -1450,96 +1440,55 @@ let precommit_record_matches ~chain_id ~validator_set ~epoch_id ~round ~proposal
   with exn ->
     Error (Printexc.to_string exn)
 
-let handle_before_precommit deps ~epoch_id ~round ~proposal_id
+let handle_before_precommit ?rules deps ~epoch_id ~round ~proposal_id
     ~proposed_state_root ~txid_hi ~validator_addr ~proposal_wire ~vote_wire =
-  let cached_bundle = deps.cached_bundle proposal_id in
-  let plan =
-    precommit_sync_plan
-      ~proposal_id
-      ~current_tx_hashes:(deps.current_tx_hashes ())
-      ~cached_bundle
-  in
-  match plan, cached_bundle with
-  | (Precommit_sync_current
-    | Precommit_sync_decoded _),
-    Some ((tx_hashes, txs_json, receipts_json) as bundle) ->
-    (match
-       precommit_record_matches
-         ~chain_id:deps.chain_id
-         ~validator_set:(deps.validator_set ())
-         ~epoch_id
-         ~round
-         ~proposal_id
-         ~proposed_state_root
-         ~txid_hi
-         ~validator_addr
-         ~proposal_wire
-         ~vote_wire
-         bundle
-     with
-     | Error error ->
-       deps.mark_unsynced ();
-       Octra_log.error "consensus"
-         "event = refuse_precommit reason = record_mismatch error = %s"
-         error;
-       false
-     | Ok () ->
-       (match plan with
-        | Precommit_sync_decoded { pid_short; tx_hashes; txs; receipts_json } ->
-          deps.sync_bundle ~tx_hashes ~txs ~receipts_json;
-          Octra_log.info "consensus"
-            "event = before_precommit bundle = synced pid = %s n = %d"
-            pid_short
-            (List.length tx_hashes)
-        | _ -> ());
-       let entry =
-         pending_commit
-           ~epoch_id
-           ~round
-           ~proposal_id
-           ~proposed_state_root
-           ~txid_hi
-           ~ts:(deps.now ())
-           ~validator_addr
-           ~proposal_wire
-           ~vote_wire
-           ~tx_hashes
-           ~txs_json
-           ~receipts_json
-       in
-       (try
-          deps.write_pending entry;
-          Octra_log.info "consensus"
-            "event = pending_commit durable = true epoch = %Ld round = %d pid = %s txid_hi = %Ld"
-            epoch_id
-            round
-            (short 16 entry.proposal_id)
-            txid_hi;
-          true
-        with exn ->
-          deps.mark_unsynced ();
-          Octra_log.error "consensus"
-            "event = refuse_precommit reason = pending_commit_write error = %s"
-            (Printexc.to_string exn);
-          false))
-  | Precommit_sync_decode_failed { pid_short; error }, _ ->
+  let module G = Octra_core.Rule_graph in
+  let refuse reason =
     deps.mark_unsynced ();
-    Octra_log.error "consensus"
-      "event = refuse_precommit reason = bundle_decode pid = %s error = %s"
-      pid_short
-      error;
-    false
-  | Precommit_sync_missing { pid_short }, _ ->
+    Octra_log.error "consensus" "event = refuse_precommit reason = %s" reason;
+    false in
+  if String.length proposal_id <> 32 || String.length proposed_state_root <> 32 then refuse "precommit hash size"
+  else
+  match deps.cached_bundle proposal_id with
+  | None ->
     deps.mark_unsynced ();
-    Octra_log.warn "consensus"
-      "event = refuse_precommit reason = bundle_missing pid = %s"
-      pid_short;
+    Octra_log.warn "consensus" "event = refuse_precommit reason = bundle_missing pid = %s" (proposal_id_short proposal_id);
     false
-  | _ ->
-    deps.mark_unsynced ();
-    Octra_log.error "consensus"
-      "event = refuse_precommit reason = bundle_state";
-    false
+  | Some ((tx_hashes, txs_json, receipts_json) as raw) ->
+    let entry = pending_commit ~epoch_id ~round ~proposal_id ~proposed_state_root ~txid_hi
+      ~ts:(deps.now ()) ~validator_addr ~proposal_wire ~vote_wire ~tx_hashes ~txs_json ~receipts_json in
+    let chain_id = deps.chain_id and validator_set = deps.validator_set () in
+    let ( let* ) = Result.bind in
+    let decode () =
+      let current_tx_hashes = deps.current_tx_hashes () in
+      let* terms = G.receipt_terms ?rules ~chain_id epoch_id in
+      let* checked = match terms with
+        | G.Active, _ | _, Some _ -> Ok true
+        | G.Prior, None -> Result.map Option.is_some (Octra_bootstrap.State_sync.method_book rules epoch_id) in
+      if checked then begin
+        let* record = Consensus_pending_commit_recovery.recover_record ?rules ~chain_id ~validator_set entry in
+        Ok (sync_steps ~pid_short:(proposal_id_short proposal_id) ~current_tx_hashes tx_hashes record.txs receipts_json)
+      end else
+        let* () = precommit_record_matches ~chain_id ~validator_set ~epoch_id ~round ~proposal_id
+          ~proposed_state_root ~txid_hi ~validator_addr ~proposal_wire ~vote_wire raw in
+        Ok (precommit_sync_plan ~proposal_id ~current_tx_hashes ~cached_bundle:(Some raw)) in
+    match decode () with
+    | Error error -> refuse ("record_mismatch error = " ^ error)
+    | Ok (Precommit_sync_decode_failed {pid_short; error}) -> refuse ("bundle_decode pid = " ^ pid_short ^ " error = " ^ error)
+    | Ok (Precommit_sync_missing _) -> refuse "bundle_missing"
+    | Ok plan ->
+      (match plan with
+      | Precommit_sync_decoded {pid_short; tx_hashes; txs; receipts_json} ->
+        deps.sync_bundle ~tx_hashes ~txs ~receipts_json;
+        Octra_log.info "consensus" "event = before_precommit bundle = synced pid = %s n = %d" pid_short (List.length tx_hashes)
+      | _ -> ());
+      try
+        deps.write_pending entry;
+        Octra_log.info "consensus"
+          "event = pending_commit durable = true epoch = %Ld round = %d pid = %s txid_hi = %Ld"
+          epoch_id round (short 16 entry.proposal_id) txid_hi;
+        true
+      with exn -> refuse ("pending_commit_write error = " ^ Printexc.to_string exn)
 
 let check_plan ~epoch_id ~current_epoch ~state_attested ~quarantine_active
     ~quarantine_reason =
@@ -1616,13 +1565,73 @@ let time_verify (propose : Octra_consensus.C_types.propose) pid step run =
       write (match exn with Lwt.Canceled -> "cancelled" | _ -> "exception");
       Lwt.fail exn)
 
-let verify_current ?prepare (deps : verify_proposal_deps) ~chain_id (propose : Octra_consensus.C_types.propose) =
+let check_method (deps : verify_proposal_deps) source ~rules ~fees ~calls ~private_work ~rate ~header ~pid ~hashes
+    ~(request : Transaction.request list -> Transaction.request preview_request) wire receipts =
+  let open Lwt.Syntax in
+  let module K = Octra_core in
+  let module B = Consensus_bundle_validation in
+  let module D = Octra_consensus.C_driver in
+  let reject why = Octra_log.warn "consensus" "event = method_vote status = rejected reason = %s" why; D.Proposal_reject in
+  let ordinary = List.filter_map (function Transaction.Exact tx -> Some tx | Budgeted _ -> None) wire.B.inputs in
+  let inputs = List.map Transaction.hash ordinary in
+  let checked =
+    let ( let* ) = Result.bind in
+    let* () = B.check_priced rules header wire in
+    let* () = if B.fee_parent (Some rules) (Some fees) header then Ok () else Error "verification fee parent differs" in
+    let totals = Proposal_budget.totals ?private_work ~member:Fun.id wire.inputs in
+    let* () = if fits deps.limits totals then Ok () else Error "bundle proposal limit" in
+    let* () = K.Fee_state.check_offers fees ~rules wire.inputs in
+    let* signing = K.Tx_signature.assigned (Some rules) ~chain_id:header.chain_id ~epoch:header.epoch_id in
+    let keys = {public_key_for_tx = deps.public_key_for_tx; verify_address_pubkey = deps.verify_address_pubkey;
+      verify_tx_signature = deps.verify_tx_signature} in
+    if Option.is_some (first_disabled_bft_tx ~rules ~chain_id:header.chain_id ~epoch:header.epoch_id ordinary)
+    then Error "disabled proposal operation"
+    else if Option.is_some (verify_signatures keys ~signing ordinary) then Error "invalid proposal signature"
+    else Ok () in
+  match checked with
+  | Error why -> Lwt.return (reject why)
+  | Ok () ->
+    let task = request wire.inputs in
+    let* batch = precheck ~calls ?private_work ~rate ~ordered:true ~run_many:(fun items ->
+      deps.validate_preverify_once ~state_root:task.expected_prev_root ~tx_hashes:(List.map Transaction.hash items) items) ordinary in
+    if not (deps.current ()) then Lwt.return D.Proposal_wait
+    else if batch.skipped <> [] || List.map Transaction.hash (K.Preverify_worker.txs batch) <> inputs then
+      Lwt.return (if K.Preverify_worker.may_retry ~inputs:ordinary batch then D.Proposal_wait else reject "method preverify differs")
+    else
+      let preverify = {task.preverify with receipts = K.Preverify_worker.receipts_for_hashes batch.ready inputs} in
+      let* result = source.capture {task with preverify} in
+      if not (deps.current ()) then Lwt.return D.Proposal_wait else
+      match result with
+      | Error why ->
+        Octra_log.warn "consensus" "event = method_vote status = not_executed reason = %s" why;
+        Lwt.return D.Proposal_wait
+      | Ok (execution, local) ->
+        match Proposal_method.partition wire execution with
+        | Error why -> Lwt.return (reject why)
+        | Ok () when Proposal_method.receipt_bytes wire local <> wire.notes.preverify -> Lwt.return (reject "method receipts differ")
+        | Ok () ->
+          let decision = preview_decision ~root_to_raw32:deps.root_to_raw32 ~epoch_id:header.epoch_id ~tx_hashes:hashes
+            ~tx_count:(List.length wire.confirmed) ~start_txid:(deps.next_txid ()) ~prev_eic_root:(deps.prev_eic_root ())
+            ~local_ledger_root:task.expected_prev_root ~proposed_state_root:header.proposed_state_root
+            ~preview:(Preview_ok {post_state_root = execution.post_state_root}) in
+          match decision with
+          | Preview_accept _ ->
+            source.remember ~proposal_id:pid ~tx_hashes:hashes ~txs:wire.confirmed ~receipts_json:receipts;
+            deps.set_prev_root_streak 0;
+            deps.set_state_root_streak 0;
+            Lwt.return D.Proposal_accept
+          | Preview_root_mismatch _ | Preview_error_reject _ -> Lwt.return (reject "method state root differs")
+
+let verify_current ?methods ?rules ?fees ?prepare (deps : verify_proposal_deps) ~chain_id (propose : Octra_consensus.C_types.propose) =
   let open Lwt.Syntax in
   let open Octra_consensus.C_types in
   let accept = Octra_consensus.C_driver.Proposal_accept in
   let reject = Octra_consensus.C_driver.Proposal_reject in
   let wait = Octra_consensus.C_driver.Proposal_wait in
+  let opening = Octra_core.Rule_graph.first_parent rules ~epoch:propose.epoch_id in
   if not (deps.current ()) then Lwt.return wait else
+  if not (Option.fold ~none:true ~some:(fun s -> propose.parent_commit = None &&
+    Result.is_ok (Consensus_parent_commit.first_header s propose.header)) opening) then Lwt.return reject else
   match
     deps.verify_parent_commit
       ~epoch_id:propose.epoch_id
@@ -1671,14 +1680,9 @@ let verify_current ?prepare (deps : verify_proposal_deps) ~chain_id (propose : O
           | None -> Octra_consensus.Epoch_time.Fresh
           | Some _ -> Octra_consensus.Epoch_time.Reproposal
         in
-        Octra_consensus.Epoch_time.check_proposal
-          ~rule:(Octra_consensus.C_epoch_time_policy.rule_for_epoch
-            ~chain_id
-            ~epoch_id:propose.epoch_id)
-          ~kind
-          ~now:(deps.now ())
-          ~previous
-          ~entry:propose.header.ts
+        Result.bind (Octra_core.Rule_graph.proposal_clock rules ~chain_id) (fun time_for ->
+          Octra_consensus.Epoch_time.check_proposal ~rule:(time_for ~epoch_id:propose.epoch_id)
+            ~kind ~now:(deps.now ()) ~previous ~entry:propose.header.ts)
     in
     match epoch_time_check with
   | Error reason ->
@@ -1694,7 +1698,7 @@ let verify_current ?prepare (deps : verify_proposal_deps) ~chain_id (propose : O
       Lwt.return reject
     end
   | Ok _ ->
-    let target = propose.header.prev_state_root in
+    let target = match opening with Some s -> deps.root_to_raw32 s.head.state_root | None -> propose.header.prev_state_root in
     let* root_sample =
       wait_for_prev_root
         deps.wait_prev_root
@@ -1766,8 +1770,18 @@ let verify_current ?prepare (deps : verify_proposal_deps) ~chain_id (propose : O
           "reject proposal reason = tx_list_hash_mismatch";
         Lwt.return reject
       | Tx_hash_ok tx_hashes_hex ->
-        let* local_ledger_root_for_preview = deps.read_local_ledger_root () in
+        match Octra_core.Fee_opening.gate_terms ?rules ~chain_id propose.epoch_id with
+        | Error _ -> Lwt.return reject
+        | Ok (calls, private_work, rate) ->
+        let* ledger = match opening with
+          | None -> Lwt.map Option.some (deps.read_local_ledger_root ())
+          | Some s ->
+            let+ actual = deps.read_opening_ledger_root () in
+            if actual = Some (Octra_core.Head_manifest.ledger_state_root s.head) then actual else None in
         if not (deps.current ()) then Lwt.return wait else
+        match ledger with
+        | None -> Lwt.return reject
+        | Some local_ledger_root_for_preview ->
         let pid = Octra_consensus.C_hash.proposal_id propose.header in
         let validator_pubkeys = deps.validator_pubkeys propose.epoch_id in
         let request txs = {
@@ -1776,7 +1790,7 @@ let verify_current ?prepare (deps : verify_proposal_deps) ~chain_id (propose : O
           expected_prev_root = local_ledger_root_for_preview; prev_state_root = our_root;
           parent_commit = propose.parent_commit; proposer = propose.header.creator_addr;
           validator_pubkeys;
-          preverify = Octra_core.Preverify_commit.create []; txs;
+          preverify = Octra_core.Preverify_commit.create ~calls ?private_work ~rate []; txs;
         } in
         let saved = ref None in
         let capture prepare txs local =
@@ -1805,15 +1819,32 @@ let verify_current ?prepare (deps : verify_proposal_deps) ~chain_id (propose : O
         let missing_count =
           List.length tx_hashes_hex - List.length tx_list_local
         in
+        let* path = match methods with
+          | None -> Lwt.return (Proposal_method.Earlier None)
+          | Some source -> Proposal_method.select ~rules ~header:propose.header ~hashes:tx_hashes_hex
+              ~cached:(fun () -> source.lookup pid) ~complete:(missing_count = 0) ~current:deps.current
+              ~query:(fun ~validate -> if deps.driver_available () then
+                deps.query_bundle ~epoch_id:propose.epoch_id ~proposal_id:pid ~validate else Lwt.return_none) in
+        if not (deps.current ()) then Lwt.return wait else
+        match path with
+        | Proposal_method.Missing -> Lwt.return wait
+        | Invalid why ->
+          Octra_log.warn "consensus" "event = proposal_body status = invalid reason = %s" why;
+          Lwt.return reject
+        | Method (wire, receipts) -> (match methods, rules, fees with
+          | Some source, Some rules, Some fees ->
+            check_method deps source ~rules ~fees ~calls ~private_work ~rate ~header:propose.header ~pid ~hashes:tx_hashes_hex ~request wire receipts
+          | _ -> Lwt.return reject)
+        | Earlier reply ->
         let local_preverify txs =
-          let run_many txs = precheck ~ordered:(Option.is_some prepare) ~run_many:(fun txs ->
+          let run_many txs = precheck ~calls ?private_work ~rate ~ordered:(Option.is_some prepare) ~run_many:(fun txs ->
             deps.validate_preverify_once
               ~state_root:local_ledger_root_for_preview
               ~tx_hashes:(if Option.is_some prepare then List.map Transaction.hash txs else tx_hashes_hex)
               txs) txs
           in
           let* shaped =
-            time_verify propose pid Checks (fun () -> local_preverify_bundle
+            time_verify propose pid Checks (fun () -> local_preverify_bundle ?rules ~chain_id ~epoch:propose.epoch_id
               ~run_many
               ~tx_hashes:tx_hashes_hex
               txs)
@@ -1841,7 +1872,7 @@ let verify_current ?prepare (deps : verify_proposal_deps) ~chain_id (propose : O
           time_verify propose pid Bundle (fun () -> Consensus_bundle_fetch.ensure_proposal
             {
               cached_proposal_bundle = (fun () ->
-                deps.cached_bundle ~proposal_id:pid);
+                deps.cached_bundle ~header:propose.header);
               local_preverify_bundle = (fun () ->
                 local_preverify tx_list_local);
               local_bundle_valid = (fun bundle ->
@@ -1855,10 +1886,9 @@ let verify_current ?prepare (deps : verify_proposal_deps) ~chain_id (propose : O
                   ~expected_hashes:tx_hashes_hex
                   response);
               query_bundle = (fun ~validate ->
-                deps.query_bundle
-                  ~epoch_id:propose.epoch_id
-                  ~proposal_id:pid
-                  ~validate);
+                match reply with
+                | Some r -> Lwt.return (if validate r then Some r else None)
+                | None -> deps.query_bundle ~epoch_id:propose.epoch_id ~proposal_id:pid ~validate);
               store_proposal_bundle = (fun accepted ->
                 let bundle = accepted.Consensus_bundle_fetch.bundle in
                 deps.store_bundle
@@ -1883,7 +1913,7 @@ let verify_current ?prepare (deps : verify_proposal_deps) ~chain_id (propose : O
         let tx_list = proposal_bundle.Consensus_bundle_fetch.txs in
         let receipts_json = proposal_bundle.receipts_json in
         match
-            verify_bundle
+            verify_bundle ?rules ?fees
               {
                 public_key_for_tx = deps.public_key_for_tx;
                 verify_address_pubkey = deps.verify_address_pubkey;
@@ -1901,8 +1931,8 @@ let verify_current ?prepare (deps : verify_proposal_deps) ~chain_id (propose : O
         | Ok verified ->
           let input_hashes = List.map Transaction.hash verified.inputs in
           let* prepared =
-            time_verify propose pid Checks (fun () -> local_preverify_bundle
-              ~run_many:(precheck ~ordered:(Option.is_some prepare) ~run_many:(fun txs ->
+            time_verify propose pid Checks (fun () -> local_preverify_bundle ?rules ~chain_id ~epoch:propose.epoch_id
+              ~run_many:(precheck ~calls ?private_work ~rate ~ordered:(Option.is_some prepare) ~run_many:(fun txs ->
                 deps.validate_preverify_once
                   ~state_root:local_ledger_root_for_preview
                   ~tx_hashes:(if Option.is_some prepare then List.map Transaction.hash txs else input_hashes)
@@ -1986,7 +2016,7 @@ let verify_current ?prepare (deps : verify_proposal_deps) ~chain_id (propose : O
             let proposer = propose.header.creator_addr in
             let validator_addrs = List.map fst validator_pubkeys in
             let input_preverify =
-              Octra_core.Preverify_commit.create
+              Octra_core.Preverify_commit.create ~calls ?private_work ~rate
                 (Octra_core.Preverify_worker.receipts_for_hashes
                    prepared.batch.ready
                    input_hashes)
@@ -2139,26 +2169,26 @@ let verify_current ?prepare (deps : verify_proposal_deps) ~chain_id (propose : O
               Lwt.return reject
             end
 
-let verify_proposal ?prepare (deps : verify_proposal_deps) ~chain_id propose =
+let verify_proposal ?methods ?rules ?fees ?prepare (deps : verify_proposal_deps) ~chain_id propose =
   let module Work = Octra_core.Exec_resource in
   Work.select ~running:deps.current (fun () ->
-    Lwt.catch (fun () -> verify_current ?prepare deps ~chain_id propose) (function
+    Lwt.catch (fun () -> verify_current ?methods ?rules ?fees ?prepare deps ~chain_id propose) (function
       | Work.Unavailable Work.Time | Work.Exhausted (_, Work.Time) | Work.Window_expired _ ->
         Lwt.return Octra_consensus.C_driver.Proposal_wait
       | error -> Lwt.fail error))
 
-let proposal_inputs (deps : make_proposal_deps) epoch =
+let proposal_inputs (deps : _ author_deps) epoch =
   deps.current_epoch (), deps.current_round (), deps.cached_head (),
   deps.prev_eic_root (), deps.next_txid (), deps.head_txid_hi (),
   deps.proposer (), deps.validator_pubkeys epoch, deps.parent_commit ~epoch_id:epoch,
   (if epoch <= 0L then None else deps.previous_epoch_ts (Int64.pred epoch))
 
-let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () -> false)
-    ~replay_cut ~hold_time ~hold_window ~saved ~replay ~remember ~refill ~steps ~deferred ~cut_lanes ~refusals ?prepare ?private_slots (deps : make_proposal_deps)
+let rec make_attempt ~wrap ~member ?offer ?rules ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () -> false)
+    ~replay_cut ~hold_time ~hold_window ~saved ~replay ~remember ~refill ~steps ~deferred ~cut_lanes ~refusals ?prepare ?private_slots (deps : _ author_deps)
     ~chain_id ~root_to_raw32 ~limits ~epoch_id =
-  let private_slots =
-    if Octra_core.Rule_graph.tx_envelope_at ~chain_id ~epoch:epoch_id
-       = Octra_core.Rule_graph.Active then private_slots else None in
+  match payment_slots ?rules ~chain_id ~epoch:epoch_id private_slots, payment_keys rules ~chain_id ~epoch:epoch_id with
+  | Error reason, _ | _, Error reason -> Octra_log.warn "consensus" "proposal work rules unavailable: %s" reason; Lwt.return_none
+  | Ok private_slots, Ok keys ->
   let open Lwt.Syntax in
   if not (deps.current ()) then Lwt.return_none else
   let* proposal_check =
@@ -2171,10 +2201,13 @@ let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () 
       ~quarantine_reason:(deps.quarantine_reason ())
   in
   if not (deps.current ()) then Lwt.return_none else
-  match proposal_check with
-  | Proposal_defer ->
+  match proposal_check, Octra_core.Rule_graph.proposal_clock rules ~chain_id with
+  | Proposal_defer, _ ->
     Lwt.return_none
-  | Proposal_admit ->
+  | Proposal_admit, Error reason ->
+    Octra_log.warn "consensus" "defer proposal reason = %s" reason;
+    Lwt.return_none
+  | Proposal_admit, Ok time_for ->
     let now = deps.now () in
     let delay_ms =
       if epoch_id <= 0L then
@@ -2182,7 +2215,8 @@ let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () 
       else
         match deps.previous_epoch_ts (Int64.pred epoch_id) with
         | Some previous ->
-          Octra_consensus.Epoch_time.next_delay_ms ~now ~previous
+          let rule = time_for ~epoch_id in
+          Octra_consensus.Epoch_time.delay_ms ~rule ~now ~previous
         | None ->
           Octra_consensus.Epoch_time.interval_ms
     in
@@ -2212,6 +2246,11 @@ let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () 
     in
     let prev_ledger_root = roots.prev_ledger_root in
     let prev_root = roots.prev_state_root in
+    let opening = Octra_core.Rule_graph.first_parent rules ~epoch:epoch_id in
+    let wire_root = match opening with None -> prev_root | Some s -> s.previous in
+    if not (Option.fold ~none:true ~some:(fun (s : Octra_core.Rule_graph.stopped) ->
+      deps.cached_head () = Some s.head && parent_commit = None && prev_ledger_root_opt = Some (Octra_core.Head_manifest.ledger_state_root s.head)) opening)
+    then Lwt.return_none else
     let proposal_round = deps.current_round () in
     let freeze_key = Consensus_bundle_cache.freeze_key ~epoch_id ~round:proposal_round in
     match deps.frozen_bundle freeze_key with
@@ -2225,7 +2264,9 @@ let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () 
           "defer proposal reason = frozen_parent_commit_mismatch epoch = %Ld"
           epoch_id;
         Lwt.return_none
-      end else begin
+      end else if not (Option.fold ~none:true ~some:(fun s -> Result.is_ok (Consensus_parent_commit.first_header s frozen.header)) opening)
+      then Lwt.return_none else if not (frozen_inputs_ok ?rules ~member ~chain_id ~epoch:epoch_id frozen) then Lwt.return_none
+      else begin
         log_frozen_proposal ~epoch_id ~round:proposal_round frozen;
         Lwt.return_some ({
           header = frozen.header;
@@ -2238,19 +2279,35 @@ let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () 
     | None ->
       let saved_inputs = proposal_inputs deps epoch_id in
       if deps.parent_commit ~epoch_id <> Ok parent_commit then Lwt.return_none else
-      let tx_list_raw = deps.staging_txs () in
-      let mode = if epoch_id < 0L || epoch_id > Int64.of_int max_int then
-          Octra_core.Rule_graph.Prior
-        else Octra_core.Rule_graph.proof_exec_at ~chain_id ~epoch:(Int64.to_int epoch_id) in
+      match Octra_core.Resource_lanes.queue_mode rules ~chain_id (Some epoch_id),
+        Octra_core.Rule_graph.ready_modes rules ~chain_id epoch_id,
+        Octra_core.Fee_opening.gate_terms ?rules ~chain_id epoch_id with
+      | Error reason, _, _ | _, Error reason, _ | _, _, Error reason ->
+        Octra_log.warn "consensus" "defer proposal selection reason = %s" reason;
+        Lwt.return_none
+      | Ok mode, Ok (ready, _), Ok (calls, private_work, rate) ->
+      let* paid = match offer with
+        | None -> Lwt.return_none
+        | Some choose ->
+          Octra_core.Exec_resource.select ?clock ?limit ~running:deps.current (fun () ->
+            choose ~current:deps.current ~prev_ledger_root ~prev_root ~wire_root ~parent_commit
+              ~mode ~ready ~calls ~private_work ~rate ~private_slots ~ordered:(Option.is_some prepare)) in
+      match paid with
+      | Some envelope ->
+        let* ledger = deps.read_prev_ledger_root () in
+        if not (deps.current ()) || not (deps.state_attested ()) || deps.quarantine_active ()
+          || ledger <> prev_ledger_root_opt || proposal_inputs deps epoch_id <> saved_inputs then Lwt.return_none
+        else Lwt.return_some (envelope, Some freeze_key)
+      | None when not (deps.current ()) -> Lwt.return_none
+      | None ->
       let select = List.filter (fun tx -> deps.admits_tx tx
-        && Result.is_ok (Octra_core.Resource_lanes.queue_check ~mode tx)
-        && Result.is_ok (Octra_core.Tx_envelope.check_epoch ~chain_id ~epoch:epoch_id [tx])) in
+        && Result.is_ok (Octra_core.Resource_lanes.queue_check ~mode ~rate tx)
+        && Result.is_ok (Octra_core.Tx_envelope.check_epoch ?rules ~chain_id ~epoch:epoch_id [tx])) in
+      let tx_list_raw = deps.staging_txs () in
       let tx_list_selected = select tx_list_raw in
       let tx_list_selected =
-        if epoch_id < 0L || epoch_id > Int64.of_int max_int
-           || Octra_core.Rule_graph.ready_exec_at ~chain_id ~epoch:(Int64.to_int epoch_id)
-              <> Octra_core.Rule_graph.Active
-           || not (List.exists Octra_core.Preverify_worker.snapshot_transition tx_list_selected)
+        if ready <> Octra_core.Rule_graph.Active
+          || not (List.exists Octra_core.Preverify_worker.snapshot_transition tx_list_selected)
         then tx_list_selected
         else
           let previous = Circle_turn.previous ~chain_id ~epoch:epoch_id
@@ -2261,8 +2318,8 @@ let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () 
       let selected_hashes = List.map Transaction.hash tx_list_selected in
       let* pre_shape =
         Octra_core.Exec_resource.interrupt (fun () -> build_preverify
-          ?private_slots
-          ~run_many:(precheck ~ordered:(Option.is_some prepare) ~run_many:(fun txs ->
+          ?private_work ?private_slots ?keys
+          ~run_many:(precheck ~calls ?private_work ~rate ~ordered:(Option.is_some prepare) ~run_many:(fun txs ->
             deps.build_preverify_once
               ~state_root:prev_ledger_root
               ~tx_hashes:(if Option.is_some prepare then List.map Transaction.hash txs else selected_hashes)
@@ -2308,7 +2365,7 @@ let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () 
               pre_shape.batch.ready
               remaining_hashes
           in
-          let preverify = Octra_core.Preverify_commit.create receipts in
+          let preverify = Octra_core.Preverify_commit.create ~calls ?private_work ~rate receipts in
           let request = {
             epoch_id; epoch_ts; proposal_id = Printf.sprintf "propose-%Ld" epoch_id;
             expected_prev_root = prev_ledger_root; prev_state_root = prev_root;
@@ -2500,6 +2557,17 @@ let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () 
                          ~preview_result:(Stdlib.Ok result))
                 end
               | Preview_partition_retry { confirmed; rejections = current } ->
+                let excluded = List.filter_map (fun (row : Octra_core.Epoch_exec.tx_reject) ->
+                  if Octra_core.Tx_envelope.omit_update rules ~epoch:epoch_id row.tx.op_type row.error_type
+                  then Some row.tx else None) current in
+                if excluded <> [] then begin
+                  let excluded = Circle_refill.first excluded in
+                  List.iter (fun tx -> deps.evict_preview ~epoch:epoch_id tx) excluded;
+                  refused := excluded @ !refused;
+                  let keep = Circle_refill.before ~excluded in
+                  let inputs = keep inputs in
+                  preview_until_stable (attempt + 1) measure (keep pool) inputs inputs [] None
+                end else
                 let unavailable = List.filter (fun row ->
                   let code = row.Octra_core.Epoch_exec.error_type in
                   code = "vm_transition_incomplete" || code = "vm_transition_exception") current in
@@ -2541,9 +2609,9 @@ let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () 
                       let included = List.map Transaction.hash inputs |> Hashes.of_list in
                       let fresh tx = not (Hashes.mem (Transaction.hash tx) included) in
                       let eligible = confirmed @ List.filter fresh pool in
-                      let selected = Octra_core.Private_slots.select
-                        ~limits:slots ~inputs:eligible ~ready:eligible in
-                      let extended = (cap ~limits (inputs @ List.filter fresh selected)).txs in
+                      let selected = Octra_core.Private_slots.choose
+                        ~keys ~limits:slots ~inputs:eligible ~ready:eligible in
+                      let extended = (cap ?private_work ~limits (inputs @ List.filter fresh selected)).txs in
                       if List.length extended > List.length inputs then Some extended else None in
                 match refill with
                 | Some extended ->
@@ -2599,11 +2667,10 @@ let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () 
         Lwt.return_none
       | Stdlib.Ok build_output ->
         let build_plan = build_output.plan in
-        let final_tx_list = build_plan.final_txs in
-        let final_tx_hashes = build_plan.final_hashes in
+        let final_tx_list = build_plan.members.items in
         let envelope = build_proposal_envelope
-          ~chain_id ~epoch_id ~prev_state_root:prev_root
-          ~final_hashes:final_tx_hashes ~final_txs:final_tx_list
+          ~chain_id ~epoch_id ~prev_state_root:wire_root
+          ~members:{build_plan.members with items = List.map wrap final_tx_list}
           ~receipts_json:build_output.receipts_json
           ~proposed_state_root:build_plan.proposed_state_root ~creator_addr:proposer
           ~next_txid:(deps.next_txid ()) ~head_txid_hi:(deps.head_txid_hi ())
@@ -2625,7 +2692,7 @@ let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () 
           let deps = {deps with staging_txs = (fun ?(circles = true) () ->
             if circles then remaining else Circle_refill.without remaining)} in
           Lwt.catch (fun () ->
-            make_attempt ?clock ?limit ~accept ~finish ~replay_cut ~hold_time ~hold_window
+            make_attempt ~wrap ~member ?rules ?clock ?limit ~accept ~finish ~replay_cut ~hold_time ~hold_window
               ~saved:(Option.is_some prepare) ~replay ~remember ~refill:false ~steps ~deferred ~cut_lanes ~refusals ?prepare ?private_slots deps
               ~chain_id ~root_to_raw32 ~limits ~epoch_id) (function
             | Octra_core.Exec_resource.Unavailable Time when Option.is_some prepare ->
@@ -2645,7 +2712,7 @@ let rec make_attempt ?clock ?limit ?(accept = fun () -> true) ?(finish = fun () 
         Lwt.return_some saved
     end
 
-let build_proposal ?clock ?limit ?accept ?finish ?prepare ?private_slots ?hold_window
+let build_proposal ~wrap ~member ?offer ?rules ?clock ?limit ?accept ?finish ?prepare ?private_slots ?hold_window
     ?(replay_cut = fun ~replay:_ _ -> None) ?(hold_time = fun _ -> true)
     deps ~chain_id ~root_to_raw32 ~limits ~epoch_id =
   let hold_window = Option.value hold_window ~default:deps.hold_preview in
@@ -2659,7 +2726,7 @@ let build_proposal ?clock ?limit ?accept ?finish ?prepare ?private_slots ?hold_w
   let remember hash = completed := Hashes.add hash !completed in
   match prepare with
   | None ->
-    make_attempt ?clock ?limit ?accept ?finish ~replay_cut ~hold_time ~hold_window ~saved:false ~replay ~remember ~refill:true ~steps ~deferred ~cut_lanes ~refusals ?private_slots deps
+    make_attempt ~wrap ~member ?offer ?rules ?clock ?limit ?accept ?finish ~replay_cut ~hold_time ~hold_window ~saved:false ~replay ~remember ~refill:true ~steps ~deferred ~cut_lanes ~refusals ?private_slots deps
       ~chain_id ~root_to_raw32 ~limits ~epoch_id
   | Some _ ->
     let captured = ref None in
@@ -2674,7 +2741,7 @@ let build_proposal ?clock ?limit ?accept ?finish ?prepare ?private_slots ?hold_w
         removed := tx :: !removed);
     } in
     let open Lwt.Syntax in
-    let* result = make_attempt ?clock ?limit ?accept ?finish ~replay_cut ~hold_time ~hold_window ~saved:false ~replay ~remember ~refill:true ~steps ~deferred ~cut_lanes ~refusals ?prepare ?private_slots deps
+    let* result = make_attempt ~wrap ~member ?offer ?rules ?clock ?limit ?accept ?finish ~replay_cut ~hold_time ~hold_window ~saved:false ~replay ~remember ~refill:true ~steps ~deferred ~cut_lanes ~refusals ?prepare ?private_slots deps
       ~chain_id ~root_to_raw32 ~limits ~epoch_id in
     match result with
     | None when !steps = 0 && deps.current () ->
@@ -2697,7 +2764,7 @@ let build_proposal ?clock ?limit ?accept ?finish ?prepare ?private_slots ?hold_w
         epoch_id (List.length retained);
       let deps = {deps with staging_txs = (fun ?(circles = true) () ->
         if circles then retained else Circle_refill.without retained)} in
-      let* result = make_attempt ?clock ?limit ?accept ?finish ~replay_cut ~hold_time ~hold_window ~saved:false ~replay ~remember ~refill:false ~steps:(ref 2) ~deferred ~cut_lanes ~refusals
+      let* result = make_attempt ~wrap ~member ?rules ?clock ?limit ?accept ?finish ~replay_cut ~hold_time ~hold_window ~saved:false ~replay ~remember ~refill:false ~steps:(ref 2) ~deferred ~cut_lanes ~refusals
         ?prepare ?private_slots deps
         ~chain_id ~root_to_raw32 ~limits ~epoch_id
       in
@@ -2705,8 +2772,18 @@ let build_proposal ?clock ?limit ?accept ?finish ?prepare ?private_slots ?hold_w
       Lwt.return result
     | _ -> Lwt.return result
 
-let make_proposal ?(clock = fun () -> Int64.to_float (Mtime_clock.elapsed_ns ()) /. 1e9)
-    ?budget ?prepare ?private_slots (deps : make_proposal_deps)
+let publish_priced ~rules ~fees ~member ~current ~publish (block : _ Consensus_bundle_cache.frozen_block) =
+  let module Notes = Octra_core.Tx_outcome.Signed in
+  let ( let* ) = Result.bind in
+  if not (Consensus_bundle_validation.fee_parent (Some rules) (Some fees) block.header)
+  then Error "verification fee parent differs" else
+  let* parts = Notes.split block.receipts_json in
+  let* inputs = Notes.merge ~confirmed:(List.map member block.txs) ~rejections:parts.rejections in
+  let* () = Fees.check_offers fees ~rules inputs in
+  if current () then publish block else Error "proposal is no longer current"
+
+let author ~wrap ~member ?offer ?rules ?fees ?(clock = fun () -> Int64.to_float (Mtime_clock.elapsed_ns ()) /. 1e9)
+    ?budget ?prepare ?private_slots (deps : _ author_deps)
     ~chain_id ~root_to_raw32 ~limits ~epoch_id =
   let budget = match budget with
     | Some budget -> budget
@@ -2720,7 +2797,9 @@ let make_proposal ?(clock = fun () -> Int64.to_float (Mtime_clock.elapsed_ns ())
   let margin = min 1. ((budget -. reserve) /. 10.) in
   let accept () = clock () < started +. (budget -. reserve) /. 2. in
   let finish () = clock () < deadline -. margin in
-  let current () = deps.current () && clock () < deadline in
+  let priced = Fees.matches rules ~chain_id ~epoch:epoch_id fees in
+  let current () = priced && deps.current () && clock () < deadline
+    && Option.fold ~none:true ~some:(fun block -> deps.cached_head () = Some (Fees.parent block)) fees in
   let deps = {deps with current} in
   let module Work = Octra_core.Exec_resource in
   let module Times = Map.Make (String) in
@@ -2784,7 +2863,7 @@ let make_proposal ?(clock = fun () -> Int64.to_float (Mtime_clock.elapsed_ns ())
   let open Lwt.Syntax in
   let* selected = Work.select ~clock ~scale ~record ~running:current (fun () ->
     Lwt.catch (fun () ->
-      build_proposal ~clock ~limit:(min 90. (budget /. 4.)) ~accept ~finish ~replay_cut ~hold_time ~hold_window ?prepare ?private_slots deps
+      build_proposal ~wrap ~member ?offer ?rules ~clock ~limit:(min 90. (budget /. 4.)) ~accept ~finish ~replay_cut ~hold_time ~hold_window ?prepare ?private_slots deps
         ~chain_id ~root_to_raw32 ~limits ~epoch_id) (function
       | Work.Unavailable resource ->
         Octra_log.warn "consensus"
@@ -2798,15 +2877,93 @@ let make_proposal ?(clock = fun () -> Int64.to_float (Mtime_clock.elapsed_ns ())
   | Some (envelope, freeze_key) ->
     if Option.fold ~none:false ~some:(fun key ->
         Option.is_some (deps.frozen_bundle key)) freeze_key then Lwt.return_none else
-    begin
+    let publication = match rules, fees with
+      | Some graph, Some block -> publish_priced ~rules:graph ~fees:block ~member ~current
+          ~publish:deps.publish_bundle envelope.frozen_bundle
+      | _, None when Consensus_bundle_validation.fee_parent rules None envelope.header ->
+        deps.publish_bundle envelope.frozen_bundle
+      | _ -> Error "verification fee parent differs" in
+    match publication with
+    | Error detail ->
+      Octra_log.warn "consensus" "defer proposal reason = publication_refused epoch = %Ld detail = %s" epoch_id detail;
+      Lwt.return_none
+    | Ok () ->
     Option.iter (fun _ ->
       deps.set_proposal envelope.txs envelope.tx_hashes;
       Octra_log.info "consensus"
         "proposing epoch = %Ld txs = %d txid_hi = %Ld"
         epoch_id (List.length envelope.txs) envelope.txid_hi) freeze_key;
-    deps.store_bundle ~proposal_id:envelope.proposal_id ~tx_hashes:envelope.tx_hashes
-      ~txs:envelope.txs ~receipts_json:envelope.receipts_json;
     Option.iter (fun key -> deps.freeze key envelope.frozen_bundle) freeze_key;
     Lwt.return_some Octra_consensus.C_driver.{header = envelope.header;
       tx_hashes = envelope.tx_hashes; parent_commit = envelope.parent_commit}
-    end
+
+let make_proposal ?rules = author ~wrap:Fun.id ~member:exact ?offer:None ?rules
+
+type order_source = {
+  queue : ?circles:bool -> unit -> Transaction.request list;
+  execute : method_preview;
+}
+
+let priced_proposal source rules fees (deps : Transaction.request author_deps) ~chain_id ~root_to_raw32 ~limits ~epoch_id
+    ~current ~prev_ledger_root ~prev_root ~wire_root ~parent_commit ~mode ~ready ~calls ~private_work ~rate ~private_slots ~ordered =
+  let module K = Octra_core in
+  let module M = Proposal_method in
+  let module W = K.Exec_resource in
+  let open Lwt.Syntax in
+  let queue = source.queue () in
+  if not (M.has_order queue) then Lwt.return_none else
+  let eligible = List.filter (fun tx -> deps.admits_tx tx && Result.is_ok (K.Resource_lanes.queue_check ~mode ~rate tx)
+    && Result.is_ok (K.Tx_envelope.check_epoch ~rules ~chain_id ~epoch:epoch_id [tx])) in
+  let plain = eligible (M.ordinary queue) in
+  let plain = if ready <> K.Rule_graph.Active || not (List.exists K.Preverify_worker.snapshot_transition plain) then plain else
+    let previous = Circle_turn.previous ~chain_id ~epoch:epoch_id ~lookup:deps.parent_txs parent_commit in
+    Circle_turn.select ~ordered ~epoch:epoch_id ~previous ~ordinary:(eligible (M.ordinary (source.queue ~circles:false ()))) plain in
+  let available = M.ready_members plain queue in
+  let chosen, _, _ = Proposal_budget.select ?private_work ~limits ~member:Fun.id available in
+  if not (M.has_order chosen) then Lwt.return_none else
+  let* shape = W.interrupt (fun () -> build_preverify ?private_work ?private_slots ~limits
+    ~run_many:(precheck ~calls ?private_work ~rate ~ordered ~run_many:(fun txs ->
+      deps.build_preverify_once ~state_root:prev_ledger_root ~tx_hashes:(List.map Transaction.hash txs) txs))
+    (M.ordinary chosen)) in
+  let txs = M.ready_members shape.txs chosen in
+  if not (current ()) || not (M.has_order txs) || Result.is_error (Fees.check_offers fees ~rules txs) then Lwt.return_none else
+  let preverify = K.Preverify_commit.create ~calls ?private_work ~rate shape.receipts in
+  let proposer = deps.proposer () and stamp = deps.now () in
+  let request = {epoch_id; epoch_ts = stamp; proposal_id = Printf.sprintf "propose-%Ld" epoch_id;
+    expected_prev_root = prev_ledger_root; prev_state_root = prev_root; parent_commit; proposer;
+    validator_pubkeys = deps.validator_pubkeys epoch_id; preverify; txs} in
+  let* result = Lwt.catch (fun () -> source.execute request) (function
+    | W.Exhausted (id, _) ->
+      if current () && List.exists (fun item -> Transaction.request_id item = id) txs then
+        ignore (K.Tx_staging.Preview.send (Hold {head = Int64.pred epoch_id; epoch = epoch_id; hash = id}));
+      Lwt.return_error "Program preview unavailable"
+    | W.Unavailable _ | W.Window_expired _ -> Lwt.return_error "Program preview unavailable"
+    | error -> Lwt.fail error) in
+  if not (current ()) then Lwt.return_none else
+  let assembled =
+    let ( let* ) = Result.bind in
+    let* execution, local = result in
+    let* confirmed, receipts_json = M.authored txs execution local in
+    let members = confirmed_members confirmed and next_txid = deps.next_txid () in
+    let index = preview_eic_root ~epoch_id ~tx_hashes:members.ids ~start_txid:next_txid ~prev_eic_root:(deps.prev_eic_root ()) in
+    let root = K.Epoch_index_commitment.folded_state_root ~ledger_state_root:execution.post_state_root ~epoch_index_root:index in
+    let envelope = build_proposal_envelope ~chain_id ~epoch_id ~prev_state_root:wire_root ~members ~receipts_json
+      ~proposed_state_root:(root_to_raw32 root) ~creator_addr:proposer ~next_txid ~head_txid_hi:(deps.head_txid_hi ()) ~parent_commit ~ts:stamp in
+    let* wire = Consensus_bundle_validation.read_requests ~header:envelope.header
+      (members.ids, List.map Transaction.request_bytes confirmed, receipts_json) in
+    let* () = Consensus_bundle_validation.check_priced rules envelope.header wire in
+    Ok envelope in
+  match assembled with
+  | Ok envelope -> Lwt.return_some envelope
+  | Error reason -> Octra_log.warn "consensus" "event = program_proposal_skipped epoch = %Ld reason = %s" epoch_id reason; Lwt.return_none
+
+let make_member_proposal ?orders ?rules ?fees ?clock ?budget ?prepare ?private_slots deps ~chain_id ~root_to_raw32 ~limits ~epoch_id =
+  let build ?offer () = author ~wrap:exact ~member:Fun.id ?offer ?rules ?fees ?clock ?budget ?prepare ?private_slots deps
+    ~chain_id ~root_to_raw32 ~limits ~epoch_id in
+  match orders, rules, fees with
+  | Some source, Some graph, Some block ->
+    (match Octra_bootstrap.State_sync.method_book rules epoch_id with
+     | Ok (Some _) -> build ~offer:(priced_proposal source graph block deps ~chain_id ~root_to_raw32 ~limits ~epoch_id) ()
+     | Ok None -> build ()
+     | Error reason -> Octra_log.warn "consensus" "event = program_price_unavailable epoch = %Ld reason = %s" epoch_id reason; Lwt.return_none)
+  | _ -> build ()

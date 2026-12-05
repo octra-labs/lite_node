@@ -21,7 +21,7 @@ type index_plan = {
 val index_plan :
   next_txid:int64 ->
   confirmed_count:int ->
-  confirmed_txs:Octra_core.Transaction.t list ->
+  confirmed_txs:Octra_core.Transaction.request list ->
   epoch_id:int ->
   Octra_core.Head_manifest.t option ->
   index_plan
@@ -53,15 +53,15 @@ val wal_entry :
   irmin_last_epoch_before:int ->
   Octra_core.Wal.entry
 
-type boundary_log = {
+type parent_log = {
   level : [ `Info | `Warn ];
   line : string;
 }
 
-type commit_boundary = {
-  boundary : Octra_core.Epoch_boundary.plan;
+type parent_check = {
+  parent : Octra_core.Epoch_parent.plan;
   irmin_last_before : int;
-  log : boundary_log option;
+  log : parent_log option;
 }
 
 type rollback_head = Octra_core.Head_manifest.t
@@ -96,14 +96,14 @@ type prepare_input = {
   finalized_at : float;
   pre_state_hash : string;
   confirmed_count : int;
-  confirmed_txs : Octra_core.Transaction.t list;
+  confirmed_txs : Octra_core.Transaction.request list;
 }
 
 type prepared_commit = {
   head_before_commit : Octra_core.Head_manifest.t option;
-  boundary : Octra_core.Epoch_boundary.plan;
+  parent : Octra_core.Epoch_parent.plan;
   irmin_last_before : int;
-  log : boundary_log option;
+  log : parent_log option;
   finalized_at : float;
   commit_id : string;
   index : index_plan;
@@ -188,29 +188,30 @@ type commit_request = {
   epoch_receipts_json : string list;
   commit_id : string;
   prev_generation : int;
+  prior_epoch : int;
   planned_txid_hi : int64;
   epoch_index_hash : string;
   epoch_index_root : string;
   progress : commit_progress;
 }
 
-val boundary_log :
+val parent_log :
   pre_state_hash:string ->
   irmin_last_before_meta:int ->
   head_before_commit:Octra_core.Head_manifest.t option ->
-  Octra_core.Epoch_boundary.plan ->
-  boundary_log option
+  Octra_core.Epoch_parent.plan ->
+  parent_log option
 
-val commit_boundary :
+val parent_check :
   commit_epoch:int ->
   pre_state_hash:string ->
   irmin_last_before_meta:int ->
   head_before_commit:Octra_core.Head_manifest.t option ->
-  commit_boundary
+  parent_check
 
 val rollback_plan :
   commit_epoch:int ->
-  boundary:Octra_core.Epoch_boundary.plan ->
+  parent:Octra_core.Epoch_parent.plan ->
   Octra_core.Head_manifest.t option ->
   rollback_plan
 

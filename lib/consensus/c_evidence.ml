@@ -64,11 +64,11 @@ let encode_vote_conflict evidence =
 let decode_vote_conflict payload =
   Octra_net.Oce1.decode (fun cursor ->
     let first =
-      Octra_net.Oce1.get_string_bounded ~max:max_vote_bytes cursor
+      Octra_net.Oce1.get_string_limited ~max:max_vote_bytes cursor
       |> C_codec.decode_vote
     in
     let second =
-      Octra_net.Oce1.get_string_bounded ~max:max_vote_bytes cursor
+      Octra_net.Oce1.get_string_limited ~max:max_vote_bytes cursor
       |> C_codec.decode_vote
     in
     match vote_conflict first second with

@@ -20,13 +20,14 @@ namespace bp {
 
 inline constexpr size_t BP_MAX_VECTOR_SIZE = static_cast<size_t>(1) << 20;
 
-template<class F, class Launch>
+template<size_t ceiling = 4, class F, class Launch>
 inline void generator_run(size_t first, size_t last, F worker, Launch launch) {
+    static_assert(ceiling > 0 && ceiling <= 8);
     if (last < first || last > BP_MAX_VECTOR_SIZE)
         throw std::runtime_error("pvac: generator interval rejected");
     if (first == last) return;
     const size_t count = last - first;
-    const size_t lanes = std::min({size_t{4},
+    const size_t lanes = std::min({ceiling,
         std::max(size_t{1}, size_t{std::thread::hardware_concurrency()}),
         std::max(size_t{1}, count / 4096)});
     if (lanes == 1) {
@@ -56,13 +57,13 @@ inline void generator_run(size_t first, size_t last, F worker, Launch launch) {
         if (error) std::rethrow_exception(error);
 }
 
-template<class F>
+template<size_t ceiling = 4, class F>
 inline void generator_run(size_t first, size_t last, F worker) {
-    generator_run(first, last, worker,
+    generator_run<ceiling>(first, last, worker,
         [](auto task) { return std::thread(std::move(task)); });
 }
 
-inline RistrettoPoint hash_to_ristretto_point(const char* domain, uint64_t index) {
+inline ExtPoint generator_map(const char* domain, uint64_t index) {
 
     Sha256 h;
     h.init();
@@ -99,13 +100,16 @@ inline RistrettoPoint hash_to_ristretto_point(const char* domain, uint64_t index
     Fe25519 w2 = fe_sub(fe_one(), fe_sq(s_result));
     Fe25519 w3 = fe_add(fe_one(), fe_sq(s_result));
 
-    ExtPoint P = {
+    return {
         fe_mul(w0, w3),
         fe_mul(w2, w1),
         fe_mul(w1, w3),
         fe_mul(w0, w2)
     };
-    return rist_encode(P);
+}
+
+inline RistrettoPoint hash_to_ristretto_point(const char* domain, uint64_t index) {
+    return rist_encode(generator_map(domain, index));
 }
 
 class GeneratorTable {
@@ -120,18 +124,23 @@ class GeneratorTable {
             throw std::runtime_error("pvac: generator table shape rejected");
         if (G_.size() >= n) return;
         size_t old = G_.size();
-        auto next_G = G_;
-        auto next_H = H_;
-        next_G.resize(n);
-        next_H.resize(n);
-        generator_run(old, n, [&](size_t from, size_t to) {
-            for (size_t i = from; i < to; ++i) {
-                next_G[i] = hash_to_ristretto_point("pvac.bp.gen.G", i);
-                next_H[i] = hash_to_ristretto_point("pvac.bp.gen.H", i);
-            }
-        });
-        G_.swap(next_G);
-        H_.swap(next_H);
+        const auto room = std::max(n, std::min(2 * old, BP_MAX_VECTOR_SIZE));
+        if (G_.capacity() < n) G_.reserve(room);
+        if (H_.capacity() < n) H_.reserve(room);
+        try {
+            G_.resize(n);
+            H_.resize(n);
+            generator_run(old, n, [&](size_t from, size_t to) {
+                for (size_t i = from; i < to; ++i) {
+                    G_[i] = hash_to_ristretto_point("pvac.bp.gen.G", i);
+                    H_[i] = hash_to_ristretto_point("pvac.bp.gen.H", i);
+                }
+            });
+        } catch (...) {
+            G_.resize(old);
+            H_.resize(old);
+            throw;
+        }
     }
 
 public:

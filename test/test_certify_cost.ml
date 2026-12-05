@@ -83,7 +83,7 @@ let components folder sample =
       "passed", `Bool true])
 
 let vm folder sample =
-  let module VM = V.Contract_vm in
+  let module VM = V.Program_vm in
   let raw = input folder sample "key" in
   let ct = input folder sample "cipher" in
   let proof = input folder sample "proof" in

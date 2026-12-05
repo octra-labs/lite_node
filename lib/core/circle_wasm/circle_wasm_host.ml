@@ -73,6 +73,8 @@ type exec_result = {
   error : string option;
 }
 
+exception Check_receipt_mismatch
+
 type exec_error =
   | Rejected of string
   | Refused of string * Circle_hfhe_transcript.entry list
@@ -127,14 +129,14 @@ let decode_b64_field name = function
   | _ ->
     Error (Printf.sprintf "invalid %s encoding" name)
 
-let read_process_json ?(optional = false) ?call payload =
+let read_process_json ?(optional = false) ?check ?call payload =
   Circle_wasm_hfhe_backend.ensure_registered ();
   let isolated = match payload with
     | `Assoc fields -> List.assoc_opt "stable_errors" fields = Some (`Bool true)
       && (Option.is_some call || List.assoc_opt "execution_profile" fields = Some (`String "standard"))
     | _ -> false in
-  let* native = if isolated then
-    Circle_wasm_worker.run ~optional ?call:(Option.map (fun call raw ->
+  let* native = if isolated || Option.is_some check then
+    Circle_wasm_worker.run_checked ~optional ~check ?call:(Option.map (fun call raw ->
       let* response = call (Yojson.Safe.from_string raw) in
       Lwt.return (Yojson.Safe.to_string response)) call) (Yojson.Safe.to_string payload)
   else match call with
@@ -668,7 +670,7 @@ let input_receipt_bytes =
   |> Yojson.Safe.to_string
   |> String.length
 
-let rec execute_with_profile
+let rec execute_profile ~check
     ~table_mode
     ~code_mode
     ~memory_bytes
@@ -742,6 +744,9 @@ let rec execute_with_profile
       | None -> fields | Some bytes -> ("memory_bytes", `Int bytes) :: fields in
     let fields = match guest_bytes with
       | None -> fields | Some bytes -> ("guest_bytes", `Int bytes) :: fields in
+    let fields = match check with
+      | None -> fields
+      | Some (work, _) -> ("check_work", `Int work) :: fields in
     let fields = if keyed then ("proof_key", `Bool true) :: fields else fields in
     `Assoc (table_fields ~code_mode table_mode (inspect_fields inspect_mode (match proof_mode with
       | Rule_graph.Prior -> fields
@@ -768,8 +773,8 @@ let rec execute_with_profile
         | Some _ -> Ok ()
         | None -> Error "input too large"
       end in
-  let isolated = table_mode = Rule_graph.Active
-    && (execution_profile = Standard || Option.is_some call) in
+  let isolated = Option.is_some check || (table_mode = Rule_graph.Active
+    && (execution_profile = Standard || Option.is_some call)) in
   let initial_allow_code_cache_only = not isolated && code_seeded code_key in
   let initial_allow_cache_only =
     match storage_cache_key with
@@ -816,7 +821,7 @@ let rec execute_with_profile
     let payload = payload
       ~code:(if use_code_cache_only then `Null else `String code_b64)
       ~storage:storage_json ~storage_key:storage_cache_key_json ~hfhe_mode in
-    let* json_result = read_process_json ~optional:is_view ?call payload in
+    let* json_result = read_process_json ~optional:is_view ?check:(Option.map snd check) ?call payload in
     match json_result with
     | Error (Rejected e)
       when use_code_cache_only
@@ -852,8 +857,16 @@ let rec execute_with_profile
 
 and decode_execution ~storage_tbl json_result =
   match json_result with
+  | Ok (`Assoc ["check_receipt_mismatch", `Bool true]) -> Lwt.fail Check_receipt_mismatch
   | Error e ->
     Lwt.return (Error e)
+  | Ok (`Assoc fields) when List.mem_assoc "check_refusal" fields ->
+    (match List.assoc_opt "check_refusal" fields, List.assoc_opt "hfhe_receipt_entries" fields with
+    | Some (`String reason), Some raw ->
+      (match Circle_hfhe_transcript.entries_of_json raw with
+      | Ok entries -> Lwt.return_error (Refused (reason, entries))
+      | Error why -> Lwt.return_error (Unavailable why))
+    | _ -> Lwt.return_error (Unavailable "circle check refusal differs"))
   | Ok (`Assoc fields) ->
     begin
       match List.assoc_opt "unavailable" fields with
@@ -981,6 +994,8 @@ type replay_step = {
   guest : int;
 }
 
+let execute_with_profile = execute_profile ~check:None
+
 let replay_compute ~code_mode ~table_mode ~code_b64 ~cache_key ~root ~entries ~bytes ~scope ~caller ~address steps =
   let refused reason = Lwt.return_error (Rejected reason) in
   if steps = [] || List.length steps > 64 then refused "compute replay step count"
@@ -1038,7 +1053,7 @@ let replay_compute ~code_mode ~table_mode ~code_b64 ~cache_key ~root ~entries ~b
           decode [] replies
         | Ok _ -> Lwt.return_error (Unavailable "compute replay response differs")
 
-let execute
+let execute_checked ~check
     ~table_mode
     ~inspect_mode
     ~proof_mode
@@ -1064,7 +1079,7 @@ let execute
     ~fuel_limit
     ~is_view
     ~update_policy =
-  execute_with_profile
+  execute_profile ~check
     ~table_mode
     ~code_mode:table_mode
     ~memory_bytes:None
@@ -1096,6 +1111,8 @@ let execute
     ~execution_profile:Standard
     ~is_view
     ~update_policy
+
+let execute = execute_checked ~check:None
 
 let execute_compute_with_storage_inner
     ~table_mode

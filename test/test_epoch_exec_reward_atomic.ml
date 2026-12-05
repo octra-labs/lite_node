@@ -110,6 +110,9 @@ let fold standard_mode =
     fhe_work = Octra_core.Rule_graph.Prior;
     proof_exec = Octra_core.Rule_graph.Prior;
     proof_key = Octra_core.Rule_graph.Prior;
+    registered = false;
+    slots = false;
+    scalar_work = None;
     vm_bytes = Octra_core.Rule_graph.Prior;
     program_records = Octra_core.Rule_graph.Prior;
     duty_marks = Octra_core.Rule_graph.Prior;
@@ -121,6 +124,7 @@ let fold standard_mode =
     profile_start = 1_500_000L;
     parent = None;
     members = ["octNew"];
+    terms = None;
   }
 
 let test_standard_gate () =
@@ -138,7 +142,7 @@ let test_standard_gate () =
     (X.std_value active ["octOld"] ["octNew"] = ["octNew"])
 
 let plan () =
-  X.build_reward_plan
+  Archive_terms.plan
     ~fee_burn_active:false
     ~supply_retired:Z.zero
     ~validator_count:1
@@ -162,7 +166,7 @@ let test_reward_plan () =
        "reward:18198732:10000:7:10");
   let max = Octra_core.Denomination.max_supply in
   let final =
-    X.build_reward_plan
+    Archive_terms.plan
       ~fee_burn_active:false
       ~supply_retired:Z.zero
       ~validator_count:3
@@ -173,9 +177,9 @@ let test_reward_plan () =
   in
   expect "final mint exact" (Z.equal final.X.base_reward (Z.of_int 7));
   expect "final pool empty" (Z.equal final.new_emission_remaining Z.zero);
-  expect "hard cap exact" (Z.equal final.new_total_supply max);
+  expect "hard cap exact" (Z.equal (Option.get final.new_total_supply) max);
   let suffix =
-    X.build_reward_plan
+    Archive_terms.plan
       ~fee_burn_active:false
       ~supply_retired:Z.zero
       ~validator_count:3
@@ -185,7 +189,7 @@ let test_reward_plan () =
     |> expect_ok "fee suffix"
   in
   expect "fee suffix has no mint" (Z.equal suffix.base_reward Z.zero);
-  expect "fee suffix preserves supply" (Z.equal suffix.new_total_supply max);
+  expect "fee suffix preserves supply" (Z.equal (Option.get suffix.new_total_supply) max);
   expect "fee suffix redistributes fees" (Z.equal suffix.total_reward (Z.of_int 5));
   expect "distribution exact"
     (Z.equal
@@ -193,7 +197,7 @@ let test_reward_plan () =
           (Z.mul suffix.each_validator (Z.of_int 3)))
        suffix.total_reward);
   expect "pool above headroom rejected"
-    (match X.build_reward_plan
+    (match Archive_terms.plan
        ~fee_burn_active:false
        ~supply_retired:Z.zero
        ~validator_count:1
@@ -203,7 +207,7 @@ let test_reward_plan () =
      | Error _ -> true
      | Ok _ -> false);
   expect "negative fees rejected"
-    (match X.build_reward_plan
+    (match Archive_terms.plan
        ~fee_burn_active:false
        ~supply_retired:Z.zero
        ~validator_count:1
@@ -213,7 +217,7 @@ let test_reward_plan () =
      | Error _ -> true
      | Ok _ -> false);
   expect "empty validator set rejected"
-    (match X.build_reward_plan
+    (match Archive_terms.plan
        ~fee_burn_active:false
        ~supply_retired:Z.zero
        ~validator_count:0
@@ -279,6 +283,24 @@ let test_weighted_reward_credits () =
   expect "weighted proposer amount" (first.amount = Z.of_int 93);
   expect "weighted validator amount"
     (not second.proposer && second.validator && second.amount = Z.of_int 7)
+
+let test_timed_footer_voters () =
+  let module Finalize = Octra_node_runtime.Consensus_epoch_apply_finalize in
+  let member = C.{address = "octA"; pubkey = String.make 32 'a'} in
+  let set = C.make_validator_set [member] in
+  let epoch_id = env.X.epoch_id in
+  let keys = F.voting_pubkeys ~epoch_id (Some (epoch_id, set)) in
+  expect "finish keys come from voting set" (keys = [member.address, Base64.encode_exn member.pubkey]);
+  with_store (fun store ->
+    let deps = Finalize.{store; ledger = L.create store; get_meta = (fun _ -> None)} in
+    let refuse voting_set reason =
+      let effects = Finalize.node_effects ?voting_set deps in
+      match Lwt_main.run (effects.timed env []) with
+      | exception Failure actual -> expect "timed footer rejection" (actual = reason)
+      | _ -> fail "timed footer accepted invalid voters" in
+    refuse None "epoch voting set is missing";
+    refuse (Some (epoch_id - 1, set)) "epoch voting set height differs";
+    refuse (Some (epoch_id, set)) "epoch voting set members differ")
 
 let test_reward_finality_binding () =
   let standard_epoch = 1_500_000L in
@@ -598,7 +620,7 @@ let test_consensus_cutover () =
   expect "wire switch runs once"
     (not (P.switch_after ~chain_id ~applied_epoch:1_500_000));
   let no_swarm =
-    F.switch_profile
+    F.switch_profile None
       ~swarm:None
       ~chain_id
       ~epoch:1_500_000
@@ -614,7 +636,7 @@ let test_consensus_cutover () =
        (P.hash ~chain_id:"octra-mainnet" ~epoch:max_int getenv));
   let switched = ref [] in
   let run applied_epoch =
-    F.cutover
+    F.cutover None
       ~switch:(fun epoch ->
         switched := epoch :: !switched;
         Lwt.return_unit)
@@ -631,7 +653,7 @@ let test_consensus_cutover () =
 let test_integer_work_gate () =
   with_store (fun store ->
     let make proof_mode =
-      VM.make_live_contract_ctx
+      VM.make_live_program_ctx ~rules:None
         {
           value_journal =
             Octra_vm.Value_journal.create ~balance:(fun _ -> Z.zero);
@@ -657,9 +679,9 @@ let test_integer_work_gate () =
     let prior = make Octra_core.Rule_graph.Prior in
     let active = make Octra_core.Rule_graph.Active in
     expect "prior integer work mode"
-      (prior.Octra_vm.Contract_vm.int_work = Octra_vm.Int_work.Prior);
+      (prior.Octra_vm.Program_vm.int_work = Octra_vm.Int_work.Prior);
     expect "active integer work mode"
-      (active.Octra_vm.Contract_vm.int_work = Octra_vm.Int_work.Active))
+      (active.Octra_vm.Program_vm.int_work = Octra_vm.Int_work.Active))
 
 let test_epoch_serialization () =
   let visibility = V.create () in
@@ -761,8 +783,8 @@ let test_upgrade_ready_refresh () =
 
 let test_reward_properties () =
   let max = Octra_core.Denomination.max_supply in
-  let divisor = X.emission_divisor in
-  let floor = X.emission_floor in
+  let divisor = Archive_terms.divisor in
+  let floor = Archive_terms.floor in
   let threshold = Z.mul divisor floor in
   let remaining_values = [
     Z.zero;
@@ -787,7 +809,7 @@ let test_reward_properties () =
          (fun validator_count ->
             let fees = Z.of_int (validator_count * 17 + 3) in
             let plan =
-              X.build_reward_plan
+              Archive_terms.plan
                 ~fee_burn_active:false
                 ~supply_retired:Z.zero
                 ~validator_count
@@ -805,7 +827,7 @@ let test_reward_properties () =
               (not (Z.equal remaining Z.zero) || Z.equal plan.base_reward Z.zero);
             expect "reserve conserved"
               (Z.equal
-                 (Z.add plan.new_total_supply plan.new_emission_remaining)
+                 (Z.add (Option.get plan.new_total_supply) plan.new_emission_remaining)
                  (Z.add supply remaining));
             expect "reward total exact"
               (Z.equal plan.total_reward (Z.add plan.base_reward fees));
@@ -836,7 +858,7 @@ let test_fee_burn_parity () =
   let first = List.hd plans in
   expect "fee burn exact" (Z.equal first.X.fees_burned (Z.of_int 5));
   expect "fee reward exact" (Z.equal first.fees_rewarded (Z.of_int 20));
-  expect "net supply exact" (Z.equal first.new_total_supply (Z.of_int 95));
+  expect "net supply exact" (Z.equal (Option.get first.new_total_supply) (Z.of_int 95));
   expect "retired supply exact"
     (Z.equal
        first.new_supply_retired
@@ -1033,7 +1055,7 @@ let test_guard_allows_inactive_epoch () =
 let run_security_curve_epoch () =
   with_store (fun store ->
     let ledger = L.create store in
-    let reserve = Z.of_int ES.duration_epochs in
+    let reserve = Z.of_int Archive_terms.duration in
     expect "curve account added"
       (L.add_account ledger env.X.proposer_addr (Z.of_int 100) = Ok ());
     Lwt_main.run (L.flush_dirty_lwt ledger);
@@ -1043,7 +1065,7 @@ let run_security_curve_epoch () =
     let backend =
       X.make_live_backend
         ~emission_policy:E.Allow
-        ~emission_schedule:(ES.Security_curve { activation_epoch = env.epoch_id })
+        ~emission_schedule:(Archive_terms.schedule env.epoch_id)
         store
         ledger
     in
@@ -1072,16 +1094,16 @@ let test_security_curve_epoch_parity () =
   expect "curve activation persisted"
     (activation = Some (string_of_int env.epoch_id));
   expect "curve initial persisted"
-    (initial = Some (string_of_int ES.duration_epochs));
+    (initial = Some (string_of_int Archive_terms.duration));
   expect "curve reserve decremented"
-    (remaining = Some (string_of_int (ES.duration_epochs - 1)))
+    (remaining = Some (string_of_int (Archive_terms.duration - 1)))
 
 let run_zero_reserve_cutover () =
   with_store (fun store ->
     let ledger = L.create store in
     let reserve =
       Z.add
-        (Z.mul (Z.of_int ES.duration_epochs) (Z.of_int 3))
+        (Z.mul (Z.of_int Archive_terms.duration) (Z.of_int 3))
         (Z.of_int 7)
     in
     let total =
@@ -1095,7 +1117,7 @@ let run_zero_reserve_cutover () =
     let backend =
       X.make_live_backend
         ~emission_policy:E.Allow
-        ~emission_schedule:(ES.Security_curve { activation_epoch = env.epoch_id })
+        ~emission_schedule:(Archive_terms.schedule env.epoch_id)
         store
         ledger
     in
@@ -1235,7 +1257,7 @@ let execution_base store epoch =
   ])
 
 let execution_backend store ledger =
-  X.make_live_backend ~emission_policy:E.Guard ~emission_schedule:ES.Inactive
+  X.make_live_backend ~emission_policy:E.Guard ~emission_schedule:ES.inactive
     ~execution_profile:profile_at store ledger
 
 let test_execution_codec () =
@@ -1335,7 +1357,7 @@ let test_execution_refusal () =
       ~txs:[atomic_tx 1] ~process_tx:(fun ~backend:_ ~env:_ _ ->
         incr calls; Lwt.return_ok (X.Confirmed Z.zero))) in
     expect "execution refused after transaction" (result = Error error && !calls = 0);
-    let plan = X.build_reward_plan ~fee_burn_active:false ~supply_retired:Z.zero
+    let plan = Archive_terms.plan ~fee_burn_active:false ~supply_retired:Z.zero
       ~validator_count:1 ~emission_remaining:Z.zero ~confirmed_fees:(Z.of_int 10)
       ~prev_supply:(Z.of_int 100) |> expect_ok "execution refusal reward" in
     let refused = Lwt_main.run (Lwt.catch (fun () ->
@@ -1370,7 +1392,7 @@ let test_execution_chain () =
     expect "execution activation state rejected" (check 4 = Ok ());
     expect "execution root omitted marker" (Lwt_main.run (S.state_hash store) = first.X.post_state_root);
     let head = Lwt_main.run (S.Store.Head.find store.S.store) |> Option.get in
-    let zero = X.build_reward_plan ~fee_burn_active:false ~supply_retired:Z.zero
+    let zero = Archive_terms.plan ~fee_burn_active:false ~supply_retired:Z.zero
       ~validator_count:1 ~emission_remaining:Z.zero ~confirmed_fees:Z.zero
       ~prev_supply:Z.zero |> expect_ok "execution zero reward" in
     Lwt_main.run (S.begin_epoch_batch store);
@@ -1383,7 +1405,7 @@ let test_execution_chain () =
       (Lwt_main.run (S.state_hash store) = first.post_state_root);
     S.abort_epoch_batch store;
     expect "execution abort kept marker" (check 4 = Ok ());
-    let old = X.make_live_backend ~emission_policy:E.Guard ~emission_schedule:ES.Inactive store ledger in
+    let old = X.make_live_backend ~emission_policy:E.Guard ~emission_schedule:ES.inactive store ledger in
     ignore (run old 5 |> expect_ok "execution old binary advance");
     expect "execution old binary stamped marker"
       (Lwt_main.run (S.get_meta store X.execution_meta_key) = Some (execution_marker 4 '\001'));
@@ -1408,12 +1430,12 @@ let test_execution_parity () =
       ~proof_mode:Octra_core.Rule_graph.Prior ~fold:X.prior_fold
       ~epoch_id:4 ~proposal_id:"execution-preview"
       (fun backend -> X.run ~backend:{backend with X.execution_profile = profile;
-        emission_policy = E.Guard; emission_schedule = ES.Inactive}
+        emission_policy = E.Guard; emission_schedule = ES.inactive}
         ~env ~txs:[] ~process_tx:(fun ~backend:_ ~env:_ _ -> Lwt.return_ok Z.zero))
       |> Lwt_main.run |> expect_ok "execution preview" in
     expect "execution preview changed live root" (Lwt_main.run (S.state_hash store) = base);
     expect "execution preview leaked marker" (Lwt_main.run (S.get_meta store X.execution_meta_key) = None);
-    let backend = X.make_live_backend ~emission_policy:E.Guard ~emission_schedule:ES.Inactive
+    let backend = X.make_live_backend ~emission_policy:E.Guard ~emission_schedule:ES.inactive
       ~execution_profile:profile store ledger in
     let applied = run_empty_epoch backend |> expect_ok "execution live" in
     expect "execution preview root differs" (result.X.post_state_root = applied.X.post_state_root);
@@ -1442,7 +1464,7 @@ let test_execution_capture () =
     let hash = ref (String.make 32 '\002') in
     let profile ~chain_id ~epoch =
       if epoch = 5 then Some !hash else profile_at ~chain_id ~epoch in
-    let backend = X.make_live_backend ~emission_policy:E.Guard ~emission_schedule:ES.Inactive
+    let backend = X.make_live_backend ~emission_policy:E.Guard ~emission_schedule:ES.inactive
       ~sender_key_activation_epoch:max_int ~execution_profile:profile store ledger in
     let result = X.run_core ~reward:None ~preverify:None ~backend
       ~env:{env with X.epoch_id = 5} ~txs:[atomic_tx 1]
@@ -1479,9 +1501,12 @@ let test_sender_key_activation () =
   expect "sender key active" (run 4 4 = Some "pub")
 
 let test_sender_key_preview_parity () =
-  with_env "OCTRA_EMISSION_GUARD" "1" (fun () ->
-    with_env "OCTRA_LEGACY_TOTAL_SUPPLY_RAW" "100" (fun () ->
-      with_env K.env_name "4" (fun () ->
+  let run epoch local assigned expected =
+    let env = {env with X.epoch_id = epoch} in
+    let private_result_policy = Option.map (fun activation_epoch ->
+      Octra_core.Private_result_policy.for_epoch ~activation_epoch) assigned in
+    with_env "OCTRA_EMISSION_GUARD" "1" (fun () ->
+      with_env K.env_name local (fun () ->
         with_store (fun store ->
           let ledger = L.create store in
           expect "preview sender account added"
@@ -1490,6 +1515,7 @@ let test_sender_key_preview_parity () =
           let tx = atomic_tx 1 in
           let preview =
             Octra_core.State_preview.with_preview
+              ?private_result_policy
               ~base_store:store
               ~base_ledger:ledger
               ~proof_mode:Octra_core.Rule_graph.Prior
@@ -1511,7 +1537,7 @@ let test_sender_key_preview_parity () =
             ((L.find ledger env.X.proposer_addr).L.public_key = None);
           let applied =
             X.run
-              ~backend:(atomic_backend ~sender_key_activation_epoch:4 store ledger)
+              ~backend:(X.make_live_backend ?private_result_policy store ledger)
               ~env
               ~txs:[tx]
               ~process_tx:X.process_standard_tx
@@ -1521,7 +1547,11 @@ let test_sender_key_preview_parity () =
           expect "sender key preview root parity"
             (preview.X.post_state_root = applied.X.post_state_root);
           expect "live sender key persisted"
-            ((L.find ledger env.X.proposer_addr).L.public_key = Some "pub")))))
+            ((L.find ledger env.X.proposer_addr).L.public_key = expected)))) in
+  with_env "OCTRA_LEGACY_TOTAL_SUPPLY_RAW" "100" (fun () ->
+    run 3 "0" (Some 4) None;
+    run 4 "100" (Some 4) (Some "pub");
+    run 4 "4" None (Some "pub"))
 
 let test_preview_clean_ledger () =
   with_store (fun store ->
@@ -1549,6 +1579,10 @@ let test_preview_clean_ledger () =
       (result = Error "ledger clone requires flushed accounts"))
 
 let test_sender_key_policy () =
+  expect "two sender key policies accepted" (try
+    ignore (K.resolve ~activation_epoch:0 (Some (fun _ -> Octra_core.Private_result_policy.Legacy)) 4);
+    false
+  with Invalid_argument reason -> reason = "sender key policy supplied twice");
   expect "sender key activation absent"
     (K.activation_epoch_of (fun _ -> None) = Ok (Some 0));
   expect "sender key activation valid"
@@ -2154,7 +2188,7 @@ let check_burn_values reward plan expected =
     reward.X.validators expected;
   expect "burn net conservation" (X.sum_reward_credits credits = plan.X.total_reward);
   expect "burn envelope differs"
-    (Z.add plan.new_total_supply (Z.add plan.new_emission_remaining plan.new_supply_retired)
+    (Z.add (Option.get plan.new_total_supply) (Z.add plan.new_emission_remaining plan.new_supply_retired)
       = Octra_core.Denomination.max_supply)
 
 let test_burn_shares () =
@@ -2171,7 +2205,7 @@ let test_burn_shares () =
       (plan.each_validator = raw.each_validator && plan.remainder = raw.remainder
        && plan.proposer_total = raw.proposer_total);
     expect "burn reserve changed" (plan.new_emission_remaining = raw.new_emission_remaining);
-    expect "burn supply differs" (plan.new_total_supply = Z.of_int (1093 - burned));
+    expect "burn supply differs" ((Option.get plan.new_total_supply) = Z.of_int (1093 - burned));
     check_burn_values reward plan expected;
     expect "burn checked credits differ"
       (X.reward_credits_at ~chain_id ~epoch_id ~registry ~reward plan = X.reward_credits reward plan))
@@ -2213,7 +2247,7 @@ let test_burn_dust () =
   let plan = X.prepare_reward_plan ~chain_id ~epoch_id ~registry:(burn_registry epoch_id addresses)
     ~reward (burn_plan ~base:0 ~fees:37) |> expect_ok "burn fee only" in
   expect "burn fee only amount differs" (plan.reward_burned = Z.of_int 30);
-  expect "burn fee only supply differs" (plan.new_total_supply = Z.of_int 963);
+  expect "burn fee only supply differs" ((Option.get plan.new_total_supply) = Z.of_int 963);
   check_burn_values reward plan [0; 0; 0; 0]
 
 let burn_signer () =
@@ -2230,7 +2264,7 @@ let seed_burn ?(durable = false) store ledger registry =
   expect "burn payer added" (L.add_account_with_pubkey ledger payer (Z.of_int 1000) public = Ok ());
   Lwt_main.run (L.flush_dirty_lwt ledger);
   set "total_supply" "1000";
-  set "emission_remaining" (string_of_int ES.duration_epochs);
+  set "emission_remaining" (string_of_int Archive_terms.duration);
   Option.iter (set Octra_core.Validator_registry.meta_key) registry;
   if durable then begin
     let _, _, reward = burn_inputs () in
@@ -2239,10 +2273,10 @@ let seed_burn ?(durable = false) store ledger registry =
 
 let burn_backend store ledger epoch_id =
   X.make_live_backend ~emission_policy:E.Allow
-    ~emission_schedule:(ES.Security_curve {activation_epoch = epoch_id})
+    ~emission_schedule:(Archive_terms.schedule epoch_id)
     ~validator_policy:Octra_core.Validator_policy.Inactive store ledger
 
-let apply_burn_node backend (reward : X.reward_attribution) epoch_id =
+let burn_node_footer ~chain_id backend (reward : X.reward_attribution) epoch_id =
   let module Footer = Octra_node_runtime.Consensus_epoch_apply_footer in
   let open Lwt.Syntax in
   let values = Hashtbl.create 12 in
@@ -2260,17 +2294,65 @@ let apply_burn_node backend (reward : X.reward_attribution) epoch_id =
     public_supply = backend.ops.total_supply;
     apply_footer = (fun env reward plan -> X.apply_epoch_footer_with_reward ~backend ~env ~reward ~plan);
     log = (fun _ -> ())} in
-  let request = Footer.{chain_id = "octra-devnet-9871-cluster"; epoch_id; epoch_ts = 40.;
+  let request = Footer.{chain_id; epoch_id; epoch_ts = 40.;
     proposer_addr = reward.X.proposer_addr; validator_pubkeys = []; reward;
     ready_state_root_at = (fun _ -> Lwt.return_none); ready_max_lag = -1;
     confirmed_fees = Z.of_int 37; short = Fun.id} in
-  let* result = Footer.run_node deps request in
+  Footer.run_node deps request
+
+let apply_burn_node backend reward epoch_id =
+  let open Lwt.Syntax in
+  let* result = burn_node_footer ~chain_id:"octra-devnet-9871-cluster" backend reward epoch_id in
   expect "burn node net plan differs"
     (result.plan.reward_burned = Z.of_int 25 && result.plan.total_reward = Z.of_int 6);
   expect "burn node exposed excluded recipient"
     (List.for_all (fun (recipient : Octra_core.Epochlog.reward_recipient) ->
       recipient.reward_addr <> reward.proposer_addr) result.reward_recipients);
   Lwt.return_unit
+
+let test_mainnet_curve () =
+  let chain_id = "octra-mainnet" in
+  let reason = "mainnet rejects epoch-based emission" in
+  let _, _, reward = burn_inputs () in
+  let env = {env with X.chain_id; proposer_addr = reward.X.proposer_addr;
+    validator_addrs = X.reward_addresses reward} in
+  let empty backend = Lwt_main.run (X.run_core ~reward:(Some reward) ~preverify:None ~backend ~env ~txs:[]
+    ~process_tx:(fun ~backend:_ ~env:_ _ -> fail "empty epoch executed transaction")) in
+  with_env "OCTRA_EMISSION_ACTIVATION_EPOCH" "" (fun () ->
+    with_store (fun store ->
+      let ledger = L.create store in
+      seed_burn store ledger None;
+      let backend = X.make_live_backend ~emission_policy:E.Allow store ledger in
+      ignore (expect_ok "empty mainnet epoch" (empty backend));
+      let read key = Lwt_main.run (S.get_meta store key) in
+      expect "empty epoch issued funds" (read "total_supply" = Some "1000"
+        && read "emission_remaining" = Some (string_of_int Archive_terms.duration)
+        && L.get_total_supply ledger = Z.of_int 1000)));
+  with_env "OCTRA_EMISSION_ACTIVATION_EPOCH" (string_of_int env.epoch_id) (fun () ->
+    with_store (fun store ->
+      let ledger = L.create store in
+      seed_burn store ledger None;
+      let backend = X.make_live_backend ~emission_policy:E.Allow store ledger in
+      expect "curve input was not selected" (ES.activation_epoch backend.emission_schedule = Some env.epoch_id);
+      let root () = Lwt_main.run (S.state_hash store) in
+      let before = root () in
+      (match empty backend with
+        | Ok _ -> fail "mainnet epoch accepted old issuance"
+        | Error why -> expect "unexpected epoch refusal" (why = reason));
+      expect "refused epoch changed state" (root () = before);
+      let footer = Lwt_main.run (Lwt.catch
+        (fun () -> Lwt.map Result.ok (burn_node_footer ~chain_id backend reward env.epoch_id))
+        (function Failure why -> Lwt.return_error why | exn -> Lwt.fail exn)) in
+      (match footer with
+        | Ok _ -> fail "mainnet footer accepted old issuance"
+        | Error why -> expect "unexpected footer refusal" (why = reason));
+      expect "refused footer changed state" (root () = before));
+    let startup = Octra_node_runtime.Startup_process_shell.check_mainnet
+      ~role:Octra_consensus.C_role.Validator ~init_mode:false "." in
+    expect "direct start missed mainnet issuance" (startup = Error reason);
+    let peer = PC.node_startup_config ~getenv:Sys.getenv_opt ~chain_id ~consensus_mode:true
+      ~current_height:0L ~chain_active_raw:None ~chain_pending_raw:None ~chain_pending_entries:[] in
+    expect "mainnet peer accepted old issuance" (peer = Error reason))
 
 let run_burn_path node store ledger (reward : X.reward_attribution) epoch_id =
   let module C = Octra_consensus.C_types in
@@ -2313,10 +2395,10 @@ let run_burn_path node store ledger (reward : X.reward_attribution) epoch_id =
   let* remaining = S.get_meta store "emission_remaining" in
   let* retired = S.get_meta store ES.retired_key in
   expect "burn metadata total differs" (total = Some "969");
-  expect "burn reserve metadata differs" (remaining = Some (string_of_int (ES.duration_epochs - 1)));
+  expect "burn reserve metadata differs" (remaining = Some (string_of_int (Archive_terms.duration - 1)));
   expect "burn schedule overwrote retired"
     (retired = Some (Z.to_string (Z.sub Octra_core.Denomination.max_supply
-      (Z.of_int (ES.duration_epochs + 968)))));
+      (Z.of_int (Archive_terms.duration + 968)))));
   S.state_hash store
 
 let test_burn_zero_footer () =
@@ -2400,6 +2482,7 @@ let test_voting_source () =
     ])
 
 let () =
+  test_mainnet_curve ();
   test_voting_source ();
   test_burn_shares ();
   test_burn_guards ();
@@ -2424,6 +2507,7 @@ let () =
   test_reward_plan ();
   test_reward_env ();
   test_weighted_reward_credits ();
+  test_timed_footer_voters ();
   test_reward_finality_binding ();
   test_set_reward ();
   test_validator_unbond ();

@@ -8,8 +8,10 @@ module Store_chaindata = Octra_core.Store_chaindata
 module Tree = Octra_core.Tree
 
 type deps = {
-  validate : Submit_rpc.validate;
-  encrypted_supply : unit -> Z.t;
+  signing : unit -> Octra_core.Tx_signature.t;
+  accept : Submit_rpc.accept;
+  required : Octra_core.Transaction.t -> Tx_view.price Lwt.t;
+  program : Submit_rpc.program option;
   notify_staging_update : unit -> unit;
   bft_mode : unit -> bool;
   account_path_profile_enabled : bool;
@@ -20,12 +22,15 @@ type deps = {
     limit:int ->
     offset:int ->
     Octra_core.Tx_drop.row list;
+  wallet_duty : unit -> Ready_actor.activity option;
   validator_enrollment :
     unit ->
     (Status_read_rpc.enrollment_snapshot, string) result;
 }
 
 type config = {
+  opening_fees : unit -> Octra_core.Fee_state.block option;
+  snapshot : Snapshot_authority.t;
   port : int;
   grpc : Grpc_config.setting;
   data_dir : string;

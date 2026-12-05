@@ -12,8 +12,13 @@ type rule = Prior | Capped | Stake
 type t
 
 val make : count_epoch:int64 -> stake_epoch:int64 option -> round_epoch:int64 option -> t
+val of_plans :
+  chain_id:string -> count:activation option -> stake:activation option ->
+  seatless:activation option -> round_epoch:int64 option -> t
 val with_round_epoch : t -> int64 option -> t
 val with_seatless_epoch : t -> int64 option -> t
+val with_bond_step : t -> int64 -> t
+val bond_step : t -> int64 -> bool
 val for_chain : string -> t
 val select : t -> int64 -> rule
 val seatless : t -> int64 -> bool

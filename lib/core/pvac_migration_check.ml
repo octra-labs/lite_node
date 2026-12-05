@@ -165,13 +165,13 @@ let validate_decision decision =
     Error "migration public_net is outside the supply envelope"
   | _ when decision.can_public_migrate
       && decision.audit_class <> Replay.Public_clean ->
-    Error "public migration admission requires public_clean audit"
+    Error "public migration accept requires public_clean audit"
   | _ when decision.can_public_migrate
       && Option.is_none decision.public_net ->
-    Error "public migration admission requires public_net"
+    Error "public migration accept requires public_net"
   | _ when decision.can_public_migrate
       && decision.blockers <> [] ->
-    Error "public migration admission must not contain blockers"
+    Error "public migration accept must not contain blockers"
   | _ ->
     Ok ()
 
@@ -218,7 +218,7 @@ let create ?classifier ~chain_id ~snapshot_epoch ~state_root ~activation_epoch e
   else if activation_epoch <= snapshot_epoch then
     Error "migration activation_epoch must follow snapshot_epoch"
   else if List.length entries > max_entries then
-    Error "migration admission entry cap exceeded"
+    Error "migration accept entry cap exceeded"
   else
     let entries =
       List.sort (fun left right -> String.compare left.address right.address) entries
@@ -467,10 +467,10 @@ let load_json ~chain_id ~expected_root = function
       ~activation_epoch entries in
     begin match root value with
     | Some actual when String.equal actual expected_root -> Ok value
-    | Some _ -> Error "migration admission root mismatch"
-    | None -> Error "migration admission artifact disabled"
+    | Some _ -> Error "migration accept root mismatch"
+    | None -> Error "migration accept artifact disabled"
     end
-  | _ -> Error "migration admission artifact must be an object"
+  | _ -> Error "migration accept artifact must be an object"
 
 let configured getenv name =
   match getenv name with
@@ -479,16 +479,16 @@ let configured getenv name =
   | None -> None
 
 let read_file path =
-  let channel = open_in_bin path in
+  let channel = Unix.openfile path [Unix.O_RDONLY; Unix.O_NONBLOCK; Unix.O_CLOEXEC] 0 |> Unix.in_channel_of_descr in
   Fun.protect
     ~finally:(fun () -> close_in_noerr channel)
     (fun () ->
       let descriptor = Unix.descr_of_in_channel channel in
       let before = Unix.fstat descriptor in
       if before.Unix.st_kind <> Unix.S_REG then
-        Error "migration admission artifact must be a regular file"
+        Error "migration accept artifact must be a regular file"
       else if before.Unix.st_size > max_artifact_bytes then
-        Error "migration admission artifact exceeds size cap"
+        Error "migration accept artifact exceeds size cap"
       else
         let body = really_input_string channel before.Unix.st_size in
         let has_suffix =
@@ -498,7 +498,7 @@ let read_file path =
         in
         let after = Unix.fstat descriptor in
         if has_suffix || after.Unix.st_size <> before.Unix.st_size then
-          Error "migration admission artifact changed while loading"
+          Error "migration accept artifact changed while loading"
         else Ok body)
 
 let load_body ~chain_id ~expected_root body =
@@ -508,15 +508,20 @@ let load_body ~chain_id ~expected_root body =
       ~expected_root
       (Yojson.Safe.from_string body)
   with exn ->
-    Error ("migration admission parse failed: " ^ Printexc.to_string exn)
-
-let load_file ~chain_id ~expected_root path =
-  bind
-    (read_file path)
-    (load_body ~chain_id ~expected_root)
+    Error ("migration accept parse failed: " ^ Printexc.to_string exn)
 
 let state_path data_dir =
   Filename.concat data_dir state_relative_path
+
+let read_state ~chain_id ~expected_root ~data_dir =
+  let path = state_path data_dir in
+  try
+    let ( let* ) = Result.bind in
+    let* body = read_file path in
+    let* checks = load_body ~chain_id ~expected_root body in
+    Ok (checks, body)
+  with Unix.Unix_error (Unix.ENOENT, _, _) -> Error "migration accept state is missing from node data"
+  | exn -> Error ("migration accept load failed: " ^ Printexc.to_string exn)
 
 let load_env ~chain_id ~data_dir ~getenv =
   match configured getenv "OCTRA_PVAC_MIGRATION_ROOT" with
@@ -525,15 +530,7 @@ let load_env ~chain_id ~data_dir ~getenv =
   | Some expected_root when not (valid_hash expected_root) ->
     Error "OCTRA_PVAC_MIGRATION_ROOT must be lowercase sha256 hex"
   | Some expected_root ->
-    let path = state_path data_dir in
-    if not (Sys.file_exists path) then
-      Error "migration admission state is missing from node data"
-    else begin
-      try
-        load_file ~chain_id ~expected_root path
-      with exn ->
-        Error ("migration admission load failed: " ^ Printexc.to_string exn)
-    end
+    Result.map fst (read_state ~chain_id ~expected_root ~data_dir)
 
 let option_json encode = function
   | None -> `Null
@@ -555,7 +552,7 @@ let entry_json entry =
 
 let to_yojson = function
   | Disabled _ ->
-    Error "disabled migration admission cannot be serialized"
+    Error "disabled migration accept cannot be serialized"
   | Enabled value ->
     let entries =
       Hashtbl.fold (fun _ entry acc -> entry :: acc) value.entries []

@@ -79,9 +79,13 @@ let proposal ?(members = validator_set) chain_id ~epoch_id ~round =
 
 let swarm ?(address = "v0") chain_id =
   let public_key = public_key address in
-  Octra_net.P2p_swarm.create
+  let listen_port, local = if chain_id <> "octra-mainnet" then 0, None else
+    let env = function "OCTRA_ADVERTISE_HOST" -> Some "127.0.0.1"
+      | "OCTRA_PEERS" -> Some "127.0.0.1:2" | _ -> None in
+    1, Some (Lwt_main.run (Octra_net.P2p_advertise.read ~env ~listen_port:1) |> Result.get_ok) in
+  Octra_net.P2p_swarm.create ?local
     Octra_net.P2p_swarm.{
-      listen_port = 0;
+      listen_port;
       chain_id;
       node_id = Octra_net.P2p_handshake.node_id_of_pubkey public_key;
       node_addr = address;
@@ -100,8 +104,11 @@ let swarm ?(address = "v0") chain_id =
     }
 
 let driver
+    ?(start_height = 1L)
     ?(vote_log = C_vote_log.memory ())
+    ?opening_signer ?opening_height
     ?policy
+    ?time_for
     ?(members = validator_set)
     ?(address = "v0")
     ?scheduled_validator_set_config
@@ -144,12 +151,12 @@ let driver
       resource_committee_config = None;
     }
   in
-  let value = C_driver.create_for_policy
+  let value = C_driver.create_for_policy ?time_for ?opening_signer ?opening_height
     (Option.value policy ~default:(C_quorum_policy.for_chain chain_id))
     ~config
     ~validator_set:members
     ~swarm:(swarm ~address chain_id)
-    ~start_height:1L
+    ~start_height
     ~sync_log:(C_sync_log.memory ())
     ~relief_log:(C_relief_log.memory ())
     ~vote_log
@@ -220,22 +227,562 @@ let certificate (value : C_types.propose) =
     parent_commit = None;
   }
 
-let receive_finalize driver value =
+let deliver_frame driver frame =
   let local, peer = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
   let conn = Octra_net.P2p_conn.create
     ~peer_class:Octra_net.P2p_frame_budget.Validator local
     ~peer_id:(Octra_net.P2p_handshake.node_id_of_pubkey (public_key "v1"))
     ~addr:"finality-test" ~direction:Octra_net.P2p_conn.Inbound
   in
-  Lwt_main.run (Lwt.finalize
-    (fun () -> C_driver.on_p2p_message driver conn Octra_net.P2p_frame.{
-      msg_type = msg_cons_finalize;
-      payload = C_codec.encode_finalize (certificate value);
-    })
+  Lwt.finalize
+    (fun () -> C_driver.on_p2p_message driver conn frame)
     (fun () ->
       let open Lwt.Syntax in
       let* () = Octra_net.P2p_conn.close conn in
-      Lwt_unix.close peer))
+      Lwt_unix.close peer)
+
+let deliver_certificate driver final = deliver_frame driver Octra_net.P2p_frame.{
+  msg_type = msg_cons_finalize; payload = C_codec.encode_finalize final}
+
+let receive_certificate driver final = Lwt_main.run (deliver_certificate driver final)
+
+let test_parent_vote_frame () =
+  let chain = "octra-test-parent-votes" in
+  let final = certificate (proposal chain ~epoch_id:1L ~round:0) in
+  let signed = signed_vote chain ~epoch_id:1L ~round:0 ~vote_type:Precommit ~proposal_id:final.proposal_id "v0" in
+  let base = C_types.{validator_set; certificate = certificate_of_finalize final} in
+  let run (enabled, pending) =
+    let node = driver ~address:"v1" chain in
+    C_driver.set_fold_handler ~collect:(fun _ -> enabled) node (fun ~next_epoch:_ _ -> ());
+    if pending then begin
+      if not (C_engine.accept_finalize_batch node.engine final) then failwith "quorum not retained"
+    end else receive_certificate node final;
+    Lwt_main.run (deliver_frame node Octra_net.P2p_frame.{
+      msg_type = msg_cons_vote; payload = C_codec.encode_vote signed});
+    Lwt_main.run (C_driver.process_outputs node);
+    if node.engine.state.height <> 2L then failwith "first quorum did not advance";
+    let next = Result.get_ok (C_driver.proposal_parent node ~epoch_id:2L base) in
+    let names = Octra_consensus.C_parent_commit.participants next in
+    if List.mem "v0" names <> enabled then failwith "late peer vote differs in proposed parent";
+    if List.length final.precommits <> 3 then failwith "committed certificate changed";
+    Lwt_main.run (C_driver.stop node) in
+  List.iter run [false, false; true, false; true, true]
+
+let receive_finalize driver value = receive_certificate driver (certificate value)
+
+let test_parent_request () =
+  let module F = Octra_net.P2p_frame in
+  let module N = Octra_net.P2p_conn in
+  let chain = "octra-test-parent-request" in
+  let prior = certificate (proposal chain ~epoch_id:296L ~round:0) in
+  let evidence = Some C_types.{certificate = certificate_of_finalize prior; validator_set} in
+  let p = proposal chain ~epoch_id:297L ~round:0 in
+  let header = {p.header with prev_state_root = prior.header.proposed_state_root;
+    parent_commit_hash = C_hash.parent_commit_hash_opt evidence} in
+  let first = {(certificate {p with header}) with parent_commit = evidence} in
+  let parent = C_types.{certificate = certificate_of_finalize first; validator_set} in
+  let child evidence root =
+    let p = proposal chain ~epoch_id:298L ~round:0 in
+    let header = {p.header with parent_commit_hash = C_hash.parent_commit_hash_opt evidence;
+      prev_state_root = root} in
+    let p = {p with header; parent_commit = evidence} in
+    {p with signature = sign p.proposer (C_hash.propose_sign_bytes p)} in
+  let root = first.header.proposed_state_root in
+  let good = child (Some parent) root in
+  let final = {(certificate good) with parent_commit = Some parent} in
+  let run ?reply ?edge ?initial_plan ~ready ~writing offer expect =
+    let allowed = ref ready and scheduled = ref initial_plan and on_lookup = ref None in
+    let load () =
+      let open Lwt.Syntax in
+      let* () = match !on_lookup with
+        | None -> Lwt.return_unit
+        | Some wake -> on_lookup := None; let* () = Lwt.pause () in wake () in
+      Lwt.return !scheduled in
+    let base = driver ~address:"reader" ~start_height:297L ~load_scheduled_validator_set_config:load chain in
+    let applied = ref [] and head = ref 296L in
+    let config = {base.config with local_head_epoch = (fun () -> !head);
+      verify_parent_commit = (fun ~epoch_id evidence ->
+        if epoch_id = 297L && !head = 296L && evidence = first.parent_commit
+           || epoch_id = 298L && !head = 297L && evidence = Some parent then Ok ()
+        else Error "parent differs");
+      on_finalized = (fun ~validator_set:_ f ->
+        head := f.epoch_id; applied := f.epoch_id :: !applied; Lwt.return_unit)} in
+    let node = {base with config; parent_pull_ready = (fun () -> !allowed);
+      parent_pending = (fun () -> writing)} in
+    let attach address =
+      let peer_id = Octra_net.P2p_handshake.node_id_of_pubkey (public_key address) in
+      let fd = Lwt_main.run (Lwt_unix.openfile "/dev/null" [Unix.O_RDONLY] 0) in
+      let conn = N.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd ~peer_id
+        ~addr:address ~direction:N.Inbound in
+      Hashtbl.add node.swarm.peers peer_id conn; conn in
+    let signer = attach "v1" and other = attach "v0" in
+    let queries peer = match Lwt_mvar.take_available peer.N.write_queue with
+      | Some frame when frame.F.msg_type = F.msg_query_catchup_range_v2 ->
+        let q = C_codec.decode_catchup_query_range frame.payload in
+        if q.from_epoch <> 297L || q.max_epochs <> 1 || not (C_hash.catchup_request_is_complete q.request_id)
+           || Hashtbl.find_opt node.finality_query_requests q.request_id <> Some 297L then
+          failwith "parent request scope differs";
+        1
+      | _ -> 0 in
+    let count = ref 0 in
+    let drain () =
+      count := !count + queries signer;
+      if queries other <> 0 then failwith "non-signer queried" in
+    let health_wake = C_driver.health_wake node in
+    let release () = allowed := true; health_wake () in
+    (match edge with Some `Loading -> on_lookup := Some release | _ -> ());
+    List.iter (fun send -> send node; drain ()) offer;
+    (match edge with
+     | Some (`Stored plan) ->
+       if !count <> 0 then failwith "request before release";
+       scheduled := plan;
+       allowed := true;
+       Lwt_main.run (C_driver.wake_ready node);
+       drain ();
+       if !count <> 0 then failwith "ordinary wake retried stored evidence";
+       Lwt_main.run (release ()); drain ()
+     | Some `Loading when not !allowed -> failwith "wake did not precede storage"
+     | _ -> ());
+    if Option.is_some edge then begin Lwt_main.run (C_driver.wake_ready node); drain () end;
+    if !count <> expect || Hashtbl.length node.catchup_query_windows <> expect
+       || !applied <> [] || node.engine.state.height <> 297L then failwith "parent request or application differs";
+    Hashtbl.clear node.swarm.peers;
+    Option.iter (fun (returned, expected) ->
+      let request_id = Hashtbl.to_seq_keys node.finality_query_requests |> List.of_seq |> List.hd in
+      let record = C_codec.{epoch_id = 297L; prev_state_root = first.header.prev_state_root;
+        state_root = root; tx_list_hash = first.header.tx_list_hash; tx_hashes = []; txs_json = [];
+        receipt_root = first.header.receipt_root; receipts_json = []; epoch_ts = first.header.ts;
+        creator_addr = first.header.creator_addr; commit_round = 0;
+        reward_source = Some C_types.{reward_proposer_addr = "v001"; reward_proposer_public_key = Some (public_key "v1");
+          reward_members = [{reward_address = "v001"; reward_public_key = Some (public_key "v1"); reward_weight = Z.one}]};
+        finality = Some {finalize = returned; validator_set}} in
+      let unsigned = C_codec.{chain_id = chain; request_id; status = "ok"; error_code = None;
+        records = [record]; next_epoch = None; responder_addr = "v1"; signature = ""} in
+      let signature = sign "v1" (C_hash.catchup_range_response_complete_sign_bytes ~from_epoch:297L unsigned) in
+      Lwt_main.run (deliver_frame node F.{msg_type = msg_catchup_range_response_v2;
+        payload = C_codec.encode_catchup_range_response_v2 {unsigned with signature}});
+      settle ();
+      if List.rev !applied <> expected then failwith "returned parent bypassed or missed normal finality"
+    ) reply;
+    Lwt_main.run (Lwt_list.iter_s N.close [signer; other]);
+    Lwt_main.run (C_driver.stop node) in
+  let prop p n = receive_proposal n p and qc f n = receive_certificate n f in
+  let check = run ~ready:true ~writing:false in
+  run ~ready:true ~writing:false ~reply:(first, [297L]) [prop good] 1;
+  check [qc final] 1;
+  run ~ready:true ~writing:false ~reply:(first, [297L; 298L]) [prop good; qc final; prop good] 1;
+  run ~ready:true ~writing:false ~reply:({first with precommits = List.tl first.precommits}, [])
+    [prop good; qc final] 1;
+  check [qc final; prop good; qc final] 1;
+  let bad_votes = List.tl first.precommits in
+  let bad = {parent with certificate = {parent.certificate with precommits = bad_votes}} in
+  let other_set = C_engine.make_validator_set
+    (List.map (fun address -> C_types.{address; pubkey = public_key ("other-" ^ address)}) validators) in
+  let other_votes = List.map (fun (v : C_types.vote) ->
+    {v with signature = sign ("other-" ^ v.validator) (C_hash.vote_sign_bytes v)}) first.precommits in
+  let switched = C_types.{validator_set = other_set;
+    certificate = {parent.certificate with precommits = other_votes}} in
+  let rotation = C_driver.{activate_epoch = 298L; validator_set = other_set;
+    fingerprint = "wake-keys"; eviction = None} in
+  let rotated evidence prev =
+    let p = child (Some evidence) prev in
+    let f = certificate p in
+    {f with parent_commit = p.parent_commit; precommits = List.map (fun (v : C_types.vote) ->
+      {v with signature = sign ("other-" ^ v.validator) (C_hash.vote_sign_bytes v)}) f.precommits} in
+  let across edge ready f count = run ?edge ~initial_plan:rotation ~ready ~writing:false [qc f] count in
+  across None true (rotated parent root) 1;
+  across (Some (`Stored (Some rotation))) false (rotated parent root) 1;
+  across None true (rotated switched root) 0;
+  across None true (rotated {parent with certificate = switched.certificate} root) 0;
+  across None true (rotated parent (String.make 32 'x')) 0;
+  across None true final 0;
+  let boundary edge evidence = run ~edge ~ready:false ~writing:false [evidence] in
+  List.iter (fun evidence ->
+    boundary (`Stored None) evidence 1;
+    boundary `Loading evidence 1;
+    boundary (`Stored (Some C_driver.{activate_epoch = 298L; validator_set = other_set;
+      fingerprint = "wake-keys"; eviction = None})) evidence 0) [prop good; qc final];
+  boundary (`Stored None) (prop (child (Some bad) root)) 0;
+  let wrong_parent = {parent with certificate = {parent.certificate with
+    precommits = List.map (fun (v : C_types.vote) -> {v with signature = String.make 64 '\000'}) first.precommits}} in
+  check [prop (child None root)] 0;
+  check [prop (child (Some bad) root)] 0;
+  check [prop (child (Some wrong_parent) root)] 0;
+  check [prop (child (Some parent) (String.make 32 'z'))] 0;
+  check [prop {good with signature = String.make 64 '\000'}] 0;
+  check [prop (child (Some switched) root)] 0;
+  check [qc {final with precommits = List.tl final.precommits}] 0;
+  run ~ready:false ~writing:false [prop good; qc final] 0;
+  run ~ready:true ~writing:true [qc final; prop good] 0
+
+let test_adjacent_relay () =
+  let module F = Octra_net.P2p_frame in
+  let module N = Octra_net.P2p_conn in
+  let chain = "octra-test-adjacent" in
+  let before = certificate (proposal chain ~epoch_id:296L ~round:0) in
+  let child (prev : C_types.finalize) =
+    let parent = Some C_types.{certificate = certificate_of_finalize prev; validator_set} in
+    let p = proposal chain ~epoch_id:(Int64.succ prev.epoch_id) ~round:0 in
+    let header = {p.header with prev_state_root = prev.header.proposed_state_root;
+      parent_commit_hash = C_hash.parent_commit_hash_opt parent} in
+    {(certificate {p with header}) with parent_commit = parent} in
+  let current = child before in
+  let adjacent = child current in
+  let run reverse accept_parent =
+    let head = ref 295L and writing = ref true and applied = ref [] in
+    let base = driver ~address:"reader" ~start_height:297L chain in
+    let config = {base.config with local_head_epoch = (fun () -> !head);
+      verify_parent_commit = (fun ~epoch_id evidence ->
+        if !head = Int64.pred epoch_id &&
+           (epoch_id = 297L && evidence = current.parent_commit ||
+            epoch_id = 298L && accept_parent && evidence = adjacent.parent_commit) then Ok ()
+        else Error "wrong parent");
+      on_finalized = (fun ~validator_set:_ f ->
+        applied := f.epoch_id :: !applied; head := f.epoch_id; Lwt.return_unit)} in
+    let node = {base with config; parent_pending = (fun () -> !writing)} in
+    let attach name =
+      let peer_id = Octra_net.P2p_handshake.node_id_of_pubkey (public_key name) in
+      let reader, fd = Lwt_unix.pipe () in
+      let conn = N.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd ~peer_id
+        ~addr:name ~direction:N.Inbound in
+      Hashtbl.add node.swarm.peers peer_id conn;
+      conn, reader, N.write_loop conn in
+    let a, ra, wa = attach "v1" and b, rb, wb = attach "v2" in
+    let full, rf, wf = attach "v3" in
+    let read fd = Lwt_main.run (F.read_frame ~timeout_s:2. fd) in
+    let frozen = F.{msg_type = msg_cons_finalize; payload = C_codec.encode_finalize before} in
+    let filled = (N.send_limit full).max_frames / 2 in
+    for _ = 1 to filled do
+      if not (Lwt_main.run (N.publish ~proof:before.proposal_id ~caller:"fill" ~height:before.epoch_id
+          ~route:Copy full frozen)) || read rf <> frozen then failwith "copy window did not fill"
+    done;
+    let send (conn, f) = Lwt_main.run (C_driver.on_p2p_message node conn F.{
+      msg_type = msg_cons_finalize; payload = C_codec.encode_finalize f}) in
+    let frames = [a, current; b, adjacent] in
+    List.iter send (if reverse then List.rev frames else frames);
+    if List.sort Int64.compare (List.map fst node.held_certificates) <> [297L; 298L]
+       || !applied <> [] || a.msg_count_out <> 0 || b.msg_count_out <> 0 then failwith "adjacent slot collision or early relay";
+    head := 296L; writing := false;
+    Lwt_main.run (C_driver.process_outputs node); settle ();
+    let later = if accept_parent then [298L] else [] in
+    if List.rev !applied <> 297L :: later || node.held_certificates <> [] then failwith "adjacent replay order";
+    let received fd = let frame = read fd in
+      if frame.msg_type <> F.msg_cons_finalize then failwith "adjacent relay frame type";
+      (C_codec.decode_finalize frame.payload).epoch_id in
+    if List.map (fun _ -> received ra) later <> later || received rb <> 297L then failwith "adjacent relay source";
+    settle ();
+    if a.msg_count_out <> List.length later || b.msg_count_out <> 1 then failwith "adjacent relay duplicated";
+    if full.msg_count_out <> filled || full.outbox.finalize_skips <> 0 || not full.connected
+       || full.pending_writes + List.length full.publications <> 1 + List.length later
+    then failwith "adjacent relay ignored copy budget";
+    Hashtbl.clear node.swarm.peers;
+    Lwt_main.run (Lwt_list.iter_s N.close [a; b; full]);
+    Lwt_main.run (Lwt.join [wa; wb; wf]);
+    Lwt_main.run (Lwt_list.iter_s Lwt_unix.close [ra; rb; rf]);
+    Lwt_main.run (C_driver.stop node) in
+  run false true; run true true; run true false
+
+let test_parent_turns () =
+  let module N = Octra_net.P2p_conn in
+  let chain = "octra-test-parent-turns" in
+  let base = driver ~address:"reader" ~start_height:2L chain in
+  let node = {base with config = {base.config with local_head_epoch = (fun () -> 1L)};
+    parent_pull_ready = (fun () -> true)} in
+  let qc = certificate (proposal chain ~epoch_id:3L ~round:0) in
+  let extra = signed_vote chain ~epoch_id:3L ~round:0 ~vote_type:Precommit ~proposal_id:qc.proposal_id "v0" in
+  let peers = List.map (fun name ->
+    let fd = Lwt_main.run (Lwt_unix.openfile "/dev/null" [Unix.O_RDONLY] 0) in
+    let peer_id = Octra_net.P2p_handshake.node_id_of_pubkey (public_key name) in
+    let conn = N.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd ~peer_id ~addr:name ~direction:N.Inbound in
+    Hashtbl.add node.swarm.peers peer_id conn;
+    name, conn) validators in
+  let recipients () = List.filter_map (fun (name, conn) ->
+    match Lwt_mvar.take_available conn.N.write_queue with
+    | Some frame when frame.msg_type = Octra_net.P2p_frame.msg_query_catchup_range_v2 -> Some name
+    | _ -> None) peers in
+  receive_certificate node {qc with precommits = extra :: qc.precommits};
+  let first = recipients () in
+  let retry () = Lwt_main.run (C_driver.request_saved_parent node ~epoch:2L ~generation:node.engine.generation) in
+  retry ();
+  if recipients () <> [] then failwith "parent retry preceded deadline";
+  (match node.finality_query with
+   | C_finality_query.Sent s -> node.finality_query <- Sent {s with sent_at = Int64.sub s.sent_at C_finality_query.retry_ns}
+   | Idle -> failwith "missing first parent query");
+  retry ();
+  let second = recipients () in
+  if List.length first <> 3 || List.length second <> 3
+     || List.sort_uniq String.compare (first @ second) <> validators then failwith "parent retries skipped a signer";
+  Hashtbl.clear node.swarm.peers;
+  Lwt_main.run (Lwt_list.iter_s (fun (_, conn) -> N.close conn) peers);
+  Lwt_main.run (C_driver.stop node)
+
+let test_parent_reset () =
+  let chain = "octra-devnet-9871-cluster" in
+  let height = Option.get (C_quorum_policy.round_epoch ~chain_id:chain) in
+  let roster n = List.init n (fun i ->
+    let address = "v" ^ string_of_int i in
+    C_types.{address; pubkey = public_key address}, Z.one)
+    |> C_types.make_weighted_validator_set |> Result.get_ok in
+  let source = roster 7 and target = roster 6 in
+  let plan = C_driver.{activate_epoch = Int64.add height 10L; validator_set = target;
+    fingerprint = String.make 64 'a'; eviction = None} in
+  List.iter (fun relief ->
+    let base = driver ~start_height:height ~members:source ~address:"reader" chain in
+    let node = {base with parent_pending = (fun () -> true)} in
+    let slots = [height; Int64.succ height] in
+    List.iter (fun epoch_id ->
+      let f = certificate (proposal ~members:node.engine.vs chain ~epoch_id ~round:0) in
+      let precommits = List.map (fun (v : C_types.validator_info) ->
+        signed_vote chain ~epoch_id ~round:0 ~vote_type:Precommit ~proposal_id:f.proposal_id v.address) source.validators in
+      receive_certificate node {f with precommits}) slots;
+    if List.sort Int64.compare (List.map fst node.held_certificates) <> slots then
+      failwith "missing current or adjacent certificate before reset";
+    if relief then begin
+      let proof = List.map (fun (v : C_types.validator_info) ->
+        let r = C_codec.{chain_id = chain; epoch_id = height; round = C_relief.min_round;
+          step = C_types.PrecommitStep; request = false; validator = v.address; signature = ""} in
+        {r with signature = sign v.address (C_hash.round_sync_sign_bytes r)}) source.validators in
+      match C_relief.decide ~chain_id:chain ~height ~current:node.engine.vs
+        ~activate_epoch:plan.activate_epoch ~target ~fingerprint:plan.fingerprint ~proof with
+      | C_relief.Apply mark ->
+        (match Lwt_main.run (C_driver.apply_relief node plan mark target) with
+         | Ok () when node.relief_plan = Some plan -> ()
+         | Ok () -> failwith "relief was not installed" | Error reason -> failwith reason)
+      | C_relief.Refuse reason -> failwith reason | C_relief.Wait -> failwith "relief not ready"
+    end else C_driver.reset_height node (Int64.pred height);
+    if node.held_certificates <> [] then failwith "reset retained previous certificate";
+    Lwt_main.run (C_driver.stop node)) [true; false]
+
+let test_attached_parent () =
+  let chain = "octra-test-attached-parent" in
+  let first = certificate (proposal chain ~epoch_id:1L ~round:0) in
+  let parent = Some C_types.{certificate = certificate_of_finalize first; validator_set} in
+  let p = proposal chain ~epoch_id:2L ~round:0 in
+  let header = {p.header with prev_state_root = first.header.proposed_state_root;
+    parent_commit_hash = C_hash.parent_commit_hash_opt parent} in
+  let child = {(certificate {p with header}) with parent_commit = parent} in
+  let check ready allowed expected =
+    let base = driver ~address:"reader" chain and head = ref 0L and applied = ref [] in
+    let node = {base with parent_pull_ready = (fun () -> ready);
+      config = {base.config with local_head_epoch = (fun () -> !head);
+        verify_parent_commit = (fun ~epoch_id evidence ->
+          if epoch_id = 1L && allowed && evidence = None ||
+             epoch_id = 2L && !head = 1L && evidence = parent then Ok () else Error "parent unavailable");
+        on_finalized = (fun ~validator_set:_ f ->
+          applied := f :: !applied; head := f.epoch_id; Lwt.return_unit)}} in
+    receive_certificate node child;
+    if List.rev !applied <> expected then failwith "attached parent did not follow local finality";
+    Lwt_main.run (C_driver.stop node) in
+  check false true []; check true false []; check true true [first; child]
+
+let test_writing_duplicate () =
+  let module N = Octra_net.P2p_conn in
+  let module F = Octra_net.P2p_frame in
+  let chain = "octra-test-writing" in
+  let f = certificate (proposal chain ~epoch_id:2L ~round:0) in
+  let extra = signed_vote chain ~epoch_id:2L ~round:0 ~vote_type:Precommit ~proposal_id:f.proposal_id "v0" in
+  let copy = {f with precommits = extra :: f.precommits} in
+  let base = driver ~address:"reader" ~start_height:2L chain in
+  let wait, wake = Lwt.wait () and writes = ref 0 and head = ref 1L in
+  let node = {base with parent_pending = (fun () -> true);
+    config = {base.config with local_head_epoch = (fun () -> !head);
+      on_finalized = (fun ~validator_set:_ _ -> incr writes; wait)}} in
+  let fd = Lwt_main.run (Lwt_unix.openfile "/dev/null" [Unix.O_RDONLY] 0) in
+  let peer_id = Octra_net.P2p_handshake.node_id_of_pubkey (public_key "v2") in
+  let observer = N.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd ~peer_id ~addr:"copy" ~direction:N.Inbound in
+  Hashtbl.add node.swarm.peers peer_id observer;
+  let reordered = {copy with precommits = List.rev copy.precommits} in
+  receive_certificate node reordered;
+  if not (List.mem_assoc 2L node.held_certificates) || Lwt_mvar.take_available observer.write_queue <> None then
+    failwith "waiting certificate was not held locally";
+  let wire = C_codec.encode_finalize reordered in
+  if not (C_driver.frame_known node F.msg_cons_finalize wire) then failwith "held final was not remembered";
+  receive_certificate node reordered;
+  if Lwt_mvar.take_available observer.write_queue <> None then failwith "held final sent before local decision";
+  if not (C_engine.accept_finalize_batch node.engine f) then failwith "local finalize not pending";
+  let work = deliver_certificate node reordered in
+  settle ();
+  if Lwt_mvar.take_available observer.write_queue <>
+      Some F.{msg_type = msg_cons_finalize; payload = C_codec.encode_finalize reordered} then
+    failwith "held copy hid a duplicate of an accepted finalize";
+  receive_certificate node copy;
+  let payload = C_codec.encode_finalize copy in
+  if Lwt_mvar.take_available observer.write_queue <> Some F.{msg_type = msg_cons_finalize; payload} then
+    failwith "writing duplicate was not forwarded";
+  receive_certificate node copy;
+  let known = C_driver.frame_known node F.msg_cons_finalize payload in
+  if not known || not (Lwt.is_sleeping work) || !writes <> 1 || node.held_certificates <> []
+     || Lwt_mvar.take_available observer.write_queue <> None || node.engine.pending_finalized <> Some f
+     || Octra_net.P2p_swarm.peer_scores node.swarm <> [] then
+    failwith "valid writing duplicate was not consumed once";
+  let short = {f with precommits = List.tl f.precommits} in
+  receive_certificate node short; receive_certificate node short;
+  (match Octra_net.P2p_swarm.peer_scores node.swarm with
+   | [s] when s.bad_count = 1 && s.last_reason = "invalid_frame_finalize_qc_quorum" -> ()
+   | _ -> failwith "incomplete writing quorum did not get ordinary once-only scoring");
+  if not (C_driver.frame_known node F.msg_cons_finalize (C_codec.encode_finalize short))
+     || Lwt_mvar.take_available observer.write_queue <> None || node.finality_query <> Idle
+     || node.held_certificates <> [] || node.engine.pending_finalized <> Some f then
+    failwith "incomplete quorum changed writing state";
+  Hashtbl.remove node.swarm.peers peer_id;
+  Lwt_main.run (N.close observer);
+  head := 2L; Lwt.wakeup wake (); Lwt_main.run work;
+  if !writes <> 1 then failwith "duplicate repeated write";
+  Lwt_main.run (C_driver.stop node)
+
+let test_full_final () =
+  let module N = Octra_net.P2p_conn in
+  let module F = Octra_net.P2p_frame in
+  let chain = "octra-test-full-final" in
+  let qc = certificate (proposal chain ~epoch_id:1L ~round:0) in
+  let frame = F.{msg_type = msg_cons_finalize; payload = C_codec.encode_finalize qc} in
+  let applied = ref [] and head = ref 0L in
+  let base = driver ~address:"reader" chain in
+  let node = {base with config = {base.config with local_head_epoch = (fun () -> !head);
+    on_finalized = (fun ~validator_set:set final ->
+      if set <> validator_set || final <> qc then failwith "wrong local final";
+      head := final.epoch_id; applied := final :: !applied; Lwt.return_unit)}} in
+  let fd, peer = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  let conn = N.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd
+    ~peer_id:"other" ~addr:"full-final" ~direction:N.Outbound in
+  Hashtbl.add node.swarm.peers conn.peer_id conn;
+  let run = Lwt_main.run in
+  Fun.protect ~finally:(fun () ->
+    Hashtbl.remove node.swarm.peers conn.peer_id;
+    run (N.close conn); run (Lwt_unix.close peer); run (C_driver.stop node)) (fun () ->
+    let earlier = certificate (proposal chain ~epoch_id:1L ~round:1) in
+    let filler = F.{msg_type = msg_cons_finalize; payload = C_codec.encode_finalize earlier} in
+    let accepted = ref 0 in
+    while List.length conn.publications < N.publication_frames do
+      if !accepted >= N.queue_frames + N.publication_frames then failwith "outgoing queues not full";
+      if Lwt.state (N.publish ~caller:"fill" ~height:1L ~route:Copy ~proof:earlier.proposal_id conn filler) <> Lwt.Return true then
+        failwith "outgoing queue not filled";
+      incr accepted
+    done;
+    if conn.pending_writes = 0 || Option.is_some conn.pending_publication then failwith "unexpected pending final";
+    (try run (Lwt_unix.with_timeout 1. (fun () -> deliver_frame node frame))
+     with Lwt_unix.Timeout -> failwith "incoming final waited for outgoing capacity");
+    if !applied <> [qc] then failwith "incoming final not applied";
+    if Option.is_none conn.pending_publication || conn.msg_count_out <> 0 then failwith "forward did not wait for peer";
+    let writer = N.write_loop conn in
+    let rec read remaining =
+      let open Lwt.Syntax in
+      if remaining = 0 then Lwt.fail_with "forwarded final missing" else
+      let* next = F.read_frame peer in
+      if next = frame then Lwt.return_unit else read (remaining - 1) in
+    run (Lwt_unix.with_timeout 4. (fun () -> read (!accepted + 1)));
+    if not (Hashtbl.mem conn.outbox.firsts qc.proposal_id) then failwith "written final lost proof identity";
+    if not conn.connected || conn.outbox.finalize_skips <> 0 || !applied <> [qc] then
+      failwith "forwarded final changed local result";
+    run (N.close conn); run writer)
+
+let test_held_after_reset () =
+  let chain = "held-reset" in
+  let final = certificate (proposal chain ~epoch_id:2L ~round:0) in
+  let base = driver ~address:"reader" ~start_height:2L chain in
+  let node = {base with parent_pending = (fun () -> true);
+    config = {base.config with local_head_epoch = (fun () -> 1L)}} in
+  let held () = match List.assoc_opt 2L node.held_certificates with
+    | Some (saved, _) -> saved = final | None -> false in
+  Fun.protect ~finally:(fun () -> Lwt_main.run (C_driver.stop node)) (fun () ->
+    receive_certificate node final;
+    if not (held ()) then failwith "first copy not held";
+    C_driver.reset_height node 1L;
+    C_driver.set_height node 2L;
+    if held () then failwith "reset retained the old certificate";
+    receive_certificate node final;
+    if not (held ()) then failwith "old held marker hid the certificate after reset")
+
+let test_early_certificate () =
+  let chain_id = "octra-test-early-certificate" in
+  let first = certificate (proposal chain_id ~epoch_id:1L ~round:0) in
+  let parent = C_types.{certificate = certificate_of_finalize first; validator_set} in
+  let value = proposal chain_id ~epoch_id:2L ~round:0 in
+  let header = {value.header with prev_state_root = first.header.proposed_state_root;
+    parent_commit_hash = C_hash.parent_commit_hash_opt (Some parent)} in
+  let second = {(certificate {value with header}) with parent_commit = Some parent} in
+  let changed = C_engine.make_validator_set
+    (List.map (fun address -> C_types.{address; pubkey = public_key ("new-" ^ address)}) validators) in
+  let schedule = C_driver.{activate_epoch = 2L; validator_set = changed; fingerprint = "new-keys"; eviction = None} in
+  let run ~keep_parent ~rotation ~votes ~expected =
+    let plan = ref (if rotation = `Scheduled then Some schedule else None) in
+    let base = driver ~address:"reader" ~load_scheduled_validator_set_config:(fun () -> Lwt.return !plan) chain_id in
+    let applied = ref [] and head = ref 0L in
+    let config = {base.config with local_head_epoch = (fun () -> !head);
+      verify_parent_commit = (fun ~epoch_id evidence ->
+        if epoch_id = 1L && evidence = None
+           || epoch_id = 2L && !head = 1L && keep_parent && evidence = Some parent then Ok ()
+        else Error "parent differs from committed history");
+      on_finalized = (fun ~validator_set:members (final : C_types.finalize) ->
+        let key = if final.epoch_id = 1L || rotation = `Same then "v1" else "new-v1" in
+        if C_types.pubkey_of_addr members "v1" <> Some (public_key key) then failwith "wrong signing set at application";
+        if C_vote_log.round_votes base.vote_log ~chain_id ~validator:"reader"
+             ~epoch_id:final.epoch_id ~round:final.commit_round <> Ok [] then failwith "reader supplied a vote";
+        applied := final.epoch_id :: !applied;
+        head := final.epoch_id;
+        if !head = 1L && rotation = `AtParent then plan := Some schedule;
+        Lwt.return_unit)} in
+    let node = {base with config} in
+    receive_finalize node (proposal chain_id ~epoch_id:3L ~round:0);
+    receive_certificate node {second with precommits = votes};
+    if !applied <> [] || node.engine.state.height <> 1L then failwith "successor applied before parent";
+    receive_certificate node first;
+    settle ();
+    if rotation <> `Same && C_types.pubkey_of_addr node.engine.vs "v1" <> Some (public_key "new-v1") then
+      failwith "scheduled signing keys did not change";
+    Lwt_main.run (C_driver.stop node);
+    if List.rev !applied <> expected then failwith "successor delivery did not follow committed parent and set" in
+  let new_votes = List.map (fun (v : C_types.vote) ->
+    {v with signature = sign ("new-" ^ v.validator) (C_hash.vote_sign_bytes v)}) second.precommits in
+  run ~keep_parent:true ~rotation:`Same ~votes:second.precommits ~expected:[1L; 2L];
+  run ~keep_parent:false ~rotation:`Same ~votes:second.precommits ~expected:[1L];
+  run ~keep_parent:true ~rotation:`AtParent ~votes:second.precommits ~expected:[1L];
+  run ~keep_parent:true ~rotation:`Scheduled ~votes:new_votes ~expected:[1L; 2L];
+  run ~keep_parent:true ~rotation:`Same ~votes:(List.tl second.precommits) ~expected:[1L];
+  let during_write ~keep_parent ~votes ~accepted =
+    let head = ref 0L and applied = ref [] in
+    let writing = ref true in
+    let base = driver ~address:"reader" chain_id in
+    let config = {base.config with local_head_epoch = (fun () -> !head);
+      verify_parent_commit = (fun ~epoch_id p ->
+        if epoch_id = 2L && !head = 1L && keep_parent && p = Some parent then Ok ()
+        else Error "parent differs from committed history");
+      on_finalized = (fun ~validator_set:_ (f : C_types.finalize) ->
+        applied := f.epoch_id :: !applied; head := f.epoch_id; Lwt.return_unit)} in
+    let node = {base with config; parent_pending = (fun () -> !writing)} in
+    Lwt_main.run (C_driver.start_height node 2L);
+    receive_certificate node {second with precommits = votes};
+    if !applied <> [] then failwith "certificate applied before parent write";
+    head := 1L;
+    Lwt_main.run (C_driver.process_outputs node);
+    if !applied <> [] then failwith "visible head consumed a certificate before journal promotion";
+    writing := false;
+    Lwt_main.run (C_driver.process_outputs node);
+    settle ();
+    Lwt_main.run (C_driver.stop node);
+    if !applied <> accepted then failwith "certificate received during parent write was not rechecked" in
+  during_write ~keep_parent:true ~votes:second.precommits ~accepted:[2L];
+  during_write ~keep_parent:false ~votes:second.precommits ~accepted:[];
+  during_write ~keep_parent:true ~votes:(List.tl second.precommits) ~accepted:[];
+  List.iter (fun finish ->
+    let waiting, release = Lwt.wait () in
+    let entered = ref false and applied = ref [] and head = ref 0L in
+    let load () = if !entered then Lwt.return_none else begin entered := true; waiting end in
+    let base = driver ~address:"reader" ~load_scheduled_validator_set_config:load chain_id in
+    let config = {base.config with local_head_epoch = (fun () -> !head);
+      on_finalized = (fun ~validator_set:_ (f : C_types.finalize) ->
+        applied := f.epoch_id :: !applied; head := f.epoch_id; Lwt.return_unit)} in
+    let node = {base with config} in
+    let delivery = deliver_certificate node second in
+    if not (!entered && Lwt.is_sleeping delivery) then failwith "lookup did not hold future delivery";
+    (match finish with
+     | `Advance -> receive_certificate node first
+     | `Stop -> Lwt_main.run (C_driver.stop node));
+    Lwt.wakeup_later release None;
+    Lwt_main.run delivery;
+    let expected = if finish = `Advance then [2L; 1L] else [] in
+    if !applied <> expected || node.held_certificates <> [] then failwith "late lookup crossed driver state";
+    if node.running then Lwt_main.run (C_driver.stop node)) [`Advance; `Stop]
 
 let test_work_slot () =
   let open C_work_slot in
@@ -662,6 +1209,27 @@ let test_build_error () =
   if not cleared || not progressed || !calls = 0 then
     failwith "proposal error stopped driver progress"
 
+let test_clock_pace () =
+  let chain_id = "octra-mainnet" in
+  let test height activation waiting =
+    let time_for = C_epoch_time_policy.select ~chain_id ~activation in
+    let node = driver ~time_for chain_id in
+    C_engine.start_height node.engine height;
+    node.epoch_start_mono <- Int64.sub (Mtime_clock.elapsed_ns ()) 250_000_000L;
+    receive_finalize node (proposal chain_id ~epoch_id:height ~round:0);
+    let advanced = node.engine.state.height = Int64.succ height in
+    let delayed = C_driver.pace_left node > 0L in
+    Lwt_main.run (C_driver.stop node);
+    if not advanced then failwith "clock certificate did not advance driver";
+    if delayed <> waiting then failwith "driver wait differs at next height"
+  in
+  let ready = Some C_epoch_time_policy.{anchor_epoch = 10;
+    anchor_state_root = String.make 64 '0'; activation_epoch = 11} in
+  test 9L ready true;
+  test 10L ready false;
+  test 11L ready false;
+  test 10L None true
+
 let test_pace_votes () =
   let chain_id = "octra-test-pace-votes" in
   let driver = driver chain_id in
@@ -707,11 +1275,23 @@ let test_pace_votes () =
     | Some value when C_hash.verify_vote ~pubkey_raw:(public_key "v0") value -> ()
     | _ -> failwith "pace held local durable vote") [prevote; precommit]
 
-let test_qc_vote () =
-  List.iter (fun durable ->
+let capture_peer (node : C_driver.t) read action =
+  let local, remote = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  let conn = Octra_net.P2p_conn.create ~peer_class:Octra_net.P2p_frame_budget.Validator
+    local ~peer_id:"commit-peer" ~addr:"local" ~direction:Octra_net.P2p_conn.Inbound in
+  Hashtbl.add node.swarm.peers conn.peer_id conn;
+  Lwt_main.run (Lwt.finalize (fun () -> read conn (fun () ->
+    let open Lwt.Syntax in let* () = action () in Lwt.pause ())) (fun () ->
+    Hashtbl.remove node.swarm.peers conn.peer_id;
+    let open Lwt.Syntax in
+    let* () = Octra_net.P2p_conn.close conn in Lwt_unix.close remote))
+
+let test_qc_vote read =
+  List.iter (fun (durable, collect) ->
     let chain_id = "octra-test-qc-vote" in
     let writes = ref 0 in
     let driver = driver ~persist:(fun () -> incr writes; Lwt.return durable) chain_id in
+    C_driver.set_fold_handler ~collect:(fun _ -> collect) driver (fun ~next_epoch:_ _ -> ());
     driver.running <- true;
     driver.epoch_start_mono <-
       Int64.sub (Mtime_clock.elapsed_ns ()) 60_000_000_000L;
@@ -734,12 +1314,20 @@ let test_qc_vote () =
     } in
     if not (C_engine.accept_finalize_batch driver.engine finalized) then
       failwith "valid peer certificate refused";
-    Lwt_main.run (C_driver.process_outputs driver);
+    let frames = capture_peer driver read (fun () -> C_driver.process_outputs driver) in
+    let commits = List.filter_map (fun (f : Octra_net.P2p_frame.frame) ->
+      if f.msg_type <> Octra_net.P2p_frame.msg_cons_vote then None else
+      let v = C_codec.decode_vote f.payload in if v.vote_type = Precommit then Some v else None) frames in
+    let want = if durable && collect then [vote Precommit "v0"] else [] in
+    if commits <> want then failwith "peer did not receive exactly the saved precommit";
     let parent = C_types.{
       validator_set;
       certificate = certificate_of_finalize finalized;
     } in
     let proof = C_driver.fold_event driver { finalized with parent_commit = Some parent } in
+    let chosen = C_driver.proposal_parent driver ~epoch_id:2L parent |> Result.get_ok in
+    if List.mem "v0" (C_parent_commit.participants chosen) <> (collect && durable) then
+      failwith "own parent vote differs from journal";
     let height = driver.engine.state.height in
     let pending = driver.engine.pending_finalized in
     Lwt_main.run (C_driver.stop driver);
@@ -752,7 +1340,7 @@ let test_qc_vote () =
         && vote.round = parent.certificate.commit_round
         && C_hash.verify_vote ~pubkey_raw:(public_key "v0") vote -> ()
     | false, None -> ()
-    | _ -> failwith "finalized vote appeal did not match durability") [true; false]
+    | _ -> failwith "finalized vote appeal did not match durability") [true, true; false, true; true, false]
 
 let test_proposal_round_replay () =
   let chain_id = "octra-test-ready-replay" in
@@ -844,7 +1432,7 @@ let test_unretained_replay () =
   Lwt_main.run (Octra_net.P2p_conn.close conn);
   Lwt_main.run (Lwt_unix.close remote_fd)
 
-let test_future_vote_replay ?(active = false) () =
+let test_future_vote_replay ?(active = false) ~saved () =
   let chain_id = "octra-test-future-votes" in
   let members = if active then
       match C_types.make_weighted_validator_set
@@ -857,6 +1445,9 @@ let test_future_vote_replay ?(active = false) () =
   let driver = driver ?policy ~members chain_id in
   let next_proposal = proposal ~members chain_id ~epoch_id:2L ~round:0 in
   let proposal_id = C_hash.proposal_id next_proposal.header in
+  let prior = if saved then Some (signed_vote chain_id ~epoch_id:2L ~round:0
+    ~vote_type:C_types.Precommit ~proposal_id "v0") else None in
+  Option.iter (fun v -> ignore (Result.get_ok (C_vote_log.keep driver.vote_log v))) prior;
   if not (C_driver.defer_pending_proposal driver next_proposal) then
     failwith "next-height proposal was not retained";
   List.iter
@@ -898,8 +1489,8 @@ let test_future_vote_replay ?(active = false) () =
     failwith "retained votes were not consumed";
   match C_vote_log.find_statement driver.vote_log ~chain_id ~validator:"v0"
     ~epoch_id:2L ~round:0 ~vote_type:C_types.Precommit ~proposal_id with
-  | Ok (Some vote) when C_hash.verify_vote ~pubkey_raw:(public_key "v0") vote -> ()
-  | _ -> failwith "finalized output lost local appeal vote"
+  | Ok vote when vote = prior -> ()
+  | _ -> failwith "cached finality changed the local precommit journal"
 
 let test_vote_conflict_retained () =
   let chain_id = "octra-test-future-vote-conflict" in
@@ -1210,6 +1801,51 @@ let test_relay_backpressure () =
   Lwt_main.run (Lwt_unix.close remote_fd);
   if not immediate then failwith "verified proposal waited for blocked peer"
 
+let test_first_round_notice () =
+  let module N = Octra_net.P2p_conn in
+  let module F = Octra_net.P2p_frame in
+  let chain_id = "octra-test-notice" in
+  let node = driver chain_id in
+  let peer validator =
+    let fd, other = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+    let peer_id = Octra_net.P2p_handshake.node_id_of_pubkey (public_key validator) in
+    N.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd ~peer_id
+      ~addr:validator ~direction:N.Inbound, other in
+  let signer, a = peer "v1" and relay, b = peer "v2" and dest, c = peer "v3" in
+  List.iter (fun (conn : N.t) -> Hashtbl.add node.swarm.peers conn.peer_id conn) [signer; relay; dest];
+  let check round =
+    let notice = C_codec.{chain_id; epoch_id = 1L; round; step = C_types.ProposeStep;
+      validator = "v1"; request = false; signature = ""} in
+    let notice = {notice with signature = sign "v1" (C_hash.round_sync_sign_bytes notice)} in
+    let frame = C_driver.round_sync_frame notice in
+    Lwt_main.run (C_driver.on_p2p_message node relay frame);
+    if (Hashtbl.find node.round_peers "v1").round <> round then failwith "neighbor notice not recorded";
+    if Lwt_mvar.take_available dest.write_queue <> Some frame then failwith "round notice missing on next hop";
+    if Lwt_mvar.take_available relay.write_queue <> None then failwith "round notice returned to relay";
+    if Lwt_mvar.take_available signer.write_queue <> None then failwith "round notice returned to signer" in
+  let check_vote epoch_id vote_type =
+    let proposal_id = if epoch_id = 1L then Octra_net.Hash_domain.nil_hash else String.make 32 'p' in
+    let vote = signed_vote chain_id ~epoch_id ~round:0 ~vote_type ~proposal_id "v1" in
+    let frame = F.{msg_type = msg_cons_vote; payload = C_codec.encode_vote vote} in
+    Lwt_main.run (C_driver.on_p2p_message node relay frame);
+    if Lwt_mvar.take_available dest.write_queue <> Some frame then failwith "vote missing on next hop";
+    if Lwt_mvar.take_available relay.write_queue <> None then failwith "vote returned to relay";
+    if Lwt_mvar.take_available signer.write_queue <> None then failwith "vote returned to signer" in
+  Fun.protect ~finally:(fun () -> Lwt_main.run (Lwt.join
+    (List.map N.close [signer; relay; dest] @ List.map Lwt_unix.close [a; b; c])))
+    (fun () ->
+      check 0;
+      check 1;
+      List.iter (fun epoch -> List.iter (check_vote epoch) [C_types.Prevote; C_types.Precommit]) [1L; 2L];
+      Lwt_main.run (C_driver.broadcast_round_sync node ~request:false);
+      match Lwt_mvar.take_available dest.write_queue with
+      | Some frame when frame.msg_type = F.msg_cons_round_sync ->
+        let notice = C_codec.decode_round_sync frame.payload in
+        if notice.validator <> "v0" || notice.round <> 0
+           || not (C_hash.verify_round_sync ~pubkey_raw:(public_key "v0") notice)
+        then failwith "direct opening notice differs"
+      | _ -> failwith "direct opening notice missing")
+
 let test_future_relay () =
   List.iter (fun valid ->
     let chain_id = "octra-test-future-relay" in
@@ -1423,6 +2059,92 @@ let progress_syncs (conn : Octra_net.P2p_conn.t) action =
     let* () = Lwt_mvar.put conn.write_queue marker in
     reading)
     (fun () -> Lwt.cancel reading; Lwt.return_unit)
+
+let parent_chain_offer chain members parent epoch round =
+  let p = proposal ~members chain ~epoch_id:epoch ~round in
+  let prev_state_root = Option.fold ~none:p.header.prev_state_root
+    ~some:(fun c -> c.C_types.certificate.header.proposed_state_root) parent in
+  let header = {p.header with prev_state_root; ts = Int64.to_float epoch;
+    parent_commit_hash = C_hash.parent_commit_hash_opt parent} in
+  let p = {p with header; parent_commit = parent} in
+  {p with signature = sign p.proposer (C_hash.propose_sign_bytes p)}
+
+let test_parent_chain () =
+  let module Fold = Octra_core.Set_fold in
+  let chain = "octra-test-parent-chain" in
+  let fast = ["v1"; "v2"; "v3"; "v4"; "v5"] in
+  let members = C_engine.make_validator_set (List.map (fun address ->
+    C_types.{address; pubkey = public_key address}) ("v0" :: "v6" :: fast)) in
+  let finish = ref None and stamp = ref 0L in
+  let tick () = stamp := Int64.succ !stamp in
+  let verify _ = let p, wake = Lwt.wait () in finish := Some wake; Lwt.protected p in
+  let make address verify_proposal =
+    let base = driver ~members ~address ~verify_proposal ~time_for:(fun ~epoch_id:_ -> Epoch_time.Ready) chain in
+    let head = ref 0L in
+    let node = {base with C_driver.proof_clock = (fun () -> !stamp);
+      config = {base.config with local_head_epoch = (fun () -> !head);
+        on_finalized = (fun ~validator_set:_ f -> head := f.epoch_id; Lwt.return_unit)}} in
+    C_driver.set_fold_handler ~collect:(fun _ -> true) node (fun ~next_epoch:_ _ -> ()); node in
+  let slow = make "v0" verify and author = make "v1" (fun _ -> Lwt.return C_driver.Proposal_accept) in
+  let release () = match !finish with
+    | None -> failwith "proposal verification did not start"
+    | Some wake -> finish := None; tick (); Lwt.wakeup_later wake C_driver.Proposal_accept; settle () in
+  let rec heights i parent state =
+    if i > 1000 then () else
+    let epoch = Int64.of_int i in
+    let rec available r = if (C_engine.leader_of members ~epoch_id:epoch ~round:r).address = "v6"
+      then available (r + 1) else r in
+    let round = available 0 in
+    if round > 0 then List.iter (fun (d : C_driver.t) -> C_engine.realign_round d.engine round) [slow; author];
+    let offer = parent_chain_offer chain members parent epoch round in
+    let pid = C_hash.proposal_id offer.header in
+    let vote vote_type = signed_vote chain ~epoch_id:epoch ~round ~vote_type ~proposal_id:pid in
+    let final = C_types.{chain_id = chain; epoch_id = epoch; commit_round = round; header = offer.header;
+      proposal_id = pid; parent_commit = parent; precommits = List.map (vote Precommit) fast} in
+    tick (); receive_proposal slow offer;
+    let verified = i mod 4 <> 0 in
+    if verified then begin
+      release ();
+      List.iter (fun who -> C_engine.on_vote slow.engine (vote Prevote who) ~sign_fn:slow.config.sign_fn) fast
+    end;
+    receive_certificate author final;
+    let frames = capture_peer slow progress_syncs (fun () -> deliver_certificate slow final) in
+    if not verified then release ();
+    let at = Int64.succ epoch in
+    if slow.engine.state.height <> at || author.engine.state.height <> at then failwith "peer did not advance";
+    List.iter (fun (frame : Octra_net.P2p_frame.frame) ->
+      if frame.msg_type = Octra_net.P2p_frame.msg_cons_vote then Lwt_main.run (deliver_frame author frame)) frames;
+    let base = C_types.{validator_set = members; certificate = certificate_of_finalize final} in
+    let chosen = Result.get_ok (C_driver.proposal_parent author ~epoch_id:at base) in
+    if List.mem "v0" (C_parent_commit.participants chosen) <> verified then failwith "peer participation differs";
+    match Fold.advance ~marks:true Fold.participating ~chain_id:chain ~start:2L ~at ~parent:(Some chosen) state with
+    | Ok (next, None, true) ->
+      let eligible address = Fold.allows Fold.participating ~start:2L ~source:at ~address next in
+      if not (eligible "v0") || i = 1000 && eligible "v6" then failwith "peer eligibility differs";
+      heights (i + 1) (Some chosen) next
+    | Error why -> failwith why | _ -> failwith "missing participation record" in
+  Fun.protect ~finally:(fun () -> List.iter (fun d -> Lwt_main.run (C_driver.stop d)) [slow; author])
+    (fun () -> heights 1 None Fold.empty)
+
+let test_saved_queue () =
+  let chain = "octra-test-saved-queue" in
+  let node = driver chain in
+  let final = certificate (proposal chain ~epoch_id:1L ~round:0) in
+  let vote = signed_vote chain ~epoch_id:1L ~round:0 ~vote_type:Precommit ~proposal_id:final.proposal_id "v0" in
+  ignore (Result.get_ok (C_vote_log.keep node.vote_log vote));
+  C_driver.set_fold_handler ~collect:(fun _ -> true) node (fun ~next_epoch:_ _ -> ());
+  let action () = C_driver.local_commit node final; Lwt.return_unit in
+  let read (conn : Octra_net.P2p_conn.t) run =
+    let open Lwt.Syntax in
+    let marker = Octra_net.P2p_frame.{msg_type = 0; payload = ""} in
+    let* () = Lwt_mvar.put conn.write_queue marker in
+    let* () = run () in
+    let* first = Lwt_mvar.take conn.write_queue in
+    let* frame = Lwt_unix.with_timeout 1. (fun () -> Lwt_mvar.take conn.write_queue) in
+    if first <> marker || frame.msg_type <> Octra_net.P2p_frame.msg_cons_vote
+      || C_codec.decode_vote frame.payload <> vote then failwith "saved vote lost at busy peer";
+    Lwt.return_unit in
+  Fun.protect ~finally:(fun () -> Lwt_main.run (C_driver.stop node)) (fun () -> capture_peer node read action)
 
 let check_progress_syncs (node : C_driver.t) frames expected =
   let actual = List.map (fun (frame : Octra_net.P2p_frame.frame) ->
@@ -1805,6 +2527,71 @@ let test_reply_header () =
     ) ["unknown"; "other"; "expired"; "repeat"; "chain"; "malformed"]
   ) [F.msg_catchup_range_response; F.msg_catchup_range_response_v2]
 
+let range_row ?(members = validator_set) ?(signer = Fun.id) ?prev chain_id epoch_id =
+  let value = proposal ~members chain_id ~epoch_id ~round:0 in
+  let value = {value with header = {value.header with
+    prev_state_root = Option.value prev ~default:value.header.prev_state_root}} in
+  let final = certificate value in
+  let final = {final with precommits = List.map (fun (v : C_types.vote) ->
+    {v with signature = sign (signer v.validator) (C_hash.vote_sign_bytes v)}) final.precommits} in
+  C_codec.{epoch_id; prev_state_root = value.header.prev_state_root;
+    state_root = value.header.proposed_state_root; tx_list_hash = value.header.tx_list_hash;
+    tx_hashes = []; txs_json = []; receipt_root = value.header.receipt_root;
+    receipts_json = []; epoch_ts = value.header.ts; creator_addr = value.header.creator_addr;
+    commit_round = 0; reward_source = Some C_types.{reward_proposer_addr = "v001";
+      reward_proposer_public_key = Some (public_key "v1");
+      reward_members = [{reward_address = "v001"; reward_public_key = Some (public_key "v1");
+        reward_weight = Z.one}]};
+    finality = Some {finalize = final; validator_set = members}}
+
+let test_page_query () =
+  let module F = Octra_net.P2p_frame in
+  let module N = Octra_net.P2p_conn in
+  let chain_id = "octra-test-page-query" in
+  let rotated address = "page-" ^ address in
+  let next_set = C_engine.make_validator_set (List.map (fun address ->
+    C_types.{address; pubkey = public_key (rotated address)}) validators) in
+  let plan = C_driver.{activate_epoch = 3L; validator_set = next_set; fingerprint = "activation"; eviction = None} in
+  let node = driver ~load_scheduled_validator_set_config:(fun () -> Lwt.return_some plan) chain_id in
+  let peers = List.map (fun name ->
+    let fd = Lwt_main.run (Lwt_unix.openfile "/dev/null" [Unix.O_RDONLY] 0) in
+    let peer_id = Octra_net.P2p_handshake.node_id_of_pubkey (public_key name) in
+    let conn = N.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd ~peer_id ~addr:name ~direction:N.Inbound in
+    Hashtbl.add node.swarm.peers peer_id conn;
+    name, conn) ["v1"; "v2"] in
+  let check ?(signer = Fun.id) page_probe from_epoch limit replies expected =
+    let pending = C_driver.query_catchup_range ~page_probe node ~from_epoch ~max_epochs:8
+      ~timeout_seconds:1. ~validate:(fun _ -> true) ~prove:(fun _ -> false) in
+    List.iter2 (fun (responder_addr, conn) (records, next_epoch) ->
+      let frame = Option.get (Lwt_mvar.take_available conn.N.write_queue) in
+      let q = C_codec.decode_catchup_query_range frame.payload in
+      if frame.msg_type <> F.msg_query_catchup_range_v2 || q.from_epoch <> from_epoch || q.max_epochs <> limit then
+        failwith "catchup page crossed activation";
+      let unsigned = C_codec.{chain_id; request_id = q.request_id; responder_addr; records;
+        next_epoch; status = "ok"; error_code = None; signature = ""} in
+      let signature = sign (signer responder_addr) (C_hash.catchup_range_response_complete_sign_bytes ~from_epoch unsigned) in
+      Lwt_main.run (C_driver.on_p2p_message node conn F.{msg_type = msg_catchup_range_response_v2;
+        payload = C_codec.encode_catchup_range_response_v2 {unsigned with signature}})
+    ) peers replies;
+    let answer = Lwt_main.run pending in
+    if Option.map (fun (r : C_driver.catchup_range_response_record) -> r.records) answer <> expected then
+      failwith "catchup page lost full response or used singleton prefix" in
+  let row = range_row chain_id 2L in
+  let complete = [row], Some 3L and tip = [row], None in
+  check false 2L 1 [complete; tip] (Some [row]);
+  check true 2L 1 [complete; tip] None;
+  check true 2L 1 [complete; complete] (Some [row]);
+  let next = range_row ~members:next_set ~signer:rotated ~prev:row.state_root chain_id 3L in
+  check ~signer:rotated true 2L 1 [complete; complete] None;
+  check ~signer:rotated true 2L 1 [[next], None; [next], None] None;
+  check ~signer:rotated true 3L 8 [[next], None; [next], None] (Some [next]);
+  let later = range_row ~members:next_set ~signer:rotated ~prev:next.state_root chain_id 4L in
+  check ~signer:rotated true 3L 8 [[next], Some 4L; [next; later], None] None;
+  check ~signer:rotated true 3L 8 [[next; later], Some 5L; [next; later], None] (Some [next; later]);
+  Hashtbl.clear node.swarm.peers;
+  Lwt_main.run (Lwt_list.iter_s (fun (_, conn) -> N.close conn) peers);
+  Lwt_main.run (C_driver.stop node)
+
 let test_reply_valid () =
   let chain_id = "octra-test-reply-valid" in
   let driver = driver chain_id in
@@ -1829,16 +2616,7 @@ let test_reply_valid () =
     failwith "signed expected reply was lost";
   Lwt_main.run (C_driver.on_p2p_message driver conn frame);
   if Octra_net.P2p_swarm.peer_scores driver.swarm <> [] then failwith "repeat reply penalized";
-  let value = proposal chain_id ~epoch_id:1L ~round:0 in
-  let record = C_codec.{epoch_id = 1L; prev_state_root = value.header.prev_state_root;
-    state_root = value.header.proposed_state_root; tx_list_hash = value.header.tx_list_hash;
-    tx_hashes = []; txs_json = []; receipt_root = value.header.receipt_root;
-    receipts_json = []; epoch_ts = 1.; creator_addr = value.header.creator_addr;
-    commit_round = 0; reward_source = Some C_types.{reward_proposer_addr = "v001";
-      reward_proposer_public_key = Some (public_key "v1");
-      reward_members = [{reward_address = "v001"; reward_public_key = Some (public_key "v1");
-        reward_weight = Z.one}]};
-    finality = Some {finalize = certificate value; validator_set}} in
+  let record = range_row chain_id 1L in
   List.iter (fun complete ->
     set_window ();
     Hashtbl.remove driver.catchup_responses request_id;
@@ -2331,13 +3109,98 @@ let test_precommit_repeat () =
     end;
     Lwt_main.run (C_driver.stop node)) [true, false; false, true; true, true]) [false; true]
 
-let () = if Array.length Sys.argv = 2 && Sys.argv.(1) = "generation" then begin
+let test_opening_delivery () =
+  let chain = "octra-test-opening-delivery" in
+  let offer = proposal chain ~epoch_id:1L ~round:0 in
+  Test_workspace.with_dir "opening-position" (fun dir ->
+    let log = C_vote_log.disk ~data_dir:dir in
+    let fresh () = driver ~opening_height:1L ~vote_log:log chain in
+    let node = fresh () in
+    let vote kind = signed_vote chain ~epoch_id:1L ~round:0 ~vote_type:kind
+      ~proposal_id:(C_hash.proposal_id offer.header) "v0" in
+    let prior = vote C_types.Prevote and last = vote C_types.Precommit in
+    let position = C_opening_pipe.{latest = prior; locked = None} in
+    let need = Opening_delivery.need in
+    need "unrecorded ballot restored" (not (C_driver.restored_position node position));
+    ignore (Result.get_ok (C_vote_log.keep log prior));
+    need "disk ballot replaced engine recovery" (not (C_driver.restored_position node position));
+    C_engine.restore_local_votes node.engine [prior] |> Result.get_ok;
+    need "restored prevote refused" (C_driver.restored_position node position);
+    let locked = C_opening_pipe.{latest = last; locked = Some last} in
+    let other = fresh () in
+    other.running <- false;
+    C_driver.restore_precommit_lock other offer |> Result.get_ok;
+    need "engine lock replaced durable ballot" (not (C_driver.restored_position other locked));
+    ignore (Result.get_ok (C_vote_log.keep log last));
+    C_driver.resume_local_vote other;
+    need "missing lock accepted" (not (C_driver.restored_position node locked));
+    need "restored precommit refused" (C_driver.restored_position other locked);
+    need "unexpected lock accepted" (not (C_driver.restored_position other {locked with locked = None}));
+    need "different lock round accepted" (not (C_driver.restored_position other
+      {locked with locked = Some {last with round = 1}}));
+    need "different locked block accepted" (not (C_driver.restored_position other
+      {locked with locked = Some {last with proposal_id = Octra_net.Hash_domain.nil_hash}}));
+    need "restart created a vote floor" (C_vote_log.floor log = Ok None);
+    Lwt_main.run (C_driver.stop node);
+    Lwt_main.run (C_driver.stop other));
+  let make signer log before =
+    let node = driver ~opening_signer:signer ~opening_height:1L ~vote_log:log chain in
+    {node with config = {node.config with before_precommit_broadcast = before;
+      lookup_bundle = (fun pid -> if pid = C_hash.proposal_id offer.header then Some ([], [], []) else None)}} in
+  Opening_delivery.check make offer (fun kind who -> signed_vote chain ~epoch_id:1L ~round:0
+    ~vote_type:kind ~proposal_id:(C_hash.proposal_id offer.header) who) verify
+
+let test_join_clock () =
+  let chain = "octra-test-join-clock" in
+  let node = driver chain in
+  let engine = node.engine in
+  let peers = List.filter (fun address -> address <> node.config.my_addr) validators
+    |> List.filteri (fun index _ -> index < 2) in
+  let votes = List.map (signed_vote chain ~epoch_id:1L ~round:0 ~vote_type:C_types.Prevote
+    ~proposal_id:Octra_net.Hash_domain.nil_hash) peers in
+  let sleep seconds =
+    if seconds = 3. then begin
+      List.iter (fun vote -> C_engine.on_vote engine vote ~sign_fn:node.config.sign_fn) votes;
+      Lwt.return_unit
+    end else if seconds = 1. then Lwt.return_unit else Lwt_unix.sleep seconds in
+  Lwt_main.run (C_driver.start ~sleep node);
+  let clock = Lwt_main.run (C_proposal_work_gate.run node.proposal_work_gate ~relevant:(fun () -> true)
+    (fun () -> Lwt.return (C_proposal_work_gate.window ()))) in
+  let unchanged = engine.state.height = 1L && engine.state.round = 0
+    && engine.state.step = C_types.ProposeStep && engine.prevotes.count_total = 2
+    && List.for_all (fun (v : C_types.vote) -> Hashtbl.find_opt engine.prevotes.votes v.validator = Some v) votes
+    && engine.precommits.count_total = 0 && engine.pending_finalized = None in
+  Lwt_main.run (C_driver.stop node);
+  if not unchanged then failwith "join changed the existing ballots or phase";
+  if clock = None then failwith "join has no running proposal clock"
+
+let () = if Array.to_list Sys.argv = [Sys.argv.(0); "--join-clock"] then test_join_clock ()
+else if Array.to_list Sys.argv = [Sys.argv.(0); "--receive-final"] then begin
+  test_full_final (); test_writing_duplicate ()
+end
+else if Array.to_list Sys.argv = [Sys.argv.(0); "--parent-request"] then begin
+  let failures = List.filter_map (fun (name, run) ->
+    try run (); None with Failure reason -> Some (name ^ ": " ^ reason))
+    ["request", test_parent_request; "early", test_early_certificate; "owners", test_reply_owners;
+     "relay", test_adjacent_relay; "page", test_page_query; "turns", test_parent_turns;
+     "reset", test_parent_reset; "writing", test_writing_duplicate; "full", test_full_final;
+     "held reset", test_held_after_reset; "attachment", test_attached_parent] in
+  if failures <> [] then failwith (String.concat "; " failures)
+end
+else if Array.to_list Sys.argv = [Sys.argv.(0); "--opening"] then test_opening_delivery ()
+else if Array.to_list Sys.argv = [Sys.argv.(0); "--parent-votes"] then begin
+  test_qc_vote progress_syncs; test_saved_queue (); test_parent_chain ()
+end
+else if Array.to_list Sys.argv = [Sys.argv.(0); "--clock"] then test_clock_pace ()
+else if Array.length Sys.argv = 2 && Sys.argv.(1) = "generation" then begin
   test_reply_generation ();
   test_precommit_generation ();
   test_precommit_order ();
   test_precommit_repeat ();
   print_endline "status = pass test = reply_generation"
 end else begin
+  test_join_clock ();
+  test_opening_delivery ();
   test_reply_generation ();
   test_precommit_generation ();
   test_precommit_order ();
@@ -2352,7 +3215,7 @@ end else begin
   test_locked_round_restart ();
   test_polc_round_restart ();
   test_late_quorum_offer ();
-  test_future_vote_replay ~active:true ();
+  List.iter (fun saved -> test_future_vote_replay ~active:true ~saved ()) [false; true];
   test_relief_wait_plan ();
   test_relief_plan_race ();
   test_catchup_keeps_round ();
@@ -2363,12 +3226,17 @@ end else begin
   test_reply_local_error ();
   test_reply_query_cancel ();
   test_future_relay ();
+  test_first_round_notice ();
   test_relay_backpressure ();
   test_wait_order ();
   test_wait_jump ();
   test_future_wait ();
   test_wait_capacity ();
   test_frame_finality ();
+  test_parent_vote_frame ();
+  test_early_certificate ();
+  test_parent_request ();
+  test_adjacent_relay ();
   test_frame_round ();
   test_work_slot ();
   test_check_handoff ();
@@ -2378,12 +3246,15 @@ end else begin
   test_work_timer ();
   test_check_invalid ();
   test_build_error ();
+  test_clock_pace ();
   test_pace_votes ();
-  test_qc_vote ();
+  test_qc_vote progress_syncs;
+  test_saved_queue ();
+  test_parent_chain ();
   test_proposal_round_replay ();
   test_proposal_height_replay ();
   test_unretained_replay ();
-  test_future_vote_replay ();
+  List.iter (fun saved -> test_future_vote_replay ~saved ()) [false; true];
   test_vote_conflict_retained ();
   test_activation_vote_replay ();
   test_activation_vote_signer ();

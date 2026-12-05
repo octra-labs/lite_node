@@ -40,7 +40,7 @@ type deps = {
   warn : string -> unit;
 }
 
-type eligibility = Eligible | Paused | Expired
+type eligibility = Eligible | Paused | Expired | Replaced
 
 type retry = {
   eligible : Octra_core.Transaction.t -> eligibility;
@@ -152,7 +152,7 @@ and run t =
   | Some _ when t.busy -> ()
   | Some item ->
     match eligibility t item with
-    | Expired -> clear t
+    | Expired | Replaced -> clear t
     | Paused ->
       cancel_timer t;
       t.due <- t.deps.now () +. period;

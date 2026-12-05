@@ -18,7 +18,7 @@ let entry = Entry.{
 }
 
 let read ?(head = 10) ?(chain_id = "octra-devnet-9871-cluster") value =
-  Status.validator_enrollment ~chain_id ~head_epoch:head ~address:entry.address
+  Status.validator_enrollment ~rules:None ~chain_id ~head_epoch:head ~address:entry.address
     ~pubkey:(Base64.encode_exn entry.pubkey) value
 
 let field name = function
@@ -119,7 +119,7 @@ let check_snapshot () =
       let snapshot = Result.get_ok snapshot in
       expect "registry comes from pinned epoch" (snapshot.entry = Some entry);
       expect "membership comes from the same epoch" (snapshot.sets = (Some update, None));
-      let* response = R.validator_enrollment ~snapshot:(Ok snapshot)
+      let* response = R.validator_enrollment ~rules:None ~snapshot:(Ok snapshot)
         ~validator_address:address ~validator_pubkey:pubkey in
       let member = field "membership" response in
       expect "snapshot reports committed membership"

@@ -5,7 +5,6 @@ module Circle_program = Octra_circle_runtime.Circle_program
 module Circles = Octra_core.Circles
 module Epoch_exec = Octra_core.Epoch_exec
 module Program_trust = Octra_vm.Program_trust
-module Store = Octra_core.Store_irmin
 module Transaction = Octra_core.Transaction
 
 let reject reason =
@@ -38,7 +37,7 @@ let admit_octb ~scalar_work ~limit ~point_ops program_trust code_b64 =
 let admit_deploy ~scalar_work ~resource_errors ~point_ops program_trust tx =
   match Epoch_exec.parse_circle_deploy_payload ~resource_errors tx with
   | Error error -> Lwt.return_error error
-  | Ok { Circles.runtime = Circles.Wasm_v1; code_b64 = Some code; _ } ->
+  | Ok { Circles.runtime = Circles.Wasm; code_b64 = Some code; _ } ->
     Lwt.return (if code_work ~scalar_work ~limit:tx.Transaction.ou ~octb:false code
       then Ok () else reject "circle creation work refused")
   | Ok { code_b64 = None; _ } ->
@@ -46,17 +45,17 @@ let admit_deploy ~scalar_work ~resource_errors ~point_ops program_trust tx =
   | Ok { runtime = Circles.Octb; code_b64 = Some code_b64; _ } ->
     Lwt.return (admit_octb ~scalar_work ~limit:tx.Transaction.ou ~point_ops program_trust code_b64)
 
-let admit_update ~scalar_work ~resource_errors ~point_ops store program_trust tx =
-  match Epoch_exec.parse_circle_program_update_payload ~resource_errors tx with
+let admit_update ?at ~scalar_work ~resource_errors ~point_ops store program_trust tx =
+  let open Lwt.Syntax in
+  let* input = Epoch_exec.circle_update_input ?at ~resource_errors store tx in
+  match input with
   | Error error -> Lwt.return_error error
-  | Ok payload ->
-    let open Lwt.Syntax in
-    let* info = Store.get_circle_info store tx.Transaction.to_ in
+  | Ok (payload, info) ->
     begin
       match info with
       | None ->
         Lwt.return_ok ()
-      | Some { Circles.runtime = Circles.Wasm_v1; _ } ->
+      | Some { Circles.runtime = Circles.Wasm; _ } ->
         Lwt.return (if code_work ~scalar_work ~limit:tx.Transaction.ou ~octb:false payload.Circles.code_b64
           then Ok () else reject "circle creation work refused")
       | Some { runtime = Circles.Octb; _ } ->
@@ -64,11 +63,18 @@ let admit_update ~scalar_work ~resource_errors ~point_ops store program_trust tx
           (admit_octb ~scalar_work ~limit:tx.Transaction.ou ~point_ops program_trust payload.Circles.code_b64)
     end
 
-let admit ?(scalar_work = false) ?(resource_errors = false) ~store ~program_trust ~point_ops tx =
+let admit ?at ?(scalar_work = false) ?(resource_errors = false) ~store ~program_trust ~point_ops tx =
+  let right = match at with
+    | Some (graph, epoch) when Octra_core.Tx_envelope.circle_code_op tx.Transaction.op_type ->
+      Octra_core.Tx_envelope.circle_write (Some graph) ~epoch tx
+    | _ -> Ok () in
+  match right with
+  | Error error -> Lwt.return_error error
+  | Ok () ->
   match tx.Transaction.op_type with
   | Transaction.CircleDeploy ->
     admit_deploy ~scalar_work ~resource_errors ~point_ops program_trust tx
   | Transaction.CircleProgramUpdate ->
-    admit_update ~scalar_work ~resource_errors ~point_ops store program_trust tx
+    admit_update ?at ~scalar_work ~resource_errors ~point_ops store program_trust tx
   | _ ->
     Lwt.return_ok ()

@@ -242,8 +242,7 @@ let query epoch = Range.{
   part = None;
   hash = None;
   head = Octra_core.Head_manifest.get_cached ();
-  pubkeys = [address, Base64.encode_exn public_key];
-  activation = None;
+  origin = Historical ([address, Base64.encode_exn public_key], None);
 }
 
 let test_async () =

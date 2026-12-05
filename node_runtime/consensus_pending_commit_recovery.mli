@@ -22,7 +22,7 @@ type recovered = {
   proposal : Octra_consensus.C_types.propose;
   vote : Octra_consensus.C_types.vote;
   tx_hashes : string list;
-  txs : Octra_core.Transaction.t list;
+  txs : Octra_core.Transaction.request list;
   receipts_json : string list;
 }
 
@@ -42,6 +42,7 @@ val decide :
   decision
 
 val recover_record :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
   Octra_core.Wal.pending_commit ->
@@ -56,6 +57,12 @@ type deps = {
   run_catchup_to_target : target_epoch:int64 -> reason:string -> unit Lwt.t;
   delete_pending_commit : epoch_id:int -> round:int -> unit;
   restore_pending : Octra_core.Wal.pending_commit -> restore_result;
+}
+
+type threshold = {
+  validator_count : int;
+  reached : string list -> bool;
+  level : string;
 }
 
 type 'driver driver_runtime = {
@@ -75,12 +82,11 @@ type 'driver driver_runtime = {
     'driver ->
     Octra_core.Wal.pending_commit ->
     restore_result;
-  validator_count : int;
-  reached : string list -> bool;
-  level : string;
+  threshold : int64 -> (threshold, string) result;
 }
 
 type node_driver_runtime = {
+  rules : Octra_core.Rule_graph.t;
   data_dir : string;
   query_timeout : float;
   run_catchup_to_target :
@@ -94,12 +100,10 @@ type node_driver_runtime = {
   store_bundle :
     proposal_id:string ->
     tx_hashes:string list ->
-    txs:Octra_core.Transaction.t list ->
+    txs:Octra_core.Transaction.request list ->
     receipts_json:string list ->
     unit;
-  validator_count : int;
-  reached : string list -> bool;
-  level : string;
+  threshold : int64 -> (threshold, string) result;
 }
 
 val driver_runtime :
@@ -109,9 +113,7 @@ val driver_runtime :
   run_catchup_to_target:('driver -> target_epoch:int64 -> reason:string -> unit Lwt.t) ->
   delete_pending_commit:(epoch_id:int -> round:int -> unit) ->
   restore_pending:('driver -> Octra_core.Wal.pending_commit -> restore_result) ->
-  validator_count:int ->
-  reached:(string list -> bool) ->
-  level:string ->
+  threshold:(int64 -> (threshold, string) result) ->
   'driver driver_runtime
 
 val node_driver_runtime :
@@ -129,9 +131,7 @@ val deps_of_driver_runtime :
 
 val run_once :
   deps ->
-  validator_count:int ->
-  reached:(string list -> bool) ->
-  level:string ->
+  threshold:(int64 -> (threshold, string) result) ->
   bool Lwt.t
 
 val run_with_driver :

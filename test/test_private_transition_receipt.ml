@@ -53,13 +53,13 @@ let pubkey_error_case () =
     | Error _ -> ()
     | Ok _ -> fail "malformed pubkey accepted"
   end;
-  begin
+  let rejected =
     try
       P.deserialize_pubkey malformed |> ignore;
-      fail "malformed pubkey legacy accepted"
-    with
-    | Failure _ -> ()
-  end;
+      false
+    with Failure _ -> true
+  in
+  expect rejected "malformed pubkey legacy accepted";
   let pubkey, _ = P.keygen_from_seed (P.default_params ()) (bytes '\020') in
   let image = P.serialize_pubkey pubkey in
   match P.deserialize_pubkey_result image with
@@ -508,7 +508,7 @@ let amount_link_case () =
         P.commit_ct pk cipher
         |> Bytes.to_string
         |> Base64.encode_exn;
-      proof_kind = VP.Circle_bound_zero;
+      proof_kind = VP.Circle_keyed_zero;
       proof = FB.encode_zero_proof proof;
       amount_commitment =
         commitment
@@ -748,7 +748,7 @@ let switch_rule () =
             let bind ?(keyed = keyed) cipher_mode = Lwt_main.run (PL.bind_key_switch_artifact ~registered:false ~keyed
               ~cipher_mode ~field_policy:PL.Unique_fields ~strict ledger transaction artifact) in
             expect (match bind mode with
-              | PL.Key_switch_bound _ -> valid
+              | PL.Key_switch_prepared _ -> valid
               | PL.Key_switch_artifact_invalid _ -> not valid
               | PL.Key_switch_source_changed -> false) "same rule artifact";
             let other = match mode with G.Prior -> G.Active | G.Active -> G.Prior in
@@ -798,7 +798,7 @@ let switch_rule () =
         let* result = PL.bind_key_switch_artifact ~registered:false ~keyed:false ~cipher_mode:!mode
           ~field_policy:PL.Unique_fields ~strict:true ledger tx artifact in
         Lwt.return (match result with
-          | PL.Key_switch_bound plan -> Queue.Bound plan
+          | PL.Key_switch_prepared plan -> Queue.Prepared plan
           | PL.Key_switch_source_changed -> Queue.Source_changed
           | PL.Key_switch_artifact_invalid error -> Queue.Source_invalid error.PL.reason));
     } in
@@ -852,7 +852,7 @@ let math_artifact () =
             ~field_policy:PL.Unique_fields ~strict:true ledger transaction artifact) in
           expect
             (match bind math with
-             | PL.Private_bound _ -> accepted
+             | PL.Private_prepared _ -> accepted
              | PL.Private_artifact_invalid _ -> not accepted
              | PL.Private_source_changed -> false)
             "artifact same arithmetic";
@@ -868,11 +868,11 @@ let migration_case () =
   List.iter
     (fun cap ->
       expect (M.classify_cipher ~cap "0" = M.Empty) "empty migration cipher";
-      expect (M.classify_cipher ~cap cipher = M.V3) "current migration cipher";
+      expect (M.classify_cipher ~cap cipher = M.Proven_cipher) "current migration cipher";
       let status = M.status_of_state ~cap ~cipher ~pubkey in
-      expect (status.cipher_class = M.V3) "migration status cipher";
+      expect (status.cipher_class = M.Proven_cipher) "migration status cipher";
       expect (status.key_class = M.Current) "migration status key";
-      expect (M.can_bound_migrate status) "migration status route")
+      expect (M.can_keyed_migrate status) "migration status route")
     [false; true];
   expect
     (M.classify_cipher cipher = M.classify_cipher ~cap:true cipher)
@@ -943,7 +943,7 @@ let process_lwt ?(math = false) ?(artifacts = []) ?(keys = [])
     |> Octra_core.Preverify_commit.with_keys keys
   in
   let* checked =
-    Octra_core.Preverify_commit.check_bound ledger gate [transaction]
+    Octra_core.Preverify_commit.check_unpaid ledger gate [transaction]
   in
   begin
     match checked with
@@ -952,7 +952,7 @@ let process_lwt ?(math = false) ?(artifacts = []) ?(keys = [])
   end;
   let* () = before () in
   let transition =
-    Octra_core.Private_transition.create ~registered:false ~keyed:false ~math
+    Octra_core.Private_transition.create ~rules:None ~registered:false ~keyed:false ~math
       ~preverify:(Some gate)
       ~ledger
       ~epoch_id:env.epoch_id
@@ -1021,7 +1021,7 @@ let batch_case () =
           let* result = PL.bind_private_artifact ~registered:false ~keyed:false ~math:true
             ~field_policy:PL.Unique_fields ~strict:true ledger item artifact in
           match result with
-          | PL.Private_bound plan ->
+          | PL.Private_prepared plan ->
             Lwt.return (Octra_core.Preverify_availability.Ready plan)
           | PL.Private_source_changed -> fail "batch artifact source differs"
           | PL.Private_artifact_invalid error ->
@@ -1048,9 +1048,9 @@ let batch_case () =
         let result = Lwt_main.run (Octra_core.State_preview.with_state
           ~base_store:store ~base_ledger:ledger ~epoch_id:env.epoch_id
           ~proposal_id:"private_batch" (fun store ledger ->
-            let* checked = Gate.check_bound ledger gate txs in
+            let* checked = Gate.check_unpaid ledger gate txs in
             begin match checked with Ok () -> () | Error error -> fail error end;
-            let transition = Apply.create ~registered:false ~keyed:false ~math:true ~preverify:(Some gate)
+            let transition = Apply.create ~rules:None ~registered:false ~keyed:false ~math:true ~preverify:(Some gate)
               ~ledger ~epoch_id:env.epoch_id
               ~owner_migration_mode:Octra_core.Rule_graph.Active
               ~cipher_mode:Octra_core.Rule_graph.Prior
@@ -1171,7 +1171,7 @@ let migration_retry () =
       let account = L.find_opt ledger addr in
       let root = Lwt_main.run (L.hash ledger) in
       let plan proof = PL.key_switch_plan ~registered:false ~keyed:false ~strict:true ~field_policy:PL.Unique_fields
-        ~legacy_public_replay:replay ledger (transaction proof) in
+        ~history:(fun ~address:_ ~cipher:_ -> replay) ledger (transaction proof) in
       Fun.protect ~finally:(fun () -> Unix.putenv "OCTRA_PVAC_VERIFY_WORKER" worker) (fun () ->
         Unix.putenv "OCTRA_PVAC_VERIFY_WORKER" "runtime_data/absent_worker";
         begin match Lwt_main.run (plan proof) with
@@ -1401,7 +1401,7 @@ let reuse_case op =
             let current = P.enc_value_seeded pk sk 20L (bytes '\004') in
             let remaining = P.ct_sub pk current delta in
             let range ct blind = P.make_zero_proof_bound_range ~keyed:false pk sk ct 10L blind
-              |> FB.encode_bound_range_proof in
+              |> FB.encode_keyed_range_proof in
             ["delta_cipher", `String cipher; "commitment", `String commitment;
              "range_proof_delta", `String (range delta (bytes '\007'));
              "range_proof_balance", `String (range remaining (bytes '\010'));
@@ -1413,7 +1413,7 @@ let reuse_case op =
               ~stealth_tag:(String.make 32 'a') ~eph_pub:"eph" ~enc_amount:"enc"
               ~amount:Z.zero ~epoch_id:0 ~tx_hash:"proof-reuse-output"
               ~sender_addr:addr ~claim_pub ~delta_cipher_stored:cipher
-              ~amount_hash:PL.key_bound_stealth_output_marker
+              ~amount_hash:PL.keyed_stealth_output_marker
               ~amount_commitment:(Yojson.Safe.Util.to_string amount_commitment) ()) in
             let id = match output with Ok id -> Int64.to_int id | Error e -> fail e in
             ["output_id", `Int id; "claim_cipher", `String cipher;
@@ -1430,7 +1430,7 @@ let reuse_case op =
           let remaining = P.ct_sub pk current delta in
           let range =
             P.make_zero_proof_bound_range ~keyed:false pk sk remaining 10L (bytes '\007')
-            |> FB.encode_bound_range_proof
+            |> FB.encode_keyed_range_proof
           in
           let fields =
             transaction.T.encrypted_data
@@ -1599,7 +1599,7 @@ let valid_case () =
                prior_artifact)
         with
         | PL.Private_source_changed -> ()
-        | PL.Private_bound _ -> fail "prior artifact crossed proof activation"
+        | PL.Private_prepared _ -> fail "prior artifact crossed proof activation"
         | PL.Private_artifact_invalid rejection ->
           fail rejection.PL.private_preverify_reason
       end;
@@ -1737,13 +1737,13 @@ let preview_usage () =
       let result = Lwt_main.run (Core.State_preview.with_preview ~base_store:store ~base_ledger:ledger
         ~proof_mode:Core.Rule_graph.Prior ~fold:E.prior_fold ~epoch_id:env.epoch_id
         ~proposal_id:"preview_usage" (fun backend ->
-          let transition = Apply.create ~registered:false ~keyed:false ~math:false
+          let transition = Apply.create ~rules:None ~registered:false ~keyed:false ~math:false
             ~preverify:(Some gate) ~ledger:backend.E.ledger ~epoch_id:env.epoch_id
             ~owner_migration_mode:Core.Rule_graph.Active ~cipher_mode:Core.Rule_graph.Prior
             ~proof_mode:Core.Rule_graph.Prior ~field_policy:PL.Unique_fields
             ~result_policy:Core.Private_result_policy.Recoverable ~legacy_replay
             ~limits:Apply.{max_fhe = 1; max_stealth = 1} in
-          let run () = E.run_core_with ~checkpoint:(Some (fun () -> Apply.checkpoint transition))
+          let run () = E.run_core_with ~capture:false ~checkpoint:(Some (fun () -> Apply.checkpoint transition))
             ~reward:None ~preverify:(Some gate) ~backend ~env:{env with E.prev_state_root = root}
             ~txs:inputs ~process_tx:(fun ~backend ~env item ->
               Work.run ~hash:(T.hash item) (fun () -> Work.interrupt (fun () ->
@@ -1813,22 +1813,34 @@ let preview_shell () =
       ~max_fhe:1 ~max_stealth:1 store ledger in
     let reward = Reward.{proposer_addr = env.proposer_addr; proposer_public_key = None;
       validators = [E.{address = env.proposer_addr; public_key = None; weight = Z.one}]} in
+    let first_hash = T.hash first in
+    let kats = List.map (fun item -> item.T.from, L.get_pvac_kat ledger item.from) [first; second] in
+    expect (List.for_all (fun (_, kat) -> Option.is_none kat) kats) "shell initial key data";
+    List.iter2 (fun item receipt ->
+      let observed = Lwt_main.run (Core.State_preview.with_state ~base_store:store ~base_ledger:ledger
+        ~epoch_id:env.epoch_id ~proposal_id:"shell_key" ~expected_prev_root:root (fun view local ->
+          let open Lwt.Syntax in
+          let* result = process_lwt ~field_policy:(PL.field_policy_of_mode G.Prior) G.Prior view local item receipt in
+          expect (result = Ok item.T.ou) "shell view operation";
+          Lwt.return_ok (L.get_pvac_kat local item.from))) in
+      expect (observed = Ok (Some (FB.aes_kat_hex ()))) "shell view key data";
+      expect (L.get_pvac_kat ledger item.from = None) "shell changed base key data")
+      [first; second] receipts;
     let execute limited inputs =
-      List.iter (S.remove_pvac_kat store) [first.from; second.from];
-      let now = ref 0. and cut = ref false and omitted = ref [] in
-      let clock () =
-        if limited && not !cut && L.get_pvac_kat ledger first.from = Some (FB.aes_kat_hex ()) then begin
+      let cut = ref false and omitted = ref [] in
+      let record hash _ =
+        if limited && hash = first_hash then begin
+          expect (not !cut) "shell duplicate completion";
           cut := true;
-          now := 2.
-        end;
-        !now in
+          raise (Work.Exhausted (hash, Work.Time))
+        end in
       let preverify = Gate.create (List.filter (fun receipt ->
         List.exists (fun item -> T.hash item = receipt.R.tx_hash) inputs) receipts) in
       let result, partial = Lwt_main.run (Work.preview ~accept:(fun () -> true)
         ~defer:(fun hash resource ->
           expect (resource = Work.Time) "shell cut resource";
           omitted := hash :: !omitted)
-        (fun () -> Work.select ~limit:1. ~clock ~running:(fun () -> true) (fun () ->
+        (fun () -> Work.select ~limit:1. ~clock:(fun () -> 0.) ~record ~running:(fun () -> true) (fun () ->
           backend.run ~epoch_id:env.epoch_id ~proposal_id:"preview-shell"
             ~expected_prev_root:(Some root) ~preverify ~parent_commit:None ~reward
             ~env:{env with E.prev_state_root = root} ~txs:inputs))) in
@@ -1842,19 +1854,19 @@ let preview_shell () =
       List.iter (fun (address, key) ->
         expect (Lwt_main.run (L.get_pvac_pubkey ~registered:false ledger address) = key)
           "shell changed base key") keys;
-      if limited then expect (L.get_pvac_kat ledger first.from = None) "shell cut kat retained";
+      List.iter (fun (address, kat) ->
+        expect (L.get_pvac_kat ledger address = kat) "shell changed base key data") kats;
       result in
     let full = execute false [first; second] in
     expect (full.E.artifacts.confirmed = [first, 0]) "shell first private operation failed";
     expect (List.map (fun (row : E.tx_reject) -> row.tx, row.error_type, row.charged)
       full.artifacts.rejected = [second, "fhe_epoch_cap", false]) "shell private usage absent";
-    expect (L.get_pvac_kat ledger first.from = Some (FB.aes_kat_hex ())) "shell first key not applied";
     let selected = execute true [first; second] in
     expect (selected.E.artifacts.confirmed = [second, 0] && selected.artifacts.rejected = [])
       "shell private usage not restored";
     expect (selected.artifacts.tx_count = 1 && Z.equal selected.artifacts.confirmed_fees second.ou)
       "shell cut fee retained";
-    expect (L.get_pvac_kat ledger second.from = Some (FB.aes_kat_hex ())) "shell second key not applied";
+    expect (selected.post_state_root <> full.post_state_root) "shell distinct sender roots";
     let replay = execute false [second] in
     expect (selected.post_state_root = replay.post_state_root) "shell retained root differs";
     expect (selected.artifacts = replay.artifacts) "shell retained artifacts differ")
@@ -1893,7 +1905,7 @@ let account_retry () =
           let* () = S.begin_epoch_batch store in
           let base = E.make_live_backend ~proof_mode:mode store ledger in
           let attempts = ref 0 in
-          let backend = {base with E.sender_key_activation_epoch = Some 0;
+          let backend = {base with E.private_result_policy = Octra_core.Private_result_policy.for_epoch ~activation_epoch:0;
             ops = {base.ops with E.register_public_key = (fun address key ->
               if address = first.T.from then begin
                 incr attempts;
@@ -1908,14 +1920,14 @@ let account_retry () =
             backend = (fun () -> backend); env = (fun () -> env);
             max_fhe_per_epoch = 2; max_stealth_per_epoch = 2;
             process_sender = (fun _ -> fail "unexpected sender path");
-            confirm_tx = ignore; reject_tx = (fun _ _ _ -> ());
+            confirm_tx = (fun _ ~fee:_ -> ()); reject_tx = (fun _ ~fee:_ _ _ -> ());
             notify_confirmed = (fun _ _ -> ()); notify_rejected = (fun _ _ -> ());
             program_trust = Octra_vm.Program_trust.empty;
             circle_mode = G.Prior; wasm_compute_mode = G.Prior; object_cost = false;
             owner_migration_mode = G.Active; cipher_mode = G.Prior; proof_mode = mode;
             math = false; private_field_policy = PL.Unique_fields;
             private_result_policy = (fun _ -> Octra_core.Private_result_policy.Recoverable);
-            legacy_replay; add_rejected_fee = ignore;
+            legacy_replay;
             advance_validator_set = (fun () -> Lwt.return_unit)}).A.shared in
           let* previous = shared.process prior in
           expect (previous = Ok (E.Confirmed Z.one)) "prior private operation failed";
@@ -2105,7 +2117,7 @@ let circle_reject_case () =
       pubkey = "invalid";
       cipher = "invalid";
       ciphertext_commitment = "invalid";
-      proof_kind = VP.Circle_bound_zero;
+      proof_kind = VP.Circle_keyed_zero;
       proof = "invalid";
       amount_commitment = "invalid";
       strict = true;
@@ -2187,7 +2199,7 @@ let finalized transaction receipt =
   },
   J.{
     tx_hashes;
-    txs = [transaction];
+    txs = [T.Exact transaction];
     receipts_json = [receipt_json];
   }
 
@@ -2201,6 +2213,7 @@ let recovered_bundle result =
       head_epoch = (fun () -> 0);
       root_at_epoch = (fun _ -> None);
       current_root = (fun () -> Some (String.make 32 '\x11'));
+      parent_root = (fun r -> Ok r.finalize.header.prev_state_root);
       write_finality = (fun _ -> ());
       store_finalized = (fun ~epoch:_ ~validator_set:_ _ -> ());
       store_proposer = (fun _ -> ());
@@ -2270,7 +2283,7 @@ let recovery_case () =
       in
       let recovered_tx =
         match recovered.J.txs with
-        | [value] -> value
+        | [T.Exact value] -> value
         | _ -> fail "journal transaction count"
       in
       let recovered_ledger = Octra_core.Ledger.create reopened in
@@ -2297,7 +2310,7 @@ let recovery_case () =
       begin
         match
           Lwt_main.run
-            (Octra_core.Preverify_commit.check_bound
+            (Octra_core.Preverify_commit.check_unpaid
                recovered_ledger
                gate
                [recovered_tx])
@@ -2322,6 +2335,9 @@ let () =
     Unix.mkdir "runtime_data/private_transition_receipt" 0o755;
   Unix.putenv "OCTRA_BFT_CRYPTO_PROFILE" "private_v1";
   match Array.to_list Sys.argv with
+  | [_; "pubkey_error"] ->
+    pubkey_error_case ();
+    print_endline "status = pass test = private_transition_receipt case = pubkey_error"
   | [_; "preview_shell"] ->
     preview_shell ();
     print_endline "status = pass test = private_transition_receipt case = preview_shell"

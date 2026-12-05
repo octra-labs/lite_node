@@ -69,7 +69,7 @@ let bind_profile refs ~chain_id ~program_trust_hash ~runtime_profile_hash =
 let sync ~recovery run =
   if recovery then () else Lwt_main.run (run ())
 
-let run deps =
+let run ?rules ?opening deps =
   let network_config = Startup_process_shell.network_config ~env:deps.env in
   let Startup_process_shell.{
     api_port;
@@ -81,12 +81,13 @@ let run deps =
   let refs = deps.refs in
   let eviction_source epoch_id =
     let ( let* ) = Result.bind in
-    let* source = Consensus_parent_commit.create ~chain_id ~data_dir:deps.data_dir
+    let* source = Consensus_parent_commit.create ?rules ~chain_id ~data_dir:deps.data_dir
       ~chaindata:deps.chaindata deps.env in
     match Octra_core.Head_manifest.get_cached () with
     | None -> Error "validator source durable head is missing"
     | Some head -> Consensus_parent_commit.set_at_head source ~epoch_id head in
   let validator_anchor = Consensus_validator_anchor.{
+    rules;
     getenv = deps.env;
     chain_id;
     current_height = (fun () ->
@@ -105,13 +106,13 @@ let run deps =
     ~store_path:deps.store_path
     network_config;
   sync ~recovery:deps.recovery (fun () ->
-    Consensus_startup_sync.run_node
+    Consensus_startup_sync.run_node ?rules
       Consensus_startup_sync.{
         env = deps.env;
         expected_validator_set_hash = (fun epoch ->
           Result.map
             Octra_consensus.C_config.validator_set_hash
-            (Consensus_validator_anchor.expected_set
+            (Consensus_validator_anchor.expected_set ?opening
                ~eviction_source
                validator_anchor
                ~epoch));

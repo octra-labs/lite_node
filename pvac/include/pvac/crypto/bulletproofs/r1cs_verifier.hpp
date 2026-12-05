@@ -156,16 +156,18 @@ inline bool ipp_verify_with_y(
     {
         auto s = ipp_verification_scalars(challenges, transcript.ops);
         auto s_inv = batch_sc_inv(s, transcript.ops);
-        for (size_t i = 0; i < n; i++) {
-            const auto coefficient = transcript.ops.mul(proof.a, s[i]);
-            scalars.push_back(g_terms.empty() ? coefficient : sc_sub(coefficient, g_terms[i]));
-            if (!ready) points.push_back(gen.G(i));
-        }
-
-        for (size_t i = 0; i < n; i++) {
-            const auto coefficient = transcript.ops.mul(transcript.ops.mul(proof.b, s_inv[i]), y_inv_n[i]);
-            scalars.push_back(h_terms.empty() ? coefficient : sc_sub(coefficient, h_terms[i]));
-            if (!ready) points.push_back(gen.H(i));
+        scalars.resize(2 * n);
+        generator_run<8>(0, n, [&](size_t first, size_t end) {
+            for (size_t i = first; i < end; ++i) {
+                const auto g = transcript.ops.mul(proof.a, s[i]);
+                const auto h = transcript.ops.mul(transcript.ops.mul(proof.b, s_inv[i]), y_inv_n[i]);
+                scalars[i] = g_terms.empty() ? g : sc_sub(g, g_terms[i]);
+                scalars[n + i] = h_terms.empty() ? h : sc_sub(h, h_terms[i]);
+            }
+        });
+        if (!ready) {
+            for (size_t i = 0; i < n; ++i) points.push_back(gen.G(i));
+            for (size_t i = 0; i < n; ++i) points.push_back(gen.H(i));
         }
     }
 
@@ -314,27 +316,21 @@ inline bool r1cs_verify(
 
         Q = rist_scalarmul(pedersen_B(), w_ch);
 
-        const auto& gen = generators();
-        gen.precompute(N);
+        if (!ready_table().get(N)) generators().precompute(N);
 
         std::vector<Scalar> sc;
         std::vector<RistrettoPoint> pt;
         sc.reserve(5);
         pt.reserve(5);
-        g_terms.reserve(N);
-        h_terms.reserve(N);
-
-        for (size_t i = 0; i < N; i++) {
-            g_terms.push_back(transcript.ops.mul(xc, transcript.ops.mul(y_inv_n[i], wR[i])));
-        }
-
-        for (size_t i = 0; i < N; i++) {
-            Scalar h_coeff = sc_sub(
-                transcript.ops.mul(y_inv_n[i], sc_add(wO[i], transcript.ops.mul(wL[i], xc))),
-                Scalar{{1,0,0,0}}
-            );
-            h_terms.push_back(h_coeff);
-        }
+        g_terms.resize(N);
+        h_terms.resize(N);
+        generator_run<8>(0, N, [&](size_t first, size_t end) {
+            for (size_t i = first; i < end; ++i) {
+                g_terms[i] = transcript.ops.mul(xc, transcript.ops.mul(y_inv_n[i], wR[i]));
+                h_terms[i] = sc_sub(transcript.ops.mul(y_inv_n[i],
+                    sc_add(wO[i], transcript.ops.mul(wL[i], xc))), Scalar{{1,0,0,0}});
+            }
+        });
 
         sc.push_back(xc);
         pt.push_back(proof.A_I1);

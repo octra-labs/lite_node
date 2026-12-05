@@ -12,9 +12,10 @@ type deps = {
   guard : Octra_net.P2p_tx_gossip_guard.t;
   find_tx : string -> Octra_core.Transaction.t option;
   find_account : string -> Octra_core.Ledger.account option;
-  add_tx : Octra_core.Transaction.t -> (string, string) result;
+  add_tx : Octra_core.Transaction.t -> (string, string) result Lwt.t;
   now : unit -> float;
   max_drift : float;
+  timed : unit -> bool;
   signing : unit -> Octra_core.Tx_signature.t;
   driver_ref : Octra_consensus.C_driver.t option ref;
   resource_compute : Resource_compute_service.t option;
@@ -30,12 +31,12 @@ let log_observer_mode observer =
   if observer then
     Log.info "init" "event = observer_mode epoch_production = false p2p_shadow = true"
 
-let run ?duty_head ?bft_mode ?exit_refused ?(shutdown = fun () -> Lwt.return_unit) deps =
+let run ?duty_head ?orders ?ingress ?bft_mode ?exit_refused ?(shutdown = fun () -> Lwt.return_unit) deps =
   log_observer_mode deps.observer;
   Lwt_main.run (Lwt.finalize (fun () ->
     Startup_run_shell.run_node_runtime
       ?duty_head
-      ?bft_mode
+      ?orders ?ingress ?bft_mode
       ?exit_refused
       Startup_run_shell.{
         p2p = p2p deps.p2p_port;
@@ -51,7 +52,8 @@ let run ?duty_head ?bft_mode ?exit_refused ?(shutdown = fun () -> Lwt.return_uni
         add_tx = deps.add_tx;
         now = deps.now;
         max_drift = deps.max_drift;
-    signing = deps.signing;
+        timed = deps.timed;
+        signing = deps.signing;
         driver_ref = deps.driver_ref;
         resource_compute = deps.resource_compute;
         exit_fatal = deps.exit_fatal;

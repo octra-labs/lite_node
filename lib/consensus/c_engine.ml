@@ -218,6 +218,8 @@ type proposal_cache_entry = {
 
 type request_state = Waiting | Offered | Delivered
 
+type vote_request = {ticket : unit ref; generation : int; unsigned : vote; proposed : propose option}
+
 type polc_request = { asked : int; stamp : int; delivery : request_state; returned : bool }
 
 type t = {
@@ -233,6 +235,8 @@ type t = {
   mutable precommits_by_round : (int, vote_set) Hashtbl.t;
   mutable current_proposal : propose option;
   mutable pending_prevote : (int64 * int * string) option;
+  opening_height : int64 option;
+  mutable vote_request : vote_request option;
   mutable proposal_cache : (string, proposal_cache_entry) Hashtbl.t;
   mutable proposal_messages : ((string * int), propose) Hashtbl.t;
   mutable polc_by_round : (int, string) Hashtbl.t;
@@ -245,6 +249,7 @@ type t = {
   mutable proof_search : int option;
   mutable higher_round_evidence : (string, int) Hashtbl.t;
   mutable outputs : output list;
+  mutable proposal_clock_issued : bool;
   mutable vote_timers : round_step list;
   mutable relief_limit : int option;
   mutable finalized_height : int64;
@@ -261,7 +266,7 @@ let check_voting_set policy ~chain_id ~epoch_id set =
     | Ok _ -> ()
     | Error reason -> invalid_arg reason
 
-let create_for_policy policy ~chain_id ~my_addr ~validator_set ~start_height ~can_vote =
+let create_for_policy ?opening_height policy ~chain_id ~my_addr ~validator_set ~start_height ~can_vote =
   check_voting_set policy ~chain_id ~epoch_id:start_height validator_set;
   let prevotes = create_vote_set () in
   let prevotes_by_round = Hashtbl.create 8 in
@@ -282,6 +287,8 @@ let create_for_policy policy ~chain_id ~my_addr ~validator_set ~start_height ~ca
     precommits_by_round;
     current_proposal = None;
     pending_prevote = None;
+    opening_height;
+    vote_request = None;
     proposal_cache = Hashtbl.create 8;
     proposal_messages = Hashtbl.create 8;
     polc_by_round = Hashtbl.create 4;
@@ -294,6 +301,7 @@ let create_for_policy policy ~chain_id ~my_addr ~validator_set ~start_height ~ca
     proof_search = None;
     higher_round_evidence = Hashtbl.create 4;
     outputs = [];
+    proposal_clock_issued = false;
     vote_timers = [];
     relief_limit = None;
     finalized_height = Int64.pred start_height;
@@ -398,6 +406,7 @@ let votes_reach_quorum t votes =
 
 let timer_allowed t = function
   | _ when not (C_quorum_policy.round_wait t.policy t.state.height) -> true
+  | PrevoteStep when Hashtbl.mem t.prevotes.votes t.my_addr && not (t.can_vote ()) -> false
   | _ when Option.fold ~none:false ~some:(fun limit -> t.state.round < limit) t.relief_limit -> true
   | ProposeStep -> true
   | PrevoteStep | PrecommitStep as step ->
@@ -406,6 +415,9 @@ let timer_allowed t = function
 
 let emit t output =
   match output with
+  | ScheduleTimeout {step = ProposeStep; _} ->
+    t.proposal_clock_issued <- true;
+    t.outputs <- output :: t.outputs
   | ScheduleTimeout timer when timer.step <> ProposeStep
       && C_quorum_policy.round_wait t.policy t.state.height ->
     if timer_allowed t timer.step && not (List.mem timer.step t.vote_timers) then begin
@@ -504,6 +516,11 @@ let local_prevote t proposal_id =
     Octra_net.Hash_domain.nil_hash
   end
 
+let note_signed t (vote : vote) =
+  if vote.vote_type = Precommit then
+    log_node vote.validator "event = precommit_signed chain = %s epoch = %Ld round = %d proposal = %s final_height = %Ld"
+      vote.chain_id vote.epoch_id vote.round (hash32_to_hex vote.proposal_id) t.finalized_height
+
 let cast_local_vote t ~sign_fn ~vote_type ~proposal_id =
   let proposal_id = match vote_type with
     | Prevote -> local_prevote t proposal_id
@@ -550,11 +567,20 @@ let cast_local_vote t ~sign_fn ~vote_type ~proposal_id =
       validator = t.my_addr;
       signature = String.make 64 '\x00';
     } in
-    let sign_bytes = C_hash.vote_sign_bytes vote in
-    let vote = { vote with signature = sign_fn sign_bytes } in
-    let result = add_vote ~policy:t.policy vs vote ~validator_set:t.vs in
-    emit t (SendVote (vote, proposal));
-    LocalVoteCast result
+    if t.opening_height = Some vote.epoch_id then begin
+      (match t.vote_request with
+       | Some req when req.generation = t.generation && req.unsigned.round = vote.round
+           && req.unsigned.vote_type = vote_type -> ()
+       | _ -> t.vote_request <- Some {ticket = ref (); generation = t.generation; unsigned = vote; proposed = proposal});
+      LocalVoteDeferred
+    end else begin
+      let signature = sign_fn (C_hash.vote_sign_bytes vote) in
+      let vote = {vote with signature} in
+      note_signed t vote;
+      let result = add_vote ~policy:t.policy vs vote ~validator_set:t.vs in
+      emit t (SendVote (vote, proposal));
+      LocalVoteCast result
+    end
 
 let precommits_for_pid t ~round pid =
   match Hashtbl.find_opt t.precommits_by_round round with
@@ -629,7 +655,7 @@ let am_i_validator t =
   C_types.is_validator t.vs t.my_addr
 
 let local_voting_allowed t =
-  am_i_validator t && t.can_vote ()
+  t.state.height > t.finalized_height && am_i_validator t && t.can_vote ()
 
 let can_prevote t =
   match t.state.step with
@@ -653,8 +679,10 @@ let name_polc_request t (proposal : propose) =
     true
   end
 
-let sweep_step ~through (cursor, limit) =
-  cursor, if cursor >= limit then (0, through) else (cursor + 1, limit)
+let sweep_step ~floor ~through (cursor, limit) =
+  let cursor = max floor cursor in
+  let limit = if limit < floor then through else limit in
+  cursor, if cursor >= limit then (floor, through) else (cursor + 1, limit)
 
 let round_retained t round =
   let recent_floor = max 0 (t.state.round - round_history_limit) in
@@ -765,9 +793,11 @@ let retry_polc_request t ~except =
   | Some (round, _) -> emit_polc_request t round
 
 let return_polc_requests t =
-  for _ = 1 to 2 do
+  let floor = max 0 t.state.locked_round in
+  let through = t.state.round - 1 in
+  if floor <= through then for _ = 1 to 2 do
     Option.iter (fun sweep ->
-      let round, next = sweep_step ~through:(t.state.round - 1) sweep in
+      let round, next = sweep_step ~floor ~through sweep in
       t.polc_sweep <- Some next;
       if not (Hashtbl.mem t.polc_requests round) then
         request_polc ~returned:true ~priority:true t round) t.polc_sweep
@@ -793,6 +823,7 @@ let prune_round_history t =
   prune t.precommits_by_round
 
 let start_round t round =
+  t.vote_request <- None;
   let prevotes = create_vote_set () in
   let precommits = create_vote_set () in
   t.vote_timers <- [];
@@ -942,6 +973,7 @@ let replace_validator_set t validator_set =
   if not (String.equal
       (C_config.validator_set_hash t.vs)
       (C_config.validator_set_hash validator_set)) then begin
+    t.vote_request <- None;
     let prevotes, precommits, polc, valid = projected_state t validator_set in
     t.prevotes_by_round <- prevotes;
     t.precommits_by_round <- precommits;
@@ -1339,6 +1371,11 @@ let schedule_step_timeout t step =
     generation = t.generation;
   })
 
+let start_initial_clock t =
+  if not t.proposal_clock_issued && t.generation = 0 && t.state.round = 0
+     && t.state.step = ProposeStep && t.pending_finalized = None
+     && t.state.height > t.finalized_height then schedule_step_timeout t ProposeStep
+
 let set_relief_limit t limit =
   t.relief_limit <- limit;
   if C_quorum_policy.round_wait t.policy t.state.height
@@ -1483,7 +1520,7 @@ let resume_voting t ~sign_fn =
 
 let on_ready t ~sign_fn =
   resume_voting t ~sign_fn;
-  if C_quorum_policy.round_wait t.policy t.state.height
+  if t.state.height > t.finalized_height && C_quorum_policy.round_wait t.policy t.state.height
      && t.state.step = PrevoteStep then schedule_step_timeout t PrevoteStep
 
 let do_propose ?parent_commit t (header : epoch_header)
@@ -1972,6 +2009,51 @@ let on_vote t (v : vote) ~sign_fn =
     end
   end
   end
+
+let current_vote_request t =
+  Option.bind t.vote_request (fun req ->
+    let v = req.unsigned in
+    if req.generation = t.generation && t.opening_height = Some v.epoch_id
+    && v.epoch_id = t.state.height && v.epoch_id > t.finalized_height
+    && v.round = t.state.round && local_voting_allowed t
+    && t.state.step = (match v.vote_type with Prevote -> PrevoteStep | Precommit -> PrecommitStep)
+    && not (Hashtbl.mem (vote_set_for t v.vote_type).votes v.validator) then Some req else None)
+
+let signed_reply t request signature =
+  let vote = {request.unsigned with signature} in
+  match C_types.pubkey_of_addr t.vs t.my_addr with
+  | Some pubkey_raw when String.length signature = 64 && C_hash.verify_vote ~pubkey_raw vote ->
+    Some (vote, request.proposed)
+  | _ -> None
+
+let checked_reply t ~request ~signature =
+  match current_vote_request t with
+  | Some req when req.ticket == request.ticket -> signed_reply t req signature
+  | _ -> None
+
+let past_nonlocking_vote t request =
+  let v = request.unsigned in
+  let past = v.round < t.state.round in
+  let journal_only = match v.vote_type with
+    | Prevote -> past || (v.round = t.state.round && t.state.step = PrecommitStep)
+    | Precommit -> past && Octra_net.Hash_domain.is_nil v.proposal_id in
+  journal_only && v.validator = t.my_addr && v.chain_id = t.chain_id
+  && t.opening_height = Some v.epoch_id && v.epoch_id = t.state.height
+  && v.epoch_id > t.finalized_height
+
+let journal_reply t ~request ~signature =
+  if past_nonlocking_vote t request then signed_reply t request signature else checked_reply t ~request ~signature
+
+let receive_local_signature t ~request ~signature ~sign_fn =
+  match checked_reply t ~request ~signature with
+  | Some (vote, proposal) ->
+    note_signed t vote;
+    t.vote_request <- None;
+    emit t (SendVote (vote, proposal));
+    on_vote t vote ~sign_fn;
+    if t.state.height > t.finalized_height then schedule_step_timeout t t.state.step;
+    true
+  | None -> false
 
 let accept_finalize_batch t (f : finalize) =
   if f.epoch_id < t.finalized_height then false

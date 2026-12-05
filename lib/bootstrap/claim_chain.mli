@@ -25,6 +25,7 @@ val total :
   max_txs:int -> max_records:int -> (total, string) result
 
 val read :
+  rules:Octra_core.Rule_graph.t option ->
   chain_id:string ->
   config_hash:string ->
   validator_set:Octra_consensus.C_types.validator_set ->

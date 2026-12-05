@@ -22,15 +22,15 @@ let boot dir = child (fun () ->
     match Start.recover ~data_dir:dir (fun () ->
       Boot.run_store {data_dir = dir; store; exit_fatal};
       Boot.run_node {
-        data_dir = dir; store; chaindata; ledger = Octra_core.Ledger.create store;
+        data_dir = dir; store; chaindata;
         total_tx_count = ref 0; observer_mode = true;
         wallet = {address = "octFROM"; pub = ""};
         consensus_mode = true; voting_consensus_mode = false;
         consensus_port_configured = (fun () -> true);
         validators = (fun () -> []); int_value = (fun _ value -> value);
-        env = (fun _ -> None); exit_fatal;
+        env = C.devnet_env; exit_fatal;
       }) with
-    | Ok (epoch, _) -> C.expect "next epoch differs" (epoch = 1)
+    | Ok (_, epoch, _) -> C.expect "next epoch differs" (epoch = 1)
     | Error error ->
       Printf.eprintf "event = boot_refused reason = %s\n%!" error.reason; exit Start.exit_code))
 
@@ -143,11 +143,47 @@ let failed_write dir =
     C.SC.abort_batch chain);
   C.expect "write recovery prevents startup" (boot dir = Unix.WEXITED 0)
 
+let parent_cases dir =
+  let module Commit = Octra_node_runtime.Consensus_epoch_commit in
+  let head, _ = C.prepare dir in
+  let root = C.HM.ledger_state_root head in
+  let other = String.mapi (fun i c ->
+    if i <> String.length root - 1 then c else if c = 'a' then 'b' else 'a') root in
+  let prepare prior hash =
+    Commit.prepare_commit
+      {head = (fun () -> prior); irmin_last_epoch = (fun () -> 7);
+        next_txid = (fun () -> 1L); commit_id = (fun _ -> "next")}
+      {epoch_id = 1; finalized_at = 1.; pre_state_hash = hash; confirmed_count = 0; confirmed_txs = []} in
+  let check prior hash last rollback =
+    let plan = prepare prior hash in
+    C.expect "commit predecessor differs" (plan.irmin_last_before = last);
+    C.expect "rollback target differs" (plan.rollback = rollback) in
+  check (Some head) root 0 (Commit.Rollback_to_head head);
+  check (Some head) other 0 (Commit.Rollback_refused {head_epoch = 0; commit_epoch = 1});
+  check (Some {head with epoch_id = 2}) root 7 (Commit.Rollback_refused {head_epoch = 2; commit_epoch = 1});
+  check None root 7 Commit.Rollback_missing_head;
+  List.iter (fun prior -> check (Some prior) root 0 Commit.Rollback_missing_offsets)
+    [{head with txlog_seg = None}; {head with txlog_off = None}; {head with epochlog_off = None}]
+
+let journal_ends dir =
+  let head, _ = C.prepare dir in
+  C.advance dir head;
+  C.with_stores dir (fun chain _ ->
+    let entry = C.SC.epoch_position chain head.epoch_id |> Result.get_ok in
+    C.expect "wrong historical epoch" (entry.header.id = head.epoch_id && entry.header.state_root = head.state_root);
+    C.expect "wrong historical transaction end" (entry.txid_hi = head.txid_hi
+      && Some entry.txlog_seg = head.txlog_seg && Some entry.txlog_off = head.txlog_off);
+    C.expect "wrong historical epoch end" (Some entry.epochlog_off = head.epochlog_off);
+    C.expect "wrong historical index" (Some entry.index_hash = head.epoch_index_hash
+      && Some entry.index_root = head.epoch_index_root);
+    C.expect "test did not advance both journals" (C.SC.txlog_position chain <> (entry.txlog_seg, entry.txlog_off)
+      && C.SC.epochlog_offset chain <> entry.epochlog_off))
+
 let run root =
   let cases = List.map (fun mode -> "apply_" ^ mode, fun dir -> apply dir mode)
     ["kill"; "sync"; "prepare"; "error"; "abort"]
     @ List.map (fun mode -> "fork_" ^ mode, fun dir -> fork dir mode) ["stage"; "store"; "chain"]
-    @ ["write_error", failed_write] in
+    @ ["write_error", failed_write; "parent", parent_cases; "journal_ends", journal_ends] in
   let failed = List.fold_left (fun failed (name, action) ->
     let dir = Filename.concat root name in
     Unix.mkdir dir 0o700;

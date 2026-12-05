@@ -107,12 +107,18 @@ let update_address addr is_sender amount =
   );
   update_top addr stat
 
-let record_tx (tx : Transaction.t) =
+let record_body (tx : _ Transaction.body) =
   global_stats.total_txs <- global_stats.total_txs + 1;
   global_stats.total_volume <- Z.add global_stats.total_volume tx.amount;
-  global_stats.total_fees <- Z.add global_stats.total_fees (Transaction.ou_cost tx);
   update_address tx.from true tx.amount;
   update_address tx.to_ false tx.amount
+
+let record_tx = function
+  | Transaction.Exact tx -> record_body tx
+  | Transaction.Budgeted tx -> record_body tx
+
+let record_committed_fees fees =
+  global_stats.total_fees <- Z.add global_stats.total_fees fees
 
 let record_epoch_complete tx_count duration =
   global_stats.last_epoch_txs <- tx_count;

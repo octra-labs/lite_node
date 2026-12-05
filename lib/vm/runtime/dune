@@ -1,0 +1,7 @@
+(rule
+ (target contract_vm.ml)
+ (action (copy %{dep:../machine/program_vm.ml} %{target})))
+
+(rule
+ (target contract.ml)
+ (action (copy %{dep:../machine/program.ml} %{target})))

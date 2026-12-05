@@ -6,9 +6,17 @@ type rpc_result = (Yojson.Safe.t, Octra_core.Rpc.rpc_error) result Lwt.t
 val compile_rpc : ('a -> rpc_result) -> 'a -> rpc_result
 
 val compile_at :
-  chain_id:string -> epoch:int ->
+  ?rules:Octra_core.Rule_graph.t -> chain_id:string -> epoch:int ->
   (compiler:Octra_vm.Program_package.compiler ->
-   point_ops:bool -> loops:bool -> Yojson.Safe.t -> rpc_result) ->
+   point_ops:bool -> loops:bool -> slots:bool -> Yojson.Safe.t -> rpc_result) ->
+  Yojson.Safe.t -> rpc_result
+
+val compile_files_at :
+  ?rules:Octra_core.Rule_graph.t -> chain_id:string -> epoch:int ->
+  Yojson.Safe.t -> rpc_result
+
+val compile_params_at :
+  ?rules:Octra_core.Rule_graph.t -> ?store:Octra_core.Store_irmin.t -> chain_id:string -> epoch:int ->
   Yojson.Safe.t -> rpc_result
 
 type 'handler dispatch_adapters = {
@@ -30,10 +38,8 @@ type 'handler dispatch_adapters = {
   json0_read :
     (json:Yojson.Safe.t option -> rpc_result) ->
     'handler;
-  compile_read :
-    (compiler:Octra_vm.Program_package.compiler ->
-     point_ops:bool -> loops:bool -> Yojson.Safe.t -> rpc_result) ->
-    'handler;
+  compile_read : 'handler;
+  compile_files_read : 'handler;
   program_info : 'handler;
   program_list : 'handler;
   program_call : 'handler;

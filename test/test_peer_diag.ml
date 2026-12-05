@@ -30,6 +30,44 @@ let score_json () =
         "ban_until", `Float 125.; "ban_remaining_sec", `Float (max 0. (125. -. now))])
     [5., 11., 10.; 14., 11., 1.; 15., 0., 0.; 200., 0., 0.]
 
+let advertised (config : Swarm.config) =
+  let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  let port = Fun.protect ~finally:(fun () -> Unix.close fd) (fun () ->
+    Unix.bind fd (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+    match Unix.getsockname fd with Unix.ADDR_INET (_, port) -> port | _ -> failwith "not IPv4") in
+  let local_config = { config with chain_id = "octra-mainnet"; listen_port = port;
+    bootstrap_peers = ["127.0.0.1:9100"] } in
+  let env = function
+    | "OCTRA_ADVERTISE_HOST" -> Some "localhost"
+    | "OCTRA_PEERS" -> Some "127.0.0.1:9100"
+    | _ -> None in
+  let local = match Lwt_main.run (Octra_net.P2p_advertise.read ~env ~listen_port:port) with
+    | Ok addr -> addr | Error reason -> failwith reason in
+  let rejected action = match action () with
+    | _ -> false | exception Invalid_argument _ -> true in
+  require (rejected (fun () -> Swarm.create local_config)) "unchecked endpoint accepted";
+  require (rejected (fun () -> Swarm.create ~local { local_config with listen_port = 0 }))
+    "listener port mismatch accepted";
+  let swarm = Swarm.create ~local local_config in
+  Unix.putenv "OCTRA_ADVERTISE_ENDPOINT" "192.0.2.123:17";
+  let record = Swarm.make_my_record swarm in
+  require (record.host = "127.0.0.1" && record.port = port &&
+    (Swarm.make_my_hello swarm).listen_port = port &&
+    Octra_net.P2p_peer_record.verify_signature record) "signed local endpoint differs";
+  let connected = ref false in
+  let take fd =
+    let open Lwt.Syntax in
+    let client = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Lwt.finalize (fun () ->
+      let* () = Lwt_unix.connect client (Unix.ADDR_INET (Unix.inet_addr_of_string record.host, record.port)) in
+      let* peer = Lwt_unix.accept fd in
+      connected := true;
+      swarm.running <- false;
+      Lwt.return peer) (fun () -> Lwt_unix.close client) in
+  swarm.running <- true;
+  Lwt_main.run (Lwt_unix.with_timeout 3. (fun () -> Swarm.listen ~take swarm));
+  require !connected "signed address did not reach listener"
+
 let refusal_logs () =
   Mirage_crypto_rng_unix.use_default ();
   let secret, public = Mirage_crypto_ec.Ed25519.generate () in
@@ -44,6 +82,7 @@ let refusal_logs () =
     sign_fn = (fun value -> Mirage_crypto_ec.Ed25519.sign ~key:secret value);
     best_epoch_fn = (fun () -> 1L); best_root_fn = (fun () -> String.make 32 'r');
   } in
+  advertised config;
   let swarm = Swarm.create config in
   swarm.running <- true;
   Test_workspace.with_dir "peer-diag" (fun directory ->

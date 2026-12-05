@@ -44,7 +44,7 @@ let enrollment_epoch = function
   | None -> `Null
   | Some epoch -> `String (Int64.to_string epoch)
 
-let validator_enrollment ~chain_id ~head_epoch ~address ~pubkey
+let validator_enrollment ~rules ~chain_id ~head_epoch ~address ~pubkey
     (entry : Octra_core.Validator_entry.entry option) =
   if head_epoch < 0 then
     Error (Rpc.err (-32000) "invalid committed validator head" None)
@@ -81,7 +81,10 @@ let validator_enrollment ~chain_id ~head_epoch ~address ~pubkey
         match entry.exit_epoch with
         | None -> Ok None
         | Some _ ->
-          Octra_core.Validator_policy.withdraw_epoch ~chain_id ~epoch:head_epoch entry
+          let assigned = Option.fold ~none:false ~some:Octra_core.Rule_graph.has_table rules in
+          let next = if assigned then Int64.succ (Int64.of_int head_epoch) else Int64.of_int head_epoch in
+          (if next > Int64.of_int max_int then Error "withdrawal epoch out of range"
+           else Octra_core.Validator_policy.withdraw_epoch ~rules ~chain_id ~epoch:(Int64.to_int next) entry)
           |> Result.map Option.some
           |> Result.map_error (fun reason -> Rpc.err (-32000) reason None)
       in
@@ -139,8 +142,8 @@ let consensus_peer_states
       ~scores:score_rows
       ~diag:diag_json
 
-let node_status ~epoch ~validator ~roots ~timestamp ~head =
-  Rpc_view.node_status
+let node_status ~wallet_duty ~epoch ~validator ~roots ~timestamp ~head =
+  Rpc_view.node_status ~wallet_duty
     ~epoch
     ~validator
     ~roots

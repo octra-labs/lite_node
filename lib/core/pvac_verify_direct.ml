@@ -63,7 +63,7 @@ let verify_circle_proof
         if Pvac_ffi.verify_zero ~keyed ~math pubkey cipher value then Ok ()
         else Error "zero proof verification failed"
     end
-  | P.Circle_bound_zero ->
+  | P.Circle_keyed_zero ->
     begin
       match FB.decode_zero_proof proof, decode_commitment amount_commitment with
       | Error _, _ -> Error "invalid bound zero proof"
@@ -138,6 +138,16 @@ let rec execute ~keyed ?(math = false) request =
   | P.Proof_key request -> execute ~keyed:true ~math request
   | P.Ping ->
     Ok ()
+  | P.Owner_switch r ->
+    if not (keyed && math) then Error "owner switch requires current proofs"
+    else
+      let ( let* ) = Result.bind in
+      let* key = proof_pubkey ~keyed:true r.pubkey in
+      let* cipher = FB.decode_cipher ~strict:true ~cap:true r.cipher in
+      let* range = decode_range_proof r.range in
+      if Pvac_ffi.verify_owner_switch ~signer:r.signer ~stored:r.stored ~public:r.public
+           ~receipt:r.receipt key cipher range then Ok ()
+      else Error "owner switch proof rejected"
   | P.Groth16 value ->
     if Zk_ffi.groth16_verify_bn254
         (Bytes.of_string value.key)
@@ -237,7 +247,7 @@ let rec execute ~keyed ?(math = false) request =
         if FB.verify_zero ~keyed ~math pubkey value.cipher value.proof then Ok ()
         else Error "zero proof verification failed"
     end
-  | P.Range_bound value ->
+  | P.Range_keyed value ->
     begin
       match
         proof_pubkey ~keyed value.pubkey,

@@ -27,7 +27,10 @@ http = build_opener(NoRedirect())
 def epoch_value(value):
     if type(value) is not int and not (isinstance(value, str) and value.isascii() and value.isdecimal()):
         raise ValidatorError("state sync epoch is invalid")
-    epoch = int(value)
+    try:
+        epoch = int(value)
+    except ValueError as error:
+        raise ValidatorError("state sync epoch is invalid") from error
     if not 0 <= epoch < 2 ** 63:
         raise ValidatorError("state sync epoch is invalid")
     return epoch
@@ -108,6 +111,13 @@ def native_tip(values, *, query=None):
     except (OSError, ValueError, TypeError, RecursionError):
         return None
     return decode_target(payload, values["OCTRA_CHAIN_ID"])
+
+def agreed_head(native, local, root):
+    if (not isinstance(native, dict) or type(local) is not int or not isinstance(root, str)
+        or native.get("local") != local or native.get("root") != root):
+        return None
+    head = native.get("head")
+    return head if type(head) is int and head >= local else None
 
 def cert_epoch(source):
     request = Request(source + "/state-sync/manifest", headers = HEADERS)

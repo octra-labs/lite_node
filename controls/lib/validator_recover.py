@@ -14,6 +14,7 @@ from pathlib import Path
 import validator_config
 
 from validator_common import ValidatorError
+from validator_common import has_vote_journal
 from validator_common import load_network
 from validator_common import load_wallet
 from validator_common import parse_env
@@ -158,6 +159,8 @@ def restore_preserved_state(data_path, preserved):
 
 def rollback_state(data_path, preserved, epoch):
     rejected = None
+    if has_vote_journal(data_path):
+        raise ValidatorError("current state has a vote journal; rollback refused")
     if os.path.lexists(data_path):
         rejected = free_state_path(data_path, "rejected", epoch)
         move_state(data_path, rejected)
@@ -190,7 +193,7 @@ def restore_prior(config, values, prior):
         raise ValidatorError("invalid preserved state path")
     with command_lock({"OCTRA_DATA_DIR": str(saved)}):
         require_idle([data_ref, data, saved])
-        if state_ready(data) and os.path.lexists(data / "wallet.json"):
+        if os.path.lexists(data / "wallet.json"):
             raise ValidatorError("current state has an identity; preserved restore refused")
         info = saved.stat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
@@ -311,11 +314,12 @@ def recover_state(config, values, replace_state, plan, min_epoch):
     issue = sync_issue(tip, floor) if tip is not None and tip["head"] is not None else None
     if issue is not None:
         raise ValidatorError(issue)
-    preserved = free_state_path(data_path, "prior", head["epoch"]) if ready else None
+    local_votes = ready and has_vote_journal(data_path)
+    preserved = free_state_path(data_path, "prior", head["epoch"]) if ready and not local_votes else None
     try:
         if preserved is not None:
             move_state(data_path, preserved)
-        sync_snapshot(
+        snapshot = sync_snapshot(
             sync_binary,
             stage,
             data_path,
@@ -326,8 +330,11 @@ def recover_state(config, values, replace_state, plan, min_epoch):
             min_epoch=floor,
             guard = guard,
             prior = preserved,
-            identity = (identity_path, identity),
+            identity = None if local_votes else (identity_path, identity),
+            stage_only = local_votes,
         )
+        if local_votes:
+            raise ValidatorError(f"snapshot staged at {snapshot}; local vote journal retained, state not replaced")
         head = validate_checkpoint(data_path, values, allow_progress=True)
         if head["epoch"] < floor:
             raise ValidatorError("signed snapshot is below recovery boundary")

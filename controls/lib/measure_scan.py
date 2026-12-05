@@ -52,9 +52,9 @@ RULES = (
         r"|\blevel\b *(<>|<|>)")),
 )
 
-def refuse(reason, **fields):
+def refuse(reason, check = "measure", **fields):
     rest = " ".join(f"{key} = {value}" for key, value in fields.items())
-    print(f"status = fail check = measure reason = {reason} {rest}", file = sys.stderr)
+    print(f"status = fail check = {check} reason = {reason} {rest}", file = sys.stderr)
 
 def sources(root):
     return sorted(
@@ -82,14 +82,14 @@ def found(root):
             if kinds:
                 yield name, " ".join(line.split()), number, ",".join(kinds)
 
-def areas_present(root):
+def areas_present(root, check = "measure"):
     absent = [area for area in AREAS if not (root / area).is_dir()]
     for area in absent:
-        refuse("area", path = area)
+        refuse("area", check, path = area)
     return not absent
 
-def main(root, sites):
-    if not areas_present(root):
+def main(root, sites, found = found, check = "measure"):
+    if not areas_present(root, check):
         return 1
     rows = [line.split(" ", 2) for line in sites.read_text(encoding = "utf-8").splitlines()]
     invalid = any(
@@ -97,7 +97,7 @@ def main(root, sites):
         for row in rows
     )
     if invalid:
-        refuse("list", file = sites.name)
+        refuse("list", check, file = sites.name)
         return 1
     allowed = Counter((name, text) for _, name, text in rows)
     hits = list(found(root))
@@ -105,26 +105,26 @@ def main(root, sites):
     extra = [hit for hit in hits if seen[hit[:2]] > allowed[hit[:2]]]
     unused = [row for row in rows if allowed[tuple(row[1:])] > seen[tuple(row[1:])]]
     for name, text, number, kinds in extra:
-        refuse("site", file = name, line = number, rule = kinds, text = text)
+        refuse("site", check, file = name, line = number, rule = kinds, text = text)
     for label, name, text in unused:
-        refuse("unused", name = label, file = name, text = text)
+        refuse("unused", check, name = label, file = name, text = text)
     if extra or unused:
         return 1
-    print(f"status = pass check = measure sites = {len(hits)}")
+    print(f"status = pass check = {check} sites = {len(hits)}")
     return 0
 
-def command(args):
+def command(args, found = found, check = "measure"):
     if len(args) not in (1, 2):
-        refuse("arguments")
+        refuse("arguments", check)
         return 2
     root = Path(args[0])
     if len(args) == 1:
-        if not areas_present(root):
+        if not areas_present(root, check):
             return 1
         for name, text, _, kinds in found(root):
             print(f"{kinds} {name} {text}")
         return 0
-    return main(root, Path(args[1]))
+    return main(root, Path(args[1]), found, check)
 
 if __name__ == "__main__":
     sys.exit(command(sys.argv[1:]))

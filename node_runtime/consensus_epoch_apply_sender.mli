@@ -28,6 +28,8 @@ type tx_context = {
 
 type rejected_record = {
   hash : string;
+  price : (Transaction.limits * Z.t) option;
+  charged : Z.t option;
   op_type : Transaction.op_type;
   from_addr : string;
   to_addr : string;
@@ -51,9 +53,10 @@ type confirmed_record = {
 }
 
 type tx_sink_refs = {
-  pending_tx_saves : (Transaction.t * int) list ref;
+  pending_tx_saves : Transaction.request list ref;
   total_tx_count : int ref;
   confirmed_fees : Z.t ref;
+  paid_fees : Z.t list ref;
   processed_hashes : string list ref;
 }
 
@@ -62,21 +65,28 @@ type tx_sink_effects = {
   epoch : unit -> int;
   save_rejected : rejected_record -> unit;
   save_tx : confirmed_record -> epoch_id:int -> unit;
-  record_tx : Transaction.t -> unit;
+  record_tx : Transaction.request -> unit;
   warn_rejected : string -> unit;
 }
 
 type tx_sink = {
   reject : Transaction.t -> string -> string -> unit;
+  reject_member : Transaction.request -> fee:Z.t option -> string -> string -> unit;
+  reject_charged : Transaction.t -> fee:Z.t -> string -> string -> unit;
   confirm : Transaction.t -> unit;
+  confirm_paid : Transaction.t -> fee:Z.t -> unit;
+  confirm_member : Transaction.request -> fee:Z.t -> unit;
 }
+
+val charge : total:Z.t ref -> paid:Z.t list ref -> Z.t -> unit
 
 type live_tx_sink_deps = {
   chaindata : Octra_core.Store_chaindata.t;
   current_epoch : unit -> int;
-  pending_tx_saves : (Transaction.t * int) list ref;
+  pending_tx_saves : Transaction.request list ref;
   total_tx_count : int ref;
   confirmed_fees : Z.t ref;
+  paid_fees : Z.t list ref;
   processed_hashes : string list ref;
 }
 
@@ -136,9 +146,15 @@ val rejected_record :
   Transaction.t ->
   rejected_record
 
+val paid_record : Transaction.request -> fee:Z.t -> confirmed_record
+
 val confirmed_record :
   Transaction.t ->
   confirmed_record
+
+val fee_receipt : epoch_id:int -> Transaction.t -> fee:Z.t -> string
+
+val fee_record : Octra_core.Fee_state.block option -> epoch_id:int -> Transaction.t -> fee:Z.t -> string option
 
 val make_tx_sink :
   tx_sink_refs ->
@@ -245,7 +261,7 @@ val run_standard_epoch_exec :
   Transaction.t ->
   unit Lwt.t
 
-val reject_contract_upgrade :
+val reject_legacy_upgrade :
   reject:(notify_reason:string -> string -> string -> unit Lwt.t) ->
   unit Lwt.t
 

@@ -1,0 +1,3 @@
+(test
+ (name balance_proof)
+ (libraries cipher_payment octra_core pvac_ffi))

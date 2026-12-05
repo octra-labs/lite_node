@@ -197,3 +197,26 @@ Proof.
 Qed.
 
 Print Assumptions first_stop_step.
+
+Definition deploy_room floor cap fee := Nat.min cap (Nat.max floor fee).
+
+Theorem deploy_complete : forall prep store init floor cap fee,
+  prep <= deploy_room floor cap fee /\
+  store <= deploy_room floor cap fee - prep /\
+  init <= deploy_room floor cap fee - prep - store <->
+  prep + store + init <= cap /\
+  (prep + store + init <= floor \/ prep + store + init <= fee).
+Proof.
+  intros. unfold deploy_room.
+  destruct (Nat.max_spec floor fee) as [[? ->]|[? ->]].
+  - destruct (Nat.min_spec cap fee) as [[? ->]|[? ->]]; lia.
+  - destruct (Nat.min_spec cap floor) as [[? ->]|[? ->]]; lia.
+Qed.
+
+Theorem deploy_prior : forall floor fee, deploy_room floor floor fee = floor.
+Proof.
+  intros. unfold deploy_room. apply Nat.min_l, Nat.le_max_l.
+Qed.
+
+Print Assumptions deploy_complete.
+Print Assumptions deploy_prior.

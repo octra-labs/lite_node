@@ -75,17 +75,17 @@ let put_hello buf (h : hello) =
   Oce1.put_bytes buf h.signature
 
 let get_hello c =
-  let chain_id = Oce1.get_string_bounded ~max:max_chain_id_bytes c in
+  let chain_id = Oce1.get_string_limited ~max:max_chain_id_bytes c in
   let proto_version = Oce1.get_u16 c in
-  let node_id = Oce1.get_string_bounded ~max:max_node_id_bytes c in
-  let node_addr = Oce1.get_string_bounded ~max:max_node_addr_bytes c in
+  let node_id = Oce1.get_string_limited ~max:max_node_id_bytes c in
+  let node_addr = Oce1.get_string_limited ~max:max_node_addr_bytes c in
   let pubkey = Oce1.get_raw c 32 in
   let consensus_config_hash = Oce1.get_hash32 c in
   let listen_port = Oce1.get_u16 c in
   let best_epoch = Oce1.get_u64 c in
   let best_root = Oce1.get_hash32 c in
   let nonce = Oce1.get_hash32 c in
-  let signature = Oce1.get_bytes_bounded ~max:signature_bytes c in
+  let signature = Oce1.get_bytes_limited ~max:signature_bytes c in
   if String.length node_id <> max_node_id_bytes then
     failwith "p2p hello: invalid node id length";
   if String.length signature <> signature_bytes then
@@ -158,10 +158,10 @@ let encode_hello_finish finish =
 
 let decode_hello_finish payload =
   Oce1.decode (fun c ->
-    let chain_id = Oce1.get_string_bounded ~max:max_chain_id_bytes c in
+    let chain_id = Oce1.get_string_limited ~max:max_chain_id_bytes c in
     let consensus_config_hash = Oce1.get_hash32 c in
-    let initiator_node_id = Oce1.get_string_bounded ~max:max_node_id_bytes c in
-    let responder_node_id = Oce1.get_string_bounded ~max:max_node_id_bytes c in
+    let initiator_node_id = Oce1.get_string_limited ~max:max_node_id_bytes c in
+    let responder_node_id = Oce1.get_string_limited ~max:max_node_id_bytes c in
     let initiator_nonce = Oce1.get_hash32 c in
     let responder_nonce = Oce1.get_hash32 c in
     let signature = Oce1.get_sig64 c in

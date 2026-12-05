@@ -1,12 +1,13 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-module Contract = Octra_vm.Contract
-module ContractVM = Octra_vm.Contract_vm
+module Program = Octra_vm.Program
+module ProgramVM = Octra_vm.Program_vm
 module Code_check = Octra_vm.Code_check
 module Call_plan = Octra_vm.Call_plan
 module Direct_exec = Octra_vm.Direct_exec
 module Multi_exec = Octra_vm.Multi_exec
+module Check_meter = Octra_vm.Check_meter
 module Receipt_view = Octra_vm.Receipt_view
 module Transaction = Octra_core.Transaction
 module Circle_exec = Octra_circle_runtime.Circle_exec
@@ -28,7 +29,7 @@ type ('value_snapshot, 'program_snapshot) deps = {
   snapshot_program : unit -> 'program_snapshot;
   restore_program : 'program_snapshot -> unit;
   execute_call :
-    ctx:ContractVM.exec_ctx ->
+    ctx:ProgramVM.exec_ctx ->
     depth:int ->
     limit:int option ->
     target:string ->
@@ -36,17 +37,17 @@ type ('value_snapshot, 'program_snapshot) deps = {
     params:Yojson.Safe.t list ->
     caller:string ->
     amount:Z.t ->
-    Contract.exec_result;
+    Program.exec_result;
   deploy_internal :
-    ctx:ContractVM.exec_ctx ->
+    ctx:ProgramVM.exec_ctx ->
     depth:int ->
     limit:int option ->
-    params:ContractVM.v list ->
+    params:ProgramVM.v list ->
     deployer:string ->
     bytecode_raw:string ->
     nonce:int ->
-    (ContractVM.spawn_result, string) result;
-  get_fhe_pubkey : string -> ContractVM.fhe_key option;
+    (ProgramVM.spawn_result, string) result;
+  get_fhe_pubkey : string -> ProgramVM.fhe_key option;
   point_ops : bool;
   math : bool;
   object_cost : bool;
@@ -63,14 +64,14 @@ type ('value_snapshot, 'program_snapshot) deps = {
 }
 
 type deploy_result = {
-  contract_addr : string;
-  receipt : Contract.exec_result;
+  program_addr : string;
+  receipt : Program.exec_result;
 }
 
 type receipt_deps = {
   save :
     tx_hash:string ->
-    contract_addr:string ->
+    program_addr:string ->
     method_name:string ->
     success:bool ->
     effort_used:int ->
@@ -91,18 +92,11 @@ type tx_reject =
 
 type multi_exec_deps = {
   with_debited_fee : Z.t -> (unit -> unit Lwt.t) -> unit Lwt.t;
-  make_ctx : string -> ContractVM.exec_ctx;
+  make_ctx : string -> ProgramVM.exec_ctx;
   balance : string -> Z.t;
   apply_value_effect : Call_plan.value_effect -> unit;
-  execute_call :
-    ctx:ContractVM.exec_ctx ->
-    limit:int ->
-    target:string ->
-    method_name:string ->
-    params:Yojson.Safe.t list ->
-    caller:string ->
-    amount:Z.t ->
-    Contract.exec_result Lwt.t;
+  route : ctx:ProgramVM.exec_ctx -> string -> (Program_spawn.runner, string) result;
+  limit : ProgramVM.exec_ctx -> int;
   save_receipt_raw : tx_hash:string -> json:string -> unit;
   commit_effects : unit -> unit;
   log_success : calls:int -> effort:int -> unit;
@@ -115,27 +109,27 @@ type multi_exec_deps = {
 
 type 'result direct_call_deps = {
   with_debited_fee : Z.t -> (unit -> unit Lwt.t) -> unit Lwt.t;
-  make_ctx : string -> ContractVM.exec_ctx;
+  make_ctx : string -> ProgramVM.exec_ctx;
   balance : string -> Z.t;
   apply_value_effect : Call_plan.value_effect -> unit;
   log_failed : Receipt_view.direct_call_meta -> string -> string -> string -> unit;
   reject_after_fee : Z.t -> string -> string -> unit Lwt.t;
   reject : Call_plan.direct_exec_reject -> unit Lwt.t;
-  exec : ctx:ContractVM.exec_ctx -> Call_plan.direct_exec -> 'result Lwt.t;
-  receipt_of_result : 'result -> Contract.exec_result;
+  exec : ctx:ProgramVM.exec_ctx -> Call_plan.direct_exec -> 'result Lwt.t;
+  receipt_of_result : 'result -> Program.exec_result;
   save : tx_hash:string -> Call_plan.direct_exec -> 'result -> unit;
   ok : Receipt_view.direct_call_meta -> Call_plan.direct_exec -> 'result -> unit Lwt.t;
 }
 
 type circle_call_deps = {
   with_debited_fee : Z.t -> (unit -> unit Lwt.t) -> unit Lwt.t;
-  make_ctx : string -> ContractVM.exec_ctx;
+  make_ctx : string -> ProgramVM.exec_ctx;
   balance : string -> Z.t;
   apply_value_effect : Call_plan.value_effect -> unit;
   log_failed : Receipt_view.direct_call_meta -> string -> string -> string -> unit;
   reject_after_fee : Z.t -> string -> string -> unit Lwt.t;
   reject : Call_plan.direct_exec_reject -> unit Lwt.t;
-  exec : ctx:ContractVM.exec_ctx -> Call_plan.direct_exec -> Circle_exec.call_result Lwt.t;
+  exec : ctx:ProgramVM.exec_ctx -> Call_plan.direct_exec -> Circle_exec.call_result Lwt.t;
   save : tx_hash:string -> Call_plan.direct_exec -> Circle_exec.call_result -> unit;
   commit : Circle_exec.call_result -> (unit, string) result Lwt.t;
   commit_effects : unit -> unit;
@@ -145,23 +139,23 @@ type circle_call_deps = {
 
 type program_call_deps = {
   with_debited_fee : Z.t -> (unit -> unit Lwt.t) -> unit Lwt.t;
-  make_ctx : string -> ContractVM.exec_ctx;
+  make_ctx : string -> ProgramVM.exec_ctx;
   balance : string -> Z.t;
   apply_value_effect : Call_plan.value_effect -> unit;
   log_failed : Receipt_view.direct_call_meta -> string -> string -> string -> unit;
   reject_after_fee : Z.t -> string -> string -> unit Lwt.t;
   reject : Call_plan.direct_exec_reject -> unit Lwt.t;
-  exec : ctx:ContractVM.exec_ctx -> Call_plan.direct_exec -> Contract.exec_result Lwt.t;
-  save : tx_hash:string -> Call_plan.direct_exec -> Contract.exec_result -> unit;
+  exec : ctx:ProgramVM.exec_ctx -> Call_plan.direct_exec -> Program.exec_result Lwt.t;
+  save : tx_hash:string -> Call_plan.direct_exec -> Program.exec_result -> unit;
   commit_effects : unit -> unit;
-  log_ok : Receipt_view.direct_call_meta -> Call_plan.direct_exec -> Contract.exec_result -> unit;
+  log_ok : Receipt_view.direct_call_meta -> Call_plan.direct_exec -> Program.exec_result -> unit;
   confirm : unit -> unit Lwt.t;
 }
 
 type call_runtime = {
   handle_deploy_reject : Call_plan.deploy_reject -> unit Lwt.t;
   with_debited_fee : Z.t -> (unit -> unit Lwt.t) -> unit Lwt.t;
-  make_ctx : string -> ContractVM.exec_ctx;
+  make_ctx : string -> ProgramVM.exec_ctx;
   balance : string -> Z.t;
   apply_value_effect : Call_plan.value_effect -> unit;
   log_failed : Receipt_view.direct_call_meta -> string -> string -> string -> unit;
@@ -179,19 +173,20 @@ type vm_tx_deps = {
   deploy_balance : Transaction.t -> Z.t option;
   deploy_and_save :
     Transaction.t ->
+    spent:int ->
     admitted:Code_check.t option ->
     params:Yojson.Safe.t list ->
-    bytecode:ContractVM.instr array ->
+    bytecode:ProgramVM.instr array ->
     bytecode_raw:string ->
     deploy_result Lwt.t;
   program_prepare :
     Transaction.t ->
-    (Program_package.admitted, string) result Lwt.t;
+    (Program_package.admitted * int, string) result Lwt.t;
   program_record : Transaction.t -> Program_package.admitted -> (unit, string) result;
   ensure_account : string -> unit;
   circle_exec :
     Transaction.t ->
-    ctx:ContractVM.exec_ctx ->
+    ctx:ProgramVM.exec_ctx ->
     Call_plan.direct_exec ->
     Circle_exec.call_result Lwt.t;
   circle_save :
@@ -212,30 +207,23 @@ type vm_tx_deps = {
     unit;
   program_exec :
     Transaction.t ->
-    ctx:ContractVM.exec_ctx ->
+    ctx:ProgramVM.exec_ctx ->
     Call_plan.direct_exec ->
-    Contract.exec_result Lwt.t;
+    Program.exec_result Lwt.t;
   program_save :
     Transaction.t ->
     tx_hash:string ->
     Call_plan.direct_exec ->
-    Contract.exec_result ->
+    Program.exec_result ->
     unit;
   program_log_ok :
     Transaction.t ->
     Receipt_view.direct_call_meta ->
     Call_plan.direct_exec ->
-    Contract.exec_result ->
+    Program.exec_result ->
     unit;
-  multi_execute_call :
-    ctx:ContractVM.exec_ctx ->
-    limit:int ->
-    target:string ->
-    method_name:string ->
-    params:Yojson.Safe.t list ->
-    caller:string ->
-    amount:Z.t ->
-    Contract.exec_result Lwt.t;
+  multi_route : ctx:ProgramVM.exec_ctx -> string -> (Program_spawn.runner, string) result;
+  rate : Octra_core.Resource_lanes.call_rate;
   save_receipt_raw : tx_hash:string -> json:string -> unit;
   reject_malformed : string -> unit Lwt.t;
   max_multi_exec_calls : int;
@@ -253,7 +241,7 @@ type live_vm_tx_args = {
   store : Octra_core.Store_irmin.t;
   chaindata : Store_chaindata.t;
   receipt_epoch : unit -> int;
-  ctx_for_hash : string -> ContractVM.exec_ctx;
+  ctx_for_hash : string -> ProgramVM.exec_ctx;
   ensure_account : string -> unit;
   reject_malformed : string -> unit Lwt.t;
   max_multi_exec_calls : int;
@@ -270,7 +258,7 @@ type live_call_runtime_args = {
   reject : tx_reject;
   debit : string -> Z.t -> int -> (unit, string) result;
   tx : Transaction.t;
-  make_ctx : string -> ContractVM.exec_ctx;
+  make_ctx : string -> ProgramVM.exec_ctx;
   balance : string -> Z.t;
   apply_value_effect : Call_plan.value_effect -> unit;
   discard_effects : unit -> unit;
@@ -279,12 +267,12 @@ type live_call_runtime_args = {
   confirm : unit -> unit Lwt.t;
 }
 
-type live_contract_ctx_args = {
+type live_program_ctx_args = {
   value_journal : Value_journal.t;
   program_journal : Program_journal.t;
   trusted_program_keys : Program_trust.t;
   store : Octra_core.Store_irmin.t;
-  get_fhe_pubkey : string -> ContractVM.fhe_key option;
+  get_fhe_pubkey : string -> ProgramVM.fhe_key option;
   proof_mode : Octra_core.Rule_graph.mode;
   fhe_work : Octra_core.Rule_graph.mode;
   proof_exec : Octra_core.Rule_graph.mode;
@@ -386,7 +374,7 @@ let make_program_call_deps (runtime : call_runtime) ~exec ~save ~log_ok :
     confirm = runtime.confirm;
   }
 
-let make_multi_exec_deps (runtime : call_runtime) ~execute_call
+let make_multi_exec_deps (runtime : call_runtime) ~route ~limit
     ~save_receipt_raw ~log_success ~log_failed ~reject_malformed ~now :
     multi_exec_deps =
   {
@@ -394,7 +382,8 @@ let make_multi_exec_deps (runtime : call_runtime) ~execute_call
     make_ctx = runtime.make_ctx;
     balance = runtime.balance;
     apply_value_effect = runtime.apply_value_effect;
-    execute_call;
+    route;
+    limit;
     save_receipt_raw;
     commit_effects = runtime.commit_effects;
     log_success;
@@ -409,24 +398,28 @@ let restore deps value program =
   deps.restore_value value;
   deps.restore_program program
 
-let subcall_result (r : Contract.exec_result) =
-  match Contract.exec_result_to_result r with
+let subcall_result (r : Program.exec_result) =
+  match Program.exec_result_to_result r with
   | Ok value ->
     Ok {
-      ContractVM.return_value = value;
+      ProgramVM.return_value = value;
       effort_used = r.effort_used;
       events = r.events;
     }
   | Error e ->
     Error e
 
-let make_contract_ctx ?(scalar_work = false) ?bytes (deps : (_, _) deps) =
+let make_program_ctx ?(program_bytes = false) ?(program_xcalls = false) ?archived_image ?(slots = false) ?(scalar_work = false) ?(wallet_keys = false) ?bytes (deps : (_, _) deps) =
   let fhe_memory = match deps.fhe_work with
+    | _ when wallet_keys -> Some (Octra_vm.Fhe_memory.create ())
     | Octra_core.Rule_graph.Prior -> None
     | Octra_core.Rule_graph.Active -> Some (Octra_vm.Fhe_memory.create ()) in
-  let rec ctx : ContractVM.exec_ctx =
+  let rec ctx : ProgramVM.exec_ctx =
     {
-      ContractVM.default_ctx with
+      ProgramVM.default_ctx with
+      archived_image;
+      program_bytes;
+      program_xcalls;
       get_balance = deps.get_balance;
       do_transfer = (fun from_addr to_addr amount ->
         deps.transfer ~from_addr ~to_addr ~amount);
@@ -468,6 +461,7 @@ let make_contract_ctx ?(scalar_work = false) ?bytes (deps : (_, _) deps) =
           restore deps value program;
           Error e);
       get_fhe_pubkey = deps.get_fhe_pubkey;
+      wallet_keys;
       get_fhe_keypair = (fun _ -> None);
       allow_fhe_capability = (fun _ -> true);
       point_ops = deps.point_ops;
@@ -475,6 +469,7 @@ let make_contract_ctx ?(scalar_work = false) ?bytes (deps : (_, _) deps) =
       object_cost = deps.object_cost;
       int_work = deps.int_work;
       scalar_work;
+      slots;
       fhe_work = deps.fhe_work;
       proof_exec = deps.proof_exec;
       proof_key = deps.proof_key;
@@ -490,12 +485,42 @@ let make_contract_ctx ?(scalar_work = false) ?bytes (deps : (_, _) deps) =
   in
   ctx
 
-let make_live_contract_ctx ?spawn ?(scalar_work = false) (args : live_contract_ctx_args) =
+let live_fhe_pubkey ?(registered = false) store addr =
+  match Octra_core.Exec_resource.await (Octra_core.Store_irmin.get_pvac_pubkey ~registered store addr) with
+  | None -> None
+  | Some blob -> Some (ProgramVM.Key_bytes blob)
+
+let make_live_program_ctx ~rules ?spawn ?linked ?(slots = false) ?(scalar_work = false) ?checks (args : live_program_ctx_args) =
+  let source_only = Option.fold ~none:false ~some:(fun graph ->
+    Octra_core.Rule_graph.table_started graph ~epoch:(Int64.of_int args.current_epoch)) rules in
+  let factory = Program_child.key rules ~epoch:args.current_epoch in
+  let child_call address ordinary checked =
+    match rules with
+    | Some graph when source_only ->
+      (match Octra_core.Tx_envelope.program_image graph ~epoch:args.current_epoch address, factory with
+       | Error why, _ -> Lwt.return_error why
+       | Ok Active, _ -> Lwt.return_ok ordinary
+       | Ok Prior, None -> Lwt.return_ok checked
+       | Ok Prior, Some key ->
+         let open Lwt.Syntax in
+         let+ created = Program_child.created ~key ~journal:args.program_journal args.store address in
+         Ok (if created then ordinary else checked))
+    | _ -> Lwt.return_ok ordinary in
+  let create key = Program_child.spawn ~key ~trusted:(Program_trust.keys args.trusted_program_keys)
+    ~journal:args.program_journal in
   let bytes = match args.vm_bytes with
     | Octra_core.Rule_graph.Prior -> None
     | Octra_core.Rule_graph.Active ->
       Some (Octra_vm.Byte_work.create Octra_vm.Byte_work.consensus_limits) in
-  let ctx = make_contract_ctx ~scalar_work ?bytes
+  let wallet_keys = Option.fold ~none:false
+    ~some:(fun graph -> Octra_core.Wallet_material.vm_keys graph ~epoch:args.current_epoch) rules in
+  let archived_image = Option.bind rules (fun graph ->
+    Local_fault.rule (Octra_core.Rule_graph.archived_reader graph ~epoch:args.current_epoch)) in
+  let program_bytes = Option.fold ~none:false ~some:(fun graph ->
+    Local_fault.rule (Octra_core.Rule_graph.program_bytes graph ~epoch:args.current_epoch) = Active) rules in
+  let program_xcalls = Option.fold ~none:false ~some:(fun graph ->
+    Local_fault.rule (Octra_core.Rule_graph.program_xcalls graph ~epoch:args.current_epoch) = Active) rules in
+  let ctx = make_program_ctx ~program_bytes ~program_xcalls ?archived_image ~slots ~scalar_work ~wallet_keys ?bytes
     {
       get_balance = Value_journal.effective args.value_journal;
       transfer = (fun ~from_addr ~to_addr ~amount ->
@@ -509,17 +534,22 @@ let make_live_contract_ctx ?spawn ?(scalar_work = false) (args : live_contract_c
         Program_journal.restore args.program_journal snapshot);
       execute_call = (fun ~ctx ~depth ~limit ~target ~method_name ~params ~caller
           ~amount ->
-        Contract.execute_call
-          ~trusted:(Program_trust.keys args.trusted_program_keys)
-          ~journal:args.program_journal ~ctx ~depth ?limit
-          args.store target method_name params caller amount);
+        match Program.run_s (child_call target Program.execute_call Program.checked_call) with
+        | Error why -> Program.refused 0 why
+        | Ok call -> call ~trusted:(Program_trust.keys args.trusted_program_keys)
+            ~journal:args.program_journal ~ctx ~depth ?limit args.store target method_name params caller amount);
       deploy_internal = (fun ~ctx ~depth ~limit ~params ~deployer ~bytecode_raw
           ~nonce ->
-        Contract.deploy_internal
+        match factory with
+        | Some key -> Program.run_s (create key ~ctx ~depth ~limit:(Option.value ~default:1_000_000 limit)
+            ~params args.store ~deployer ~bytecode_raw ~nonce)
+        | None when source_only -> Error "program child requires checked source"
+        | None -> Program.deploy_internal
           ~trusted:(Program_trust.keys args.trusted_program_keys)
           ~journal:args.program_journal ~ctx ~depth ?limit
           ~params args.store ~deployer ~bytecode_raw ~nonce);
-      get_fhe_pubkey = args.get_fhe_pubkey;
+      get_fhe_pubkey = (if wallet_keys then (fun address ->
+        Octra_core.Exec_resource.await (ProgramVM.stored_key args.store address)) else args.get_fhe_pubkey);
       math = args.math;
       fhe_work = args.fhe_work;
       proof_exec = args.proof_exec;
@@ -541,7 +571,7 @@ let make_live_contract_ctx ?spawn ?(scalar_work = false) (args : live_contract_c
       tx_hash = args.tx_hash;
     }
   in
-  let protect (scope : ContractVM.call_scope) action price =
+  let protect (scope : ProgramVM.call_scope) action price =
     let active = args.proof_exec = Octra_core.Rule_graph.Active in
     let limit = Option.value ~default:1_000_000 scope.limit in
     let work = if active then Z.add
@@ -578,8 +608,8 @@ let make_live_contract_ctx ?spawn ?(scalar_work = false) (args : live_contract_c
       Lwt.return result)
       (fun error -> restore (); Lwt.fail error)
   in
-  let base = ctx in
-  let rec ctx : ContractVM.exec_ctx = { base with
+  let base = {ctx with checks} in
+  let rec ctx : ProgramVM.exec_ctx = { base with
     call_async = (fun caller target method_name values scope ->
       protect scope (fun scope ->
         let ( let* ) = Octra_core.Exec_resource.bind in
@@ -600,7 +630,7 @@ let make_live_contract_ctx ?spawn ?(scalar_work = false) (args : live_contract_c
         | Some info ->
           let* enabled = Octra_core.Circle_deploy.calls_enabled args.store info in
           if not enabled then Lwt.return (Error "circle code update required") else
-          let* result = Circle_exec.execute_call
+          let* result = Circle_exec.execute_call ?rules
             ~inspect_mode:args.vm_bytes
             ~trusted:(Program_trust.keys args.trusted_program_keys)
             ~journal:args.program_journal ~ctx:scoped
@@ -613,6 +643,7 @@ let make_live_contract_ctx ?spawn ?(scalar_work = false) (args : live_contract_c
           | Error _ as error -> Lwt.return error
           | Ok receipt ->
             let* committed = Circle_exec.commit_call_result
+              ~at:(Option.map (fun graph -> graph, Int64.of_int args.current_epoch) rules)
               ~inspect_mode:args.vm_bytes
               ~deployment_profile:Octra_core.Circle_wasm_host.Manifest
               ~table_mode:args.proof_key
@@ -621,41 +652,44 @@ let make_live_contract_ctx ?spawn ?(scalar_work = false) (args : live_contract_c
             Lwt.return (Result.map (fun () -> receipt) committed)
           end
         | None ->
-        let* result = Contract.execute_call_async
-          ~trusted:(Program_trust.keys args.trusted_program_keys)
-          ~journal:args.program_journal
-          ~ctx:scoped
-          ~depth:scope.depth ?limit:scope.limit args.store target method_name
-          params caller Z.zero in
-        Lwt.return (subcall_result result)) (fun ~spent ~limit result -> Result.bind result (fun
-          (result : ContractVM.subcall_result) ->
+          let* picked = child_call target Program.execute_call_async Program.checked_call_async in
+          match picked with
+          | Error why -> Lwt.return_error why
+          | Ok call ->
+            let* result = call ~trusted:(Program_trust.keys args.trusted_program_keys)
+              ~journal:args.program_journal ~ctx:scoped ~depth:scope.depth ?limit:scope.limit
+              args.store target method_name params caller Z.zero in
+            Lwt.return (subcall_result result)) (fun ~spent ~limit result -> Result.bind result (fun
+          (result : ProgramVM.subcall_result) ->
           match Octra_vm.Cost.charge ~used:spent ~cost:result.effort_used ~limit with
           | None -> Error "call effort exceeds limit"
           | Some effort_used -> Ok {result with effort_used})));
     deploy_async = (fun deployer bytecode_raw nonce scope params ->
-      protect scope (fun scope -> match spawn with
-      | Some checked -> Program_spawn.execute checked
+      protect scope (fun scope -> match spawn, factory with
+      | Some checked, key when key = None || Program_spawn.selects checked ~depth:scope.depth ~deployer ~bytecode_raw -> Program_spawn.execute checked
         ~journal:args.program_journal
         ~ctx:{ctx with fhe_memory = scope.memory; byte_work = scope.bytes}
         ~depth:scope.depth ~limit:(Option.value ~default:1_000_000 scope.limit)
         ~params args.store ~deployer ~bytecode_raw ~nonce
-      | None -> Contract.deploy_inner_async
+      | _, Some key -> create key ~ctx:{ctx with fhe_memory = scope.memory; byte_work = scope.bytes}
+        ~depth:scope.depth ~limit:(Option.value ~default:1_000_000 scope.limit)
+        ~params args.store ~deployer ~bytecode_raw ~nonce
+      | _, None when source_only -> Lwt.return_error "program child requires checked source"
+      | _, None -> Program.deploy_inner_async
         ~trusted:(Program_trust.keys args.trusted_program_keys)
         ~journal:args.program_journal
         ~ctx:{ ctx with fhe_memory = scope.memory; byte_work = scope.bytes }
         ~depth:scope.depth ?limit:scope.limit ~params args.store
         ~deployer ~bytecode_raw ~nonce) (fun ~spent ~limit result -> Result.bind result (fun
-          (result : ContractVM.spawn_result) ->
+          (result : ProgramVM.spawn_result) ->
           match Octra_vm.Cost.charge ~used:spent ~cost:result.effort_used ~limit with
           | None -> Error "spawn effort exceeds limit"
           | Some effort_used -> Ok {result with effort_used})));
   } in
-  { ctx with epoch_time_ms = args.epoch_time_ms }
-
-let live_fhe_pubkey ?(registered = false) store addr =
-  match Node_rest_facade.run_s (Octra_core.Store_irmin.get_pvac_pubkey ~registered store addr) with
-  | None -> None
-  | Some blob -> Some (ContractVM.Key_bytes blob)
+  let ctx = {ctx with epoch_time_ms = args.epoch_time_ms} in
+  match linked with
+  | None -> ctx
+  | Some (caller, link) -> Program_link.context link ~caller ~store:args.store ~journal:args.program_journal ctx
 
 let make_live_value_effects (args : live_value_effect_args) =
   let tx = Tx_effects.create ~ledger:args.ledger ~store:args.store in
@@ -704,10 +738,8 @@ let run_direct_exec spec ~fee ~target ~apply_value_effect ~log_failed
       reject_after_fee fee meta.failure_type error);
     reject;
     crash = (fun meta error ->
-      match error with
-      | Octra_core.Exec_resource.Unavailable _ -> Lwt.fail error
-      | Octra_circle_runtime.Circle_exec.Execution_unavailable _ -> Lwt.fail error
-      | _ -> reject_after_fee fee meta.exception_type (Printexc.to_string error));
+      if Local_fault.mem error then Lwt.fail error
+      else reject_after_fee fee meta.exception_type (Printexc.to_string error));
   }
 
 let run_direct_call (deps : 'result direct_call_deps) ~domain ~reject_domain
@@ -783,7 +815,7 @@ let run_program_call_tx (deps : program_call_deps) tx =
     ~reject_domain:Call_plan.Program_exec
     tx
 
-let run_program_source_tx ~scalar_work ~metered (runtime : call_runtime) ~program_journal ~store
+let run_program_source_tx ~slots ~scalar_work ~metered (runtime : call_runtime) ~program_journal ~store
     (tx : Transaction.t) =
   let open Lwt.Syntax in
   let reject reason = runtime.reject_after_fee tx.ou "program_source_rejected" reason in
@@ -792,11 +824,10 @@ let run_program_source_tx ~scalar_work ~metered (runtime : call_runtime) ~progra
   | Ok (_, sources) when Z.lt tx.ou (Program_record.source_fee sources) ->
     reject "program source fee below byte cost"
   | Ok (_, sources) when scalar_work && not (Option.fold ~none:false
-      ~some:(fun cost -> Z.leq (Z.mul (Z.of_int 4) cost) tx.ou)
-      (Program_package.source_cost sources.Program_record.files)) ->
+      ~some:(fun cost -> Z.leq cost tx.ou) (Program_record.work_fee sources ~encoded_bytes:0)) ->
     reject "program source work refused"
   | Ok (expected, sources) ->
-    let* meta = Octra_core.Store_irmin.get_contract_meta store tx.to_ in
+    let* meta = Octra_core.Store_irmin.get_program_meta store tx.to_ in
     begin match meta with
     | None -> reject "program not found"
     | Some meta when meta.owner <> tx.from -> reject "only the program owner can publish source"
@@ -806,9 +837,8 @@ let run_program_source_tx ~scalar_work ~metered (runtime : call_runtime) ~progra
       begin match stored with
       | None -> Lwt.fail (Octra_core.Exec_resource.Unavailable Host)
       | Some encoded when scalar_work && not (Option.fold ~none:false
-          ~some:(fun cost -> Z.leq (Z.add (Z.mul (Z.of_int 4) cost)
-            (Octra_vm.Scalar_work.load (String.length encoded))) tx.ou)
-          (Program_package.source_cost sources.Program_record.files)) ->
+          ~some:(fun cost -> Z.leq cost tx.ou)
+          (Program_record.work_fee sources ~encoded_bytes:(String.length encoded))) ->
         reject "program source work refused"
       | Some encoded ->
         let* checked = Octra_core.Exec_resource.detach (fun () ->
@@ -818,7 +848,7 @@ let run_program_source_tx ~scalar_work ~metered (runtime : call_runtime) ~progra
               || Digestif.SHA256.(digest_string stored |> to_hex) <> meta.code_hash ->
             raise (Octra_core.Exec_resource.Unavailable Host)
           | Ok stored ->
-            Program_record.verify ~metered sources ~exact:(meta.check = "source") ~stored) () in
+            Program_record.verify ~slots ~metered sources ~exact:(meta.check = "source") ~stored) () in
         begin match checked with
         | Error reason -> reject reason
         | Ok record ->
@@ -835,12 +865,12 @@ let run_program_source_tx ~scalar_work ~metered (runtime : call_runtime) ~progra
       end
     end
 
-let run_program_upgrade_tx ?(scalar_work = false) ?(metered = false) ?(records = Octra_core.Rule_graph.Prior)
+let run_program_upgrade_tx ~slots ?(scalar_work = false) ?(metered = false) ?(records = Octra_core.Rule_graph.Prior)
     (runtime : call_runtime) ~trusted_program_keys
     ~program_journal ~store (tx : Transaction.t) =
   runtime.with_debited_fee tx.ou (fun () ->
     if records = Octra_core.Rule_graph.Active && Program_upgrade.is_source tx then
-      run_program_source_tx ~scalar_work ~metered runtime ~program_journal ~store tx
+      run_program_source_tx ~slots ~scalar_work ~metered runtime ~program_journal ~store tx
     else if scalar_work && not (Option.fold ~none:false
       ~some:(fun encoded -> Z.leq (Octra_vm.Scalar_work.load (String.length encoded)) tx.ou)
       tx.encrypted_data) then
@@ -849,13 +879,13 @@ let run_program_upgrade_tx ?(scalar_work = false) ?(metered = false) ?(records =
     match Program_upgrade.parse tx with
     | Error error ->
       runtime.reject_after_fee tx.ou "program_upgrade_rejected" error
-    | Ok payload when scalar_work && Contract.creation_work true
+    | Ok payload when scalar_work && Program.creation_work true
         (Octra_vm.Scalar_work.allowance true tx.ou 10_000_000) payload.bytecode_raw [] = None ->
       runtime.reject_after_fee tx.ou "program_upgrade_rejected" "program upgrade work refused"
     | Ok payload ->
       begin
         match
-          Contract.upgrade
+          Program.upgrade
             ~journal:program_journal
             ~trusted:(Program_trust.keys trusted_program_keys)
             ~ctx:(runtime.make_ctx (Transaction.hash tx))
@@ -878,7 +908,7 @@ let run_program_upgrade_tx ?(scalar_work = false) ?(metered = false) ?(records =
           runtime.confirm ()
       end)
 
-let run_contract_deploy ~trusted_program_keys ~point_ops ~fee ~balance
+let run_legacy_deploy ~trusted_program_keys ~point_ops ~fee ~balance
     ~bytecode_b64_opt ~deployer ~nonce
     ~target ~message ~handle_reject ~with_debited_fee ~reject_after_fee
     ~deploy_and_save ~ensure_account ~commit_effects ~log_deployed
@@ -911,9 +941,9 @@ let run_contract_deploy ~trusted_program_keys ~point_ops ~fee ~balance
             ~bytecode_raw:deploy.bytecode_raw
         in
         if result.receipt.success then begin
-          ensure_account result.contract_addr;
+          ensure_account result.program_addr;
           commit_effects ();
-          log_deployed result.contract_addr result.receipt.effort_used;
+          log_deployed result.program_addr result.receipt.effort_used;
           confirm ()
         end else
           let err =
@@ -921,14 +951,14 @@ let run_contract_deploy ~trusted_program_keys ~point_ops ~fee ~balance
               result.receipt.events
               result.receipt.error
           in
-          log_constructor_failed result.contract_addr err;
+          log_constructor_failed result.program_addr err;
           reject_after_fee fee "constructor_failed" err)
 
 let run_deploy_tx ~trusted_program_keys ~point_ops ~balance (tx : Transaction.t)
     ~handle_reject
     ~with_debited_fee ~reject_after_fee ~deploy_and_save ~ensure_account
     ~commit_effects ~log_deployed ~log_constructor_failed ~confirm =
-  run_contract_deploy
+  run_legacy_deploy
     ~trusted_program_keys
     ~point_ops
     ~fee:tx.ou
@@ -980,9 +1010,9 @@ let run_program_deploy_tx (deps : vm_tx_deps) tx =
       match prepared with
       | Error reason ->
         runtime.reject_after_fee tx.ou "program_deploy_rejected" reason
-      | Ok package ->
+      | Ok (package, spent) ->
         let expected =
-          Contract.addr_from_code package.envelope tx.from tx.nonce
+          Program.addr_from_code package.envelope tx.from tx.nonce
         in
         if not (String.equal expected tx.to_) then
           runtime.reject_after_fee
@@ -997,16 +1027,17 @@ let run_program_deploy_tx (deps : vm_tx_deps) tx =
             Octra_core.Exec_resource.protect (fun () ->
               deps.deploy_and_save
                 tx
+                ~spent
                 ~admitted:(Some package.program)
                 ~params
                 ~bytecode:(Code_check.code package.program)
                 ~bytecode_raw:package.envelope) ()
           in
           if result.receipt.success then begin
-            deps.ensure_account result.contract_addr;
+            deps.ensure_account result.program_addr;
             runtime.commit_effects ();
             runtime.log_deployed
-              result.contract_addr
+              result.program_addr
               result.receipt.effort_used;
             runtime.confirm ()
           end else
@@ -1015,7 +1046,7 @@ let run_program_deploy_tx (deps : vm_tx_deps) tx =
                 result.receipt.events
                 result.receipt.error
             in
-            runtime.log_constructor_failed result.contract_addr reason;
+            runtime.log_constructor_failed result.program_addr reason;
             runtime.reject_after_fee tx.ou "constructor_failed" reason)
 
 let deployment_spent active (tx : Transaction.t) =
@@ -1024,7 +1055,19 @@ let deployment_spent active (tx : Transaction.t) =
     | Some cost when Z.fits_int cost -> Z.to_int cost
     | _ -> max_int
 
-let prepare_program_package ?(scalar_work = false) ?(metered = false) ?(preview = Octra_core.Rule_graph.Prior)
+let prepare_deployment ~rules ~epoch ~store ~journal ~scalar ~limit ~ordinary (tx : Transaction.t) =
+  let prior () = Lwt.map (Result.map (fun package -> package, deployment_spent scalar tx)) (ordinary ()) in
+  match rules, tx.encrypted_data with
+  | Some graph, Some encoded when Program_link_input.json_payload encoded ->
+    (match Local_fault.rule (Octra_core.Rule_graph.program_xcalls graph ~epoch) with
+     | Prior -> prior ()
+     | Active ->
+       Lwt.return (Result.map (fun (checked : Program_link_input.checked) -> checked.package, Z.to_int checked.spent)
+         (Program_link_input.check_signed ~rules:graph ~epoch ~store ~journal ~scalar ~limit:(Z.of_int limit) tx)))
+  | _ -> prior ()
+
+let prepare_program_package ?capacity ?rate ?(slots = false) ?(scalar_work = false) ?(metered = false)
+    ?(preview = Octra_core.Rule_graph.Prior)
     ?(proof_exec = Octra_core.Rule_graph.Prior)
     ?(records = Octra_core.Rule_graph.Prior)
     ~overlap ~program_mode ~point_ops (tx : Transaction.t) =
@@ -1032,15 +1075,15 @@ let prepare_program_package ?(scalar_work = false) ?(metered = false) ?(preview 
   | None -> Lwt.return_error "Program package missing"
   | Some encoded ->
     if scalar_work && not (Program_package.scalar_check
-      ~limit:(Z.of_int (Octra_vm.Scalar_work.allowance true tx.ou 1_000_000)) encoded) then
+      ~limit:(Z.of_int (Program_work.deployment_limit ?capacity ?rate true tx)) encoded) then
       Lwt.return_error "Program compilation work exceeds limit" else
     let compiler = Program_package.compiler_mode ~preview program_mode in
     let loops = proof_exec = Octra_core.Rule_graph.Active in
     let consts = records = Octra_core.Rule_graph.Active in
     let admit =
       if overlap && compiler = Program_package.Source then
-        Program_package.admit_transition ~metered ~point_ops ~loops ~consts
-      else Program_package.admit_base64 ~metered ~compiler ~point_ops ~loops ~consts
+        Program_package.admit_transition ~slots ~metered ~point_ops ~loops ~consts
+      else Program_package.admit_base64 ~slots ~metered ~compiler ~point_ops ~loops ~consts
     in
     Octra_core.Exec_resource.detach
       (fun () ->
@@ -1054,66 +1097,67 @@ let prepare_program_package ?(scalar_work = false) ?(metered = false) ?(preview 
 
 let run_multi_exec (deps : multi_exec_deps) ~max_calls ~epoch ~tx_hash
     ~from_addr ~message ~fee =
-  match message with
-  | None ->
-    deps.reject_malformed "multi_exec requires calls payload"
-  | Some calls_json ->
-    let scalar_work = (deps.make_ctx tx_hash).scalar_work in
-    match Call_plan.parse_multi_exec_calls ~scalar_work ~max_calls calls_json with
-    | Error err ->
-      deps.reject_malformed err
-    | Ok calls ->
-      deps.with_debited_fee fee (fun () ->
-        let ctx = deps.make_ctx tx_hash in
-        Octra_core.Exec_resource.catch (fun () ->
-          let ( let* ) = Octra_core.Exec_resource.bind in
-          let* result =
-            Multi_exec.run_async
-              ~from_addr
-              ~calls
-              ~effort_limit:(Octra_vm.Scalar_work.allowance ctx.scalar_work fee (Call_plan.effort_limit fee))
-              ~balance:deps.balance
-              ~exec:(fun step ->
-                deps.apply_value_effect step.value_effect;
-                let call = step.call in
-                deps.execute_call
-                  ~ctx
-                  ~limit:step.remaining_effort
-                  ~target:call.target
-                  ~method_name:call.method_name
-                  ~params:call.params
-                  ~caller:from_addr
-                  ~amount:call.amount)
-          in
-          let trace = result.trace in
-          let receipt_json success error =
-            Receipt_view.multi_exec_receipt_json
-              ~epoch
-              ~now:(deps.now ())
-              ~effort:trace.effort
-              ~calls:trace.calls
-              ~events:trace.events
-              ~success
-              ~error
-          in
-          match result.outcome with
-          | Ok () ->
-            deps.save_receipt_raw ~tx_hash ~json:(receipt_json true None);
-            deps.commit_effects ();
-            deps.log_success ~calls:(List.length calls) ~effort:trace.effort;
-            deps.confirm ()
-          | Error err ->
-            deps.save_receipt_raw ~tx_hash ~json:(receipt_json false (Some err));
-            deps.log_failed err;
-            deps.reject_after_fee fee "multi_exec_failed" err
-        ) (function
-        | (Tx_effects.Commit_failed _ | Stack_overflow | Out_of_memory
-          | Lwt.Canceled | Octra_core.Exec_resource.Unavailable _
-          | Circle_exec.Execution_unavailable _) as error ->
-          Lwt.fail error
-        | error ->
-          deps.reject_after_fee fee "multi_exec_exception"
-            (Printexc.to_string error)))
+  match Program_input.calls ~scalar_work:(lazy (deps.make_ctx tx_hash).scalar_work) ~max_calls message with
+  | Error err ->
+    deps.reject_malformed err
+  | Ok calls ->
+    deps.with_debited_fee fee (fun () ->
+      let ctx = deps.make_ctx tx_hash in
+      let receipt_json (trace : Receipt_view.multi_exec_trace) success error =
+        Receipt_view.multi_exec_receipt_json
+          ~checks:(Option.bind ctx.checks Check_meter.counted)
+          ~epoch
+          ~now:(deps.now ())
+          ~effort:trace.effort
+          ~calls:trace.calls
+          ~events:trace.events
+          ~success
+          ~error
+      in
+      let refuse trace err =
+        deps.save_receipt_raw ~tx_hash ~json:(receipt_json trace false (Some err));
+        deps.log_failed err;
+        deps.reject_after_fee fee "multi_exec_failed" err
+      in
+      let rec routes index = function
+        | [] -> Ok []
+        | (call : Call_plan.call) :: rest ->
+          match deps.route ~ctx call.target with
+          | Error why -> Error (Printf.sprintf "call %d failed: %s" index why)
+          | Ok runner -> Result.map (List.cons runner) (routes (index + 1) rest)
+      in
+      Octra_core.Exec_resource.catch (fun () ->
+        match routes 0 calls with
+        | Error err -> refuse Receipt_view.empty_multi_exec_trace err
+        | Ok runners ->
+        let ( let* ) = Octra_core.Exec_resource.bind in
+        let* result =
+          Multi_exec.run_async
+            ~from_addr
+            ~calls
+            ~effort_limit:(deps.limit ctx)
+            ~balance:deps.balance
+            ~exec:(fun step ->
+              deps.apply_value_effect step.value_effect;
+              let call = step.call in
+              List.nth runners step.index
+                ~limit:(step.remaining_effort - Option.fold ~none:0 ~some:Check_meter.cut ctx.checks)
+                ~method_name:call.method_name
+                ~params:call.params
+                ~caller:from_addr
+                ~amount:call.amount)
+        in
+        match Option.bind ctx.checks Check_meter.refusal, result.outcome with
+        | Some reason, _ -> refuse result.trace reason
+        | None, Ok () ->
+          deps.save_receipt_raw ~tx_hash ~json:(receipt_json result.trace true None);
+          deps.commit_effects ();
+          deps.log_success ~calls:(List.length calls) ~effort:result.trace.effort;
+          deps.confirm ()
+        | None, Error err -> refuse result.trace err
+      ) (fun error ->
+        if Local_fault.mem error then Lwt.fail error
+        else deps.reject_after_fee fee "multi_exec_exception" (Printexc.to_string error)))
 
 let run_multi_exec_tx deps ~max_calls ~epoch (tx : Transaction.t) =
   run_multi_exec
@@ -1152,12 +1196,12 @@ let reject_after_fee ~discard_fee ~(reject : tx_reject) fee error_type reason =
   discard_fee fee;
   reject ~consume_nonce:true ~persist_state:true error_type reason
 
-let save_receipt (deps : receipt_deps) ?(program = false) ~tx_hash ~contract_addr
+let save_receipt (deps : receipt_deps) ?(program = false) ~tx_hash ~program_addr
     ~method_name receipt =
   let receipt_save = Receipt_view.receipt_save ~program receipt in
   deps.save
     ~tx_hash
-    ~contract_addr
+    ~program_addr
     ~method_name
     ~success:receipt_save.success
     ~effort_used:receipt_save.effort_used
@@ -1195,11 +1239,11 @@ let log_direct_call_failed meta target method_name error =
     meta.target_key target method_name error
 
 let log_program_call_ok target meta call receipt =
-  log_direct_call_ok meta target call.Call_plan.method_name receipt.Contract.effort_used
+  log_direct_call_ok meta target call.Call_plan.method_name receipt.Program.effort_used
 
 let log_circle_call_ok target meta call call_result =
   log_direct_call_ok meta target call.Call_plan.method_name
-    call_result.Circle_exec.receipt.Contract.effort_used
+    call_result.Circle_exec.receipt.Program.effort_used
 
 let make_live_call_runtime (args : live_call_runtime_args) =
   {
@@ -1239,40 +1283,47 @@ let stage_program_record ~mode ~journal tx package =
       Program_journal.add_record journal tx.to_ record;
       Ok ()
 
-let make_live_vm_tx_deps ?(source_create = Octra_core.Rule_graph.Prior) ?spawn_ctx
+let make_live_vm_tx_deps ~rules ~receipt_at ?capacity ?(source_create = fun () -> Octra_core.Rule_graph.Prior) ?spawn_ctx
     ?(metered = false) ?(inspect_mode = Octra_core.Rule_graph.Prior)
     ?(records = Octra_core.Rule_graph.Prior)
     (args : live_vm_tx_args) =
-  let save_receipt =
-    save_receipt
-      {
-        save = Store_chaindata.save_receipt args.chaindata;
-        epoch = args.receipt_epoch;
-      }
+  let save_receipt ?(program = false) ~tx_hash ~program_addr ~method_name receipt =
+    match receipt_at with
+    | Some (epoch, now) ->
+      let json = Receipt_view.direct_receipt_json ~program ~epoch ~now ~target:program_addr ~method_name receipt in
+      Store_chaindata.save_receipt_raw args.chaindata ~tx_hash ~json
+    | None ->
+      save_receipt {save = Store_chaindata.save_receipt args.chaindata; epoch = args.receipt_epoch}
+        ~program ~tx_hash ~program_addr ~method_name receipt
   in
+  let limit = Program_work.deployment_limit ?capacity in
+  let rate = Octra_core.Resource_lanes.Declared in
   {
     runtime = args.runtime;
     trusted_program_keys = args.trusted_program_keys;
     deploy_balance = (fun tx ->
       Option.map (fun acc -> acc.Ledger.balance)
         (Ledger.find_opt args.ledger tx.Transaction.from));
-    deploy_and_save = (fun tx ~admitted ~params ~bytecode ~bytecode_raw ->
+    deploy_and_save = (fun tx ~spent ~admitted ~params ~bytecode ~bytecode_raw ->
       let tx_hash = Transaction.hash tx in
       let ctx_for_tx = args.ctx_for_hash tx_hash in
       let ( let* ) = Octra_core.Exec_resource.bind in
-      let* contract_addr, receipt =
-        Contract.deploy_async
-          ~spent:(deployment_spent ctx_for_tx.scalar_work tx)
-          ~limit:(Octra_vm.Scalar_work.allowance ctx_for_tx.scalar_work tx.ou 1_000_000)
+      let* program_addr, receipt =
+        Program.deploy_async
+          ~spent
+          ~limit:(limit ctx_for_tx.scalar_work tx)
           ~trusted:(Program_trust.keys args.trusted_program_keys)
           ?admitted
           ~journal:args.program_journal ~ctx:ctx_for_tx ~params
           args.store tx.from "CUSTOM" bytecode bytecode_raw tx.nonce
       in
-      save_receipt ~tx_hash ~contract_addr ~method_name:"constructor" receipt;
-      Lwt.return { contract_addr; receipt });
-    program_prepare = (fun tx -> prepare_program_package
-      ~scalar_work:(args.ctx_for_hash (Transaction.hash tx)).scalar_work
+      save_receipt ~program:(Option.is_some receipt_at && tx.op_type = Transaction.ProgramDeploy)
+        ~tx_hash ~program_addr ~method_name:"constructor" receipt;
+      Lwt.return { program_addr; receipt });
+    program_prepare = (fun tx ->
+      let ctx = args.ctx_for_hash (Transaction.hash tx) in
+      prepare_deployment ~rules ~epoch:ctx.current_epoch ~store:args.store ~journal:args.program_journal
+        ~scalar:ctx.scalar_work ~limit:(limit ctx.scalar_work tx) ~ordinary:(fun () -> prepare_program_package ?capacity ~slots:ctx.slots ~scalar_work:ctx.scalar_work
       ~metered
       ~records
       ~proof_exec:(args.ctx_for_hash (Transaction.hash tx)).proof_exec
@@ -1282,12 +1333,12 @@ let make_live_vm_tx_deps ?(source_create = Octra_core.Rule_graph.Prior) ?spawn_c
       ~point_ops:
         (match args.proof_mode with
          | Octra_core.Rule_graph.Prior -> false
-         | Octra_core.Rule_graph.Active -> true) tx);
+         | Octra_core.Rule_graph.Active -> true) tx) tx);
     program_record = stage_program_record ~mode:records ~journal:args.program_journal;
     ensure_account = args.ensure_account;
     circle_exec = (fun tx ~ctx call ->
-      let ctx = { ctx with ContractVM.node_id = tx.to_ } in
-      Circle_exec.execute_call
+      let ctx = { ctx with ProgramVM.node_id = tx.to_ } in
+      Circle_exec.execute_call ?rules
         ~inspect_mode
         ~trusted:(Program_trust.keys args.trusted_program_keys)
         ~journal:args.program_journal
@@ -1297,11 +1348,12 @@ let make_live_vm_tx_deps ?(source_create = Octra_core.Rule_graph.Prior) ?spawn_c
         args.store tx.to_
         call.method_name call.params tx.from tx.amount);
     circle_save = (fun tx ~tx_hash call call_result ->
-      save_receipt ~tx_hash ~contract_addr:tx.to_
+      save_receipt ~tx_hash ~program_addr:tx.to_
         ~method_name:call.method_name call_result.receipt);
     circle_commit = (fun tx call_result ->
       let ctx = args.ctx_for_hash (Transaction.hash tx) in
       Circle_exec.commit_call_result
+        ~at:(Option.map (fun graph -> graph, Int64.of_int args.epoch) rules)
         ~inspect_mode
         ~proof_mode:args.proof_mode
         ~float_mode:ctx.wasm_float
@@ -1311,47 +1363,38 @@ let make_live_vm_tx_deps ?(source_create = Octra_core.Rule_graph.Prior) ?spawn_c
         call_result);
     circle_log_ok = (fun tx -> log_circle_call_ok tx.to_);
     program_exec = (fun tx ~ctx call ->
-      Program_spawn.run ~mode:source_create ~metered ~ctx ~tx ~call
+      Program_spawn.run ~table:rules ~historical:source_create ~metered ~rate ~ctx ~tx ~call
         ~rules:(fun () -> args.program_mode, records)
         ~make_ctx:(fun checked -> match spawn_ctx with
           | Some make -> make checked
           | None -> raise (Octra_core.Exec_resource.Unavailable Host))
-        ~exec:(fun ~ctx ~limit ~params ->
-        Contract.execute_call_async
-           ~trusted:(Program_trust.keys args.trusted_program_keys)
-           ~journal:args.program_journal ~ctx
-           ~limit
-           args.store tx.to_ call.method_name
-           params tx.from tx.amount));
+        ~exec:(Program_spawn.call ~table:rules ~trust:args.trusted_program_keys ~journal:args.program_journal args.store tx ~method_name:call.method_name));
     program_save = (fun tx ~tx_hash call receipt ->
-      save_receipt ~program:true ~tx_hash ~contract_addr:tx.to_
+      save_receipt ~program:true ~tx_hash ~program_addr:tx.to_
         ~method_name:call.method_name receipt);
     program_log_ok = (fun tx -> log_program_call_ok tx.to_);
-    multi_execute_call = (fun ~ctx ~limit ~target ~method_name ~params ~caller
-        ~amount ->
-      Contract.execute_call_async
-        ~trusted:(Program_trust.keys args.trusted_program_keys)
-        ~journal:args.program_journal ~ctx ~limit args.store
-        target method_name params caller amount);
+    multi_route = Program_spawn.route ~table:(Program_spawn.batch_table rate rules) ~trust:args.trusted_program_keys
+      ~journal:args.program_journal args.store ~op:Transaction.LegacyCall;
+    rate;
     save_receipt_raw = Store_chaindata.save_receipt_raw args.chaindata;
     reject_malformed = args.reject_malformed;
     max_multi_exec_calls = args.max_multi_exec_calls;
     proof_mode = args.proof_mode;
     math = args.math;
-    epoch = args.epoch;
-    now = args.now;
+    epoch = (match receipt_at with Some (epoch, _) -> epoch | None -> args.epoch);
+    now = (match receipt_at with Some (_, now) -> (fun () -> now) | None -> args.now);
   }
 
 let run_vm_tx (deps : vm_tx_deps) tx =
   match tx.Transaction.op_type with
-  | Transaction.ContractDeploy when
+  | Transaction.LegacyDeploy when
       (deps.runtime.make_ctx (Transaction.hash tx)).scalar_work ->
     deps.runtime.with_debited_fee tx.ou (fun () ->
       deps.runtime.reject_after_fee tx.ou "program_profile_required"
         "ProgramDeploy is required for new programs")
   | Transaction.ProgramDeploy ->
     run_program_deploy_tx deps tx
-  | Transaction.ContractDeploy ->
+  | Transaction.LegacyDeploy ->
     run_deploy_tx_runtime
       ~trusted_program_keys:deps.trusted_program_keys
       ~point_ops:
@@ -1364,6 +1407,7 @@ let run_vm_tx (deps : vm_tx_deps) tx =
       ~deploy_and_save:(fun ~params ~bytecode ~bytecode_raw ->
         deps.deploy_and_save
           tx
+          ~spent:0
           ~admitted:None
           ~params
           ~bytecode
@@ -1378,7 +1422,7 @@ let run_vm_tx (deps : vm_tx_deps) tx =
          ~commit:(deps.circle_commit tx)
          ~log_ok:(deps.circle_log_ok tx))
       tx
-  | Transaction.ContractCall | Transaction.ProgramExec ->
+  | Transaction.LegacyCall | Transaction.ProgramExec ->
     run_program_call_tx
       (make_program_call_deps
          deps.runtime
@@ -1390,7 +1434,8 @@ let run_vm_tx (deps : vm_tx_deps) tx =
     run_multi_exec_tx
       (make_multi_exec_deps
          deps.runtime
-         ~execute_call:deps.multi_execute_call
+         ~route:deps.multi_route
+         ~limit:(fun ctx -> Program_spawn.limit ~rate:deps.rate ~ctx tx)
          ~save_receipt_raw:deps.save_receipt_raw
          ~log_success:log_multi_exec_success
          ~log_failed:log_multi_exec_failed
@@ -1411,10 +1456,10 @@ let max_multi_exec_calls ~env =
     opt = env;
   }
 
-let make_live_sender_vm_tx_deps ?(source_create = Octra_core.Rule_graph.Prior)
-    ?(scalar_work = false) (args : live_sender_vm_tx_args) =
+let make_live_sender_vm_tx_deps ~rules ~receipt_at ?capacity ?(source_create = fun () -> Octra_core.Rule_graph.Prior)
+    ?(slots = false) ?(scalar_work = false) (args : live_sender_vm_tx_args) =
   let context ?spawn tx_hash =
-    make_live_contract_ctx ?spawn ~scalar_work
+    make_live_program_ctx ~rules ?spawn ~slots ~scalar_work
       {
         value_journal = args.value_journal;
         program_journal = args.program_journal;
@@ -1451,7 +1496,7 @@ let make_live_sender_vm_tx_deps ?(source_create = Octra_core.Rule_graph.Prior)
       confirm = args.confirm;
     }
   in
-  make_live_vm_tx_deps ~source_create
+  make_live_vm_tx_deps ~rules ~receipt_at ?capacity ~source_create
     ~spawn_ctx:(fun spawn -> context ~spawn (Transaction.hash args.tx))
     ~metered:args.program_inputs ~inspect_mode:args.vm_bytes ~records:args.program_records {
     runtime;

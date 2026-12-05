@@ -5,7 +5,7 @@
   (names zk_stubs)
   (flags (:include flags.sexp)))
  (c_library_flags (:include clib_flags.sexp))
- (libraries bytes))
+ (libraries bytes digestif))
 
 (rule
  (targets flags.sexp)

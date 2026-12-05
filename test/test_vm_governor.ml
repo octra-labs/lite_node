@@ -2,7 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 module R = Octra_core.Exec_resource
-module V = Octra_vm.Contract_vm
+module V = Octra_vm.Program_vm
 module S = Octra_core.Tx_staging
 
 let check value reason = if not value then failwith reason

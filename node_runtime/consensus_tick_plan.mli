@@ -38,7 +38,7 @@ val finalized_state :
   consensus_finalized:bool ->
   current_epoch:int ->
   find_finalized:(int -> Octra_consensus.C_types.finalize option) ->
-  cached_bundle_for_pid:(string -> bool) ->
+  has_body:(Octra_consensus.C_types.epoch_header -> bool) ->
   header_has_empty_bundle:(Octra_consensus.C_types.epoch_header -> bool) ->
   Octra_consensus.C_types.epoch_header prepared
 

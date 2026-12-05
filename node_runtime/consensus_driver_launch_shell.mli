@@ -94,6 +94,10 @@ val prepare_votes :
   bool
 
 val create_driver :
+  policy:Octra_consensus.C_quorum_policy.t ->
+  ?opening_height:int64 ->
+  ?opening_signer:Octra_consensus.C_opening_pipe.t ->
+  ?time_for:(epoch_id:int64 -> Octra_consensus.Epoch_time.rule) ->
   ?resolve:(int64 -> (Octra_consensus.C_types.validator_set, string) result) ->
   ?set_epoch:int64 ->
   runtime ->
@@ -106,6 +110,10 @@ val publish :
   unit
 
 val run :
+  policy:Octra_consensus.C_quorum_policy.t ->
+  ?opening_height:int64 ->
+  ?opening_signer:Octra_consensus.C_opening_pipe.t ->
+  ?time_for:(epoch_id:int64 -> Octra_consensus.Epoch_time.rule) ->
   ?resolve:(int64 -> (Octra_consensus.C_types.validator_set, string) result) ->
   ?set_epoch:int64 ->
   runtime ->

@@ -1,18 +1,17 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
+let without_table check inputs = Result.map (fun () -> None) (check inputs)
+
+let no_duty_read ~epoch:_ _ = failwith "unexpected duty history read"
+
 let absolute path =
   if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path else path
 
-let rec find_root path =
-  if Sys.file_exists (Filename.concat path "dune-project") then path
-  else
-    let parent = Filename.dirname path in
-    if parent = path then failwith "project root not found" else find_root parent
-
 let source_root =
-  let executable_dir = Filename.dirname (absolute Sys.executable_name) in
-  find_root executable_dir
+  let dir = Filename.dirname (Unix.realpath Sys.executable_name) in
+  if Filename.basename dir <> "test" then invalid_arg "test executable directory differs";
+  Filename.dirname dir
 
 let source path =
   Filename.concat source_root path
@@ -22,7 +21,8 @@ let root =
 
 let ensure_dir path =
   try Unix.mkdir path 0o700 with
-  | Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+  | Unix.Unix_error (Unix.EEXIST, _, _) ->
+    if (Unix.lstat path).st_kind <> Unix.S_DIR then invalid_arg "test storage requires a directory"
 
 let ensure_root () =
   ensure_dir (Filename.dirname root);

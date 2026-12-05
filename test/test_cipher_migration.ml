@@ -115,7 +115,7 @@ let state_check math old_key source new_key target old_proof new_proof commitmen
         let backend = if interrupt then
           {backend with E.flush_dirty = (fun () -> Lwt.fail_with "migration write interrupted")}
           else backend in
-        let transition = A.create ~registered:false ~keyed:false ~math ~preverify:None ~ledger ~epoch_id:1
+        let transition = A.create ~rules:None ~registered:false ~keyed:false ~math ~preverify:None ~ledger ~epoch_id:1
           ~owner_migration_mode:G.Active ~cipher_mode ~proof_mode:G.Active
           ~field_policy:Octra_core.Private_ledger.Unique_fields
           ~result_policy:Octra_core.Private_result_policy.Recoverable
@@ -151,8 +151,11 @@ let state_check math old_key source new_key target old_proof new_proof commitmen
         (("old_bound_pubkey", `String (Base64.encode_exn new_key)) :: fields);
       refused "blinding supplied" (("amount_blinding", `String commitment) :: fields);
       let interrupted = apply ~interrupt:true G.Active fields in
-      check "write interruption refused"
-        (interrupted = Error "Failure(\"migration write interrupted\")");
+      (match interrupted with
+       | Error "Failure(\"migration write interrupted\")" -> ()
+       | Error why -> failwith ("cipher migration before interrupted flush: " ^ why)
+       | Ok result -> failwith (Printf.sprintf "cipher migration missed interrupted flush: confirmed = %d rejected = %d"
+           (List.length result.artifacts.confirmed) (List.length result.artifacts.rejected)));
       check "write interruption preserves state" (capture () = before);
       let inactive = apply G.Prior fields |> Result.get_ok in
       check "cached proof cannot bypass activation" (inactive.artifacts.confirmed = []);
@@ -176,7 +179,7 @@ let state_check math old_key source new_key target old_proof new_proof commitmen
             let open Lwt.Syntax in
             let* () = Octra_node_runtime.Consensus_epoch_key_switch_shell.run_live_ledger_tx
               {registered = false; ledger = fork; field_policy = PL.Unique_fields; strict = true; math; keyed = false;
-                cipher_mode = mode; legacy_replay = (fun _ -> failwith "unexpected history read");
+                cipher_mode = mode; legacy_replay = (fun ~address:_ ~cipher:_ -> failwith "unexpected history read");
                 gate = (fun () -> None);
                 reject_gate = (fun _ -> failwith "unexpected transaction gate");
                 record_rejected = (fun _ _ reason -> rejected := Some reason);
@@ -246,7 +249,7 @@ let test_pair ?(deep = false) math =
       ~math old_pk old_sk old_ct 3L blind |> F.encode_zero_proof) in
   let new_proof = timed "new_proof" (fun () ->
     P.make_zero_proof_bound_range ~keyed:false
-      ~math new_pk new_sk new_ct 3L blind |> F.encode_bound_range_proof) in
+      ~math new_pk new_sk new_ct 3L blind |> F.encode_keyed_range_proof) in
   Printf.printf "event = cipher_migration old_bytes = %d new_bytes = %d\n%!"
     (String.length old_proof) (String.length new_proof);
   let old_request ?(pubkey = key old_pk) ?(cipher = F.encode_cipher old_ct)
@@ -254,7 +257,7 @@ let test_pair ?(deep = false) math =
     V.Historical_migration_claim { pubkey; cipher; proof; commitment; strict = true } in
   let new_request ?(pubkey = key new_pk) ?(cipher = F.encode_cipher new_ct)
       ?(proof = new_proof) ?(commitment = commitment) () =
-    V.Range_bound { pubkey; cipher; proof; commitment; strict = true } in
+    V.Range_keyed { pubkey; cipher; proof; commitment; strict = true } in
   accepted "old ciphertext" (verify math (old_request ()));
   accepted "new ciphertext" (verify math (new_request ()));
   rejected "old amount" (verify math (old_request ~commitment:(point 4L blind) ()));
@@ -316,9 +319,10 @@ let wallet_server ~keyed path =
         | "octra_encryptedBalance" -> `Assoc ["cipher", `String (cipher ())]
         | "octra_recommendedFee" -> `Assoc ["recommended", `String "3000"]
         | "octra_pvacMigrationStatus" ->
-          let status = Octra_core.Pvac_migration.status_of_state ~cap:true
-            ~cipher:(cipher ()) ~pubkey:(run (L.get_pvac_pubkey ledger address)) in
-          Octra_node_runtime.Rpc_view.pvac_migration_status ~keyed ~addr:address
+          let module M = Octra_core.Pvac_migration in
+          let status = M.inspect_cipher ~cap:true (cipher ())
+            (M.inspect_key (run (L.get_pvac_pubkey ledger address))) in
+          Octra_node_runtime.Rpc_view.pvac_migration_status ~bft_rules:None ~keyed ~addr:address
             ~cipher:(cipher ()) ~epoch:!epoch ~math:true ~owner_migration_mode:G.Active
             ~cipher_mode:G.Active ~proof_mode:G.Active status
             (Octra_core.Pvac_migration_check.disabled ~chain_id)
@@ -341,7 +345,7 @@ let wallet_server ~keyed path =
             ~emission_policy:Octra_core.Emission_policy.Guard
             ~emission_schedule:(Octra_core.Emission_schedule.of_env_exn (fun _ -> None))
             ~validator_policy:(Octra_core.Validator_policy.of_env_exn (fun _ -> None)) store ledger in
-          let transition = A.create ~registered:false ~keyed ~math:true ~preverify:None ~ledger ~epoch_id:!epoch
+          let transition = A.create ~rules:None ~registered:false ~keyed ~math:true ~preverify:None ~ledger ~epoch_id:!epoch
             ~owner_migration_mode:G.Active ~cipher_mode:G.Active ~proof_mode:G.Active
             ~field_policy:PL.Unique_fields ~result_policy:Octra_core.Private_result_policy.Recoverable
             ~legacy_replay:(fun ~epoch:_ ~address:_ ~cipher:_ -> failwith "unexpected history read")
@@ -378,6 +382,26 @@ let wallet_server ~keyed path =
 let () =
   Mirage_crypto_rng_unix.use_default ();
   match Array.to_list Sys.argv with
+  | [_; "--entry-profile"] ->
+    let _, _, profile = Owner_migration.entry_scope (Owner_migration.installed ()) in
+    print_endline (Yojson.Safe.to_string profile)
+  | [_; "--first-key"; path] -> Owner_migration.first_key (Owner_migration.installed ()) path
+  | [_; "--opening"; path; sha256] -> Owner_migration.check historical (Owner_migration.packet path sha256)
+  | [_; "--opening-only"; path; sha256; control; pin; height] ->
+    let bytes = In_channel.with_open_bin control In_channel.input_all in
+    let graph = Owner_migration.get (Octra_node_runtime.Opening_release.store_rules ~sha256:pin bytes) in
+    Opening_only_switch.check historical (Owner_migration.packet path sha256) (graph, Int64.of_string height)
+  | [_; "--opening-ledger"] -> Owner_migration.check ~write:true historical (Owner_migration.installed ())
+  | [_; "--wallet-cycle"; source; view; switch; debit] -> Owner_migration.wallet_cycle source view switch debit
+  | [_; "--wallet-replace"; dir; source; view; switch] ->
+    Printf.printf "wallet_root = %s\n%!" (Owner_migration.wallet_replace dir source view switch)
+  | [_; "--wallet-debit"; dir; root; switch; debit] ->
+    Printf.printf "wallet_root = %s\n%!" (Owner_migration.wallet_debit dir root switch debit)
+  | [_; "--wallet-view"; dir; root; balance; nonce; amount] ->
+    Owner_migration.wallet_state ~project:true dir root balance nonce amount
+  | [_; "--wallet-state"; dir; root; balance; nonce; amount] -> Owner_migration.wallet_state dir root balance nonce amount
+  | [_; "--owner-read"; dir; address; root; cipher; balance; nonce; amount] ->
+    Owner_migration.read_store dir address root cipher balance nonce amount
   | [_; "--serve-wallet"; path] -> wallet_server ~keyed:false path
   | [_; "--serve-keyed-wallet"; path] -> wallet_server ~keyed:true path
   | [_; "--wallet"; path] ->

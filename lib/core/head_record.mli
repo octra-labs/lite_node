@@ -25,7 +25,9 @@ val opt_int_to_json : int option -> Yojson.Safe.t
 val opt_str_to_json : string option -> Yojson.Safe.t
 val opt_int_of_json : Yojson.Safe.t -> int option
 val opt_str_of_json : Yojson.Safe.t -> string option
+val matches_root : string -> string -> bool
 val ledger_state_root : t -> string
+val checked_ledger_root : t -> (string, string) result
 val validate : t -> t
 val to_json : t -> string
 val of_json : string -> t

@@ -490,24 +490,25 @@ let validator_set update =
         |> List.map fst
         |> Octra_consensus.C_types.make_validator_set)
 
-let check_set_at ~chain_id ~epoch_id update =
+let check_set_at ?policy ~chain_id ~epoch_id update =
   let module Q = Octra_consensus.C_quorum_policy in
+  let policy = Option.value policy ~default:(Q.for_chain chain_id) in
   match update.eviction with
   | Some eviction ->
-    if not (Q.seatless (Q.for_chain chain_id) epoch_id) || epoch_id < eviction.epoch then
+    if not (Q.seatless policy epoch_id) || epoch_id < eviction.epoch then
       Error "validator eviction requires active seatless voting"
     else
       let ( let* ) = Result.bind in
       let* set, _ = validate_eviction update eviction in
       let* _ = Octra_consensus.C_types.structural_validator_set_for_epoch
-        ~chain_id ~epoch_id set |> Result.map_error Octra_consensus.C_types.set_error_message in
+        ~policy ~chain_id ~epoch_id set |> Result.map_error Octra_consensus.C_types.set_error_message in
       Ok ()
-  | None when not (Q.seatless (Q.for_chain chain_id) epoch_id) -> Ok ()
+  | None when not (Q.seatless policy epoch_id) -> Ok ()
   | None ->
     let ( let* ) = Result.bind in
     let* set = validator_set update in
     let* _ = Octra_consensus.C_types.checked_validator_set_for_epoch
-      ~chain_id ~epoch_id set in
+      ~policy ~chain_id ~epoch_id set in
     Ok ()
 
 let make_eviction ~source_epoch ~activate_epoch ~offenders current =
@@ -537,8 +538,8 @@ let check_eviction ~source_epoch ~offenders ~current update =
     let* next = validator_set expected in
     Ok (next, weight)
 
-let eviction_offenders ~chain_id ~epoch ~registry ~current =
-  match Rule_graph.seatless_at ~chain_id ~epoch with
+let offenders_at mode ~epoch ~registry ~current =
+  match mode with
   | Rule_graph.Prior -> Ok []
   | Rule_graph.Active ->
     let module C = Octra_consensus.C_types in
@@ -552,11 +553,14 @@ let eviction_offenders ~chain_id ~epoch ~registry ~current =
            && record.applied_epoch <= at
         then Some record.offender else None) |> List.sort_uniq String.compare)
 
-let check_eviction_state ~chain_id ~epoch ~registry ~current update =
+let eviction_offenders ~chain_id ~epoch = offenders_at (Rule_graph.seatless_at ~chain_id ~epoch) ~epoch
+
+let check_eviction_state ?rules ~chain_id ~epoch ~registry ~current update =
   let module C = Octra_consensus.C_types in
   let ( let* ) = Result.bind in
+  let mode = Validator_policy.seatless rules ~chain_id ~epoch in
   if epoch < 0 || epoch = max_int
-     || Rule_graph.seatless_at ~chain_id ~epoch <> Rule_graph.Active then
+     || mode <> Rule_graph.Active then
     Error "validator eviction state epoch is not active"
   else
     match update.eviction with
@@ -565,7 +569,7 @@ let check_eviction_state ~chain_id ~epoch ~registry ~current update =
       if eviction.epoch <> Int64.of_int epoch || not (C.same_voting_set current eviction.source) then
         Error "validator eviction source differs from current voting set"
       else
-        let* offenders = eviction_offenders ~chain_id ~epoch ~registry ~current in
+        let* offenders = offenders_at mode ~epoch ~registry ~current in
         if eviction.offenders <> offenders then Error "validator eviction offenders differ from registry"
         else check_eviction ~source_epoch:(Int64.of_int epoch) ~offenders ~current update
 

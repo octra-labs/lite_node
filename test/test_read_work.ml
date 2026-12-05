@@ -38,10 +38,11 @@ let legacy () =
     on_resource_compute = (fun () -> failwith "legacy reached compute");
     tx = {guard = N.P2p_tx_gossip_guard.create (); has_tx = (fun _ -> false);
       find_tx = (fun _ -> None); sender_pk = (fun _ -> None); find_account = (fun _ -> None);
-      add_tx = (fun _ -> Error "unused");
+      add_tx = (fun _ -> Lwt.return_error "unused");
       send_payload = ignore; send_batch = ignore; broadcast_payload = ignore;
       report_bad_peer = (fun _ -> incr reports); close_peer = (fun () -> ());
-      now = (fun () -> 0.); signing = (fun () -> Octra_core.Tx_signature.Historical); max_drift = 1.}} in
+      now = (fun () -> 0.); signing = (fun () -> Octra_core.Tx_signature.Historical);
+      timed = (fun () -> false); max_drift = 1.}} in
   Lwt_main.run (R.P2p_swarm_dispatch.handle_frame deps N.P2p_frame.{msg_type = msg_epoch_broadcast; payload = ""});
   check (!reports = 1) "bad epoch header not reported"
 
@@ -139,12 +140,17 @@ let abi () =
             (Printf.sprintf "program Read { public view fn value%d(): int { return %d } }" n n) in
           check (result.error = None) "ABI source failed";
           Option.get result.program_envelope in
-        let install raw = run (S.deploy_contract store ~address
+        let install raw = run (S.deploy_program store ~address
           ~code_hash:Digestif.SHA256.(digest_string raw |> to_hex)
           ~version:"1" ~owner:address ~ctype:"CUSTOM" ~check:"source"
           ~bytecode_b64:(Base64.encode_exn raw)) in
         install (compile 1);
-        let read () = V.Contract_rpc.abi_params ~trusted:[] ~point_ops:true
+        let module R = Octra_core.Rule_graph in
+        let rules = R.create ~chain_id:"abi-read" ~root_at:(fun _ -> R.Missing) in
+        let profile ~epoch =
+          let mode = Result.get_ok (Octra_vm.Program_rpc.view_profile rules ~epoch) in
+          Ok {mode with point_ops = true} in
+        let read () = V.Program_rpc.abi_params ~trusted:[] ~profile
           ~store ~chaindata:data (`List [`String address]) in
         let first_work = read () in
         check (Lwt.is_sleeping first_work) "ABI did not yield to event loop";
@@ -153,23 +159,23 @@ let abi () =
           "ABI reader queued concurrent work";
         let first = run first_work in
         check (Result.is_ok first && run (read ()) = first) "warm ABI differs";
-        let first_methods = run (V.Contract.methods_async ~trusted:[] ~point_ops:true store address)
+        let first_methods = run (V.Program.methods_async ~trusted:[] ~point_ops:true store address)
           |> Option.get in
-        let second_methods = run (V.Contract.methods_async ~trusted:[] ~point_ops:true store address)
+        let second_methods = run (V.Program.methods_async ~trusted:[] ~point_ops:true store address)
           |> Option.get in
         check (first_methods == second_methods) "ABI methods scanned again";
-        let worker = run (V.Contract.read_async store address
+        let worker = run (V.Program.read_async store address
           (fun _ _ -> Some (Thread.id (Thread.self ())))) |> Option.get in
         check (worker <> Thread.id (Thread.self ())) "ABI decode ran on event loop";
         let snapshot = run (S.capture_read_snapshot store) |> Result.get_ok in
         install (compile 2);
         check (run (read ()) <> first) "ABI reused changed code";
-        check (run (V.Contract.methods_async ~snapshot ~trusted:[] ~point_ops:true store address)
+        check (run (V.Program.methods_async ~snapshot ~trusted:[] ~point_ops:true store address)
           = Some first_methods) "ABI ignored pinned snapshot";
-        run (Lwt_mutex.lock V.Contract_rpc.abi_lock);
+        run (Lwt_mutex.lock V.Program_rpc.abi_lock);
         check (match run (read ()) with Error e -> e.Octra_core.Rpc.code = 107 | _ -> false)
           "ABI capacity ignored";
-        Lwt_mutex.unlock V.Contract_rpc.abi_lock))
+        Lwt_mutex.unlock V.Program_rpc.abi_lock))
 
 let circle () =
   let module C = Octra_core.Circles in
@@ -182,11 +188,11 @@ let circle () =
       let circle_id = "read_circle" in
       let regs = List.init 255 (fun _ -> 0) in
       let large = V.Bytecode.encode
-        (Array.init 5801 (fun n -> if n = 0 then V.Contract_vm.STOP else V.Contract_vm.EMIT ("e", regs))) in
-      check (Result.is_error (V.Contract.methods_checked ~source:false ~trusted:[] ~point_ops:true large))
+        (Array.init 5801 (fun n -> if n = 0 then V.Program_vm.STOP else V.Program_vm.EMIT ("e", regs))) in
+      check (Result.is_error (V.Program.methods_checked ~source:false ~trusted:[] ~point_ops:true large))
         "oversized descriptor accepted";
       let raw = V.Bytecode.encode
-        (Array.init 1001 (fun n -> if n = 0 then V.Contract_vm.STOP else V.Contract_vm.EMIT ("e", regs))) in
+        (Array.init 1001 (fun n -> if n = 0 then V.Program_vm.STOP else V.Program_vm.EMIT ("e", regs))) in
       let info = C.{circle_id; runtime = Octb; version = 1L; owner = "owner";
         code_hash = sha256_hex raw; stable_root = zero_hash_hex; assets_root = zero_hash_hex;
         privacy_class = Public; browser_mode = Native_sealed; resource_mode = Public_resources;
@@ -201,7 +207,7 @@ let circle () =
         "Circle descriptor queued concurrent work";
       let first = run work in
       check (Result.is_ok first && run (read ()) = first) "Circle descriptor changed after caching";
-      let methods () = V.Contract.methods_checked ~source:false ~trusted:[] ~point_ops:true raw
+      let methods () = V.Program.methods_checked ~source:false ~trusted:[] ~point_ops:true raw
         |> Result.get_ok in
       check (methods () == methods ()) "large Circle methods scanned again";
       let loaded () = run (P.load ~table_mode:Octra_core.Rule_graph.Prior ~point_ops:true store circle_id)

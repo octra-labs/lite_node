@@ -1,0 +1,82 @@
+operator_default bin/control_command.ml | None when not full -> Lwt.return (Octra_core.Transaction.ou_cost draft)
+compute_hold lib/core/compute_funding.ml match Ledger.debit ledger permission.terms.payer (Z.add amount fee) nonce with
+account_ops lib/core/epoch_exec.ml debit = (fun a amt n -> Ledger.debit l a amt n);
+account_ops lib/core/epoch_exec.ml debit = (fun a amt n -> Ledger.Overlay.debit o a amt n);
+duty_limit lib/core/fee_opening.ml | _ -> Ok (Transaction.ou_cost tx))
+signed_floor lib/core/fee_opening.ml let meets_cost (tx : Transaction.t) = if Z.lt tx.ou (Transaction.ou_cost tx) then Error "verification fee is insufficient" else Ok ()
+pay lib/core/epoch_exec.ml | Ok fee -> Result.map (fun () -> fee.charge) (backend.ops.debit tx.from (Z.add amount fee.charge) tx.nonce)
+op01_burn lib/core/epoch_exec.ml | Ok () -> Lwt.return (Stdlib.Ok tx.ou))
+required_unlisted lib/core/fee_state.ml | None -> Ok (Transaction.ou_cost tx)
+handler_floor lib/core/fee_state.ml | _ -> Ok (Transaction.ou_cost tx)
+due_unpriced lib/core/fee_state.ml | None -> Ok {F.required = Transaction.ou_cost tx; charge = tx.ou}
+due_signed lib/core/fee_state.ml if Z.lt tx.ou required then Error "verification fee is insufficient" else Ok {F.required; charge = tx.ou})
+outside_consensus lib/core/ledger_apply.ml L.transfer
+outside_consensus lib/core/ledger_apply.ml ~fee:tx.T.ou
+charged_fee lib/core/private_ledger.ml match Ledger.debit ledger tx.T.from (Z.add tx.T.amount fee) tx.T.nonce with
+outside_consensus lib/core/private_ledger.ml | Ok plan -> apply_encrypt_plan ~fee:tx.T.ou ledger tx plan
+charged_fee lib/core/private_ledger.ml match Ledger.debit ledger tx.T.from fee tx.T.nonce with
+outside_consensus lib/core/private_ledger.ml | Ok plan -> apply_decrypt_plan ~fee:tx.T.ou ledger tx plan
+charged_fee lib/core/private_ledger.ml match Ledger.debit ledger tx.T.from fee tx.T.nonce with
+outside_consensus lib/core/private_ledger.ml | Ok plan -> apply_key_switch_plan ~registered ~fee:tx.T.ou ledger tx plan
+charged_fee lib/core/private_transition.ml match Ledger.debit t.ledger tx.T.from fee tx.nonce with
+charged_fee lib/core/private_transition.ml match Ledger.debit t.ledger tx.from fee tx.nonce with
+block_weight lib/core/resource_lanes.ml | None -> Transaction.ou_cost tx
+deploy_minimum lib/core/resource_lanes.ml | Transaction.ProgramDeploy -> deploy_grant rate ~ou:tx.ou ~minimum:(Transaction.ou_cost tx)
+pool_weight lib/core/tx_pool.ml let ou = Transaction.ou_cost tx in
+pool_weight lib/core/tx_pool.ml (Z.add entry.tx.amount entry.ou))
+pool_weight lib/core/tx_pool.ml let ou = Transaction.ou_cost tx in
+pool_weight lib/core/tx_pool.ml let cost = Z.add tx.amount (Transaction.ou_cost tx) in
+pool_replace lib/core/tx_staging.ml not (rbf_bump_ok tx.ou (Transaction.ou_cost tx) old)) existing then
+pool_weight lib/core/tx_staging.ml stage ?head ?priced ?seated ?market ?ou_limit ?tx_limit ?byte_limits ~hash:(Transaction.hash tx) ~bytes ~ou:(Transaction.ou_cost tx)
+pool_weight lib/core/tx_staging.ml ~ou:(Transaction.ou_cost tx) ~usage:Staging_bytes.{regular = bytes; duty = 0} unfreed
+relay_floor lib/core/tx_staging.ml let min_relay_fee tx = relay_floor ~usage:(staging_usage_pct ()) (Transaction.ou_cost tx)
+charged_fee lib/core/wallet_entry.ml match Ledger.debit ledger tx.from fee tx.nonce with
+charged_fee lib/core/wallet_renewal.ml else Lwt.return (match Ledger.debit ~encrypted_balance:cipher ledger tx.from fee tx.nonce with
+view_field lib/core/ws_server.ml "ou", `String (Z.to_string (Transaction.ou_cost tx));
+work_basis lib/vm/runtime/tx_effects.ml Octra_core.Ledger.Overlay.debit tx.overlay address amount nonce
+signed_record node_runtime/consensus_epoch_apply_sender.ml let confirmed_record (tx : Transaction.t) = paid_record (Exact tx) ~fee:tx.ou
+signed_record node_runtime/consensus_epoch_apply_sender.ml confirm = (fun tx -> confirm_member (Exact tx) ~fee:tx.Transaction.ou);
+outside_consensus node_runtime/consensus_epoch_apply_shared.ml confirm_tx = (fun tx -> confirm_tx tx ~fee:tx.Transaction.ou);
+outside_consensus node_runtime/consensus_epoch_claim_shell.ml match deps.debit deps.fee deps.nonce with
+outside_consensus node_runtime/consensus_epoch_claim_shell.ml fee = tx.Transaction.ou;
+outside_consensus node_runtime/consensus_epoch_claim_shell.ml debit = deps.debit tx;
+outside_consensus node_runtime/consensus_epoch_claim_shell.ml debit = args.debit;
+outside_consensus node_runtime/consensus_epoch_claim_shell.ml Octra_core.Ledger.debit args.ledger tx.Transaction.from fee nonce);
+outside_consensus node_runtime/consensus_epoch_stealth_shell.ml debit = args.debit;
+outside_consensus node_runtime/consensus_epoch_stealth_shell.ml Octra_core.Ledger.debit args.ledger tx.Transaction.from fee nonce);
+outside_consensus node_runtime/consensus_epoch_stealth_shell.ml match deps.debit deps.fee deps.nonce with
+outside_consensus node_runtime/consensus_epoch_stealth_shell.ml fee = tx.Transaction.ou;
+outside_consensus node_runtime/consensus_epoch_stealth_shell.ml debit = deps.debit tx;
+work_basis node_runtime/consensus_epoch_vm_shell.ml let fee = tx.ou in
+work_basis node_runtime/consensus_epoch_vm_shell.ml deps.reject_after_fee tx.Transaction.ou "circle_call_commit_failed" e);
+work_basis node_runtime/consensus_epoch_vm_shell.ml let reject reason = runtime.reject_after_fee tx.ou "program_source_rejected" reason in
+work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.with_debited_fee tx.ou (fun () ->
+work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "program_upgrade_rejected" "program upgrade work refused"
+work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "program_upgrade_rejected" error
+work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "program_upgrade_rejected" "program upgrade work refused"
+work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "program_upgrade_rejected" error
+work_basis node_runtime/consensus_epoch_vm_shell.ml ~fee:tx.ou
+work_basis node_runtime/consensus_epoch_vm_shell.ml ~fee:tx.Transaction.ou with
+work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.with_debited_fee tx.ou (fun () ->
+work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "program_deploy_rejected" reason
+work_basis node_runtime/consensus_epoch_vm_shell.ml | Error reason -> runtime.reject_after_fee tx.ou "program_source_rejected" reason
+work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "constructor_failed" reason)
+work_basis node_runtime/consensus_epoch_vm_shell.ml ~fee:tx.ou
+work_basis node_runtime/consensus_epoch_vm_shell.ml ~debit:args.debit
+work_basis node_runtime/consensus_epoch_vm_shell.ml deps.runtime.with_debited_fee tx.ou (fun () ->
+work_basis node_runtime/consensus_epoch_vm_shell.ml deps.runtime.reject_after_fee tx.ou "program_profile_required"
+work_basis node_runtime/consensus_epoch_vm_shell.ml debit = Ledger.debit args.ledger;
+profile_hash node_runtime/consensus_profile.ml (Octra_core.Transaction.stealth_min_ou_of getenv |> Z.to_string);
+author_threshold node_runtime/consensus_proposal.ml let required = match fees with None -> Ok (Transaction.ou_cost tx) | Some block -> Fees.required block tx in
+work_basis node_runtime/consensus_vm_transition.ml fee = tx.ou;
+work_basis node_runtime/consensus_vm_transition.ml let debit fee = Result.map (fun () -> fee_persisted := true) (backend.ops.debit tx.from fee tx.nonce) in
+work_basis node_runtime/consensus_vm_transition.ml debit = Tx_effects.debit effects;
+work_basis node_runtime/consensus_vm_transition.ml finish outcome (Ok (Epoch_exec.Confirmed tx.ou)));
+peer_floor node_runtime/p2p_tx_handler.ml ~min_ou:(Octra_core.Transaction.stealth_min_ou_of Sys.getenv_opt)
+fee_order node_runtime/program_payment.ml let funds = if Z.equal order.amount Z.zero then K.Ledger.debit ledger order.from reserve.held order.nonce
+fee_order node_runtime/program_payment.ml else K.Ledger.transfer ledger ~from:order.from ~to_:order.to_ ~amount:order.amount ~fee:reserve.held order.nonce
+fee_order node_runtime/program_payment.ml let* () = accounting (Lwt.return (if not receipt.success then K.Ledger.debit ledger order.from payment.charged order.nonce
+rpc_floor node_runtime/rest_read_rpc.ml Transaction.stealth_min_ou_of Sys.getenv_opt
+view_field node_runtime/rest_view.ml | _ -> Transaction.ou_cost tx
+submit_floor node_runtime/tx_view.ml | Unpriced -> Some (Transaction.ou_cost tx)
+submit_floor node_runtime/tx_view.ml let required = Z.max min_relay_fee (Transaction.ou_cost tx) in

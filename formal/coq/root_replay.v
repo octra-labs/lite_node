@@ -152,3 +152,53 @@ Print Assumptions changed_execution_keeps_head.
 Print Assumptions restart_preserves_commit.
 Print Assumptions upgrade_requires_inspection.
 Print Assumptions upgrade_then_checked_apply.
+
+Section Pages.
+Variable signed : certificate -> certificate -> bool.
+Variable computed : certificate -> certificate -> nat.
+
+Definition follows p c :=
+  Nat.eqb (epoch c) (S (epoch p)) && Nat.eqb (previous c) (result_root p) &&
+  signed p c && Nat.eqb (computed p c) (result_root c).
+
+Fixpoint consume p records :=
+  match records with
+  | [] => Some p
+  | c :: rest => if follows p c then consume c rest else None
+  end.
+
+Lemma follows_height p c : follows p c = true -> epoch c = S (epoch p).
+Proof.
+  unfold follows. repeat rewrite andb_true_iff.
+  intros [[[height _] _] _]. now apply Nat.eqb_eq.
+Qed.
+
+Lemma page_height records p last : consume p records = Some last ->
+  epoch last = epoch p + length records.
+Proof.
+  revert p last. induction records as [|c rest ih]; intros p last accepted.
+  - simpl in accepted. inversion accepted. simpl. lia.
+  - simpl in accepted. destruct (follows p c) eqn:link; try discriminate.
+    apply ih in accepted. apply follows_height in link. simpl. lia.
+Qed.
+
+Theorem joined_pages left right p :
+  consume p (left ++ right) =
+    match consume p left with Some last => consume last right | None => None end.
+Proof.
+  revert p. induction left as [|c rest ih]; intros p; simpl; auto.
+  destruct (follows p c); auto.
+Qed.
+
+Theorem old_page_refused records p last c :
+  records <> [] -> consume p records = Some last ->
+  follows last c = true -> follows p c = false.
+Proof.
+  intros nonempty accepted next. apply page_height in accepted.
+  apply follows_height in next. destruct (follows p c) eqn:link; auto.
+  apply follows_height in link. destruct records; simpl in *; [contradiction|lia].
+Qed.
+End Pages.
+
+Print Assumptions joined_pages.
+Print Assumptions old_page_refused.

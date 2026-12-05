@@ -15,8 +15,8 @@ let header =
     chain_id = "dev";
     epoch_id = 12L;
     prev_state_root = String.make 32 '\x00';
-    tx_list_hash = String.make 32 '\x01';
-    receipt_root = String.make 32 '\x02';
+    tx_list_hash = Octra_consensus.C_engine.tx_list_hash_for_header [];
+    receipt_root = Octra_consensus.C_hash.receipt_root [];
     proposed_state_root = String.make 32 '\x03';
     parent_commit_hash = Octra_net.Hash_domain.nil_hash;
     creator_addr = "octA";
@@ -30,7 +30,7 @@ let finalize =
     epoch_id = 12L;
     commit_round = 1;
     header;
-    proposal_id = "pid";
+    proposal_id = Octra_consensus.C_hash.proposal_id header;
     precommits = [];
     parent_commit = None;
   }
@@ -46,7 +46,7 @@ let deps ?(now = 15.) ?(finalized = true) ?(cached = true) ?(empty = false)
     current_epoch = (fun () -> 12);
     consensus_finalized = (fun () -> finalized);
     find_finalized = (fun _ -> if found then Some finalize else None);
-    cached_bundle_for_pid = (fun _ -> cached);
+    has_body = (fun _ -> cached);
     header_has_empty_bundle = (fun _ -> empty);
     store_empty_bundle_for_header = (fun h ->
       push ("store:" ^ Int64.to_string h.Octra_consensus.C_types.epoch_id));

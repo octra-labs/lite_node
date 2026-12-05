@@ -14,17 +14,17 @@ let boot dir =
       Case.with_stores dir (fun chaindata store ->
         let exit_fatal () = failwith "boot refused" in
         Boot.run_store {data_dir = dir; store; exit_fatal};
-        let ledger = Octra_core.Ledger.create store in
         let outcome = Start.recover ~data_dir:dir (fun () -> Boot.run_node {
-          data_dir = dir; store; ledger; chaindata; total_tx_count = ref 0;
+          data_dir = dir; store; chaindata; total_tx_count = ref 0;
           observer_mode = true; wallet = {address = "octFROM"; pub = ""};
           consensus_mode = true; voting_consensus_mode = false;
           consensus_port_configured = (fun () -> true);
           validators = (fun () -> []); int_value = (fun _ value -> value);
-          env = (fun _ -> None); exit_fatal;
+          env = Case.devnet_env;
+          exit_fatal;
         }) in
         let epoch = match outcome with
-          | Ok (epoch, _) -> epoch
+          | Ok (_, epoch, _) -> epoch
           | Error error ->
             Case.expect "recovery error path differs" (error.path = dir);
             Case.expect "recovery error reason missing" (error.reason <> "");
@@ -212,7 +212,7 @@ let node_sample dir ~chain_id ~anchor ~advance =
       ~ledger_state_root:ledger ~epoch_index_root:index_root in
     let parent_commit = floor_parent ~chain_id ~epoch
       ~state_root:Digestif.SHA256.(to_raw_string (of_hex state_root)) keys in
-    let floor = Floor.create ~chain_id ~epoch ~state_root ~ledger_state_root:ledger
+    let floor = Floor.create ~rules:None ~chain_id ~epoch ~state_root ~ledger_state_root:ledger
       ~txid_hi:0L ~config_hash:config
       ~validator_set_hash:(hex (Octra_consensus.C_config.validator_set_hash parent_commit.validator_set))
       ~epoch_index_hash:epoch_hash ~epoch_index_root:index_root ~parent_commit |> get in
@@ -237,7 +237,7 @@ let node_sample dir ~chain_id ~anchor ~advance =
       Case.SC.fsync chain;
       let head = node_head dir chain store anchor epoch_hash index_root in
       Case.expect "anchor header is not durable"
-        ((get (Case.SC.get_bound_epoch_header chain anchor)).state_root = head.state_root);
+        ((get (Case.SC.checked_epoch_header chain anchor)).state_root = head.state_root);
       head
     end) in
   config, head

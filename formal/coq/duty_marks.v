@@ -97,6 +97,31 @@ Proof.
 Qed.
 End Marks.
 
+Definition recent_refs (head width : nat) (history : nat -> option nat) :=
+  flat_map (fun i => if S i <=? head then
+    let at_height := head - S i in
+    match history at_height with Some id => [(at_height, id)] | None => [] end
+    else []) (seq 0 width).
+
+Theorem recent_exact : forall head width history height id,
+  In (height, id) (recent_refs head width history) <->
+  height < head /\ head - height <= width /\ history height = Some id.
+Proof.
+  intros head width history height id. unfold recent_refs. rewrite in_flat_map.
+  split.
+  - intros [i [inside stored]]. apply in_seq in inside.
+    destruct (S i <=? head) eqn:before; [apply Nat.leb_le in before|contradiction].
+    destruct (history (head - S i)) as [found|] eqn:known; [|contradiction].
+    destruct stored as [same|absent]; [inversion same; subst; repeat split; auto; lia|contradiction].
+  - intros [before [within known]]. exists (head - S height). split.
+    + apply in_seq. lia.
+    + assert (fits : (S (head - S height) <=? head) = true) by (apply Nat.leb_le; lia).
+      rewrite fits. replace (head - S (head - S height)) with height by lia.
+      rewrite known. simpl. auto.
+Qed.
+
+Print Assumptions recent_exact.
+
 Print Assumptions missing_context.
 Print Assumptions delivery_time.
 Print Assumptions wrong_set.

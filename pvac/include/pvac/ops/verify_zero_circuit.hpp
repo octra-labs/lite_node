@@ -560,7 +560,6 @@ inline size_t key_bound_key_switch_base_layer_limit(CircuitPrfProfile profile) {
 }
 
 inline bool key_bound_verify_shape_ok_with_limit(
-    const PubKey&,
     const Cipher& ct,
     size_t base_layer_limit
 ) {
@@ -574,6 +573,10 @@ inline bool key_bound_verify_shape_ok_with_limit(
             return false;
     }
     return base_layers > 0 && base_layers <= base_layer_limit;
+}
+
+inline bool key_bound_verify_shape_ok_with_limit(const PubKey&, const Cipher& ct, size_t limit) {
+    return key_bound_verify_shape_ok_with_limit(ct, limit);
 }
 
 inline bool key_bound_verify_shape_ok(const PubKey& pk, const Cipher& ct) {

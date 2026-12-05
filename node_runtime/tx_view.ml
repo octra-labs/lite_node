@@ -64,14 +64,14 @@ let mask_stealth_row row =
 let mask_stealth_rows rows =
   List.map mask_stealth_row rows
 
-let tx_fields ~decode_message tx =
+let priced_fields ~decode_message price tx =
   [
     "from", `String (display_from tx);
     "to", `String (display_to tx);
     "amount", `String (Denomination.format_balance tx.Transaction.amount);
     "amount_raw", `String (Z.to_string tx.Transaction.amount);
     "nonce", public_nonce tx.Transaction.op_type tx.Transaction.nonce;
-    "ou", `String (Z.to_string tx.Transaction.ou);
+  ] @ price tx.Transaction.ou @ [
     "timestamp", `Float tx.Transaction.timestamp;
     "op_type", `String (Transaction.op_type_to_string tx.Transaction.op_type);
     "message",
@@ -79,6 +79,24 @@ let tx_fields ~decode_message tx =
        | Some m -> Rpc_view.public_message ~decode_message tx.Transaction.op_type m
       | None -> `Null);
   ]
+
+let tx_fields ~decode_message tx = priced_fields ~decode_message Transaction.exact_fields tx
+
+let request_fields ~decode_message = function
+  | Transaction.Exact tx -> tx_fields ~decode_message tx
+  | Budgeted tx -> priced_fields ~decode_message Transaction.limit_fields tx
+
+let confirmed_fields ~decode_message ~hash raw =
+  let unavailable = Error {Rpc.service_unavailable with data = Some (`String "archived transaction fields differ")} in
+  try match Yojson.Safe.from_string raw with
+    | `Assoc fields as json when List.mem_assoc "max_fee" fields || List.mem_assoc "vm_budget" fields ->
+        (match Transaction.read_limits json with
+         | Ok tx when Transaction.request_id (Budgeted tx) = hash
+             && Yojson.Safe.to_string (Transaction.request_wire (Budgeted tx)) = raw ->
+             Ok (priced_fields ~decode_message Transaction.limit_fields tx)
+         | _ -> unavailable)
+    | json -> Ok (match Transaction.of_yojson json with Ok tx -> tx_fields ~decode_message tx | Error _ -> [])
+  with Yojson.Json_error _ -> unavailable
 
 let standard_fields ~decode_message ~from_addr ~to_addr ~amount_raw ~nonce ~ou ~timestamp ~message =
   let amount = Z.of_string amount_raw in
@@ -99,6 +117,8 @@ let standard_fields ~decode_message ~from_addr ~to_addr ~amount_raw ~nonce ~ou ~
 
 let queue_fields = function
   | None -> []
+  | Some (Staging.Wait_price { expires_at }) ->
+    ["stage_status", `String "waiting_price"; "expires_at", `Float expires_at]
   | Some (Staging.Ready { expires_at }) ->
     [
       "stage_status", `String "ready";
@@ -192,7 +212,7 @@ type dropped_lookup = {
 }
 
 type transaction_lookup =
-  | Lookup_pending of Transaction.t
+  | Lookup_pending of Transaction.request
   | Lookup_confirmed of int * string
   | Lookup_rejected of rejected_lookup
   | Lookup_dropped of dropped_lookup
@@ -237,22 +257,19 @@ let transaction_lookup ~pending ~confirmed ~rejected ~dropped =
         | None -> Lookup_missing
 
 let transaction_lookup_response ?queue_state ~decode_message ~hash = function
-  | Lookup_pending tx ->
+  | Lookup_pending member ->
+    let op = match member with Transaction.Exact tx -> tx.op_type | Budgeted tx -> tx.op_type in
     let queued = queue_fields queue_state |> fun fields ->
-      match mask_stealth_row (`Assoc (("op_type", `String (Transaction.op_type_to_string tx.op_type)) :: fields)) with
+      match mask_stealth_row (`Assoc (("op_type", `String (Transaction.op_type_to_string op)) :: fields)) with
       | `Assoc fields -> List.remove_assoc "op_type" fields
       | _ -> assert false in
     Ok
       (rpc_pending
          ~hash
-         ~fields:(queued @ tx_fields ~decode_message tx))
+         ~fields:(queued @ request_fields ~decode_message member))
   | Lookup_confirmed (epoch, tx_json) ->
-    let fields =
-      match Transaction.parse_raw_json tx_json with
-      | Some tx -> tx_fields ~decode_message tx
-      | None -> []
-    in
-    Ok (rpc_confirmed ~hash ~epoch ~fields)
+    Result.map (fun fields -> rpc_confirmed ~hash ~epoch ~fields)
+      (confirmed_fields ~decode_message ~hash tx_json)
   | Lookup_rejected row ->
     Ok (rpc_rejected
       ~hash
@@ -329,7 +346,7 @@ let has_encrypted_data_marker tx =
   | Transaction.PrivateOp
   | Transaction.EncryptOp
   | Transaction.DecryptOp
-  | Transaction.ContractDeploy -> Option.is_some tx.Transaction.encrypted_data
+  | Transaction.LegacyDeploy -> Option.is_some tx.Transaction.encrypted_data
   | Transaction.ProgramDeploy -> Option.is_some tx.Transaction.encrypted_data
   | _ -> false
 
@@ -372,26 +389,32 @@ let requires_heavy_preverify tx =
   | Transaction.KeySwitch -> true
   | _ -> false
 
-let decode_network_tx tx_json =
-  Result.bind (Transaction.of_network_yojson tx_json) (fun tx ->
-    Octra_core.Tx_payload.admit tx |> Result.map (fun () -> tx))
+let network_member = Octra_core.Tx_payload.read_request ~exact:Transaction.of_network_yojson
+let exact = Octra_core.Tx_payload.exact_request
+let decode_network_tx tx_json = Result.bind (network_member tx_json) exact
 
-let decode_submit_tx tx_json =
-  try decode_network_tx tx_json with _ -> Error "invalid tx JSON"
+let read_member ~metered json =
+  if metered then network_member json else Result.map (fun tx -> Transaction.Exact tx) (decode_network_tx json)
+
+let decode_submit_member ~metered ~error json =
+  try read_member ~metered json with _ -> Error error
 
 let decode_submit_batch_tx tx_json =
   try decode_network_tx tx_json with _ -> Error "invalid tx"
 
-let submit_params params =
+let submit_member ~metered params =
   match Rpc.param_json params 0 with
   | None ->
     Error (Rpc.invalid_params "missing transaction object")
   | Some tx_json ->
-    match decode_submit_tx tx_json with
+    match decode_submit_member ~metered ~error:"invalid tx JSON" tx_json with
     | Ok tx ->
       Ok tx
     | Error e ->
       Error (Rpc.malformed_tx e)
+
+let submit_params params = Result.bind (submit_member ~metered:false params) (fun member ->
+  Result.map_error Rpc.malformed_tx (exact member))
 
 let submit_batch_params params =
   match Rpc.param_json params 0 with
@@ -436,11 +459,24 @@ let submit_rpc_error etype reason =
   | _ ->
     Rpc.malformed_tx reason
 
-let submit_accepted ~tx_hash tx =
-  Rpc_view.submit_accepted
-    ~tx_hash
-    ~nonce:tx.Transaction.nonce
-    ~ou_cost:(Transaction.ou_cost tx)
+type price = Unpriced | Required of { required : Z.t; parent : int } | Unread
+
+let pinned (pin : Octra_core.Fee_state.pin) =
+  if pin.full then Required {required = pin.required; parent = pin.head.epoch_id} else Unpriced
+
+let charged (tx : Transaction.t) = function
+  | Unpriced -> Some (Transaction.ou_cost tx)
+  | Unread -> None
+  | Required {required; _} -> Result.to_option (Result.map (fun (due : Octra_core.Fee_policy.due) -> due.charge)
+    (Octra_core.Fee_policy.due (Octra_core.Fee_policy.basis tx.op_type) ~required ~signed:tx.ou))
+
+let submit_accepted ?(price = Unpriced) ~tx_hash tx =
+  let cost = charged tx price in
+  let parent = match price, cost with Required {parent; _}, Some _ -> Some parent | _ -> None in
+  Rpc_view.submit_accepted ~tx_hash ~nonce:tx.Transaction.nonce ~ou_cost:cost ~parent
+
+let fee_short ~required reason =
+  Rpc.err 113 "fee too low" (Some (`Assoc ["reason", `String reason; "required", `String (Z.to_string required)]))
 
 let submit_batch_row tx result =
   match result with
@@ -458,10 +494,10 @@ let intake_fee_check ~min_ou tx =
              (Z.to_string min_ou) (Z.to_string tx.Transaction.ou))
   else Ok ()
 
-let low_fee_heavy_hashes ~min_ou txs =
+let low_fee_heavy_hashes ?at ~min_ou txs =
   List.filter_map
     (fun tx ->
-      if requires_heavy_preverify tx && Z.lt tx.Transaction.ou min_ou then
+      if requires_heavy_preverify tx && Z.lt tx.Transaction.ou min_ou && not (Octra_core.Fee_opening.assigned at tx.op_type) then
         Some (Transaction.hash tx)
       else None)
     txs
@@ -477,7 +513,7 @@ let semantic_check tx =
   | Transaction.ComputeReturn | Transaction.ComputeSettle ->
     if not (Z.equal tx.Transaction.amount Z.zero) then Error "compute return amount must be zero" else Ok ()
   | Transaction.PrivateOp
-  | Transaction.ContractDeploy
+  | Transaction.LegacyDeploy
   | Transaction.ProgramDeploy
   | Transaction.CircleDeploy
   | Transaction.CircleProgramUpdate
@@ -507,7 +543,7 @@ let semantic_check tx =
     if not (Z.equal tx.Transaction.amount Z.zero) then Error "amount must be zero for this operation" else Ok ()
   | Transaction.ValidatorBond ->
     if Z.leq tx.Transaction.amount Z.zero then Error "validator bond must be positive" else Ok ()
-  | Transaction.ContractCall
+  | Transaction.LegacyCall
   | Transaction.ProgramExec
   | Transaction.CircleCall ->
     Ok ()
@@ -516,7 +552,7 @@ let semantic_check tx =
   | Transaction.EncryptOp
   | Transaction.DecryptOp ->
     if Z.leq tx.Transaction.amount Z.zero then Error "amount must be positive" else Ok ()
-  | Transaction.ContractUpgrade ->
+  | Transaction.LegacyUpgrade ->
     if not (Z.equal tx.Transaction.amount Z.zero) then Error "amount must be zero for this operation" else Ok ()
   | Transaction.StealthOp ->
     if not (Z.equal tx.Transaction.amount Z.zero) then Error "amount must be zero for stealth transfer" else Ok ()
@@ -742,7 +778,21 @@ let encrypted_balance_auth params ~addr =
 
 let staging_error msg =
   let m = String.lowercase_ascii msg in
-  if m = "duplicate transaction" then
+  if m = "verification fee is insufficient" || m = "fee cap exceeded" then "fee_too_low", msg
+  else if m = "verification fee parent differs" || m = "verification fee parent unavailable"
+    || m = "program check parent differs" || m = "program sender queue awaiting retirement" then "pre_verify_unavailable", msg
+  else if m = "program sender account missing" then "sender_not_found", msg
+  else if m = "observer node is read-only" then "read_only_observer", msg
+  else if m = "program work requires consensus" then "unsupported_operation", msg
+  else if m = "fee order signature differs" || m = "fee order sender differs" || m = "program sender key differs" then "invalid_signature", msg
+  else if m = "payload parse queue is full" then "pre_verify_busy", msg
+  else if String.starts_with ~prefix:"payload parse " m then "pre_verify_unavailable", msg
+  else if m = "wallet entry parent unavailable" then "pre_verify_unavailable", msg
+  else if m = "wallet entry already occupied" || m = "wallet public key profile differs"
+       || m = "wallet public key not registered" || m = "wallet key reference is invalid"
+       || m = "wallet key exceeds stored monetary formats"
+       || m = "wallet entry fields differ" || m = "invalid wallet entry" then "malformed_transaction", msg
+  else if m = "duplicate transaction" then
     "duplicate_transaction", "tx already in staging"
   else if m = "preview refused in this epoch" then
     "preview_refused", "retry after epoch commit or replace transaction at same nonce"
@@ -809,10 +859,10 @@ let call_params_message_ok msg =
 
 let call_params_ok tx =
   match tx.Transaction.op_type with
-  | Transaction.ContractCall
+  | Transaction.LegacyCall
   | Transaction.ProgramExec
   | Transaction.MultiExec
-  | Transaction.ContractDeploy
+  | Transaction.LegacyDeploy
   | Transaction.ProgramDeploy
   | Transaction.CircleCall ->
     begin
@@ -1087,7 +1137,7 @@ let key_switch_payload_ok json =
     | _ -> false
   with error -> payload_parse_failed error
 
-let encrypted_payload_ok tx =
+let encrypted_contents ?linked tx =
   match tx.Transaction.op_type, tx.Transaction.encrypted_data with
   | (Transaction.EncryptOp | Transaction.DecryptOp), Some s ->
     encrypt_decrypt_payload_ok s
@@ -1101,13 +1151,18 @@ let encrypted_payload_ok tx =
     key_switch_payload_ok json
   | Transaction.KeySwitch, None -> false
   | Transaction.ProgramDeploy, Some package ->
-    Result.is_ok (Program_package.validate_base64 package)
+    if Program_link_input.json_payload package then
+      Option.fold ~none:false ~some:(fun (graph, height, fee) ->
+        Program_link_input.valid_payload graph ~epoch:(Int64.to_int height) ~fee package) linked
+    else Result.is_ok (Program_package.validate_base64 package)
   | Transaction.ProgramDeploy, None -> false
   | (Transaction.EncryptOp
     | Transaction.DecryptOp
     | Transaction.StealthOp
     | Transaction.ClaimOp), None -> false
   | _ -> true
+
+let encrypted_payload_ok tx = encrypted_contents tx
 
 type payload_limits = Octra_core.Tx_payload.limits = {
   encrypted_data_len : int;
@@ -1129,15 +1184,15 @@ let circle_asset_body_too_large tx =
     String.length value > Transaction.circle_asset_max_encrypted_data_len
   | _ -> false
 
-let payload_size_check ~limits tx =
+let payload_size_check ?at ?(timed = false) ~limits tx =
   if circle_asset_body_too_large tx then
     Error ("malformed_transaction", "circle asset body exceeds max encoded size")
   else
-    match Octra_core.Tx_payload.admit ~limits tx with
+    match Octra_core.Tx_payload.admit ~timed ~cfg:(Octra_core.Set_terms.duty_at at) ~marks:(Octra_core.Rule_graph.paid_marks at) ~limits tx with
     | Error e -> Error ("malformed_transaction", e)
     | Ok () -> Ok ()
 
-let payload_parse_bytes tx =
+let parse_space measure tx =
   match Octra_core.Tx_payload.parse_kind tx.Transaction.op_type, tx.Transaction.encrypted_data with
   | ((Octra_core.Tx_payload.Encrypted | Octra_core.Tx_payload.Program) as kind), Some body ->
     let open Octra_core.Compute_memory in
@@ -1147,85 +1202,97 @@ let payload_parse_bytes tx =
       else if decoded > 32 * 1024 * 1024 / 64 then 32 * 1024 * 1024
       else decoded * 64 in
     let native = max decoded expanded in
-    let retained = match Octra_core.Staging_bytes.measure tx with
+    let retained = match measure tx with
       | Ok bytes -> bytes
       | Error _ -> max_int in
     Some (List.fold_left add retained [wire; wire; decoded; decoded; native; native; native])
   | _ -> None
 
-let payload_check ~limits tx =
+let payload_parse_bytes tx = parse_space Octra_core.Staging_bytes.measure tx
+
+let check_contents ?linked measure tx =
   let check () =
-    if not (encrypted_payload_ok tx) then
+    if not (encrypted_contents ?linked tx) then
       Error ("malformed_transaction", "malformed or oversized encrypted_data")
     else if not (call_params_ok tx) then
       Error ("malformed_transaction", "contract call params contain invalid characters")
     else Ok () in
-  match payload_size_check ~limits tx with
+  match parse_space measure tx with
+  | None -> Lwt.return (check ())
+  | Some bytes ->
+    if tx.Transaction.op_type = Transaction.KeySwitch then
+      ignore (Pvac_registry.expected_kat ());
+    Lwt.catch
+      (fun () ->
+        let open Lwt.Syntax in
+        let* result = Octra_core.Proof_pool.try_run
+          ~priority:Octra_core.Proof_pool.Speculative ~bytes check in
+        match result with
+        | Some result -> Lwt.return result
+        | None -> Lwt.return_error ("pre_verify_busy", "payload parse queue is full"))
+      (function
+        | Lwt.Canceled as error -> Lwt.fail error
+        | Out_of_memory -> Lwt.return_error ("pre_verify_unavailable", "payload parse memory unavailable")
+        | Stack_overflow -> Lwt.return_error ("pre_verify_unavailable", "payload parse stack unavailable")
+        | Octra_core.Exec_resource.Unavailable resource ->
+          Lwt.return_error ("pre_verify_unavailable",
+            "payload parse " ^ Octra_core.Exec_resource.name resource ^ " unavailable")
+        | error -> Lwt.fail error)
+
+let payload_check ?at ?(timed = false) ~limits tx =
+  match payload_size_check ?at ~timed ~limits tx with
   | Error _ as error -> Lwt.return error
   | Ok () ->
-    match payload_parse_bytes tx with
-    | None -> Lwt.return (check ())
-    | Some bytes ->
-      if tx.Transaction.op_type = Transaction.KeySwitch then
-        ignore (Pvac_registry.expected_kat ());
-      Lwt.catch
-        (fun () ->
-          let open Lwt.Syntax in
-          let* result = Octra_core.Proof_pool.try_run
-            ~priority:Octra_core.Proof_pool.Speculative ~bytes check in
-          match result with
-          | Some result -> Lwt.return result
-          | None -> Lwt.return_error ("pre_verify_busy", "payload parse queue is full"))
-        (function
-          | Lwt.Canceled as error -> Lwt.fail error
-          | Out_of_memory -> Lwt.return_error ("pre_verify_unavailable", "payload parse memory unavailable")
-          | Stack_overflow -> Lwt.return_error ("pre_verify_unavailable", "payload parse stack unavailable")
-          | Octra_core.Exec_resource.Unavailable resource ->
-            Lwt.return_error ("pre_verify_unavailable",
-              "payload parse " ^ Octra_core.Exec_resource.name resource ^ " unavailable")
-          | error -> Lwt.fail error)
+    let linked = Option.map (fun (graph, height) -> graph, height, tx.ou) at in
+    check_contents ?linked Octra_core.Staging_bytes.measure tx
 
-let bft_op_check ~bft_mode tx =
-  if
-    bft_mode
-    && not
-         (Transaction.bft_consensus_admits_op
-            tx.Transaction.op_type)
-  then
+let order_contents ~held tx = check_contents (Octra_core.Staging_bytes.measure_order ~held) tx
+
+let bft_op_check ?at ~bft_mode tx =
+  let op = tx.Transaction.op_type in
+  let permitted = match at with
+    | None -> not bft_mode || Transaction.bft_consensus_admits_op op
+    | Some (graph, epoch) ->
+      let chain_id = Octra_core.Rule_graph.chain_id graph in
+      if bft_mode then Octra_core.Tx_envelope.permits_tx ~rules:graph ~chain_id ~epoch tx
+      else not ((Octra_core.Resource_lanes.direct_program op || op = Transaction.CircleCall || Transaction.is_circle_noncall op)
+        && Octra_core.Rule_graph.table_started graph ~epoch)
+        && (chain_id <> "octra-mainnet" || not (Octra_core.Tx_envelope.wallet_payment (Some graph) ~epoch:(Int64.to_int epoch) tx)) in
+  if not permitted then
     Error ("unsupported_operation", Transaction.bft_reject_reason tx.Transaction.op_type)
   else
     Ok ()
 
-let duty_retry ~now ~duty ~bft_mode tx =
+let duty_retry ?at ?(timed = false) ~now ~duty ~bft_mode tx =
+  if timed && bft_mode && Float.is_finite now && Float.is_finite tx.Transaction.timestamp
+    && tx.timestamp <= now && Octra_core.Tx_payload.timed_message tx then true else
   match duty with
     | Some (head, Octra_core.Rule_graph.Active)
       when bft_mode && Float.is_finite now
            && Float.is_finite tx.Transaction.timestamp && tx.timestamp <= now
            && tx.op_type = Transaction.ValidatorReady ->
-      not (Octra_core.Tx_staging.duty_expired
+      not (Octra_core.Tx_staging.duty_expired ~cfg:(Octra_core.Set_terms.duty_at at)
         ~mode:Octra_core.Rule_graph.Active ~head:(Some head) tx)
       && (match Octra_core.Validator_registry.ready_payload_of_message tx.message with
         | Ok ready -> ready.head_epoch <= head
         | Error _ -> false)
     | _ -> false
 
-let pre_route_check
-    ?(duty = None)
-    ~now
-    ~max_timestamp_drift
-    ~observer_rpc_mode
-    ~bft_mode
-    tx =
-  let timestamp_drift = Float.abs (tx.Transaction.timestamp -. now) in
-  if not (Float.is_finite tx.timestamp && Float.is_finite now)
-     || timestamp_drift > max_timestamp_drift && not (duty_retry ~now ~duty ~bft_mode tx) then
+let submit_clock ~now ~max_timestamp_drift ~observer_rpc_mode ~retry timestamp =
+  let timestamp_drift = Float.abs (timestamp -. now) in
+  if not (Float.is_finite timestamp && Float.is_finite now)
+     || timestamp_drift > max_timestamp_drift && not (retry ()) then
     Error ("malformed_transaction",
       Printf.sprintf "timestamp drift %.0fs exceeds %ds limit"
         timestamp_drift (int_of_float max_timestamp_drift))
   else if observer_rpc_mode then
     Error ("read_only_observer", "observer node is read-only")
-  else
-    bft_op_check ~bft_mode tx
+  else Ok ()
+
+let pre_route_check ?at ?(timed = false) ?(duty = None) ~now ~max_timestamp_drift ~observer_rpc_mode ~bft_mode tx =
+  Result.bind (submit_clock ~now ~max_timestamp_drift ~observer_rpc_mode
+    ~retry:(fun () -> duty_retry ?at ~timed ~now ~duty ~bft_mode tx) tx.Transaction.timestamp)
+    (fun () -> bft_op_check ?at ~bft_mode tx)
 
 let submission_pubkey ~account_public_key tx =
   match account_public_key, tx.Transaction.public_key with
@@ -1249,17 +1316,18 @@ let sender_check ~sender_exists tx =
     Error ("sender_not_found", "sender account does not exist")
   else Ok ()
 
-let payload_account_check ~bft_mode ~bft_window ~min_ou ~min_relay_fee ~account tx =
+let payload_account_check ?at ~bft_mode ~bft_window ~min_ou ~min_relay_fee ~account tx =
   match payload_parse_bytes tx with
   | None -> Ok ()
   | Some _ ->
     let ( let* ) = Result.bind in
-    let* () = bft_op_check ~bft_mode tx in
+    let* () = bft_op_check ?at ~bft_mode tx in
     let* account = match account with
       | Some account -> Ok account
       | None -> Error ("sender_not_found", "sender account does not exist") in
-    let* () = staging_submit_check ~min_ou ~min_relay_fee tx
-      |> Result.map_error (fun reason -> "malformed_transaction", reason) in
+    let fee = if Octra_core.Fee_opening.assigned at tx.op_type then semantic_check tx
+      else staging_submit_check ~min_ou ~min_relay_fee tx in
+    let* () = Result.map_error (fun reason -> "malformed_transaction", reason) fee in
     if tx.Transaction.nonce <= account.Octra_core.Ledger.nonce then
       Error ("invalid_nonce", "nonce already used")
     else if bft_mode && Z.gt (Z.of_int tx.nonce)
@@ -1271,7 +1339,8 @@ let payload_account_check ~bft_mode ~bft_window ~min_ou ~min_relay_fee ~account 
       ~balance:account.balance ~confirmed:account.nonce tx
       |> Result.map_error staging_error
 
-let submit_pre_signature_check
+let submit_pre_signature_check ?at
+    ?(timed = false)
     ?(duty = None)
     ~now
     ~max_timestamp_drift
@@ -1280,7 +1349,8 @@ let submit_pre_signature_check
     ~limits
     ~sender_exists
     tx =
-  match pre_route_check
+  match pre_route_check ?at
+          ~timed
           ~duty
           ~now
           ~max_timestamp_drift
@@ -1292,7 +1362,7 @@ let submit_pre_signature_check
     match address_route_check tx with
     | Error e -> Error e
     | Ok () ->
-      match payload_size_check ~limits tx with
+      match payload_size_check ?at ~timed ~limits tx with
       | Error e -> Error e
       | Ok () ->
         match self_route_check tx with
@@ -1336,9 +1406,10 @@ let post_signature_check
   else Ok ()
 
 let submit_signature_check
+    ?at
     ~signing
     ~account_public_key
     tx =
   match signature_check ~signing ~account_public_key tx with
   | Error e -> Lwt.return_error e
-  | Ok () -> payload_check ~limits:payload_limits tx
+  | Ok () -> payload_check ?at ~limits:payload_limits tx

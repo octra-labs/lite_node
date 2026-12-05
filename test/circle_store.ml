@@ -87,7 +87,7 @@ let seed ?(create = true) dir epoch = C.with_stores dir (fun chaindata store ->
   let state_root = C.Eic.folded_state_root ~ledger_state_root:root ~epoch_index_root in
   let parent = P.make_parent ~state_root:(P.root_raw state_root)
     (Int64.of_int (epoch - 1)) validators in
-  let floor = Octra_core.History_floor.create ~chain_id:P.chain ~epoch:(epoch - 1)
+  let floor = Octra_core.History_floor.create ~rules:None ~chain_id:P.chain ~epoch:(epoch - 1)
     ~state_root ~ledger_state_root:root ~txid_hi:0L ~config_hash:P.config
     ~validator_set_hash:(N.Text.raw_to_hex
       (Octra_consensus.C_config.validator_set_hash parent.validator_set))
@@ -172,14 +172,15 @@ let apply dir sample point mode = C.with_stores dir (fun chaindata store ->
       max_stealth_defer = 0; stealth_inline_verify_allowed = true;
       fhe_in_epoch_counter = ref 0; stealth_in_epoch_counter = ref 0;
       stealth_defer_count = Hashtbl.create 1; pending_tx_saves = pending;
-      total_tx_count = ref 0; confirmed_fees = fees; processed_hashes = processed;
+      total_tx_count = ref 0; confirmed_fees = fees; paid_fees = ref []; processed_hashes = processed;
       short = Fun.id; log_shared = (fun ~tx_count:_ -> ()); fatal = failwith; exit = abort;
       notify_new_account = (fun _ -> ()); notify_confirmed = (fun _ _ -> ());
       notify_rejected = (fun tx reason -> rejected := (tx, reason) :: !rejected);
       legacy_replay = legacy; private_result_policy = result_policy;
     } sample.txs in
   P.expect "mixed apply deferred work" (!(applied.deferred_stealth_txs) = []);
-  P.expect "mixed apply lost inputs" (List.rev_map fst !pending = confirmed);
+  let members = List.rev !pending in
+  P.expect "mixed apply lost inputs" (members = List.map (fun tx -> T.Exact tx) confirmed);
   P.expect "mixed apply refusals differ"
     (List.rev !rejected = List.map (fun (row : X.tx_reject) -> row.tx, row.reason)
       sample.prepared.execution.artifacts.rejected);
@@ -193,7 +194,8 @@ let apply dir sample point mode = C.with_stores dir (fun chaindata store ->
     validator_addr = env.proposer_addr; validator_pubkeys = env.validator_pubkeys;
     active_validators = env.validator_addrs; reward = sample.reward;
     ready_state_root_at = ready_root; ready_max_lag = 0; confirmed_fees = !fees;
-    confirmed_txs = confirmed; deferred_count = 0; short = Fun.id;
+    paid_fees = [];
+    confirmed_txs = members; deferred_count = 0; short = Fun.id;
   } in
   let _, index = C.Eic.next_root_from_hashes_i64
     ~prev:(Option.get sample.head.epoch_index_root) ~epoch_id:(Int64.of_int epoch)
@@ -224,7 +226,7 @@ let apply dir sample point mode = C.with_stores dir (fun chaindata store ->
     proposer_info = {creator_addr = env.proposer_addr; commit_round = 0};
     proposer_source = "local"; round = 0; validators = List.length env.validator_addrs;
     validators_sha = ""; ordered_txs_count = List.length sample.txs;
-    confirmed_txs = confirmed; confirmed_count = List.length confirmed;
+    confirmed_txs = members; confirmed_count = List.length confirmed;
     confirmed_fees = !fees; plan = finalized.plan;
     prev_supply = finalized.reward_meta.prev_supply;
     emission_remaining = finalized.reward_meta.emission_remaining;
@@ -272,7 +274,7 @@ let inspect dir sample committed = C.with_stores dir (fun chaindata store ->
     P.expect "recovery transaction nonce differs" (account.nonce = if committed then tx.nonce else tx.nonce - 1);
     if tx.T.op_type = T.CircleCall && List.mem tx confirmed then
       P.expect "recovery circle receipt visibility differs"
-        (Option.is_some (D.get_contract_receipt chaindata ~tx_hash:(T.hash tx)) = committed)
+        (Option.is_some (D.get_program_receipt chaindata ~tx_hash:(T.hash tx)) = committed)
   ) sample.txs;
   head)
 
@@ -302,18 +304,18 @@ let signed sample head =
 let stage dir sample finalize =
   let confirmed = List.map fst sample.prepared.execution.artifacts.confirmed in
   Journal.stage dir ~chain_id:P.chain ~validator_set:sample.parent.validator_set
-    ~bundle:{tx_hashes = List.map T.hash confirmed; txs = confirmed;
+    ~bundle:{tx_hashes = List.map T.hash confirmed; txs = List.map (fun tx -> T.Exact tx) confirmed;
       receipts_json = receipts sample} finalize |> ignore
 
 let read_range dir sample = C.with_stores dir (fun chaindata _ ->
   let head = Option.get (C.HM.load dir) in
   C.HM.cached := Some head;
-  let reader = N.Sync_range_read.create ~chaindata ~data_dir:dir ~chain_id:P.chain in
+  let reader = N.Sync_range_read.create ~data_dir:dir ~chain_id:P.chain chaindata in
   Fun.protect ~finally:(fun () -> Lwt_main.run (N.Sync_range.shutdown reader)) (fun () ->
     let task = N.Sync_range.load reader {
       from_epoch = Int64.of_int sample.env.epoch_id; max_epochs = 1;
       part = None; hash = None; head = Some head;
-      pubkeys = sample.env.validator_pubkeys; activation = None;
+      origin = Historical (sample.env.validator_pubkeys, None);
     } in
     P.expect "mixed range reader did not yield" (Lwt.is_sleeping task);
     match Lwt_main.run task with

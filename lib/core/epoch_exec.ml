@@ -25,12 +25,14 @@ type env = {
   ready_max_lag : int;
 }
 
-type tx_reject = {
-  tx : Transaction.t;
+type 'a rejection = {
+  tx : 'a;
   error_type : string;
   reason : string;
   charged : bool;
 }
+
+type tx_reject = Transaction.t rejection
 
 type tx_effect =
   | Confirmed of Z.t
@@ -40,17 +42,21 @@ type tx_effect =
       reason : string;
     }
 
-type artifacts = {
-  confirmed : (Transaction.t * int) list;
-  rejected : tx_reject list;
+type 'a entries = {
+  confirmed : ('a * int) list;
+  rejected : 'a rejection list;
   confirmed_fees : Z.t;
   tx_count : int;
 }
 
-type exec_result = {
+type artifacts = Transaction.t entries
+
+type 'a executed = {
   post_state_root : string;
-  artifacts : artifacts;
+  artifacts : 'a entries;
 }
+
+type exec_result = Transaction.t executed
 
 type account_ops = {
   mem : string -> bool;
@@ -83,6 +89,9 @@ type fold_ctx = {
   fhe_work : Rule_graph.mode;
   proof_exec : Rule_graph.mode;
   proof_key : Rule_graph.mode;
+  registered : bool;
+  slots : bool;
+  scalar_work : bool option;
   vm_bytes : Rule_graph.mode;
   program_records : Rule_graph.mode;
   duty_marks : Rule_graph.mode;
@@ -94,6 +103,7 @@ type fold_ctx = {
   profile_start : int64;
   parent : Octra_consensus.C_types.parent_commit option;
   members : string list;
+  terms : Set_terms.t option;
 }
 
 let ledger_ops (l : Ledger.t) : account_ops = {
@@ -124,6 +134,17 @@ let overlay_ops (o : Ledger.Overlay.overlay) : account_ops = {
     Ledger.Overlay.apply_op01_burn o ~from ~to_ amt nonce);
 }
 
+type closing = {
+  quorum : Octra_consensus.C_quorum_policy.t;
+  authority : Reward_time.authority option;
+  election : Reward_assignment.election option;
+}
+type elect = Octra_consensus.C_types.validator_set -> (Reward_assignment.election option, string) result Lwt.t
+type closing_source = {
+  quorum_at : Octra_consensus.C_quorum_policy.t option;
+  parent : Reward_time.schedule -> (Reward_time.authority * elect option, string) result Lwt.t;
+}
+
 type backend = {
   store : Store_irmin.t;
   ledger : Ledger.t;
@@ -132,13 +153,19 @@ type backend = {
   emission_policy : Emission_policy.t;
   emission_schedule : Emission_schedule.t;
   legacy_total_supply : string option;
-  sender_key_activation_epoch : int option;
+  private_result_policy : int -> Private_result_policy.t;
   validator_policy : Validator_policy.t;
   proof_mode : Rule_graph.mode;
   math : bool;
   fold : int -> (fold_ctx, string) result;
   execution_profile : chain_id:string -> epoch:int -> string option;
   voting_set : (int * Octra_consensus.C_types.validator_set) option;
+  reward_ready : Reward_ready.context option;
+  rules : Rule_graph.t option;
+  prices : Fee_state.block option;
+  closing_source : closing_source option;
+  closing : closing option;
+  reward_policy : Reward_cycle.policy option;
   fold_parent : (Set_fold.parent_view, string) result option;
   begin_batch : Rule_graph.mode -> unit Lwt.t;
   commit_batch : unit -> unit Lwt.t;
@@ -193,7 +220,8 @@ let execution_marker_of_string raw =
       | _ -> invalid ()
     with Yojson.Json_error _ -> invalid ()
 
-let check_execution ~profile ~chain_id ~epoch marker =
+let check_execution ?(different = fun ~stored:_ ~expected:_ -> "execution profile hash differs")
+    ~profile ~chain_id ~epoch marker =
   match profile ~chain_id ~epoch, marker with
   | None, None -> Ok ()
   | None, Some _ -> Error "execution profile marker is unexpected"
@@ -203,7 +231,7 @@ let check_execution ~profile ~chain_id ~epoch marker =
   | Some expected, Some raw ->
     Result.bind (execution_marker_of_string raw) (fun marker ->
       if marker.epoch <> epoch then Error "execution profile epoch differs"
-      else if marker.profile <> expected then Error "execution profile hash differs"
+      else if marker.profile <> expected then Error (different ~stored:marker.profile ~expected)
       else Ok ())
 
 let check_execution_epochs ~epoch ~last ~current =
@@ -214,20 +242,26 @@ let check_execution_epochs ~epoch ~last ~current =
     Error "execution profile current epoch differs"
   else Ok ()
 
-let check_execution_state ~profile ~chain_id ~epoch store =
+let check_execution_read ?different ~profile ~chain_id ~epoch read =
   let open Lwt.Syntax in
   let expected = profile ~chain_id ~epoch in
-  let* marker = Store_irmin.get_meta store execution_meta_key in
-  match check_execution ~profile:(fun ~chain_id:_ ~epoch:_ -> expected)
+  let* marker = read execution_meta_key in
+  match check_execution ?different ~profile:(fun ~chain_id:_ ~epoch:_ -> expected)
     ~chain_id ~epoch marker with
   | Error error -> Lwt.return_error error
   | Ok () ->
     match expected with
     | None -> Lwt.return_ok ()
     | Some _ ->
-      let* last = Store_irmin.get_meta store "last_epoch" in
-      let* current = Store_irmin.get_meta store "current_epoch" in
+      let* last = read "last_epoch" in
+      let* current = read "current_epoch" in
       Lwt.return (check_execution_epochs ~epoch ~last ~current)
+
+let check_execution_state ~profile ~chain_id ~epoch store =
+  check_execution_read ~profile ~chain_id ~epoch (Store_irmin.get_meta store)
+
+let membership_mode backend (env : env) =
+  Validator_policy.seatless backend.rules ~chain_id:env.chain_id ~epoch:env.epoch_id
 
 let capture_execution ~backend ~(env : env) =
   let expected = backend.execution_profile ~chain_id:env.chain_id ~epoch:env.epoch_id in
@@ -236,10 +270,10 @@ let capture_execution ~backend ~(env : env) =
       backend.execution_profile ~chain_id:env.chain_id ~epoch:(env.epoch_id - 1)
     | _ -> None in
   let fold_parent =
-    if Rule_graph.seatless_at ~chain_id:env.chain_id ~epoch:env.epoch_id <> Rule_graph.Active then None
+    if membership_mode backend env <> Rule_graph.Active then None
     else match backend.fold env.epoch_id with
       | Ok {mode = Rule_graph.Active; parent = Some parent; duty_marks; _} ->
-        Some (Set_fold.prepare_parent ~marks:(duty_marks = Rule_graph.Active) ~chain_id:env.chain_id parent)
+        Some (Set_fold.prepare_parent ?rules:backend.rules ~marks:(duty_marks = Rule_graph.Active) ~chain_id:env.chain_id parent)
       | Error _ | Ok _ -> None in
   { backend with fold_parent; execution_profile = (fun ~chain_id ~epoch ->
       if chain_id = env.chain_id && epoch = env.epoch_id then expected
@@ -248,6 +282,12 @@ let capture_execution ~backend ~(env : env) =
 
 let check_execution_parent ~backend ~(env : env) =
   let open Lwt.Syntax in
+  let* outputs = match backend.rules with
+    | Some rules -> Reward_origin.check_outputs ~epoch:env.epoch_id (Store_irmin.get_meta backend.store) rules
+    | None -> Lwt.return_ok () in
+  match outputs with
+  | Error reason -> Lwt.return_error reason
+  | Ok () ->
   match backend.execution_profile ~chain_id:env.chain_id ~epoch:env.epoch_id with
   | None -> Lwt.return_ok ()
   | Some expected ->
@@ -270,10 +310,6 @@ let resolve_legacy_total = function
   | Some _ as value -> value
   | None -> Emission_policy.legacy_total Sys.getenv_opt
 
-let resolve_sender_key_activation = function
-  | Some epoch -> Some epoch
-  | None -> Sender_key_policy.activation_epoch_exn Sys.getenv_opt
-
 let prior_fold _ =
   Ok {
     mode = Rule_graph.Prior;
@@ -292,6 +328,9 @@ let prior_fold _ =
     fhe_work = Rule_graph.Prior;
     proof_exec = Rule_graph.Prior;
     proof_key = Rule_graph.Prior;
+    registered = false;
+    slots = false;
+    scalar_work = None;
     vm_bytes = Rule_graph.Prior;
     program_records = Rule_graph.Prior;
     duty_marks = Rule_graph.Prior;
@@ -303,11 +342,12 @@ let prior_fold _ =
     profile_start = 0L;
     parent = None;
     members = [];
+    terms = None;
   }
 
 let make_live_backend ?compute ?emission_policy ?emission_schedule ?legacy_total_supply
-    ?sender_key_activation_epoch ?validator_policy
-    ?voting_set
+    ?sender_key_activation_epoch ?private_result_policy ?validator_policy
+    ?rules ?voting_set ?reward_ready ?reward_policy ?closing_source ?closing
     ?(execution_profile = fun ~chain_id:_ ~epoch:_ -> None)
     ?(proof_mode=Rule_graph.Active) ?(math=false) ?(fold=prior_fold)
     store ledger = {
@@ -317,21 +357,26 @@ let make_live_backend ?compute ?emission_policy ?emission_schedule ?legacy_total
   compute;
   emission_policy = Option.value emission_policy ~default:(Emission_policy.of_env Sys.getenv_opt);
   emission_schedule =
-    Option.value
-      emission_schedule
-      ~default:(Emission_schedule.of_env_exn Sys.getenv_opt);
+    (match emission_schedule with
+    | Some schedule -> schedule
+    | None -> Emission_schedule.of_env_exn Sys.getenv_opt);
   legacy_total_supply = resolve_legacy_total legacy_total_supply;
-  sender_key_activation_epoch =
-    resolve_sender_key_activation sender_key_activation_epoch;
+  private_result_policy = Sender_key_policy.resolve ?activation_epoch:sender_key_activation_epoch private_result_policy;
   validator_policy =
-    Option.value
-      validator_policy
-      ~default:(Validator_policy.of_env_exn Sys.getenv_opt);
+    (match validator_policy with
+    | Some policy -> policy
+    | None -> Validator_policy.historical rules Sys.getenv_opt);
   proof_mode;
   math;
   fold;
   execution_profile;
   voting_set;
+  reward_ready;
+  rules;
+  prices = None;
+  closing_source;
+  closing;
+  reward_policy;
   fold_parent = None;
   begin_batch = (fun mode -> Store_irmin.begin_epoch_batch ~mode store);
   commit_batch = (fun () -> Store_irmin.commit_epoch_batch store "epoch");
@@ -341,8 +386,8 @@ let make_live_backend ?compute ?emission_policy ?emission_schedule ?legacy_total
 }
 
 let make_overlay_backend ?compute ?emission_policy ?emission_schedule
-    ?legacy_total_supply ?sender_key_activation_epoch ?validator_policy
-    ?voting_set
+    ?legacy_total_supply ?sender_key_activation_epoch ?private_result_policy ?validator_policy
+    ?voting_set ?reward_ready
     ?(execution_profile = fun ~chain_id:_ ~epoch:_ -> None)
     ?(proof_mode=Rule_graph.Active) ?(math=false) ?(fold=prior_fold) store ledger overlay = {
   store;
@@ -351,21 +396,26 @@ let make_overlay_backend ?compute ?emission_policy ?emission_schedule
   compute;
   emission_policy = Option.value emission_policy ~default:(Emission_policy.of_env Sys.getenv_opt);
   emission_schedule =
-    Option.value
-      emission_schedule
-      ~default:(Emission_schedule.of_env_exn Sys.getenv_opt);
+    (match emission_schedule with
+    | Some schedule -> schedule
+    | None -> Emission_schedule.of_env_exn Sys.getenv_opt);
   legacy_total_supply = resolve_legacy_total legacy_total_supply;
-  sender_key_activation_epoch =
-    resolve_sender_key_activation sender_key_activation_epoch;
+  private_result_policy = Sender_key_policy.resolve ?activation_epoch:sender_key_activation_epoch private_result_policy;
   validator_policy =
-    Option.value
-      validator_policy
-      ~default:(Validator_policy.of_env_exn Sys.getenv_opt);
+    (match validator_policy with
+    | Some policy -> policy
+    | None -> Validator_policy.of_env_exn Sys.getenv_opt);
   proof_mode;
   math;
   fold;
   execution_profile;
   voting_set;
+  reward_ready;
+  rules = None;
+  prices = None;
+  closing_source = None;
+  closing = None;
+  reward_policy = None;
   fold_parent = None;
   begin_batch = (fun mode -> Store_irmin.begin_epoch_batch ~mode store);
   commit_batch = (fun () -> Store_irmin.commit_epoch_batch store "epoch_overlay");
@@ -373,12 +423,6 @@ let make_overlay_backend ?compute ?emission_policy ?emission_schedule
   get_head_hash = (fun () -> Store_irmin.get_head_hash store);
   set_meta = (fun k v -> Store_irmin.set_meta store k v);
 }
-
-let emission_divisor = Reward_policy.emission_divisor
-let emission_floor = Reward_policy.emission_floor
-
-let compute_base_reward ~emission_remaining =
-  Reward_policy.compute_base ~emission_remaining
 
 type reward_plan = {
   base_reward : Z.t;
@@ -391,7 +435,7 @@ type reward_plan = {
   each_validator : Z.t;
   remainder : Z.t;
   new_emission_remaining : Z.t;
-  new_total_supply : Z.t;
+  new_total_supply : Z.t option;
   new_supply_retired : Z.t;
   supply_tracking_active : bool;
 }
@@ -457,22 +501,11 @@ let build_reward_plan_with_base ~fee_burn_active ~supply_retired
                 each_validator;
                 remainder;
                 new_emission_remaining;
-                new_total_supply;
+                new_total_supply = Some new_total_supply;
                 new_supply_retired;
                 supply_tracking_active = fee_burn_active;
               }
         end
-
-let build_reward_plan ~fee_burn_active ~supply_retired ~validator_count
-    ~emission_remaining ~confirmed_fees ~prev_supply =
-  build_reward_plan_with_base
-    ~fee_burn_active
-    ~supply_retired
-    ~base_reward:(compute_base_reward ~emission_remaining)
-    ~validator_count
-    ~emission_remaining
-    ~confirmed_fees
-    ~prev_supply
 
 let reward_public_key env (reward : reward_attribution) addr =
   if String.equal addr reward.proposer_addr then
@@ -670,8 +703,8 @@ let reward_credits (reward : reward_attribution) plan =
 
 let validator_penalty_key address = "validator_penalty:" ^ address
 
-let validator_penalties ~read ~chain_id ~epoch_id addresses =
-  if Rule_graph.seatless_at ~chain_id ~epoch:epoch_id <> Rule_graph.Active then Lwt.return []
+let validator_penalties ?rules ~read ~chain_id ~epoch_id addresses =
+  if Validator_policy.seatless rules ~chain_id ~epoch:epoch_id <> Rule_graph.Active then Lwt.return []
   else Lwt_list.filter_s (fun address ->
     Lwt.map Option.is_some (read (validator_penalty_key address)))
     (List.sort_uniq String.compare addresses)
@@ -679,8 +712,8 @@ let validator_penalties ~read ~chain_id ~epoch_id addresses =
 let reward_addresses (reward : reward_attribution) =
   reward.proposer_addr :: List.map (fun (member : reward_validator) -> member.address) reward.validators
 
-let reward_exclusions ?(penalized = []) ~chain_id ~epoch_id ~registry ~(reward : reward_attribution) () =
-  match Rule_graph.seatless_at ~chain_id ~epoch:epoch_id with
+let reward_exclusions ?rules ?(penalized = []) ~chain_id ~epoch_id ~registry ~(reward : reward_attribution) () =
+  match Validator_policy.seatless rules ~chain_id ~epoch:epoch_id with
   | Rule_graph.Prior -> Ok []
   | Rule_graph.Active ->
     let ( let* ) = Result.bind in
@@ -696,12 +729,12 @@ let reward_exclusions ?(penalized = []) ~chain_id ~epoch_id ~registry ~(reward :
         then Some record.offender else None) in
     Ok (List.sort_uniq String.compare (records @ List.filter (fun address -> List.mem address addresses) penalized))
 
-let prepare_reward_plan ?penalized ~chain_id ~epoch_id ~registry ~reward plan =
+let prepare_reward_plan ?rules ?penalized ~chain_id ~epoch_id ~registry ~reward plan =
   let ( let* ) = Result.bind in
   if not (Z.equal plan.reward_burned Z.zero) || plan.excluded <> [] then
     Error "reward plan is already prepared"
   else
-    let* excluded = reward_exclusions ?penalized ~chain_id ~epoch_id ~registry ~reward () in
+    let* excluded = reward_exclusions ?rules ?penalized ~chain_id ~epoch_id ~registry ~reward () in
     if excluded = [] then Ok plan
     else
       let* credits = reward_credits reward plan in
@@ -709,16 +742,16 @@ let prepare_reward_plan ?penalized ~chain_id ~epoch_id ~registry ~reward plan =
         List.mem credit.address excluded) credits |> sum_reward_credits in
       let next = {plan with excluded; reward_burned = burned;
         total_reward = Z.sub plan.total_reward burned;
-        new_total_supply = Z.sub plan.new_total_supply burned;
+        new_total_supply = Option.map (fun supply -> Z.sub supply burned) plan.new_total_supply;
         new_supply_retired = Z.add plan.new_supply_retired burned} in
-      if Z.sign next.new_total_supply < 0 then Error "reward burn exceeds total supply"
+      if not (Option.fold ~none:false ~some:(fun value -> Z.sign value >= 0) next.new_total_supply) then Error "reward burn exceeds total supply"
       else
         let* _ = reward_credits reward next in
         Ok next
 
-let reward_credits_at ?penalized ~chain_id ~epoch_id ~registry ~reward plan =
+let reward_credits_at ?rules ?penalized ~chain_id ~epoch_id ~registry ~reward plan =
   let ( let* ) = Result.bind in
-  let* excluded = reward_exclusions ?penalized ~chain_id ~epoch_id ~registry ~reward () in
+  let* excluded = reward_exclusions ?rules ?penalized ~chain_id ~epoch_id ~registry ~reward () in
   if excluded <> plan.excluded then Error "reward exclusions differ from applied slashes"
   else reward_credits reward plan
 
@@ -742,10 +775,108 @@ let default_reward (env : env) : reward_attribution =
         validators;
   }
 
+let finish_epoch ~backend ~env =
+  let open Lwt.Syntax in
+  let execution = backend.execution_profile ~chain_id:env.chain_id ~epoch:env.epoch_id in
+  let* () = match execution with
+    | None -> Lwt.return_unit
+    | Some profile ->
+      begin match execution_marker_to_string { epoch = env.epoch_id; profile } with
+      | Error error -> Lwt.fail_with error
+      | Ok raw -> backend.set_meta execution_meta_key raw
+      end in
+  let* () = backend.set_meta "last_epoch" (string_of_int env.epoch_id) in
+  backend.set_meta "current_epoch" (string_of_int (env.epoch_id + 1))
+
+let with_reward_profile backend = function
+  | None -> backend
+  | Some (profile : Reward_profile.t) -> {backend with
+      reward_ready = Some profile.context; reward_policy = Some profile.policy}
+
+let reward_backend ~backend ~env =
+  let open Lwt.Syntax in
+  let* selected = Reward_profile.load ~rules:backend.rules ~read:(Store_irmin.get_meta backend.store)
+    ~chain_id:env.chain_id ~epoch:env.epoch_id in
+  match selected with
+  | Error reason -> Lwt.fail_with reason
+  | Ok None when Option.fold ~none:false ~some:Rule_graph.has_table backend.rules ->
+    Lwt.return {backend with reward_ready = None; reward_policy = None; closing = None}
+  | Ok profile -> Lwt.return (with_reward_profile backend profile)
+
+let voting_set_with policy ~backend ~(env : env) =
+  let module C = Octra_consensus.C_types in
+  let ( let* ) = Result.bind in
+  match backend.voting_set with
+  | None -> Error "epoch voting set is missing"
+  | Some (epoch, _) when epoch <> env.epoch_id -> Error "epoch voting set height differs"
+  | Some (_, set) ->
+    let* set = C.structural_validator_set_for_epoch ?policy
+      ~chain_id:env.chain_id ~epoch_id:(Int64.of_int env.epoch_id) set
+      |> Result.map_error C.set_error_message in
+    let members = List.map (fun member ->
+      member.C.address, Base64.encode_exn member.pubkey) set.C.validators
+      |> List.sort compare in
+    if members <> List.sort compare env.validator_pubkeys
+      || List.map fst members <> List.sort String.compare env.validator_addrs then
+      Error "epoch voting set members differ"
+    else Ok set
+
+let current_voting_set ~backend ~(env : env) =
+  voting_set_with (Validator_policy.voting backend.rules ~chain_id:env.chain_id) ~backend ~env
+
+let prepare_reward_period ~backend ~(env : env) =
+  match backend.reward_policy, backend.reward_ready with
+  | Some policy, Some context ->
+    let open Lwt.Syntax in
+    let* closing = if not (Reward_time.uses_finalized_clock context.clock) then Lwt.return_none else
+      match backend.closing_source with
+      | Some {quorum_at = Some quorum; parent} ->
+        let* state = Store_irmin.get_meta backend.store Reward_ready.meta_key in
+        let waiting = state = Some Reward_ready.awaiting_bonds in
+        let initial = waiting && Option.is_some (Rule_graph.first_parent backend.rules ~epoch:(Int64.of_int env.epoch_id)) in
+        let+ authority, election = if state = Some Reward_ready.unopened || initial then Lwt.return (None, None) else
+          let* result = parent context.clock in
+          let active, elect = Reward_payout.unwrap result in
+          let+ election = match waiting, elect with
+            | false, _ -> Lwt.return_none
+            | true, Some read ->
+              let set = voting_set_with (Some quorum) ~backend ~env |> Reward_payout.unwrap in
+              Lwt.map Reward_payout.unwrap (read set)
+            | true, None -> Lwt.fail_with "reward election reader is missing" in
+          Some active, election in
+        Some {quorum; authority; election}
+      | _ -> Lwt.fail_with "reward closing policy is missing" in
+    let election = Option.bind closing (fun term -> term.election) in
+    let+ profile = Reward_origin.prepare ?rules:backend.rules ?election backend.store ~write:backend.set_meta ~epoch:env.epoch_id
+      ~epoch_ts:env.epoch_ts Reward_profile.{policy; context} in
+    with_reward_profile {backend with closing} (Some profile)
+  | _ -> Lwt.return backend
+
+let settle_timed_epoch ~backend ~env ~paid =
+  let open Lwt.Syntax in
+  let backend = capture_execution ~backend ~env in
+  let* checked = check_execution_parent ~backend ~env in
+  let () = match checked with Ok () -> () | Error reason -> failwith reason in
+  let policy = Option.map (fun closing -> closing.quorum) backend.closing in
+  let set = voting_set_with policy ~backend ~env |> Reward_payout.unwrap in
+  match backend.reward_policy, backend.reward_ready with
+  | Some policy, Some context ->
+    let* result = Tx_savepoint.run ~store:backend.store ~ledger:backend.ledger (fun () ->
+      let authority = Option.bind backend.closing (fun closing -> closing.authority) in
+      let election = Option.bind backend.closing (fun closing -> closing.election) in
+      let* result = Reward_epoch.apply_with ?rules:backend.rules ?election authority ~voting_set:set ~context ~policy ~store:backend.store ~ledger:backend.ledger
+        ~write:backend.set_meta ~epoch:env.epoch_id ~epoch_ts:env.epoch_ts ~proposer:env.proposer_addr ~paid in
+      match result with
+      | Error _ as error -> Lwt.return error
+      | Ok result ->
+        let* () = finish_epoch ~backend ~env in
+        Lwt.return_ok result) in
+    begin match result with Ok result -> Lwt.return result | Error reason -> Lwt.fail_with reason end
+  | _ -> Lwt.fail_with "timed reward profile is incomplete"
+
 let apply_epoch_footer_with_reward ~reward ~backend ~env ~plan =
   let open Lwt.Syntax in
   let backend = capture_execution ~backend ~env in
-  let execution = backend.execution_profile ~chain_id:env.chain_id ~epoch:env.epoch_id in
   let* () =
     let* checked = check_execution_parent ~backend ~env in
     match checked with
@@ -758,16 +889,16 @@ let apply_epoch_footer_with_reward ~reward ~backend ~env ~plan =
   in
   let* () = check_reward_supply backend plan in
   let supply_before_rewards = backend.ops.total_supply () in
-  let* registry = match Rule_graph.seatless_at ~chain_id:env.chain_id ~epoch:env.epoch_id with
+  let* registry = match membership_mode backend env with
     | Rule_graph.Prior -> Lwt.return_none
     | Rule_graph.Active -> Store_irmin.get_meta backend.store Validator_registry.meta_key in
-  let* penalized = validator_penalties ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id ~epoch_id:env.epoch_id
+  let* penalized = validator_penalties ?rules:backend.rules ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id ~epoch_id:env.epoch_id
     (reward_addresses reward) in
   let credits =
     if Z.leq plan.total_reward Z.zero && Z.equal plan.reward_burned Z.zero && plan.excluded = []
-       && Rule_graph.seatless_at ~chain_id:env.chain_id ~epoch:env.epoch_id = Rule_graph.Prior
+       && membership_mode backend env = Rule_graph.Prior
     then []
-    else match reward_credits_at ~penalized ~chain_id:env.chain_id ~epoch_id:env.epoch_id
+    else match reward_credits_at ?rules:backend.rules ~penalized ~chain_id:env.chain_id ~epoch_id:env.epoch_id
       ~registry ~reward plan with
       | Ok credits -> credits
       | Error error -> failwith error in
@@ -791,25 +922,15 @@ let apply_epoch_footer_with_reward ~reward ~backend ~env ~plan =
     end
   in
   let* () =
-    if (Z.gt plan.total_reward Z.zero || Z.gt plan.reward_burned Z.zero)
-       && (Z.gt plan.base_reward Z.zero || Z.gt plan.fees_burned Z.zero
-           || Z.gt plan.reward_burned Z.zero) then begin
+    if Z.gt plan.base_reward Z.zero || Z.gt plan.fees_burned Z.zero
+       || Z.gt plan.reward_burned Z.zero then begin
       let* () = backend.set_meta "emission_remaining" (Z.to_string plan.new_emission_remaining) in
-      let* () = backend.set_meta "total_supply" (Z.to_string plan.new_total_supply) in
+      let* () = backend.set_meta "total_supply" (Z.to_string (Option.get plan.new_total_supply)) in
       if plan.supply_tracking_active || Z.gt plan.reward_burned Z.zero then
         backend.set_meta "supply_retired" (Z.to_string plan.new_supply_retired)
       else Lwt.return_unit
     end else Lwt.return_unit in
-  let* () = match execution with
-    | None -> Lwt.return_unit
-    | Some profile ->
-      begin match execution_marker_to_string { epoch = env.epoch_id; profile } with
-      | Error error -> Lwt.fail_with error
-      | Ok raw -> backend.set_meta execution_meta_key raw
-      end in
-  let* () = backend.set_meta "last_epoch" (string_of_int env.epoch_id) in
-  let* () = backend.set_meta "current_epoch" (string_of_int (env.epoch_id + 1)) in
-  Lwt.return_unit
+  finish_epoch ~backend ~env
 
 let apply_epoch_footer ~backend ~env ~plan =
   apply_epoch_footer_with_reward
@@ -855,6 +976,25 @@ let parse_circle_program_update_payload ?(resource_errors = false) tx =
       | e ->
         Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
     end
+
+let circle_update_input ?at ~resource_errors store tx =
+  let open Lwt.Syntax in
+  let parse () = parse_circle_program_update_payload ~resource_errors tx in
+  let target () = Store_irmin.get_circle_info store tx.Transaction.to_ in
+  match at with
+  | Some (graph, epoch) when Rule_graph.table_started graph ~epoch:(Int64.of_int epoch) ->
+    let* info = target () in
+    begin match info with
+    | Some {Circles.privacy_class = Public; _} ->
+      Lwt.return (Result.map (fun payload -> payload, info) (parse ()))
+    | _ -> Lwt.return_error Tx_envelope.update_refusal
+    end
+  | _ ->
+    match parse () with
+    | Error error -> Lwt.return_error error
+    | Ok payload ->
+      let* info = target () in
+      Lwt.return_ok (payload, info)
 
 let parse_circle_asset_put_payload tx =
   match tx.Transaction.message with
@@ -1223,10 +1363,13 @@ let decode_circle_body_b64 tx =
           Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
       end
 
+let pay ?(amount = Z.zero) ~(backend : backend) (tx : Transaction.t) =
+  match Fee_state.due backend.prices tx with
+  | Error why -> failwith why
+  | Ok fee -> Result.map (fun () -> fee.charge) (backend.ops.debit tx.from (Z.add amount fee.charge) tx.nonce)
+
 let debit_fee ~(backend : backend) (tx : Transaction.t) =
-  match backend.ops.debit tx.from tx.ou tx.nonce with
-  | Ok () -> Stdlib.Ok ()
-  | Error err -> Stdlib.Error ("insufficient_balance", err)
+  Result.map_error (fun err -> "insufficient_balance", err) (pay ~backend tx)
 
 let process_circle_deploy_tx
     ?(calls = false)
@@ -1261,14 +1404,15 @@ let process_circle_deploy_tx
       | Stdlib.Ok prepared ->
         match debit_fee ~backend tx with
         | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-        | Stdlib.Ok () ->
+        | Stdlib.Ok fee ->
           let* written =
             Circle_deploy.write_prepared ~calls backend.store src prepared payload in
           match written with
           | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-          | Stdlib.Ok _ -> Lwt.return (Stdlib.Ok tx.ou)
+          | Stdlib.Ok _ -> Lwt.return (Stdlib.Ok fee)
 
 let process_circle_program_update_tx
+    ~epoch
     ?(calls = false)
     ?(wasm_profile=Circle_wasm_host.Standard)
     ?(float_mode=Rule_graph.Prior)
@@ -1277,10 +1421,11 @@ let process_circle_program_update_tx
     ~(backend : backend)
     (tx : Transaction.t) =
   let open Lwt.Syntax in
-  match parse_circle_program_update_payload ~resource_errors:calls tx with
+  let at = Option.map (fun graph -> graph, epoch) backend.rules in
+  let* input = circle_update_input ?at ~resource_errors:calls backend.store tx in
+  match input with
   | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-  | Stdlib.Ok payload ->
-    let* info_opt = Store_irmin.get_circle_info backend.store tx.to_ in
+  | Stdlib.Ok (payload, info_opt) ->
     begin
       match info_opt with
       | None ->
@@ -1301,7 +1446,7 @@ let process_circle_program_update_tx
                   match info.runtime with
                   | Circles.Octb ->
                     Lwt.return (Stdlib.Ok ())
-                  | Circles.Wasm_v1 ->
+                  | Circles.Wasm ->
                     let inspect = match inspect_mode with
                       | Rule_graph.Prior -> Circle_wasm_host.validate
                       | Rule_graph.Active -> Circle_wasm_host.describe in
@@ -1330,9 +1475,10 @@ let process_circle_program_update_tx
                   | Stdlib.Error e ->
                     Lwt.return (Stdlib.Error e)
                   | Stdlib.Ok () ->
-                    match debit_fee ~backend tx with
+                    let* paid = Lwt.wrap (fun () -> debit_fee ~backend tx) in
+                    match paid with
                     | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-                    | Stdlib.Ok () ->
+                    | Stdlib.Ok fee ->
                       let next_version = Int64.succ info.version in
                       let code_hash =
                         if String.length code_raw = 0 then Circles.zero_hash_hex
@@ -1347,7 +1493,7 @@ let process_circle_program_update_tx
                       let* () = if calls then
                         Circle_deploy.allow_calls backend.store {info with code_hash}
                       else Lwt.return_unit in
-                      Lwt.return (Stdlib.Ok tx.ou)
+                      Lwt.return (Stdlib.Ok fee)
                 end
             with
             | (Out_of_memory | Stack_overflow | Lwt.Canceled | Exec_resource.Unavailable _) as error ->
@@ -1398,7 +1544,7 @@ let process_circle_asset_put_tx ~(backend : backend) (tx : Transaction.t) =
               else
                 match debit_fee ~backend tx with
                 | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-                | Stdlib.Ok () ->
+                | Stdlib.Ok fee ->
                     let meta = {
                       Circles.path_key;
                       canonical_path;
@@ -1426,7 +1572,7 @@ let process_circle_asset_put_tx ~(backend : backend) (tx : Transaction.t) =
                   in
                   let assets_root = Option.value ~default:Circles.zero_hash_hex assets_root_opt in
                   let* () = Store_irmin.set_circle_assets_root backend.store tx.to_ assets_root in
-                  Lwt.return (Stdlib.Ok tx.ou)
+                  Lwt.return (Stdlib.Ok fee)
     end
 
 let process_circle_asset_put_encrypted_tx ~(backend : backend) (tx : Transaction.t) =
@@ -1482,7 +1628,7 @@ let process_circle_asset_put_encrypted_tx ~(backend : backend) (tx : Transaction
               else
                 match debit_fee ~backend tx with
                 | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-                | Stdlib.Ok () ->
+                | Stdlib.Ok fee ->
                   let meta = {
                     Circles.path_key;
                     canonical_path;
@@ -1510,7 +1656,7 @@ let process_circle_asset_put_encrypted_tx ~(backend : backend) (tx : Transaction
                   in
                   let assets_root = Option.value ~default:Circles.zero_hash_hex assets_root_opt in
                   let* () = Store_irmin.set_circle_assets_root backend.store tx.to_ assets_root in
-                  Lwt.return (Stdlib.Ok tx.ou)
+                  Lwt.return (Stdlib.Ok fee)
     end
 
 let process_circle_sealed_slot_put_tx ~(backend : backend) (tx : Transaction.t) =
@@ -1566,7 +1712,7 @@ let process_circle_sealed_slot_put_tx ~(backend : backend) (tx : Transaction.t) 
               else
                 match debit_fee ~backend tx with
                 | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-                | Stdlib.Ok () ->
+                | Stdlib.Ok fee ->
                   let meta = {
                     Circles.path_key;
                     canonical_path;
@@ -1594,7 +1740,7 @@ let process_circle_sealed_slot_put_tx ~(backend : backend) (tx : Transaction.t) 
                   in
                   let assets_root = Option.value ~default:Circles.zero_hash_hex assets_root_opt in
                   let* () = Store_irmin.set_circle_assets_root backend.store tx.to_ assets_root in
-                  Lwt.return (Stdlib.Ok tx.ou)
+                  Lwt.return (Stdlib.Ok fee)
     end
 
 let process_circle_slot_policy_put_tx ~(backend : backend) (tx : Transaction.t) ~(current_epoch : int) =
@@ -1648,7 +1794,7 @@ let process_circle_slot_policy_put_tx ~(backend : backend) (tx : Transaction.t) 
             else
               match debit_fee ~backend tx with
               | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-              | Stdlib.Ok () ->
+              | Stdlib.Ok fee ->
                 let* storage_result = Store_irmin.load_circle_stable_storage backend.store tx.to_ in
                 begin
                   match storage_result with
@@ -1665,7 +1811,7 @@ let process_circle_slot_policy_put_tx ~(backend : backend) (tx : Transaction.t) 
                     begin
                       match save_result with
                       | Ok _ ->
-                        Lwt.return (Stdlib.Ok tx.ou)
+                        Lwt.return (Stdlib.Ok fee)
                       | Error e ->
                         Lwt.return (Stdlib.Error ("circle_stable_storage_invalid", e))
                     end
@@ -1700,7 +1846,7 @@ let process_circle_state_descriptor_put_tx ~(backend : backend) (tx : Transactio
                 | Stdlib.Ok (_state_ref, _canonical_path, path_key) ->
                   match debit_fee ~backend tx with
                   | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-                  | Stdlib.Ok () ->
+                  | Stdlib.Ok fee ->
                     let* storage_result = Store_irmin.load_circle_stable_storage backend.store tx.to_ in
                     begin
                       match storage_result with
@@ -1717,7 +1863,7 @@ let process_circle_state_descriptor_put_tx ~(backend : backend) (tx : Transactio
                         begin
                           match save_result with
                           | Ok _ ->
-                            Lwt.return (Stdlib.Ok tx.ou)
+                            Lwt.return (Stdlib.Ok fee)
                           | Error e ->
                             Lwt.return (Stdlib.Error ("circle_stable_storage_invalid", e))
                         end
@@ -1762,7 +1908,7 @@ let process_private_state_cell_write
           match debit_fee ~backend tx with
           | Stdlib.Error e ->
             Lwt.return (Stdlib.Error e)
-          | Stdlib.Ok () ->
+          | Stdlib.Ok fee ->
             let ciphertext_raw =
               match tx.Transaction.encrypted_data with
               | Some body_b64 -> Base64.decode_exn body_b64
@@ -1862,7 +2008,7 @@ let process_private_state_cell_write
                         Option.value ~default:Circles.zero_hash_hex assets_root_opt in
                       let* () =
                         Store_irmin.set_circle_assets_root backend.store tx.to_ assets_root in
-                      Lwt.return (Stdlib.Ok tx.ou)
+                      Lwt.return (Stdlib.Ok fee)
                   end
               end
         end
@@ -2008,7 +2154,7 @@ let process_circle_transport_policy_put_tx ~(backend : backend) (tx : Transactio
             | Stdlib.Ok _plan ->
               match debit_fee ~backend tx with
               | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-              | Stdlib.Ok () ->
+              | Stdlib.Ok fee ->
                 let* storage_result = Store_irmin.load_circle_stable_storage backend.store tx.to_ in
                 begin
                   match storage_result with
@@ -2025,7 +2171,7 @@ let process_circle_transport_policy_put_tx ~(backend : backend) (tx : Transactio
                     begin
                       match save_result with
                       | Ok _ ->
-                        Lwt.return (Stdlib.Ok tx.ou)
+                        Lwt.return (Stdlib.Ok fee)
                       | Error e ->
                         Lwt.return (Stdlib.Error ("circle_stable_storage_invalid", e))
                     end
@@ -2055,7 +2201,7 @@ let process_circle_hfhe_policy_put_tx ~(backend : backend) (tx : Transaction.t) 
             | Stdlib.Ok () ->
               match debit_fee ~backend tx with
               | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-              | Stdlib.Ok () ->
+              | Stdlib.Ok fee ->
                 let* storage_result = Store_irmin.load_circle_stable_storage backend.store tx.to_ in
                 begin
                   match storage_result with
@@ -2072,7 +2218,7 @@ let process_circle_hfhe_policy_put_tx ~(backend : backend) (tx : Transaction.t) 
                     begin
                       match save_result with
                       | Ok _ ->
-                        Lwt.return (Stdlib.Ok tx.ou)
+                        Lwt.return (Stdlib.Ok fee)
                       | Error e ->
                         Lwt.return (Stdlib.Error ("circle_stable_storage_invalid", e))
                     end
@@ -2176,7 +2322,7 @@ let process_circle_key_policy_put_tx ~(backend : backend) ~(current_epoch : int)
             | Stdlib.Ok () ->
               match debit_fee ~backend tx with
               | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-              | Stdlib.Ok () ->
+              | Stdlib.Ok fee ->
                 let* storage_result = Store_irmin.load_circle_stable_storage backend.store tx.to_ in
                 begin
                   match storage_result with
@@ -2206,7 +2352,7 @@ let process_circle_key_policy_put_tx ~(backend : backend) ~(current_epoch : int)
                             ~key_id:payload.key_id
                             ~current_epoch
                             policy in
-                        Lwt.return (Stdlib.Ok tx.ou)
+                        Lwt.return (Stdlib.Ok fee)
                       | Error e ->
                         Lwt.return (Stdlib.Error ("circle_stable_storage_invalid", e))
                     end
@@ -2262,7 +2408,7 @@ let process_circle_key_transition_tx
       match debit_fee ~backend tx with
       | Stdlib.Error e ->
         Lwt.return (Stdlib.Error e)
-      | Stdlib.Ok () ->
+      | Stdlib.Ok fee ->
         let current_epoch_i64 = Int64.of_int current_epoch in
         let* current_policy = load_circle_key_policy backend.store tx.to_ key_id in
         begin
@@ -2287,7 +2433,7 @@ let process_circle_key_transition_tx
                     ~key_id
                     ~current_epoch
                     next_policy in
-                Lwt.return (Stdlib.Ok tx.ou)
+                Lwt.return (Stdlib.Ok fee)
               | Stdlib.Error e ->
                 Lwt.return (Stdlib.Error e)
             end
@@ -2390,9 +2536,9 @@ let process_circle_outbox_open_tx ~(backend : backend) (tx : Transaction.t) ~(cu
           | Stdlib.Ok plan ->
               match debit_fee ~backend tx with
               | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-              | Stdlib.Ok () ->
+              | Stdlib.Ok fee ->
                 let* () = Store_irmin.save_circle_outbox_intent backend.store tx.to_ plan.intent in
-                Lwt.return (Stdlib.Ok tx.ou)
+                Lwt.return (Stdlib.Ok fee)
     end
 
 let process_circle_relay_claim_tx ~(backend : backend) (tx : Transaction.t) ~(current_epoch : int) =
@@ -2460,10 +2606,10 @@ let process_circle_relay_claim_tx ~(backend : backend) (tx : Transaction.t) ~(cu
                       match debit_fee ~backend tx with
                       | Stdlib.Error e ->
                         Lwt.return (Stdlib.Error e)
-                      | Stdlib.Ok () ->
+                      | Stdlib.Ok fee ->
                         let* () = Store_irmin.save_circle_outbox_claim backend.store tx.to_ plan.claim in
                         let* () = Store_irmin.set_circle_outbox_status backend.store tx.to_ plan.claim.intent_id plan.status in
-                        Lwt.return (Stdlib.Ok tx.ou)
+                        Lwt.return (Stdlib.Ok fee)
                   end
               end
           end
@@ -2516,7 +2662,7 @@ let process_circle_relay_cancel_tx ~(backend : backend) (tx : Transaction.t) ~(c
                       match debit_fee ~backend tx with
                       | Stdlib.Error e ->
                         Lwt.return (Stdlib.Error e)
-                      | Stdlib.Ok () ->
+                      | Stdlib.Ok fee ->
                         let* () =
                           Store_irmin.save_circle_outbox_claim_resolution backend.store tx.to_ cancel.relay_id plan.claim_resolution in
                         let* () =
@@ -2527,7 +2673,7 @@ let process_circle_relay_cancel_tx ~(backend : backend) (tx : Transaction.t) ~(c
                             Lwt.return_unit in
                         let* () =
                           Store_irmin.set_circle_outbox_status backend.store tx.to_ cancel.intent_id plan.status in
-                        Lwt.return (Stdlib.Ok tx.ou)
+                        Lwt.return (Stdlib.Ok fee)
                   end
               end
           end
@@ -2584,11 +2730,11 @@ let process_circle_ingress_commit_tx ~(backend : backend) (tx : Transaction.t) ~
                     | Stdlib.Ok plan ->
                       match debit_fee ~backend tx with
                       | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
-                      | Stdlib.Ok () ->
+                      | Stdlib.Ok fee ->
                         let* () = Store_irmin.save_circle_ingress_packet backend.store tx.to_ plan.packet in
                         let* () = Store_irmin.save_circle_outbox_resolution backend.store tx.to_ plan.resolution in
                         let* () = Store_irmin.set_circle_outbox_status backend.store tx.to_ payload.intent_id plan.status in
-                        Lwt.return (Stdlib.Ok tx.ou)
+                        Lwt.return (Stdlib.Ok fee)
                   end
               end
           end
@@ -2629,7 +2775,8 @@ let std_value ctx prior active =
   | Rule_graph.Active -> active
 
 let set_fold_cfg ctx =
-  std_value ctx Set_fold.standard Set_fold.participating
+  std_value ctx Set_fold.standard
+    (Option.fold ~none:Set_fold.participating ~some:(fun (terms : Set_terms.t) -> terms.fold) ctx.terms)
 
 let set_fold_start ctx =
   std_value ctx ctx.start ctx.profile_start
@@ -2639,7 +2786,7 @@ let next_set_fold ~backend ~env ctx state =
   let cfg = set_fold_cfg ctx in
   let* prepared = match backend.fold_parent with
     | None -> Ok None | Some value -> Result.map Option.some value in
-  let* next, reason, changed = Set_fold.advance ?prepared
+  let* next, reason, changed = Set_fold.advance ?rules:backend.rules ?prepared
     ~cap_mode:ctx.cap_mode ~marks:(ctx.duty_marks = Rule_graph.Active)
     cfg ~chain_id:env.chain_id ~start:(set_fold_start ctx)
     ~at:(Int64.of_int env.epoch_id) ~parent:ctx.parent state in
@@ -2680,33 +2827,15 @@ let apply_set_fold ~backend ~env =
         else Lwt.return_unit
     end
 
-let current_voting_set ~backend ~(env : env) =
-  let module C = Octra_consensus.C_types in
-  let ( let* ) = Result.bind in
-  match backend.voting_set with
-  | None -> Error "epoch voting set is missing"
-  | Some (epoch, _) when epoch <> env.epoch_id -> Error "epoch voting set height differs"
-  | Some (_, set) ->
-    let* set = C.structural_validator_set_for_epoch
-      ~chain_id:env.chain_id ~epoch_id:(Int64.of_int env.epoch_id) set
-      |> Result.map_error C.set_error_message in
-    let members = List.map (fun member ->
-      member.C.address, Base64.encode_exn member.pubkey) set.C.validators
-      |> List.sort compare in
-    if members <> List.sort compare env.validator_pubkeys
-       || List.map fst members <> List.sort String.compare env.validator_addrs then
-      Error "epoch voting set members differ"
-    else Ok set
-
-let validator_promotion ~chain_id ~epoch_id ~active update =
+let validator_promotion ?policy ~chain_id ~epoch_id ~active update =
   let module C = Octra_consensus.C_types in
   let ( let* ) = Result.bind in
   let* pending = Validator_set_update.validator_set update in
   match update.Validator_set_update.eviction with
   | Some _ ->
-    let* () = Validator_set_update.check_set_at ~chain_id ~epoch_id update in
+    let* () = Validator_set_update.check_set_at ?policy ~chain_id ~epoch_id update in
     Ok (C.Pending_set pending)
-  | None -> C.pending_set_for_epoch ~chain_id ~epoch_id ~active pending
+  | None -> C.pending_set_for_epoch ?policy ~chain_id ~epoch_id ~active pending
     |> Result.map_error C.set_error_message
 
 let fold_set ~cfg ~mode ~source ~active state =
@@ -2718,7 +2847,7 @@ let fold_set ~cfg ~mode ~source ~active state =
 
 let snapshot_parameters ctx (policy : Validator_policy.active) ~active state =
   let cfg = set_fold_cfg ctx in
-  let max_validators, incumbents = match ctx.seat_mode with
+  let limit, incumbents = match ctx.seat_mode with
     | Rule_graph.Prior -> cfg.max_members, []
     | Rule_graph.Active ->
       match Set_fold.seats state with
@@ -2726,12 +2855,18 @@ let snapshot_parameters ctx (policy : Validator_policy.active) ~active state =
         | Rule_graph.Prior -> seats, active
         | Rule_graph.Active -> cfg.max_members, [])
       | None -> failwith "validator seat limit is missing" in
+  let max_validators = std_value ctx limit (Option.fold ~none:limit ~some:(fun (terms : Set_terms.t) -> min limit terms.max_validators) ctx.terms) in
   let activation_delay = std_value ctx policy.Validator_policy.parameters.activation_delay cfg.delay in
   {policy.parameters with Validator_entry.max_validators; activation_delay}, incumbents
 
+let bond_floor (backend : backend) (policy : Validator_policy.active) =
+  match backend.rules with
+  | Some graph when Rule_graph.has_table graph -> Validator_policy.min_bond_at graph
+  | _ -> fun _ -> policy.parameters.min_bond
+
 let check_registry_change ?fold ~backend ~(env : env) (policy : Validator_policy.active) ~before ~after () =
   let open Lwt.Syntax in
-  if Rule_graph.seatless_at ~chain_id:env.chain_id ~epoch:env.epoch_id <> Rule_graph.Active then
+  if membership_mode backend env <> Rule_graph.Active then
     Lwt.return_ok ()
   else
     let ctx = fold_at backend env.epoch_id in
@@ -2745,7 +2880,8 @@ let check_registry_change ?fold ~backend ~(env : env) (policy : Validator_policy
     let pending_addresses = match pending with
       | Ok (Some update) -> List.map (fun (member : Validator_set_update.validator_entry) -> member.address) update.validators
       | Ok None | Error _ -> [] in
-    let* penalized = validator_penalties ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id ~epoch_id:env.epoch_id
+    let* opening = Reward_origin.entry_roster `Applied backend.rules (Store_irmin.get_meta backend.store) ~epoch:env.epoch_id in
+    let* penalized = validator_penalties ?rules:backend.rules ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id ~epoch_id:env.epoch_id
       (pending_addresses @ List.map (fun (entry : Validator_entry.entry) -> entry.address) entries) in
     Lwt.return (let ( let* ) = Result.bind in
       let* base = stored in
@@ -2769,7 +2905,8 @@ let check_registry_change ?fold ~backend ~(env : env) (policy : Validator_policy
         | Some update when update.weighted && not (List.exists
             (fun (member : Validator_set_update.validator_entry) -> List.mem member.address penalized) update.validators) ->
           let source = Int64.max at update.activate_epoch in
-          validator_promotion ~chain_id:env.chain_id ~epoch_id:source ~active:(Some active) update
+          validator_promotion ?policy:(Validator_policy.voting backend.rules ~chain_id:env.chain_id)
+            ~chain_id:env.chain_id ~epoch_id:source ~active:(Some active) update
           |> Result.map (function
             | Octra_consensus.C_types.Active_set set
             | Octra_consensus.C_types.Pending_set set ->
@@ -2789,7 +2926,16 @@ let check_registry_change ?fold ~backend ~(env : env) (policy : Validator_policy
           (Validator_registry.entries registry) folded in
         let entries = List.filter (fun (entry : Validator_entry.entry) ->
           not (List.mem entry.address penalized)) entries in
-        Validator_entry.select_members ~incumbents parameters ~source_epoch:source entries in
+        let selected = Validator_entry.select_members ~floor:(bond_floor backend policy) ~incumbents parameters
+          ~source_epoch:source entries in
+        match opening, promotion with
+        | Some founders, None ->
+          (match Reward_wait.allot founders selected with
+          | Some funded -> funded
+          | None -> List.map (fun (v, weight) ->
+            Validator_entry.{address = v.Octra_consensus.C_types.address; pubkey = v.pubkey; weight})
+            (Octra_consensus.C_types.weights_of_set active))
+        | _ -> selected in
       let* state = advance state in
       let* next = advance next in
       Validator_entry.check_weight_change ~before:(select before state) ~after:(select after next))
@@ -2804,7 +2950,7 @@ let remember_validator_penalty ~backend ~address ~id =
 
 let remember_validator_penalties ~backend ~(env : env) registry =
   let open Lwt.Syntax in
-  if Rule_graph.seatless_at ~chain_id:env.chain_id ~epoch:env.epoch_id <> Rule_graph.Active then
+  if membership_mode backend env <> Rule_graph.Active then
     Lwt.return_unit
   else
     let key = "validator_penalty_epoch" in
@@ -2824,7 +2970,7 @@ let remember_validator_penalties ~backend ~(env : env) registry =
 
 let prepare_validator_penalties ~backend ~(env : env) =
   let open Lwt.Syntax in
-  if Rule_graph.seatless_at ~chain_id:env.chain_id ~epoch:env.epoch_id <> Rule_graph.Active then
+  if membership_mode backend env <> Rule_graph.Active then
     Lwt.return_unit
   else
     let* registry = load_validator_registry backend in
@@ -2838,9 +2984,23 @@ let ensure_validator_escrow backend =
   else
     backend.ops.add_account Validator_registry.escrow_address Z.zero
 
+let enrollment_policy (backend : backend) (env : env) =
+  match Validator_policy.at backend.rules ~chain_id:env.chain_id ~epoch:env.epoch_id backend.validator_policy with
+  | Ok policy -> policy
+  | Error reason -> invalid_arg reason
+
+let exit_terms ~(backend : backend) ~(env : env) (policy : Validator_policy.active) entry =
+  match Option.bind entry (fun (entry : Validator_entry.entry) -> entry.exit_epoch) with
+  | None -> policy
+  | Some at ->
+    match Validator_policy.at backend.rules ~chain_id:env.chain_id ~epoch:(Int64.to_int at) backend.validator_policy with
+    | Ok (Validator_policy.Bonded value) -> value
+    | Ok Validator_policy.Inactive -> policy
+    | Error reason -> invalid_arg reason
+
 let process_validator_bond_tx ~backend ~env tx =
   let open Lwt.Syntax in
-  match backend.validator_policy with
+  match enrollment_policy backend env with
   | Validator_policy.Inactive ->
     Lwt.return
       (Stdlib.Error
@@ -2855,7 +3015,11 @@ let process_validator_bond_tx ~backend ~env tx =
       | Error error ->
         Lwt.return (Stdlib.Error ("malformed_transaction", error))
       | Ok payload ->
-        let* penalized = validator_penalties ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id
+        let* opening = Reward_origin.entry_roster `Parent backend.rules (Store_irmin.get_meta backend.store) ~epoch:env.epoch_id in
+        match Option.fold ~none:(Ok ()) ~some:(fun set -> Reward_wait.bond_member set tx payload) opening with
+        | Error why -> Lwt.return_error ("validator_bond_rejected", why)
+        | Ok () ->
+        let* penalized = validator_penalties ?rules:backend.rules ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id
           ~epoch_id:env.epoch_id [tx.from] in
         if penalized <> [] then
           Lwt.return (Stdlib.Error ("validator_bond_rejected", "validator was disqualified by evidence"))
@@ -2890,13 +3054,12 @@ let process_validator_bond_tx ~backend ~env tx =
                 match checked with
                 | Error error -> Lwt.return (Stdlib.Error ("validator_bond_rejected", error))
                 | Ok () ->
-                let debit = Z.add tx.amount tx.ou in
                 begin
-                  match backend.ops.debit tx.from debit tx.nonce with
+                  match pay ~amount:tx.amount ~backend tx with
                   | Error error ->
                     Lwt.return
                       (Stdlib.Error ("insufficient_balance", error))
-                  | Ok () ->
+                  | Ok fee ->
                     begin
                       match ensure_validator_escrow backend with
                       | Error error ->
@@ -2915,7 +3078,7 @@ let process_validator_bond_tx ~backend ~env tx =
                                  ("validator_escrow_rejected", error))
                           | Ok () ->
                             let* () = save_validator_registry backend next in
-                            Lwt.return (Stdlib.Ok tx.ou)
+                            Lwt.return (Stdlib.Ok fee)
                         end
                     end
                 end
@@ -2924,7 +3087,7 @@ let process_validator_bond_tx ~backend ~env tx =
 
 let process_validator_exit_tx ~backend ~env tx =
   let open Lwt.Syntax in
-  match backend.validator_policy with
+  match enrollment_policy backend env with
   | Validator_policy.Inactive ->
     Lwt.return
       (Stdlib.Error
@@ -2962,20 +3125,20 @@ let process_validator_exit_tx ~backend ~env tx =
               | Error error -> Lwt.return (Stdlib.Error ("validator_exit_rejected", error))
               | Ok () ->
               begin
-                match backend.ops.debit tx.from tx.ou tx.nonce with
+                match pay ~backend tx with
                 | Error error ->
                   Lwt.return
                     (Stdlib.Error ("insufficient_balance", error))
-                | Ok () ->
+                | Ok fee ->
                   let* () = save_validator_registry backend next in
-                  Lwt.return (Stdlib.Ok tx.ou)
+                  Lwt.return (Stdlib.Ok fee)
               end
           end
       end
 
 let process_validator_withdraw_tx ~backend ~env tx =
   let open Lwt.Syntax in
-  match backend.validator_policy with
+  match enrollment_policy backend env with
   | Validator_policy.Inactive ->
     Lwt.return
       (Stdlib.Error
@@ -3002,7 +3165,8 @@ let process_validator_withdraw_tx ~backend ~env tx =
           begin
             match
               Validator_registry.withdraw
-                (Validator_policy.exit_parameters ctx.exit_mode policy.parameters)
+                (Validator_policy.withdraw_parameters ctx.exit_mode
+                   (exit_terms ~backend ~env policy (Validator_registry.find tx.from registry)))
                 ~current_epoch:(Int64.of_int env.epoch_id)
                 ~active_addresses
                 ~address:tx.from
@@ -3013,11 +3177,11 @@ let process_validator_withdraw_tx ~backend ~env tx =
                 (Stdlib.Error ("validator_withdraw_rejected", error))
             | Ok (next, amount) ->
               begin
-                match backend.ops.debit tx.from tx.ou tx.nonce with
+                match pay ~backend tx with
                 | Error error ->
                   Lwt.return
                     (Stdlib.Error ("insufficient_balance", error))
-                | Ok () ->
+                | Ok fee ->
                   begin
                     match
                       backend.ops.debit_amount_only
@@ -3036,26 +3200,29 @@ let process_validator_withdraw_tx ~backend ~env tx =
                                ("validator_withdraw_rejected", error))
                         | Ok () ->
                           let* () = save_validator_registry backend next in
-                          Lwt.return (Stdlib.Ok tx.ou)
+                          Lwt.return (Stdlib.Ok fee)
                       end
                   end
               end
           end
       end
 
-let parse_nonnegative_meta label = function
+let parse_nonnegative_meta ~exact label = function
   | None -> Error (label ^ " is unavailable")
   | Some raw ->
     begin
       try
         let value = Z.of_string raw in
         if Z.sign value < 0 then Error (label ^ " is negative")
+        else if exact && Z.to_string value <> raw then Error ("invalid " ^ label)
         else Ok value
       with _ ->
         Error ("invalid " ^ label)
     end
 
-let load_slash_supply backend =
+type slash_supply = { counted : Z.t option; available : Z.t; sink : string; prior : Z.t }
+
+let load_slash_supply backend ~epoch registry =
   let open Lwt.Syntax in
   let* total =
     Store_irmin.get_meta backend.store "total_supply"
@@ -3068,10 +3235,36 @@ let load_slash_supply backend =
       backend.store
       Emission_schedule.retired_key
   in
-  match
-    parse_nonnegative_meta "total supply" total,
-    parse_nonnegative_meta "emission remaining" remaining,
-    parse_nonnegative_meta "retired supply" retired
+  let timed = Option.is_some backend.reward_policy in
+  let sink = if timed then
+      if retired = None || retired = Some "0" then Ok Z.zero
+      else Error "reward epoch requires supply migration"
+    else parse_nonnegative_meta ~exact:false "retired supply" retired in
+  match Opening_funds.basis backend.rules with
+  | Some (Opening_funds.Fees_and_bonds, origin) ->
+    let read = Store_irmin.get_meta backend.store in
+    let* saved = read Opening_funds.origin in
+    let* cash = read Reward_payout.money_key in
+    let* cursor = read Reward_epoch.epoch_key in
+    let held = Option.fold ~none:Z.zero ~some:(fun a -> a.Ledger_types.balance)
+      (backend.ops.find_opt Validator_registry.escrow_address) in
+    let bonded = List.fold_left (fun sum (row : Validator_entry.entry) -> Z.add sum row.bond)
+      Z.zero (Validator_registry.entries registry) in
+    Lwt.return (let ( let* ) = Result.bind in
+      let* policy = Option.to_result ~none:"bond retirement requires the reward profile" backend.reward_policy in
+      let* _ = sink in
+      let* bytes = Option.to_result ~none:"bond retirement reward state missing" cash in
+      let* money = Reward_cycle.decode ~origin policy bytes in
+      let* room = parse_nonnegative_meta ~exact:true "emission remaining" remaining in
+      if total <> None || saved <> Some origin || cursor <> Some (Int64.to_string (Int64.pred epoch))
+        || Z.gt room Denomination.max_supply || room <> Z.add money.remaining (Validator_registry.burned_at registry ~epoch)
+      then Error "bond retirement reserve differs"
+      else if Z.lt held bonded then Error "bond retirement escrow is below registry"
+      else Ok {counted = None; available = Z.sub Denomination.max_supply room; sink = "emission_remaining"; prior = room})
+  | _ -> match
+    parse_nonnegative_meta ~exact:timed "total supply" total,
+    parse_nonnegative_meta ~exact:timed "emission remaining" remaining,
+    sink
   with
   | Ok total, Ok remaining, Ok retired ->
     if
@@ -3079,7 +3272,9 @@ let load_slash_supply backend =
         (Z.add total (Z.add remaining retired))
         Denomination.max_supply
     then
-      Lwt.return (Ok (total, retired))
+      let key, value = if timed then "emission_remaining", remaining
+        else Emission_schedule.retired_key, retired in
+      Lwt.return (Ok {counted = Some total; available = total; sink = key; prior = value})
     else
       Lwt.return (Error "validator slash supply envelope mismatch")
   | Error error, _, _
@@ -3087,18 +3282,18 @@ let load_slash_supply backend =
   | _, _, Error error -> Lwt.return (Error error)
 
 let check_evidence_set ~backend ~(env : env) registry =
-  if Rule_graph.seatless_at ~chain_id:env.chain_id ~epoch:env.epoch_id <> Rule_graph.Active then Ok ()
+  if membership_mode backend env <> Rule_graph.Active then Ok ()
   else
     let ( let* ) = Result.bind in
     let* current = current_voting_set ~backend ~env in
-    let* offenders = Validator_set_update.eviction_offenders
-      ~chain_id:env.chain_id ~epoch:env.epoch_id ~registry ~current in
+    let* offenders = Validator_set_update.offenders_at (membership_mode backend env)
+      ~epoch:env.epoch_id ~registry ~current in
     if offenders = [] then Ok ()
     else Octra_consensus.C_types.plan_eviction ~offenders current |> Result.map (fun _ -> ())
 
 let process_validator_evidence_tx ~backend ~env tx =
   let open Lwt.Syntax in
-  match backend.validator_policy with
+  match enrollment_policy backend env with
   | Validator_policy.Inactive ->
     Lwt.return
       (Stdlib.Error
@@ -3106,7 +3301,6 @@ let process_validator_evidence_tx ~backend ~env tx =
   | Validator_policy.Bonded policy ->
     let current_epoch = Int64.of_int env.epoch_id in
     let ctx = fold_at backend env.epoch_id in
-    let evidence_epochs = Validator_policy.evidence_age ctx.exit_mode policy.evidence_epochs in
     if env.epoch_id < policy.activation_epoch then
       Lwt.return
         (Stdlib.Error
@@ -3136,6 +3330,8 @@ let process_validator_evidence_tx ~backend ~env tx =
                      ("validator_evidence_rejected",
                       "validator bond not found"))
               | Some entry ->
+                let evidence_epochs = Validator_policy.evidence_window ctx.exit_mode
+                  (exit_terms ~backend ~env policy (Some entry)) in
                 begin
                   match
                     Validator_evidence.verify
@@ -3157,15 +3353,14 @@ let process_validator_evidence_tx ~backend ~env tx =
                     begin
                       let checked =
                         let ( let* ) = Result.bind in
-                        let active = Rule_graph.seatless_at
-                          ~chain_id:env.chain_id ~epoch:env.epoch_id = Rule_graph.Active in
+                        let active = membership_mode backend env = Rule_graph.Active in
                         let* retain_offenders = if not active then Ok []
                           else current_voting_set ~backend ~env |> Result.map (fun (set : Octra_consensus.C_types.validator_set) ->
                             List.map (fun member -> member.Octra_consensus.C_types.address) set.validators) in
                         let* next, amount = Validator_registry.apply_slash
                           ~retain_rewards:active ~retain_offenders
                           ~current_epoch
-                          ~evidence_epochs
+                          ~evidence_epochs:(Validator_policy.evidence_window ctx.exit_mode policy)
                           evidence
                           registry in
                         let* () = check_evidence_set ~backend ~env next in
@@ -3176,32 +3371,40 @@ let process_validator_evidence_tx ~backend ~env tx =
                           (Stdlib.Error
                              ("validator_evidence_rejected", error))
                       | Ok (next, amount) ->
-                        let* supply = load_slash_supply backend in
+                        let* cut = match backend.reward_policy with
+                          | None -> Lwt.return_ok None
+                          | Some _ ->
+                            begin match Reward_cut.make evidence ~epoch:current_epoch ~epoch_ts:env.epoch_ts with
+                            | Error reason -> Lwt.return_error reason
+                            | Ok cut ->
+                              let records = List.filter (fun row -> row.Validator_registry.offender = tx.to_)
+                                (Validator_registry.slashes registry) in
+                              Reward_cut.prepare ~read:(Store_irmin.get_meta backend.store) ~records cut
+                            end in
+                        let* supply = match cut with
+                          | Error reason -> Lwt.return_error reason
+                          | Ok cut -> Lwt.map (Result.map (fun supply -> supply, cut))
+                            (load_slash_supply backend ~epoch:current_epoch registry) in
                         begin
                           match supply with
                           | Error error ->
                             Lwt.return
                               (Stdlib.Error
                                  ("validator_evidence_rejected", error))
-                          | Ok (total, retired) ->
-                            if Z.lt total amount then
+                          | Ok (supply, cut) ->
+                            if Z.lt supply.available amount then
                               Lwt.return
                                 (Stdlib.Error
                                    ("validator_evidence_rejected",
                                     "validator slash exceeds total supply"))
                             else
                               begin
-                                match
-                                  backend.ops.debit
-                                    tx.from
-                                    tx.ou
-                                    tx.nonce
-                                with
+                                match pay ~backend tx with
                                 | Error error ->
                                   Lwt.return
                                     (Stdlib.Error
                                        ("insufficient_balance", error))
-                                | Ok () ->
+                                | Ok fee ->
                                   begin
                                     match
                                       backend.ops.debit_amount_only
@@ -3214,29 +3417,24 @@ let process_validator_evidence_tx ~backend ~env tx =
                                            ("validator_escrow_rejected",
                                             error))
                                     | Ok () ->
-                                      let next_total =
-                                        Z.sub total amount
-                                      in
-                                      let next_retired =
-                                        Z.add retired amount
-                                      in
                                       let* () =
                                         save_validator_registry
                                           backend
                                           next
                                       in
-                                      let* () = if Rule_graph.seatless_at ~chain_id:env.chain_id
-                                          ~epoch:env.epoch_id <> Rule_graph.Active then Lwt.return_unit
+                                      let* () = match cut with
+                                        | None -> Lwt.return_unit
+                                        | Some cut -> backend.set_meta (Reward_cut.key tx.to_) (Reward_cut.encode cut) in
+                                      let* () = if Option.is_none backend.reward_policy
+                                          && membership_mode backend env <> Rule_graph.Active then Lwt.return_unit
                                         else remember_validator_penalty ~backend ~address:evidence.offender ~id:evidence.id in
+                                      let* () = match supply.counted with
+                                        | None -> Lwt.return_unit
+                                        | Some total -> backend.set_meta "total_supply" (Z.to_string (Z.sub total amount)) in
                                       let* () =
                                         backend.set_meta
-                                          "total_supply"
-                                          (Z.to_string next_total)
-                                      in
-                                      let* () =
-                                        backend.set_meta
-                                          Emission_schedule.retired_key
-                                          (Z.to_string next_retired)
+                                          supply.sink
+                                          (Z.to_string (Z.add supply.prior amount))
                                       in
                                       Octra_log.warn
                                         "validator"
@@ -3246,7 +3444,7 @@ let process_validator_evidence_tx ~backend ~env tx =
                                         evidence.evidence_epoch
                                         current_epoch
                                         (Z.to_string amount);
-                                      Lwt.return (Stdlib.Ok tx.ou)
+                                      Lwt.return (Stdlib.Ok fee)
                                   end
                               end
                         end
@@ -3394,7 +3592,7 @@ let update_ready_fold ~backend ~env ~head_epoch ~address proof =
                 && Option.fold ~none:false ~some:(fun (final : Set_fold.final) -> final.round <> None)
                   (Set_fold.find_final proof.vote.epoch_id state) then
               Lwt.return_error "validator duty commit replaced by marks"
-            else Lwt.return (Set_fold.apply_proof
+            else Lwt.return (Set_fold.apply_proof ?rules:backend.rules
               ~cap_mode:ctx.cap_mode
               cfg
               ~chain_id:env.chain_id
@@ -3426,10 +3624,17 @@ let ready_mark ~cfg ~mode ~start ~source ~address ~prior ~marked fold =
     marked
   | Rule_graph.Active, Some _ -> prior
 
+let ready_effect ~(backend : backend) writes =
+  let open Lwt.Syntax in
+  if not (Fee_state.full_book backend.prices) then Lwt.return_ok () else
+  let+ stored = Lwt_list.map_s (fun (key, next) ->
+    Lwt.map (fun raw -> raw, next) (Store_irmin.get_meta backend.store key)) writes in
+  Ready_effect.check stored
+
 let process_bonded_validator_ready_tx ~backend ~env ~ctx ~policy tx
     (ready : Validator_registry.ready_payload) =
   let open Lwt.Syntax in
-  let* penalized = validator_penalties ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id ~epoch_id:env.epoch_id [tx.Transaction.from] in
+  let* penalized = validator_penalties ?rules:backend.rules ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id ~epoch_id:env.epoch_id [tx.Transaction.from] in
   if penalized <> [] then
     Lwt.return (Stdlib.Error ("validator_ready_rejected", "validator was disqualified by evidence"))
   else
@@ -3522,18 +3727,24 @@ let process_bonded_validator_ready_tx ~backend ~env ~ctx ~policy tx
                         begin match checked with
                         | Error error -> Lwt.return (Stdlib.Error ("validator_ready_rejected", error))
                         | Ok () ->
-                          match backend.ops.debit tx.from tx.ou tx.nonce with
+                          let writes = (Validator_registry.meta_key, Validator_registry.to_string next)
+                            :: Option.fold ~none:[] ~some:(fun state -> [Set_fold.meta_key, Set_fold.to_string state]) fold in
+                          let* effect = ready_effect ~backend writes in
+                          match effect with
+                          | Error error -> Lwt.return (Stdlib.Error ("validator_ready_rejected", error))
+                          | Ok () ->
+                          match pay ~backend tx with
                           | Error error ->
                             Lwt.return
                               (Stdlib.Error ("insufficient_balance", error))
-                          | Ok () ->
+                          | Ok fee ->
                             let* () = save_validator_registry backend next in
                             let* () =
                               match fold with
                               | None -> Lwt.return_unit
                               | Some state -> save_set_fold backend state
                             in
-                            Lwt.return (Stdlib.Ok tx.ou)
+                            Lwt.return (Stdlib.Ok fee)
                         end
                     end
                 end
@@ -3600,28 +3811,146 @@ let process_legacy_validator_ready_tx ~backend ~env tx =
             Lwt.return
               (Stdlib.Error ("validator_ready_rejected", error))
           | Ok () ->
-            match backend.ops.debit tx.from tx.ou tx.nonce with
+            let key =
+              Validator_set_update.ready_meta_key
+                ~fingerprint:update.Validator_set_update.fingerprint
+                ~address:tx.from
+            in
+            let value = Validator_set_update.ready_ext_to_string ready_ext in
+            let* effect = ready_effect ~backend [key, value] in
+            match effect with
+            | Error error -> Lwt.return (Stdlib.Error ("validator_ready_rejected", error))
+            | Ok () ->
+            match pay ~backend tx with
             | Error error ->
               Lwt.return (Stdlib.Error ("insufficient_balance", error))
-            | Ok () ->
-              let key =
-                Validator_set_update.ready_meta_key
-                  ~fingerprint:update.Validator_set_update.fingerprint
-                  ~address:tx.from
-              in
-              let* () =
-                backend.set_meta
-                  key
-                  (Validator_set_update.ready_ext_to_string ready_ext)
-              in
-              Lwt.return (Stdlib.Ok tx.ou)
+            | Ok fee ->
+              let* () = backend.set_meta key value in
+              Lwt.return (Stdlib.Ok fee)
+
+let pin_reward_roots ~backend ~env txs =
+  if Option.is_none backend.reward_ready || not (Reward_roots.assigned backend.rules env.chain_id) then Lwt.return_ok env
+  else
+    let open Lwt_result.Syntax in
+    let read = Option.value env.ready_state_root_at ~default:(fun _ -> Lwt.return_none) in
+    let+ read = Reward_roots.prepare ?rules:backend.rules ~epoch:(Int64.of_int env.epoch_id) ~parent:env.prev_state_root ~read txs in
+    {env with ready_state_root_at = Some read}
+
+let process_reward_ready ~context ~backend ~env tx =
+  let open Lwt.Syntax in
+  let reject reason = Lwt.return_error ("validator_ready_rejected", reason) in
+  let epoch = Int64.of_int env.epoch_id in
+  let signed = Result.bind (Tx_signature.assigned backend.rules ~chain_id:env.chain_id ~epoch)
+    (fun signing -> Result.bind (Fee_state.threshold backend.prices tx)
+      (fun least -> Reward_ready.check_envelope ~context ~chain_id:env.chain_id ~signing ~least tx)) in
+  let read = Reward_assignment.in_block backend.store
+    ~clock:context.Reward_ready.clock ~epoch:env.epoch_id ~epoch_ts:env.epoch_ts in
+  let lookup slot = Reward_ready.lookup (fun () -> read ~slot) in
+  let* state = match signed with
+    | Error _ as error -> Lwt.return error
+    | Ok () ->
+      let* stored = Store_irmin.get_meta backend.store Reward_ready.meta_key in
+      Reward_ready.load_using ~lookup context stored in
+  match state with
+  | Error reason -> reject reason
+  | Ok state ->
+    let* checked = if Reward_close.is_close tx.Transaction.message then begin
+      let* raw = Store_irmin.get_meta backend.store Reward_close.meta_key in
+      let result =
+        let ( let* ) = Result.bind in
+        let authority = Option.bind backend.closing (fun closing -> closing.authority) in
+        let* votes = Reward_close.load ?authority state raw in
+        let* votes = Reward_close.check ?authority ~epoch_ts:env.epoch_ts ~state ~votes tx in
+        Ok (Reward_time.clock_set state authority, Reward_close.meta_key, Reward_close.save votes) in
+      Lwt.return result
+    end else match Reward_ready.decode tx.message with
+    | Error reason -> Lwt.return_error reason
+    | Ok mark ->
+    let* root =
+      if Reward_roots.assigned backend.rules env.chain_id then
+        (match Reward_roots.resolve ?rules:backend.rules ~epoch ~parent:env.prev_state_root mark.head.height with
+         | `Outside -> Lwt.return_none
+         | `Root root -> Lwt.return_some root
+         | `Read at -> Option.fold ~none:Lwt.return_none ~some:(fun read -> read at) env.ready_state_root_at)
+      else if mark.head.height < 0L || mark.head.height >= Int64.of_int env.epoch_id then Lwt.return_none
+      else if mark.head.height = Int64.pred (Int64.of_int env.epoch_id) then
+        Lwt.return_some env.prev_state_root
+      else match env.ready_state_root_at with
+        | Some read -> read (Int64.to_int mark.head.height)
+        | None -> Lwt.return_none in
+    match Reward_ready.check_head ~state ~epoch ~root:(Option.map normalize_ready_state_root root) mark with
+    | Error _ as error -> Lwt.return error
+    | Ok slot ->
+      let+ assigned = lookup slot in
+      let ( let* ) = Result.bind in
+      let* validators = assigned in
+      let* next = Reward_time.note_at ~validators state ~epoch_ts:env.epoch_ts ~window:mark.window ~head:mark.head
+        {signer = tx.from; bytes = mark.signature} in
+      Ok (validators, Reward_ready.meta_key, Reward_time.encode next) in
+    match checked with
+    | Error reason -> reject reason
+    | Ok (validators, key, value) ->
+      let* penalty = Store_irmin.get_meta backend.store (validator_penalty_key tx.from) in
+      if penalty <> None then reject "reward ready sender is excluded" else
+      let* registry = load_validator_registry backend in
+      match registry with
+      | Error reason -> reject reason
+      | Ok registry ->
+        match Validator_registry.find tx.from registry with
+        | None -> reject "reward ready sender has no bond"
+        | Some entry when Z.sign entry.Validator_entry.bond <= 0
+            || Some entry.pubkey <> Octra_consensus.C_types.pubkey_of_addr validators tx.from
+            || List.exists (fun record -> record.Validator_registry.offender = tx.from)
+              (Validator_registry.slashes registry) -> reject "reward ready bond is not eligible"
+        | Some entry ->
+          let bonded = List.fold_left (fun total item -> Z.add total item.Validator_entry.bond)
+            Z.zero (Validator_registry.entries registry) in
+          let escrow = Option.fold ~none:Z.zero
+            ~some:(fun account -> account.Ledger_types.balance)
+            (backend.ops.find_opt Validator_registry.escrow_address) in
+          let weight = Octra_consensus.C_types.weight_of_addr validators tx.from in
+          if Z.lt escrow bonded || Option.fold ~none:true ~some:(Z.lt entry.bond) weight then
+            reject "reward ready escrow is insufficient"
+          else
+          let* effect = ready_effect ~backend [key, value] in
+          match effect with
+          | Error reason -> reject reason
+          | Ok () ->
+          match pay ~backend tx with
+          | Error reason -> reject reason
+          | Ok fee ->
+            let* () = backend.set_meta key value in
+            Lwt.return_ok fee
 
 let process_validator_ready_tx ~backend ~env tx =
+  match backend.reward_ready with
+  | Some context when Tx_payload.bonded_message ~chain_id:env.chain_id ~cfg:(Set_terms.duty backend.rules ~epoch:env.epoch_id)
+      ~marks:(Rule_graph.paid_marks (Option.bind backend.rules (fun graph ->
+        if Rule_graph.chain_id graph = env.chain_id then Some (graph, Int64.of_int env.epoch_id) else None)))
+      tx.Transaction.message ->
+    begin match enrollment_policy backend env with
+    | Validator_policy.Inactive ->
+      Lwt.return_error ("validator_ready_rejected", "bonded validator policy is inactive")
+    | Validator_policy.Bonded policy ->
+      let checked =
+        let ( let* ) = Result.bind in
+        let* signing = Tx_signature.assigned backend.rules ~chain_id:env.chain_id ~epoch:(Int64.of_int env.epoch_id) in
+        let* least = Fee_state.threshold backend.prices tx in
+        let* () = Reward_ready.check_envelope ~context ~chain_id:env.chain_id ~signing ~least tx in
+        Validator_registry.ready_payload_of_message tx.message in
+      match checked with
+      | Error reason -> Lwt.return_error ("validator_ready_rejected", reason)
+      | Ok ready ->
+        let ctx = fold_at backend env.epoch_id in
+        process_bonded_validator_ready_tx ~backend ~env ~ctx ~policy tx ready
+    end
+  | Some context -> process_reward_ready ~context ~backend ~env tx
+  | None ->
   if Z.sign tx.Transaction.amount <> 0 then
     Lwt.return
       (Stdlib.Error ("validator_ready_rejected", "amount must be zero"))
   else
-    match backend.validator_policy with
+    match enrollment_policy backend env with
     | Validator_policy.Inactive ->
       process_legacy_validator_ready_tx ~backend ~env tx
     | Validator_policy.Bonded policy ->
@@ -3649,6 +3978,9 @@ let process_circle_operation_tx
     ?expected_transition_hash
     ~(backend : backend) ~(current_epoch : int) (tx : Transaction.t) =
   let open Transaction in
+  match Tx_envelope.circle_write backend.rules ~epoch:current_epoch tx with
+  | Error error -> Lwt.return_error error
+  | Ok () ->
   match tx.op_type with
   | CircleDeploy ->
     process_circle_deploy_tx ~wasm_profile ~inspect_mode
@@ -3656,7 +3988,7 @@ let process_circle_operation_tx
       ~calls:((fold_at backend current_epoch).proof_exec = Rule_graph.Active)
       ~float_mode:(fold_at backend current_epoch).wasm_float ~backend tx
   | CircleProgramUpdate ->
-    process_circle_program_update_tx ~wasm_profile ~inspect_mode
+    process_circle_program_update_tx ~epoch:current_epoch ~wasm_profile ~inspect_mode
       ~table_mode:(fold_at backend current_epoch).proof_key
       ~calls:((fold_at backend current_epoch).proof_exec = Rule_graph.Active)
       ~float_mode:(fold_at backend current_epoch).wasm_float ~backend tx
@@ -3717,15 +4049,17 @@ let apply_compute_tx ?(inputs = false) ~(backend : backend) ~(env : env) (tx : T
   let save deposit =
     Store_irmin.write backend.store (Funding.deposit_path deposit.Funding.request_id)
       (Funding.encode_deposit deposit) in
+  let charge = Result.bind (Fee_state.threshold backend.prices tx) (fun least ->
+    if Z.lt tx.ou least then Error "compute fee is insufficient"
+    else Result.map (fun (due : Fee_policy.due) -> due.charge) (Fee_state.due backend.prices tx)) in
   if tx.to_ <> Funding.escrow || tx.from = Funding.escrow
-      || tx.encrypted_data <> None || Z.sign tx.ou < 0
-      || Z.lt tx.ou (Transaction.ou_cost tx) then
+      || tx.encrypted_data <> None || Z.sign tx.ou < 0 || Result.is_error charge then
     refused "compute transaction envelope differs"
   else match tx.op_type, tx.message with
   | Transaction.ComputeSettle, Some raw when Z.equal tx.amount Z.zero ->
     let payer = backend.ops.find_opt tx.from in
     if Option.fold ~none:true ~some:(fun (account : Ledger.account) ->
-        Z.lt account.balance tx.ou || tx.nonce <> account.nonce + 1) payer then
+        Result.fold ~ok:(Z.lt account.balance) ~error:(fun _ -> true) charge || tx.nonce <> account.nonce + 1) payer then
       refused "compute payment payer balance or nonce differs"
     else (match backend.compute with
     | None -> Lwt.fail (Exec_resource.Unavailable Exec_resource.Host)
@@ -3781,9 +4115,9 @@ let apply_compute_tx ?(inputs = false) ~(backend : backend) ~(env : env) (tx : T
           let funds = match backend.ops.find_opt Funding.escrow with
             | None -> Z.zero | Some account -> account.balance in
           if Z.lt funds amount then Lwt.fail_with "compute escrow balance missing"
-          else match backend.ops.debit tx.from tx.ou tx.nonce with
+          else match pay ~backend tx with
           | Error reason -> refused reason
-          | Ok () ->
+          | Ok fee ->
             required (backend.ops.debit_amount_only Funding.escrow amount);
             Chaos.inject "compute_pay_after_debit";
             let* () = Lwt_list.iter_s (fun (deposit, credits) ->
@@ -3793,7 +4127,7 @@ let apply_compute_tx ?(inputs = false) ~(backend : backend) ~(env : env) (tx : T
               let* () = save deposit in
               Chaos.inject "compute_pay_after_record";
               Lwt.return_unit) payments in
-            Lwt.return_ok tx.ou)
+            Lwt.return_ok fee)
   | Transaction.ComputeFund, Some raw ->
     (match Funding.decode_request raw with
     | Error reason -> refused reason
@@ -3821,16 +4155,16 @@ let apply_compute_tx ?(inputs = false) ~(backend : backend) ~(env : env) (tx : T
         | Error reason -> Lwt.fail_with ("compute deposit unreadable: " ^ reason)
         | Ok (Some _) -> refused "compute deposit exists"
         | Ok None ->
-          match backend.ops.debit tx.from (Z.add tx.amount tx.ou) tx.nonce with
+          match pay ~amount:tx.amount ~backend tx with
           | Error reason -> refused reason
-          | Ok () ->
+          | Ok fee ->
             Chaos.inject "compute_tx_after_debit";
             required (backend.ops.credit Funding.escrow tx.amount);
             let* () = save deposit in
             let* () = match input with None -> Lwt.return_unit
               | Some input -> Compute_input.commit backend.store deposit.request_id input in
             Chaos.inject "compute_tx_after_record";
-            Lwt.return_ok tx.ou))
+            Lwt.return_ok fee))
   | Transaction.ComputeReturn, Some raw when Z.equal tx.amount Z.zero ->
     let id = if String.length raw <> 64 then None else
       try Some Digestif.SHA256.(to_raw_string (of_hex raw)) with _ -> None in
@@ -3852,32 +4186,42 @@ let apply_compute_tx ?(inputs = false) ~(backend : backend) ~(env : env) (tx : T
           let funds = match backend.ops.find_opt Funding.escrow with
             | None -> Z.zero | Some account -> account.balance in
           if Z.lt funds amount then failwith "compute escrow balance missing";
-          match backend.ops.debit tx.from tx.ou tx.nonce with
+          match pay ~backend tx with
           | Error reason -> refused reason
-          | Ok () ->
+          | Ok fee ->
             Chaos.inject "compute_tx_after_debit";
             required (backend.ops.debit_amount_only Funding.escrow amount);
             required (backend.ops.credit tx.from amount);
             let* () = save deposit in
             let* () = if inputs then Compute_input.release backend.store id else Lwt.return_unit in
             Chaos.inject "compute_tx_after_record";
-            Lwt.return_ok tx.ou)
+            Lwt.return_ok fee)
   | _ -> refused "compute transaction body refused"
 
+let compute_gate backend (env : env) tx =
+  let ( let* ) = Result.bind in
+  let chain_id = env.chain_id and epoch = env.epoch_id in
+  let* table = Rule_graph.table_at ?rules:backend.rules ~chain_id (Int64.of_int epoch) in
+  let* mode, settle = match table with
+    | Some graph -> Tx_envelope.compute_modes graph ~epoch
+    | None -> Ok ((fold_at backend epoch).vm_bytes, Rule_graph.settle_at ~chain_id ~epoch) in
+  let* () = Tx_envelope.check_compute ~settle mode [tx] in
+  Ok mode
+
 let process_compute_tx ~(backend : backend) ~(env : env) tx =
-  let settle = Rule_graph.settle_at ~chain_id:env.chain_id ~epoch:env.epoch_id in
-  match Tx_envelope.check_compute ~settle (fold_at backend env.epoch_id).vm_bytes [tx] with
+  match compute_gate backend env tx with
   | Error reason -> Lwt.return_error ("compute_request_refused", reason)
-  | Ok () -> apply_compute_tx
-      ~inputs:((fold_at backend env.epoch_id).vm_bytes = Rule_graph.Active) ~backend ~env tx
+  | Ok mode -> apply_compute_tx ~inputs:(mode = Rule_graph.Active) ~backend ~env tx
 
 let apply_compute_effect ~backend ~env tx =
   let open Lwt.Syntax in
-  let fee = Transaction.ou_cost tx in
-  let ready = Z.geq tx.Transaction.ou fee && match backend.ops.find_opt tx.from with
-    | Some account -> account.nonce < max_int && tx.nonce = account.nonce + 1
-        && Z.geq account.balance tx.ou
-    | None -> false in
+  let charge = Result.bind (Fee_state.threshold backend.prices tx) (fun least ->
+    if Z.lt tx.Transaction.ou least then Error "compute fee is insufficient"
+    else Result.map (fun (due : Fee_policy.due) -> due.charge) (Fee_state.due backend.prices tx)) in
+  let ready = match backend.ops.find_opt tx.from, charge with
+    | Some account, Ok charge -> account.nonce < max_int && tx.nonce = account.nonce + 1
+        && Z.geq account.balance charge
+    | _ -> false in
   if not ready then Lwt.return_error ("compute_request_refused", "compute fee or nonce differs")
   else
     let* result = Tx_savepoint.run ~ledger:backend.ledger ~store:backend.store
@@ -3885,17 +4229,16 @@ let apply_compute_effect ~backend ~env tx =
     match result with
     | Ok fee -> Lwt.return_ok (Confirmed fee)
     | Error (error_type, reason) ->
-      match backend.ops.debit tx.from tx.ou tx.nonce with
+      match pay ~backend tx with
       | Error reason -> Lwt.return_error ("compute_request_refused", reason)
-      | Ok () -> Lwt.return_ok (Rejected_after_fee {fee = tx.ou; error_type; reason})
+      | Ok fee -> Lwt.return_ok (Rejected_after_fee {fee; error_type; reason})
 
 let process_compute_effect ~backend ~env tx =
-  let settle = Rule_graph.settle_at ~chain_id:env.chain_id ~epoch:env.epoch_id in
-  let mode = (fold_at backend env.epoch_id).vm_bytes in
-  match Tx_envelope.check_compute ~settle mode [tx] with
+  match compute_gate backend env tx with
   | Error reason -> Lwt.return_error ("compute_request_refused", reason)
-  | Ok () when mode = Rule_graph.Active -> apply_compute_effect ~backend ~env tx
-  | Ok () -> Lwt.map (Result.map (fun fee -> Confirmed fee)) (process_compute_tx ~backend ~env tx)
+  | Ok Rule_graph.Active -> apply_compute_effect ~backend ~env tx
+  | Ok Rule_graph.Prior ->
+    Lwt.map (Result.map (fun fee -> Confirmed fee)) (apply_compute_tx ~inputs:false ~backend ~env tx)
 
 let process_standard_tx_with_wasm_profile
     ~wasm_profile
@@ -3906,12 +4249,10 @@ let process_standard_tx_with_wasm_profile
   match tx.op_type with
   | ComputeFund | ComputeReturn | ComputeSettle -> process_compute_tx ~backend ~env tx
   | Standard ->
-    let fee = tx.ou in
-    let total_cost = Z.add tx.amount fee in
-    (match backend.ops.debit tx.from total_cost tx.nonce with
+    (match pay ~amount:tx.amount ~backend tx with
      | Error err ->
        Lwt.return (Stdlib.Error ("insufficient_balance", err))
-     | Ok () ->
+     | Ok fee ->
        if not (backend.ops.mem tx.to_) then
          ignore (backend.ops.add_account tx.to_ Z.zero);
        (match backend.ops.credit tx.to_ tx.amount with
@@ -3919,12 +4260,9 @@ let process_standard_tx_with_wasm_profile
           Lwt.return (Stdlib.Error ("supply_violation", err))
         | Ok () ->
           Lwt.return (Stdlib.Ok fee)))
-  | ContractDeploy | ProgramDeploy | ContractCall | ProgramExec | MultiExec
-  | ContractUpgrade | CircleCall ->
-    let fee = tx.ou in
-    (match backend.ops.debit tx.from fee tx.nonce with
-     | Error err -> Lwt.return (Stdlib.Error ("insufficient_balance", err))
-     | Ok () -> Lwt.return (Stdlib.Ok fee))
+  | LegacyDeploy | ProgramDeploy | LegacyCall | ProgramExec | MultiExec
+  | LegacyUpgrade | CircleCall ->
+    Lwt.return (debit_fee ~backend tx)
   | CircleDeploy | CircleProgramUpdate | CircleAssetPut | CircleAssetPutEncrypted
   | CircleSealedSlotPut | CircleSlotPolicyPut | CircleStateDescriptorPut
   | CircleBalanceCellPut | CircleRegisterCellPut | CircleTransportPolicyPut
@@ -3949,16 +4287,8 @@ let process_standard_tx_with_wasm_profile
     process_validator_withdraw_tx ~backend ~env tx
   | ValidatorEvidence ->
     process_validator_evidence_tx ~backend ~env tx
-  | EncryptOp | DecryptOp ->
-    let fee = tx.ou in
-    (match backend.ops.debit tx.from fee tx.nonce with
-     | Error err -> Lwt.return (Stdlib.Error ("insufficient_balance", err))
-     | Ok () -> Lwt.return (Stdlib.Ok fee))
-  | PrivateOp | StealthOp | ClaimOp | RecryptOp | KeySwitch ->
-    let fee = tx.ou in
-    (match backend.ops.debit tx.from fee tx.nonce with
-     | Error err -> Lwt.return (Stdlib.Error ("insufficient_balance", err))
-     | Ok () -> Lwt.return (Stdlib.Ok fee))
+  | EncryptOp | DecryptOp | PrivateOp | StealthOp | ClaimOp | RecryptOp | KeySwitch ->
+    Lwt.return (debit_fee ~backend tx)
   | Op01Burn ->
     (match backend.ops.apply_op01_burn ~from:tx.from ~to_:tx.to_ tx.amount tx.nonce with
      | Error err -> Lwt.return (Stdlib.Error ("op01_burn_rejected", err))
@@ -3977,7 +4307,7 @@ let validator_snapshot_input ?active ~backend ~env policy registry =
   let promoted = Option.value active ~default:env.validator_addrs in
   let ctx = fold_at backend env.epoch_id in
   let entries = Validator_registry.entries registry in
-  let* penalized = validator_penalties ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id ~epoch_id:env.epoch_id
+  let* penalized = validator_penalties ?rules:backend.rules ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id ~epoch_id:env.epoch_id
     (List.map (fun (entry : Validator_entry.entry) -> entry.address) entries) in
   let entries = List.filter (fun (entry : Validator_entry.entry) ->
     not (List.mem entry.address penalized)) entries in
@@ -4029,6 +4359,7 @@ let validator_snapshot_input ?active ~backend ~env policy registry =
     Lwt.return (parameters, entries, incumbents)
 
 let schedule_validator_snapshot ?active ~backend ~env () =
+  let policy = enrollment_policy backend env in
   let open Lwt.Syntax in
   let source_epoch = Int64.of_int env.epoch_id in
   let ctx = fold_at backend env.epoch_id in
@@ -4037,11 +4368,11 @@ let schedule_validator_snapshot ?active ~backend ~env () =
     match ctx.standard_mode with
     | Rule_graph.Prior ->
       Validator_policy.snapshot_activation
-        backend.validator_policy
+        policy
         ~source_epoch
     | Rule_graph.Active ->
       Validator_policy.snapshot_at
-        backend.validator_policy
+        policy
         ~source_epoch
         ~cadence:cfg.Set_fold.cadence
         ~delay:cfg.Set_fold.delay
@@ -4075,7 +4406,7 @@ let schedule_validator_snapshot ?active ~backend ~env () =
         failwith ("validator registry corrupt: " ^ error)
       | Ok registry ->
         begin
-          match backend.validator_policy with
+          match policy with
           | Validator_policy.Inactive -> Lwt.return_unit
           | Validator_policy.Bonded policy ->
             let* parameters, entries, incumbents =
@@ -4083,6 +4414,7 @@ let schedule_validator_snapshot ?active ~backend ~env () =
             in
             match
               Validator_entry.snapshot
+                ~floor:(bond_floor backend policy)
                 ~incumbents
                 parameters
                 ~activate_epoch
@@ -4098,17 +4430,30 @@ let schedule_validator_snapshot ?active ~backend ~env () =
             | Error error ->
               failwith ("validator snapshot rejected: " ^ error)
             | Ok snapshot ->
+              let* opening = Reward_origin.entry_roster `Applied backend.rules (Store_irmin.get_meta backend.store) ~epoch:env.epoch_id in
+              match Option.fold ~none:(Some snapshot.validators)
+                ~some:(fun set -> Reward_wait.allot set snapshot.validators) opening with
+              | None -> Lwt.return_unit
+              | Some members ->
               begin
                 match
                   Validator_set_update.make_weighted
                     ~source_epoch:snapshot.Validator_entry.source_epoch
                     ~activate_epoch:snapshot.Validator_entry.activate_epoch
-                    snapshot.Validator_entry.validators
+                    members
                 with
                 | Error error ->
                   failwith ("validator snapshot rejected: " ^ error)
-                | Ok update ->
-                  match Validator_set_update.check_set_at ~chain_id:env.chain_id
+                | Ok full ->
+                  match Bond_pace.schedule ~rules:backend.rules ~first:(Option.is_some opening)
+                    ~current:(fun () -> current_voting_set ~backend ~env) full |> Reward_payout.unwrap with
+                  | None ->
+                    Octra_log.info "validator"
+                      "event = snapshot_skipped source_epoch = %Ld activate_epoch = %Ld reason = no_funded_step"
+                      source_epoch activate_epoch;
+                    Lwt.return_unit
+                  | Some update ->
+                  match Validator_set_update.check_set_at ?policy:(Validator_policy.voting backend.rules ~chain_id:env.chain_id) ~chain_id:env.chain_id
                     ~epoch_id:source_epoch update with
                   | Error reason ->
                     Octra_log.info "validator"
@@ -4121,15 +4466,20 @@ let schedule_validator_snapshot ?active ~backend ~env () =
                       Validator_set_update.pending_meta_key
                       (Validator_set_update.to_string update)
                   in
+                  let total, quorum, fingerprint = match opening with
+                    | None when update.fingerprint = full.fingerprint -> snapshot.total_weight, snapshot.quorum_weight, snapshot.fingerprint
+                    | _ ->
+                      let total = List.fold_left (fun n (v : Validator_set_update.validator_entry) -> Z.add n v.weight) Z.zero update.validators in
+                      total, Reward_payout.unwrap (Validator_entry.quorum_weight total), update.fingerprint in
                   Octra_log.info
                     "validator"
                     "event = snapshot_scheduled source_epoch = %Ld activate_epoch = %Ld validators = %d total_weight = %s quorum_weight = %s fingerprint = %s"
                     snapshot.source_epoch
                     snapshot.activate_epoch
-                    (List.length snapshot.validators)
-                    (Z.to_string snapshot.total_weight)
-                    (Z.to_string snapshot.quorum_weight)
-                    snapshot.fingerprint;
+                    (List.length update.validators)
+                    (Z.to_string total)
+                    (Z.to_string quorum)
+                    fingerprint;
                   Lwt.return_unit
               end
         end
@@ -4149,7 +4499,7 @@ let promote_active_validator_set ~backend ~(env : env) =
     else
       let epoch_id = Int64.of_int env.epoch_id in
       let decision =
-        if Rule_graph.seatless_at ~chain_id:env.chain_id ~epoch:env.epoch_id <> Rule_graph.Active then
+        if membership_mode backend env <> Rule_graph.Active then
           Validator_set_update.validator_set update |> Result.map (fun set -> C.Pending_set set)
         else
           let active = match backend.voting_set with
@@ -4158,7 +4508,8 @@ let promote_active_validator_set ~backend ~(env : env) =
               (match current_voting_set ~backend ~env with
                | Ok active -> Some active
                | Error reason -> failwith reason) in
-          validator_promotion ~chain_id:env.chain_id ~epoch_id ~active update in
+          validator_promotion ?policy:(Validator_policy.voting backend.rules ~chain_id:env.chain_id)
+            ~chain_id:env.chain_id ~epoch_id ~active update in
       match decision with
       | Error reason -> failwith ("pending validator set rejected: " ^ reason)
       | Ok (C.Active_set active) ->
@@ -4195,7 +4546,7 @@ let cancel_penalized_pending ~backend ~(env : env) =
       | Error reason -> failwith ("pending validator set corrupt: " ^ reason) in
     if update.activate_epoch <= Int64.of_int env.epoch_id then Lwt.return_false
     else
-      let* offenders = validator_penalties ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id ~epoch_id:env.epoch_id
+      let* offenders = validator_penalties ?rules:backend.rules ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id ~epoch_id:env.epoch_id
         (List.map (fun (member : Validator_set_update.validator_entry) -> member.address) update.validators) in
       if offenders = [] then Lwt.return_false
       else
@@ -4204,7 +4555,7 @@ let cancel_penalized_pending ~backend ~(env : env) =
 
 let schedule_validator_eviction ~backend ~(env : env) =
   let open Lwt.Syntax in
-  if Rule_graph.seatless_at ~chain_id:env.chain_id ~epoch:env.epoch_id
+  if membership_mode backend env
       <> Rule_graph.Active then Lwt.return_false
   else
     let* loaded = load_validator_registry backend in
@@ -4218,8 +4569,8 @@ let schedule_validator_eviction ~backend ~(env : env) =
       let current = match current_voting_set ~backend ~env with
         | Ok set -> set
         | Error reason -> failwith reason in
-      let offenders = match Validator_set_update.eviction_offenders
-        ~chain_id:env.chain_id ~epoch:env.epoch_id ~registry ~current with
+      let offenders = match Validator_set_update.offenders_at (membership_mode backend env)
+        ~epoch:env.epoch_id ~registry ~current with
         | Ok offenders -> offenders
         | Error reason -> failwith ("validator eviction source rejected: " ^ reason) in
       if offenders <> [] then
@@ -4237,7 +4588,7 @@ let schedule_validator_eviction ~backend ~(env : env) =
           ~activate_epoch:(Int64.succ source_epoch) ~offenders current with
           | Ok (update, _) -> update
           | Error reason -> failwith ("validator eviction rejected: " ^ reason) in
-        let () = match Validator_set_update.check_eviction_state
+        let () = match Validator_set_update.check_eviction_state ?rules:backend.rules
           ~chain_id:env.chain_id ~epoch:env.epoch_id ~registry ~current update with
           | Ok _ -> ()
           | Error reason -> failwith ("validator eviction state rejected: " ^ reason) in
@@ -4262,16 +4613,15 @@ let advance_validator_set ~backend ~env =
   if evicted then Lwt.return_unit
   else schedule_validator_snapshot ?active ~backend ~env ()
 
-let register_confirmed_sender_key ~backend ~env (tx : Transaction.t) =
+let register_confirmed_sender_key ~backend ~env (tx : _ Transaction.body) =
   let stored =
     match backend.ops.find_opt tx.from with
     | Some account -> account.Ledger_types.public_key
     | None -> None
   in
   match
-    Sender_key_policy.decide
-      ~activation_epoch:backend.sender_key_activation_epoch
-      ~epoch:env.epoch_id
+    Sender_key_policy.for_result
+      ~mode:(backend.private_result_policy env.epoch_id)
       ~stored
       ~carried:tx.public_key
   with
@@ -4279,33 +4629,122 @@ let register_confirmed_sender_key ~backend ~env (tx : Transaction.t) =
   | Sender_key_policy.Register key ->
     backend.ops.register_public_key tx.from key
 
-let run_core_with ~checkpoint ~reward ~preverify ~backend ~env ~(txs : Transaction.t list)
-    ~(process_tx : backend:backend -> env:env -> Transaction.t ->
+module Exec_senders = Set.Make (String)
+
+let apply_ordered ~member ~compute ~program ~priced ~checkpoint ~backend ~env ~process_tx ordered =
+  let open Lwt.Syntax in
+  let execute = lazy (process_tx ~backend ~env) in
+  let timed = Option.is_some backend.reward_policy in
+  let at = Option.map (fun graph -> graph, env.epoch_id) backend.rules in
+  let pays = Fee_state.pays_refusal backend.prices in
+  let note input fee verified = match input with
+    | Transaction.Exact tx when priced -> (tx, fee) :: verified
+    | Exact _ | Budgeted _ -> verified in
+  let rec apply skipped pos confirmed rejected total verified paid = function
+    | [] -> Lwt.return ({confirmed = List.rev confirmed; rejected = List.rev rejected;
+        confirmed_fees = total; tx_count = pos}, verified, List.rev paid)
+    | tx :: rest ->
+      let input = member tx in
+      let sender, _ = Transaction.request_position input in
+      let next skipped = apply skipped pos confirmed rejected total verified paid rest in
+      if Exec_senders.mem sender skipped then next skipped else
+      let hash = Transaction.request_id input in
+      let defer () = next (Exec_senders.add sender skipped) in
+      if not (Exec_resource.next ~hash ()) then defer () else
+      let* result = Lwt.catch (fun () -> Lwt.map Option.some (
+        Reward_payout.with_deposit ~timed ?checkpoint ~ledger:backend.ledger ~store:backend.store (fun () ->
+          let+ result = (Lazy.force execute) tx in
+          (match result, input with
+           | Ok (Confirmed _), Transaction.Exact body -> register_confirmed_sender_key ~backend ~env body
+           | Ok (Confirmed _), Budgeted body -> register_confirmed_sender_key ~backend ~env body
+           | _ -> ());
+          result))) (function
+        | Exec_resource.Exhausted (seen, resource) when seen = hash && Exec_resource.defer hash resource -> Lwt.return_none
+        | Exec_resource.Window_expired seen when seen = hash && Exec_resource.omit hash -> Lwt.return_none
+        | Private_slots.Full when Exec_resource.defer hash Exec_resource.Host -> Lwt.return_none
+        | Private_slots.Full -> Lwt.fail_with "block private units exceed slots"
+        | error -> Lwt.fail error) in
+      let finish confirmed rejected fee verified paid =
+        apply skipped (pos + 1) confirmed rejected (Z.add total fee) verified paid rest in
+      match result with
+      | None -> defer ()
+      | Some (Ok (Confirmed fee)) ->
+        finish ((tx, pos) :: confirmed) rejected fee (note input fee verified) (if timed then fee :: paid else paid)
+      | Some (Ok (Rejected_after_fee {fee; error_type; reason})) ->
+        let charged = match input with
+          | Transaction.Exact body -> Tx_envelope.charged_tx ?at ~pays ~compute ~program ~error_type body
+          | Budgeted body -> Tx_envelope.charged_tx ?at ~pays ~compute ~program ~error_type body in
+        finish confirmed ({tx; error_type; reason; charged} :: rejected) fee
+          (if charged then note input fee verified else verified) (if timed then fee :: paid else paid)
+      | Some (Error (error_type, reason)) ->
+        finish confirmed ({tx; error_type; reason; charged = false} :: rejected) Z.zero verified paid in
+  apply Exec_senders.empty 0 [] [] Z.zero [] [] ordered
+
+type _ input_form = Bodies : Transaction.t input_form | Requests : Transaction.request input_form
+
+let run_input_receipts (type item) (form : item input_form) ~captured ~capture ~checkpoint ~reward ~preverify ~backend ~env ~(txs : item list)
+    ~(process_tx : prices:Fee_state.block option -> backend:backend -> env:env -> item ->
         (tx_effect, string * string) Stdlib.result Lwt.t) =
   let open Lwt.Syntax in
+  match Emission_schedule.check_chain ~chain_id:env.chain_id backend.emission_schedule with
+  | Error reason -> Lwt.return_error reason
+  | Ok () ->
   let backend = capture_execution ~backend ~env in
+  let* backend = reward_backend ~backend ~env in
+  let epoch = Int64.of_int env.epoch_id in
+  let member : item -> Transaction.request = match form with Bodies -> (fun tx -> Transaction.Exact tx) | Requests -> Fun.id in
+  let requests = lazy (match form with Bodies -> List.map member txs | Requests -> (txs : Transaction.request list)) in
+  let plain, measured = match form with
+    | Bodies -> (txs : Transaction.t list), false
+    | Requests ->
+      let plain, measured = List.fold_left (fun (plain, measured) -> function
+        | Transaction.Exact tx -> tx :: plain, measured | Budgeted _ -> plain, true) ([], false) txs in
+      List.rev plain, measured in
+  let* prices = if measured || Fee_state.active backend.rules epoch then
+    Fee_state.execution backend.store ~rules:backend.rules ~chain_id:env.chain_id ~epoch
+      ~root:env.prev_state_root ~head:Head_manifest.get_cached (Lazy.force requests)
+    else Lwt.return_ok None in
+  match prices with
+  | Error reason -> Lwt.return_error reason
+  | Ok prices ->
+  let backend = {backend with prices} in
   let* checked = check_execution_parent ~backend ~env in
   let checked = Result.bind checked (fun () ->
     match backend.voting_set with
-    | Some _ when Rule_graph.seatless_at ~chain_id:env.chain_id ~epoch:env.epoch_id
+    | Some _ when membership_mode backend env
         = Rule_graph.Active -> current_voting_set ~backend ~env |> Result.map (fun _ -> ())
     | _ -> Ok ()) in
   match checked with
   | Error error -> Lwt.return_error error
   | Ok () ->
-  match Tx_envelope.check_epoch ~chain_id:env.chain_id
-    ~epoch:(Int64.of_int env.epoch_id) txs with
+  let payment tx = env.chain_id = "octra-mainnet" && Tx_envelope.wallet_payment backend.rules ~epoch:env.epoch_id tx in
+  let inputs =
+    let ( let* ) = Result.bind in
+    let* () = Tx_envelope.check_private ~payment ~chain_id:env.chain_id ~keyed:(fun () ->
+      backend.fold env.epoch_id |> Result.map (fun ctx -> ctx.proof_key)) plain in
+    let timed = Option.is_some backend.reward_ready in
+    let* () = match measured, backend.rules with
+      | true, Some graph -> Tx_envelope.check_requests ~timed graph ~epoch (Lazy.force requests)
+      | true, None -> Error "priced inputs require an assigned table"
+      | false, _ -> Tx_envelope.check_epoch ?rules:backend.rules ~timed ~chain_id:env.chain_id ~epoch plain in
+    let* private_work = Rule_graph.private_work ?rules:backend.rules ~chain_id:env.chain_id (Int64.of_int env.epoch_id) in
+    Result.map (fun program -> program, private_work) (Rule_graph.call_result backend.rules ~chain_id:env.chain_id ~epoch:env.epoch_id) in
+  match inputs with
   | Error error -> Lwt.return (Error ("transaction envelope: " ^ error))
-  | Ok () ->
+  | Ok (program, private_work) ->
+  let preverify = Option.map (fun gate -> {gate with Preverify_commit.private_work}) preverify in
+  let* pinned = pin_reward_roots ~backend ~env plain in
+  match pinned with
+  | Error reason -> Lwt.return_error reason
+  | Ok env ->
   Ledger.clear_spent_nonces backend.ledger;
-  let* gate_ok =
-    match preverify with
-    | None -> Lwt.return_ok ()
-    | Some gate -> Preverify_commit.check_bound backend.ledger gate txs in
+  let* gate_ok = Preverify_commit.check_inputs ~capture ~payment backend.ledger preverify plain in
   match gate_ok with
   | Error e -> Lwt.return (Error ("preverify_commit_gate:" ^ e))
   | Ok () ->
-  let ordered_txs = Transaction.consensus_order txs in
+  let ordered_txs : item list = match form with
+    | Bodies -> Transaction.consensus_order txs
+    | Requests -> Transaction.request_order txs in
   match Ledger.begin_journal backend.ledger with
   | Error error -> Lwt.return (Error error)
   | Ok () ->
@@ -4313,61 +4752,27 @@ let run_core_with ~checkpoint ~reward ~preverify ~backend ~env ~(txs : Transacti
       (fun () ->
       let ctx = fold_at backend env.epoch_id in
       let* () = backend.begin_batch ctx.account_mode in
+      let* backend = prepare_reward_period ~backend ~env in
       let* () = prepare_validator_penalties ~backend ~env in
-      let confirmed = ref [] in
-      let rejected = ref [] in
-      let confirmed_fees = ref Z.zero in
-      let pos = ref 0 in
-      let module Senders = Set.Make (String) in
-      let rec execute skipped = function
-      | [] -> Lwt.return_unit
-      | tx :: rest when Senders.mem tx.Transaction.from skipped -> execute skipped rest
-      | tx :: rest when not (Exec_resource.next ~hash:(Transaction.hash tx) ()) ->
-        execute (Senders.add tx.Transaction.from skipped) rest
-      | tx :: rest ->
-        let* result = Lwt.catch (fun () -> Lwt.map Option.some (
-          Tx_savepoint.run
-            ?checkpoint
-            ~ledger:backend.ledger
-            ~store:backend.store
-            (fun () ->
-              let* result = process_tx ~backend ~env tx in
-              begin
-                match result with
-                | Ok (Confirmed _) ->
-                  register_confirmed_sender_key ~backend ~env tx
-                | Ok (Rejected_after_fee _)
-                | Error _ -> ()
-              end;
-              Lwt.return result))) (function
-          | Exec_resource.Exhausted (hash, resource) as error ->
-            if hash = Transaction.hash tx && Exec_resource.defer hash resource
-            then Lwt.return_none else Lwt.fail error
-          | Exec_resource.Window_expired hash as error ->
-            if hash = Transaction.hash tx && Exec_resource.omit hash
-            then Lwt.return_none else Lwt.fail error
-          | error -> Lwt.fail error)
-        in
-        begin match result with
-        | None -> execute (Senders.add tx.Transaction.from skipped) rest
-        | Some result ->
-        (match result with
-         | Ok (Confirmed fee) ->
-           confirmed := (tx, !pos) :: !confirmed;
-           confirmed_fees := Z.add !confirmed_fees fee
-         | Ok (Rejected_after_fee { fee; error_type; reason }) ->
-           let charged = Tx_envelope.charged_operation ~compute:ctx.vm_bytes
-             ~program:(Rule_graph.program_result_at ~chain_id:env.chain_id ~epoch:env.epoch_id)
-             ~error_type tx.op_type in
-           rejected := { tx; error_type; reason; charged } :: !rejected;
-           confirmed_fees := Z.add !confirmed_fees fee
-         | Error (etype, reason) ->
-           rejected := { tx; error_type = etype; reason; charged = false } :: !rejected);
-        incr pos;
-        execute skipped rest
-        end in
-      let* () = execute Senders.empty ordered_txs in
+      let* artifacts, verified, paid = apply_ordered ~member ~compute:ctx.vm_bytes ~program
+        ~priced:(Option.is_some prices) ~checkpoint ~backend ~env ~process_tx:(process_tx ~prices) ordered_txs in
+      let* () = match prices, backend.rules with
+        | None, _ -> Lwt.return_unit
+        | Some _, None -> Lwt.fail_with "verification prices unavailable"
+        | Some block, Some rules ->
+          let receipts = Option.fold ~none:[] ~some:(fun gate -> gate.Preverify_commit.receipts) preverify in
+          let receipts = if not (capture || Exec_resource.partial_preview ()) then receipts else
+            let hashes = List.fold_left (fun seen (tx, _) -> Exec_senders.add (Transaction.hash tx) seen) Exec_senders.empty verified in
+            let rows = if capture then receipts @ captured () else receipts in
+            List.filter (fun r -> Exec_senders.mem r.Preverify_receipt.tx_hash hashes) rows in
+          let* result = Fee_state.close backend.store block ~rules ~epoch_ts:env.epoch_ts ~paid:verified receipts in
+          (match result with Ok () -> Lwt.return_unit | Error reason -> Lwt.fail_with reason) in
       let* () = advance_validator_set ~backend ~env in
+      let* base_reward, fees_burned = match backend.reward_policy with
+      | Some _ ->
+        let* result = settle_timed_epoch ~backend ~env ~paid in
+        Lwt.return (result.issued, result.fees.burned)
+      | None ->
       let* emission_remaining_opt = Store_irmin.get_meta backend.store "emission_remaining" in
       let emission_remaining =
         match Emission_policy.remaining emission_remaining_opt with
@@ -4420,33 +4825,18 @@ let run_core_with ~checkpoint ~reward ~preverify ~backend ~env ~(txs : Transacti
       let reward = Option.value ~default:(default_reward env) reward in
       let plan =
         match
-          match base_reward with
-          | Some base_reward ->
-            build_reward_plan_with_base
-              ~base_reward
-              ~fee_burn_active:schedule_binding.Emission_schedule.active
-              ~supply_retired:schedule_binding.Emission_schedule.retired
-              ~validator_count:(List.length reward.validators)
-              ~emission_remaining
-              ~confirmed_fees:!confirmed_fees
-              ~prev_supply
-          | None ->
-            build_reward_plan
-              ~fee_burn_active:schedule_binding.Emission_schedule.active
-              ~supply_retired:schedule_binding.Emission_schedule.retired
-              ~validator_count:(List.length reward.validators)
-              ~emission_remaining
-              ~confirmed_fees:!confirmed_fees
-              ~prev_supply
+          build_reward_plan_with_base ~base_reward ~fee_burn_active:schedule_binding.active
+            ~supply_retired:schedule_binding.retired ~validator_count:(List.length reward.validators)
+            ~emission_remaining ~confirmed_fees:artifacts.confirmed_fees ~prev_supply
         with
         | Ok plan -> plan
         | Error error -> failwith error in
-      let* registry = match Rule_graph.seatless_at ~chain_id:env.chain_id ~epoch:env.epoch_id with
+      let* registry = match membership_mode backend env with
         | Rule_graph.Prior -> Lwt.return_none
         | Rule_graph.Active -> Store_irmin.get_meta backend.store Validator_registry.meta_key in
-      let* penalized = validator_penalties ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id ~epoch_id:env.epoch_id
+      let* penalized = validator_penalties ?rules:backend.rules ~read:(Store_irmin.get_meta backend.store) ~chain_id:env.chain_id ~epoch_id:env.epoch_id
         (reward_addresses reward) in
-      let plan = match prepare_reward_plan ~penalized ~chain_id:env.chain_id ~epoch_id:env.epoch_id
+      let plan = match prepare_reward_plan ?rules:backend.rules ~penalized ~chain_id:env.chain_id ~epoch_id:env.epoch_id
         ~registry ~reward plan with
         | Ok plan -> plan
         | Error error -> failwith error in
@@ -4473,7 +4863,7 @@ let run_core_with ~checkpoint ~reward ~preverify ~backend ~env ~(txs : Transacti
       in
       let* () =
         if Option.is_none prev_supply_opt || Z.gt plan.reward_burned Z.zero then
-          backend.set_meta "total_supply" (Z.to_string plan.new_total_supply)
+          backend.set_meta "total_supply" (Z.to_string (Option.get plan.new_total_supply))
         else
           Lwt.return_unit
       in
@@ -4486,13 +4876,14 @@ let run_core_with ~checkpoint ~reward ~preverify ~backend ~env ~(txs : Transacti
         else
           Lwt.return_unit
       in
+      Lwt.return (plan.base_reward, plan.fees_burned) in
       let* () = backend.flush_dirty () in
-      if !pos > 0 then
+      if artifacts.tx_count > 0 then
         Octra_log.info "epoch"
           "event = apply_summary epoch = %d txs = %d confirmed = %d rejected = %d fees = %s fee_burn = %s base_reward = %s"
-          env.epoch_id !pos (List.length !confirmed) (List.length !rejected)
-          (Z.to_string !confirmed_fees) (Z.to_string plan.fees_burned)
-          (Z.to_string plan.base_reward);
+          env.epoch_id artifacts.tx_count (List.length artifacts.confirmed) (List.length artifacts.rejected)
+          (Z.to_string artifacts.confirmed_fees) (Z.to_string fees_burned)
+          (Z.to_string base_reward);
       let* batch_h = Store_irmin.get_batch_tree_hash backend.store in
       let post_state_root = match batch_h with
         | Some h -> h
@@ -4504,15 +4895,7 @@ let run_core_with ~checkpoint ~reward ~preverify ~backend ~env ~(txs : Transacti
         | Error error -> failwith error
       end;
       Ledger.clear_spent_nonces backend.ledger;
-      Lwt.return (Ok {
-        post_state_root;
-        artifacts = {
-          confirmed = List.rev !confirmed;
-          rejected = List.rev !rejected;
-          confirmed_fees = !confirmed_fees;
-          tx_count = !pos;
-        }
-      }))
+      Lwt.return (Ok {post_state_root; artifacts}))
       (fun exn ->
         Ledger.clear_spent_nonces backend.ledger;
         Store_irmin.abort_epoch_batch backend.store;
@@ -4521,14 +4904,21 @@ let run_core_with ~checkpoint ~reward ~preverify ~backend ~env ~(txs : Transacti
         | Exec_resource.Exhausted _ | Exec_resource.Window_expired _ -> Lwt.fail exn
         | _ -> Lwt.return (Error (Printexc.to_string exn)))
 
+let run_core_receipts ~captured ~capture ~checkpoint ~reward ~preverify ~backend ~env ~txs ~process_tx =
+  run_input_receipts Bodies ~captured ~capture ~checkpoint ~reward ~preverify ~backend ~env ~txs
+    ~process_tx:(fun ~prices:_ -> process_tx)
+
+let run_core_with = run_core_receipts ~captured:(fun () -> [])
+
 let run_core ~reward ~preverify ~backend ~env ~txs ~process_tx =
-  run_core_with ~checkpoint:None ~reward ~preverify ~backend ~env ~txs ~process_tx
+  run_core_with ~capture:false ~checkpoint:None ~reward ~preverify ~backend ~env ~txs ~process_tx
 
 let confirmed_process process_tx ~backend ~env tx =
   let open Lwt.Syntax in
   match tx.Transaction.op_type with
   | ComputeFund | ComputeReturn | ComputeSettle when
-      (fold_at backend env.epoch_id).vm_bytes = Rule_graph.Active ->
+      Option.fold ~none:false ~some:Rule_graph.has_table backend.rules
+      || (fold_at backend env.epoch_id).vm_bytes = Rule_graph.Active ->
     process_compute_effect ~backend ~env tx
   | _ ->
     let* result = process_tx ~backend ~env tx in

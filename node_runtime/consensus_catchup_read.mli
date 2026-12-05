@@ -18,6 +18,7 @@ type deps = {
 }
 
 val range :
+  ?rules:Octra_core.Rule_graph.t ->
   ?max_chunk:int ->
   ?max_bytes:int ->
   deps ->

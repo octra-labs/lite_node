@@ -17,7 +17,9 @@ let eligible tx =
   | _ -> false
 
 let create ~registered ~keyed ~field_policy ~strict ~math ~result_policy ledger =
+  let lane = Octra_core.Resource_lanes.(default_budget Pvac) in
   Pool.create
+    ~reserve:{slots = lane.max_txs; bytes = lane.max_bytes; size = Private_ledger.plan_bytes}
     ~max_running:Octra_core.Pvac_verify_worker.capacity
     ~max_queued:
       (Octra_core.Resource_lanes.preverify_queue_limit
@@ -52,7 +54,7 @@ let create ~registered ~keyed ~field_policy ~strict ~math ~result_policy ledger 
             in
             Lwt.return_ok
               (match binding with
-               | Private_ledger.Private_bound _ ->
+               | Private_ledger.Private_prepared _ ->
                  Pool.Verification_ready artifact
                | Private_ledger.Private_source_changed ->
                  Pool.Verification_stale
@@ -74,7 +76,7 @@ let create ~registered ~keyed ~field_policy ~strict ~math ~result_policy ledger 
         in
         Lwt.return
           (match binding with
-           | Private_ledger.Private_bound prepared -> Pool.Bound prepared
+           | Private_ledger.Private_prepared prepared -> Pool.Prepared prepared
            | Private_ledger.Private_source_changed -> Pool.Source_changed
            | Private_ledger.Private_artifact_invalid rejection ->
              Pool.Source_invalid

@@ -65,8 +65,8 @@ let apply ?(reason = "pvac public key powers are not cyclic")
         backend = (fun () -> backend); env = (fun () -> env);
         max_fhe_per_epoch = 1; max_stealth_per_epoch = 1;
         process_sender = (fun _ -> unexpected ());
-        confirm_tx = (fun _ -> unexpected ());
-        reject_tx = (fun _ _ _ -> unexpected ());
+        confirm_tx = (fun _ ~fee:_ -> unexpected ());
+        reject_tx = (fun _ ~fee:_ _ _ -> unexpected ());
         notify_confirmed = (fun _ _ -> unexpected ());
         notify_rejected = (fun _ _ -> unexpected ());
         program_trust = Octra_vm.Program_trust.empty;
@@ -76,7 +76,6 @@ let apply ?(reason = "pvac public key powers are not cyclic")
         private_field_policy = C.Private_ledger.Unique_fields;
         legacy_replay = (fun ~epoch:_ ~address:_ ~cipher:_ -> unexpected ());
         private_result_policy = (fun _ -> C.Private_result_policy.Recoverable);
-        add_rejected_fee = (fun _ -> unexpected ());
         advance_validator_set = (fun () -> unexpected ())} in
       let before = run (L.hash ledger), L.find ledger address,
         run (L.get_pvac_pubkey ledger address), L.get_pvac_kat ledger address in

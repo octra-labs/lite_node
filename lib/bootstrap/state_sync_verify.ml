@@ -2,6 +2,10 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 module Checkpoint = State_sync_checkpoint
+module Manifest = State_sync_manifest
+module Anchor = Sync_anchor
+module Roots = Root_win
+module C_types = Octra_consensus.C_types
 module Eic = Octra_core.Epoch_index_commitment
 module Epochlog = Octra_core.Epochlog
 module Finality = Octra_consensus.Finality_log
@@ -13,6 +17,101 @@ open Lwt.Infix
 let fail reason =
   Lwt.return_error reason
 
+let migration_file root (manifest : Manifest.body) =
+  let path = Octra_core.Pvac_migration_check.state_relative_path in
+  let file = List.find_opt (fun (f : Manifest.file) -> f.path = path) manifest.files in
+  match root, file with
+  | Some _, None -> Error "snapshot migration accept state is missing"
+  | None, Some _ -> Error "unexpected migration accept state"
+  | Some expected, Some entry -> Ok (Some (expected, entry))
+  | None, None -> Ok None
+
+let migration root (checkpoint : Checkpoint.body) manifest data_dir =
+  let module M = Octra_core.Pvac_migration_check in
+  let ( let* ) = Result.bind in
+  let* assigned = migration_file root manifest in
+  match assigned with
+  | None ->
+    (match Unix.lstat (M.state_path data_dir) with
+     | _ -> Error "unexpected migration accept state"
+     | exception Unix.Unix_error (Unix.ENOENT, _, _) -> Ok ()
+     | exception exn -> Error (Printexc.to_string exn))
+  | Some (expected_root, entry) ->
+    let* checks, body = M.read_state ~chain_id:checkpoint.chain_id ~expected_root ~data_dir in
+    if entry.size <> Int64.of_int (String.length body) || entry.sha256 <> Digestif.SHA256.(digest_string body |> to_hex)
+    then Error "snapshot migration record bytes differ"
+    else if checkpoint.epoch < 0L || checkpoint.epoch > Int64.of_int max_int
+    then Error "migration floor epoch exceeds platform limit"
+    else M.bind_floor checks ~config_hash:checkpoint.config_hash ~floor_config_hash:checkpoint.config_hash
+      ~floor_epoch:(Int64.to_int checkpoint.epoch)
+
+type history = {ready : (int * string) list; opening : (int * string) option}
+
+let checkpoint_history ?rules ?floor certificate data_dir =
+  let ( let* ) = Result.bind in
+  let* encoded = Option.to_result ~none:"ready root finality is missing"
+    (Manifest.finality certificate) in
+  let* anchor = Anchor.decode encoded in
+  let final = Anchor.finality anchor in
+  let epoch = final.C_types.epoch_id in
+  if epoch < 0L || epoch <> certificate.Manifest.checkpoint.epoch then
+    Error "ready root checkpoint epoch differs"
+  else
+    let parent = C_types.{
+      certificate = certificate_of_finalize final;
+      validator_set = Anchor.validator_set anchor;
+    } in
+    let matches floor =
+      let module Parent = Octra_consensus.C_parent_commit in
+      Parent.encode parent = Parent.encode (Octra_core.History_floor.parent_commit floor)
+    in
+    if not (Option.fold ~none:true ~some:matches floor) then
+      Error "finality anchor differs from history floor"
+    else
+      let* values = Roots.read (Filename.concat data_dir Roots.name) in
+      let* count = Roots.history_length rules epoch in
+      if List.length values <> count then Error "ready root window length differs"
+      else
+        let* policy = Octra_core.Rule_graph.quorum_at ?rules ~chain_id:final.chain_id epoch in
+        let* roots = Roots.verify ?policy ~anchor:final values in
+        match rules, Option.bind rules Octra_core.Rule_graph.validator_quorum_activation with
+        | Some graph, Some plan when Option.is_some policy && epoch >= Int64.of_int plan.activation_epoch ->
+          let* root = Roots.check_opening ~rules:graph ~plan ~anchor ~values data_dir in
+          Ok {ready = roots; opening = Some (plan.anchor_epoch, root)}
+        | _ -> Ok {ready = roots; opening = None}
+
+let checkpoint_roots ?rules ?floor certificate data_dir =
+  Result.map (fun history -> history.ready) (checkpoint_history ?rules ?floor certificate data_dir)
+
+let startup_history ~rules ~data_dir ~floor =
+  let ( let* ) = Result.bind in
+  let present path =
+    match Unix.lstat path with
+    | stat when stat.Unix.st_kind = Unix.S_REG -> Ok true
+    | _ -> Error "snapshot input is not a regular file"
+    | exception Unix.Unix_error (Unix.ENOENT, _, _) -> Ok false
+    | exception exn -> Error (Printexc.to_string exn)
+  in
+  let path = State_sync.anchor_path data_dir in
+  let* roots = present (Filename.concat data_dir Roots.name) in
+  let* anchor = present path in
+  let empty () = match floor, Option.bind rules Octra_core.Rule_graph.validator_quorum_activation with
+    | Some floor, Some plan when Option.fold ~none:false ~some:Octra_core.Rule_graph.has_table rules
+      && Octra_core.History_floor.epoch floor >= plan.activation_epoch -> Error "snapshot opening evidence is missing"
+    | _ -> Ok {ready = []; opening = None} in
+  match roots, anchor with
+  | false, false -> empty ()
+  | true, false -> Error "ready root finality is missing"
+  | _, true ->
+      let* certificate = Manifest.load_certificate path in
+      if not roots && not (Manifest.is_reference certificate) then empty ()
+      else
+        let* floor = Option.to_result ~none:"history floor is missing" floor in
+        checkpoint_history ?rules ~floor certificate data_dir
+
+let startup_roots ~rules ~data_dir ~floor =
+  Result.map (fun history -> history.ready) (startup_history ~rules ~data_dir ~floor)
+
 let check_marker ~epoch = function
   | None -> Error "execution profile marker is missing"
   | Some raw ->
@@ -20,24 +119,74 @@ let check_marker ~epoch = function
         if marker.epoch = epoch then Ok ()
         else Error "execution profile epoch differs")
 
-let verify_execution ?execution_profile ~chain_id ~epoch store =
+let verify_execution ?rules ?execution_profile ~chain_id ~epoch store =
   let module E = Octra_core.Epoch_exec in
-  match execution_profile, Octra_core.Rule_graph.seatless_at ~chain_id ~epoch with
-  | Some profile, Octra_core.Rule_graph.Active when profile ~chain_id ~epoch = None ->
-      fail "restored execution profile is not configured"
-  | Some profile, _ -> E.check_execution_state ~profile ~chain_id ~epoch store
-  | None, Octra_core.Rule_graph.Prior ->
-      E.check_execution_state ~profile:(fun ~chain_id:_ ~epoch:_ -> None) ~chain_id ~epoch store
-  | None, Octra_core.Rule_graph.Active ->
+  let module G = Octra_core.Rule_graph in
+  let ( let* ) = Result.bind in
+  let mode =
+    let* table = G.table_at ?rules ~chain_id (Int64.of_int epoch) in
+    match table with
+    | Some graph -> G.seatless graph ~epoch |> Result.map_error G.fault_message |> Result.map (fun mode -> mode, true)
+    | None -> Ok (G.seatless_at ~chain_id ~epoch, Option.is_some execution_profile) in
+  match mode with
+  | Error reason -> fail reason
+  | Ok (mode, configured) ->
+    let expected = Option.bind execution_profile (fun profile -> profile ~chain_id ~epoch) in
+    match mode, expected with
+    | G.Active, None when configured -> fail "restored execution profile is not configured"
+    | G.Active, None ->
       Octra_core.Store_irmin.get_meta store E.execution_meta_key >>= fun marker ->
-      match check_marker ~epoch marker with
+      begin match check_marker ~epoch marker with
       | Error reason -> fail reason
       | Ok () ->
-          Octra_core.Store_irmin.get_meta store "last_epoch" >>= fun last ->
-          Octra_core.Store_irmin.get_meta store "current_epoch" >|= fun current ->
-          E.check_execution_epochs ~epoch ~last ~current
+        Octra_core.Store_irmin.get_meta store "last_epoch" >>= fun last ->
+        Octra_core.Store_irmin.get_meta store "current_epoch" >|= fun current ->
+        E.check_execution_epochs ~epoch ~last ~current
+      end
+    | _ -> E.check_execution_state ~profile:(fun ~chain_id:_ ~epoch:_ -> expected) ~chain_id ~epoch store
 
-let verify_irmin ?execution_profile checkpoint data_dir =
+let verify_keys store data_dir =
+  let module J = State_sync_journal in
+  Octra_core.Store_irmin.registered_pvac_hashes store >>= function
+  | [] -> Lwt.return_ok ()
+  | hashes ->
+    let buffer = Bytes.create 65536 in
+    let rec check = function
+      | [] -> Lwt.return_ok ()
+      | hash :: _ when not (Manifest.is_lower_hex_64 hash) -> fail "restored PVAC key reference is invalid"
+      | hash :: rest ->
+        match J.with_local data_dir ("pvac/blobs/" ^ hash ^ ".pk") (J.hash_channel buffer) with
+        | Error _ -> fail "restored PVAC key is unavailable"
+        | Ok found when found <> hash -> fail "restored PVAC key hash differs"
+        | Ok _ -> Lwt.pause () >>= fun () -> check rest in
+    check hashes
+
+let restored_prices rules checkpoint head ~stamp =
+  let module G = Octra_core.Rule_graph in
+  let ( let* ) = Result.bind in
+  let* table = G.table_at ?rules ~chain_id:checkpoint.Checkpoint.chain_id checkpoint.epoch in
+  match table with
+  | Some graph when G.table_started graph ~epoch:checkpoint.epoch ->
+    let* mode = G.epoch_time graph ~epoch:(Int64.to_int checkpoint.epoch) |> Result.map_error G.fault_message in
+    let priced = Option.is_some (G.prices_at graph ~epoch:(Int64.to_int checkpoint.epoch)) in
+    if (mode = G.Active || priced) && head.Head.ts <> stamp then Error "restored HEAD time differs from finality"
+    else Ok (if priced then Some (graph, stamp) else None)
+  | _ -> Ok None
+
+let verify_prices prices checkpoint store =
+  let module S = Octra_core.Store_irmin in
+  let ( let* ) = Lwt_result.bind in
+  match prices with
+  | None -> Lwt.return_ok ()
+  | Some (graph, stamp) ->
+    let* view = S.capture_read_snapshot store in
+    if view.epoch_id <> checkpoint.Checkpoint.epoch || view.state_root <> checkpoint.ledger_state_root then
+      fail "restored price ledger differs from checkpoint"
+    else
+      Octra_core.Fee_state.check_saved graph ~epoch:(Int64.to_int view.epoch_id) ~stamp
+        ~read:(fun name -> S.Store.Tree.find view.tree ["meta"; name])
+
+let verify_irmin ?rules ?execution_profile ?prices checkpoint data_dir =
   let path = Filename.concat data_dir "irmin_store" in
   Lwt.catch
     (fun () ->
@@ -51,17 +200,22 @@ let verify_irmin ?execution_profile checkpoint data_dir =
               else
                 let epoch = Int64.to_int checkpoint.epoch in
                 let chain_id = checkpoint.chain_id in
-                verify_execution ?execution_profile ~chain_id ~epoch store
-                >|= Result.map (fun () -> root)
+                verify_execution ?rules ?execution_profile ~chain_id ~epoch store
+                >>= (function
+                  | Error _ as error -> Lwt.return error
+                  | Ok () ->
+                    let ( let* ) = Lwt_result.bind in
+                    let* () = verify_prices prices checkpoint store in
+                    verify_keys store data_dir >|= Result.map (fun () -> root))
           | Some _ -> fail "restored Irmin root does not match checkpoint"
           | None -> fail "restored Irmin store has no head")
         (fun () -> Octra_core.Store_irmin.close store))
     (fun exn -> fail ("restored Irmin verification failed: " ^ Printexc.to_string exn))
 
-let verify_chaindata checkpoint ledger_root data_dir =
+let restored_floor ?rules checkpoint data_dir =
   try
     let store =
-      Octra_core.Store_chaindata.open_chaindata
+      Octra_core.Store_chaindata.open_chaindata ?rules
         ~readonly:true
         (Filename.concat data_dir "chaindata")
     in
@@ -86,14 +240,12 @@ let verify_chaindata checkpoint ledger_root data_dir =
             in
             if not fields_match then
               Error "restored history floor differs from checkpoint"
-            else if ledger_root <> Floor.ledger_state_root floor then
-              Error "restored ledger root differs from history floor"
             else
-              Octra_core.Store_chaindata.validate_history_floor store floor)
+              Octra_core.Store_chaindata.validate_history_floor store floor |> Result.map (fun () -> floor))
   with exn ->
     Error ("restored chaindata verification failed: " ^ Printexc.to_string exn)
 
-let verify ?execution_profile checkpoint data_dir =
+let verify ?rules ?execution_profile checkpoint data_dir =
   match Checkpoint.validate checkpoint with
   | Error reason -> fail reason
   | Ok () ->
@@ -104,10 +256,12 @@ let verify ?execution_profile checkpoint data_dir =
       | Octra_core.Head_manifest.Present head
         when not (Checkpoint.matches_head checkpoint head) ->
           fail "restored HEAD.json does not match checkpoint"
-      | Octra_core.Head_manifest.Present _ ->
-          verify_irmin ?execution_profile checkpoint data_dir >>= function
-          | Error _ as error -> Lwt.return error
-          | Ok ledger_root -> Lwt.return (verify_chaindata checkpoint ledger_root data_dir)
+      | Octra_core.Head_manifest.Present head ->
+          let ( let* ) = Lwt_result.bind in
+          let* floor = Lwt.return (restored_floor ?rules checkpoint data_dir) in
+          let stamp = (Octra_core.History_floor.parent_commit floor).certificate.header.ts in
+          let* prices = Lwt.return (restored_prices rules checkpoint head ~stamp) in
+          verify_irmin ?rules ?execution_profile ?prices checkpoint data_dir >|= Result.map (fun _ -> ())
 
 type anchor = {
   header : Epochlog.epoch_header;
@@ -220,7 +374,7 @@ let verify_historical checkpoint data_dir =
                 ~finally:(fun () -> Store.close store)
                 (fun () ->
                   let finality = Finality.index data_dir in
-                  match Store.get_bound_epoch_header store epoch,
+                  match Store.checked_epoch_header store epoch,
                     Finality.find finality epoch with
                   | Error reason, _ -> Error ("historical epoch binding failed: " ^ reason)
                   | _, None -> Error "historical finality record is missing"
@@ -243,7 +397,7 @@ let verify_historical checkpoint data_dir =
                           let rec walk next anchor =
                             if next > head.epoch_id then verify_live_head head anchor
                             else
-                              match Store.get_bound_epoch_header store next with
+                              match Store.checked_epoch_header store next with
                               | Error reason ->
                                   Error ("historical continuity failed: " ^ reason)
                               | Ok current

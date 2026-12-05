@@ -16,7 +16,7 @@ let check_none name value =
     exit 1
 
 let make_state () =
-  Octra_vm.Contract_vm.create_state
+  Octra_vm.Program_vm.create_state
     ~caller:"oct1111111111111111111111111111111111111111111"
     ~origin:"oct1111111111111111111111111111111111111111111"
     ~address:"oct2222222222222222222222222222222222222222222"
@@ -26,16 +26,16 @@ let make_state () =
     ()
 
 let set_mem st addr value =
-  Hashtbl.replace st.Octra_vm.Contract_vm.memory.data addr
-    (Octra_vm.Contract_vm.VInt (Z.of_int value))
+  Hashtbl.replace st.Octra_vm.Program_vm.memory.data addr
+    (Octra_vm.Program_vm.VInt (Z.of_int value))
 
 let set_mem_z st addr value =
-  Hashtbl.replace st.Octra_vm.Contract_vm.memory.data addr
-    (Octra_vm.Contract_vm.VInt value)
+  Hashtbl.replace st.Octra_vm.Program_vm.memory.data addr
+    (Octra_vm.Program_vm.VInt value)
 
 let get_mem st addr =
-  match Hashtbl.find_opt st.Octra_vm.Contract_vm.memory.data addr with
-  | Some (Octra_vm.Contract_vm.VInt value) -> Z.to_int value
+  match Hashtbl.find_opt st.Octra_vm.Program_vm.memory.data addr with
+  | Some (Octra_vm.Program_vm.VInt value) -> Z.to_int value
   | _ -> 0
 
 let set_mem_array st base values =
@@ -45,8 +45,8 @@ let get_mem_array st base n =
   Array.init n (fun i -> get_mem st (base + i))
 
 let set_reg st reg value =
-  st.Octra_vm.Contract_vm.regs.(reg) <-
-    Octra_vm.Contract_vm.VInt (Z.of_int value)
+  st.Octra_vm.Program_vm.regs.(reg) <-
+    Octra_vm.Program_vm.VInt (Z.of_int value)
 
 let test_runtime () =
   let st = make_state () in
@@ -61,16 +61,16 @@ let test_runtime () =
   set_reg st 3 1;
   set_reg st 4 2;
   set_reg st 5 1;
-  let _ = Octra_vm.Contract_vm.exec_one st
-    (Octra_vm.Contract_vm.MATMUL_Q16 (0, 1, 2, 3, 4, 5)) in
+  let _ = Octra_vm.Program_vm.exec_one st
+    (Octra_vm.Program_vm.MATMUL_Q16 (0, 1, 2, 3, 4, 5)) in
   check "q16_matmul_runtime" (Z.of_int (get_mem st 30)) (Z.of_int (11 * q));
   set_mem st 40 32768;
   set_mem st 41 (-32768);
   set_reg st 0 40;
   set_reg st 1 2;
   set_reg st 2 16;
-  let _ = Octra_vm.Contract_vm.exec_one st
-    (Octra_vm.Contract_vm.SHIFT_ROUND_INPLACE (0, 1, 2)) in
+  let _ = Octra_vm.Program_vm.exec_one st
+    (Octra_vm.Program_vm.SHIFT_ROUND_INPLACE (0, 1, 2)) in
   check "q16_shift_runtime_positive" (Z.of_int (get_mem st 40)) Z.one;
   check "q16_shift_runtime_negative" (Z.of_int (get_mem st 41)) (Z.neg Z.one);
   set_mem st 100 (1 * q);
@@ -79,8 +79,8 @@ let test_runtime () =
   set_mem st 103 (4 * q);
   set_reg st 0 100;
   set_reg st 1 4;
-  let _ = Octra_vm.Contract_vm.exec_one st
-    (Octra_vm.Contract_vm.SOFTMAX_Q16_INPLACE (0, 1)) in
+  let _ = Octra_vm.Program_vm.exec_one st
+    (Octra_vm.Program_vm.SOFTMAX_Q16_INPLACE (0, 1)) in
   let total = get_mem st 100 + get_mem st 101 + get_mem st 102 + get_mem st 103 in
   check "q16_softmax_sum" (Z.of_int total) (Z.of_int q);
   if get_mem st 100 < get_mem st 101 && get_mem st 101 < get_mem st 102
@@ -94,22 +94,22 @@ let test_runtime () =
   set_mem_z bad_softmax 700 (Z.shift_left Z.one 64);
   set_reg bad_softmax 0 700;
   set_reg bad_softmax 1 1;
-  ignore (Octra_vm.Contract_vm.exec_one bad_softmax
-    (Octra_vm.Contract_vm.SOFTMAX_Q16_INPLACE (0, 1)));
+  ignore (Octra_vm.Program_vm.exec_one bad_softmax
+    (Octra_vm.Program_vm.SOFTMAX_Q16_INPLACE (0, 1)));
   check "q16_softmax_range_reject"
-    (Z.of_int (if bad_softmax.Octra_vm.Contract_vm.reverted then 1 else 0)) Z.one;
+    (Z.of_int (if bad_softmax.Octra_vm.Program_vm.reverted then 1 else 0)) Z.one;
   let bad_matmul = make_state () in
-  bad_matmul.Octra_vm.Contract_vm.regs.(0) <-
-    Octra_vm.Contract_vm.VInt (Z.shift_left Z.one 200);
+  bad_matmul.Octra_vm.Program_vm.regs.(0) <-
+    Octra_vm.Program_vm.VInt (Z.shift_left Z.one 200);
   set_reg bad_matmul 1 0;
   set_reg bad_matmul 2 10;
   set_reg bad_matmul 3 1;
   set_reg bad_matmul 4 1;
   set_reg bad_matmul 5 1;
-  ignore (Octra_vm.Contract_vm.exec_one bad_matmul
-    (Octra_vm.Contract_vm.MATMUL_Q16 (0, 1, 2, 3, 4, 5)));
+  ignore (Octra_vm.Program_vm.exec_one bad_matmul
+    (Octra_vm.Program_vm.MATMUL_Q16 (0, 1, 2, 3, 4, 5)));
   check "q16_matmul_address_reject"
-    (Z.of_int (if bad_matmul.Octra_vm.Contract_vm.reverted then 1 else 0)) Z.one;
+    (Z.of_int (if bad_matmul.Octra_vm.Program_vm.reverted then 1 else 0)) Z.one;
   let bad_matmul_value = make_state () in
   set_mem_z bad_matmul_value 10 (Z.shift_left Z.one 64);
   set_mem bad_matmul_value 20 q;
@@ -119,10 +119,10 @@ let test_runtime () =
   set_reg bad_matmul_value 3 1;
   set_reg bad_matmul_value 4 1;
   set_reg bad_matmul_value 5 1;
-  ignore (Octra_vm.Contract_vm.exec_one bad_matmul_value
-    (Octra_vm.Contract_vm.MATMUL_Q16 (0, 1, 2, 3, 4, 5)));
+  ignore (Octra_vm.Program_vm.exec_one bad_matmul_value
+    (Octra_vm.Program_vm.MATMUL_Q16 (0, 1, 2, 3, 4, 5)));
   check "q16_matmul_range_reject"
-    (Z.of_int (if bad_matmul_value.Octra_vm.Contract_vm.reverted then 1 else 0)) Z.one
+    (Z.of_int (if bad_matmul_value.Octra_vm.Program_vm.reverted then 1 else 0)) Z.one
 
 let test_normalization () =
   let open Octra_vm in
@@ -135,8 +135,8 @@ let test_normalization () =
   set_mem_array st 100 [|q; 2 * q|];
   set_mem_array st 200 [|q; q|];
   set_mem_array st 300 [|0; 0|];
-  ignore (Octra_vm.Contract_vm.exec_one st
-    (Octra_vm.Contract_vm.RMSNORM_Q16_INPLACE (0, 1, 2)));
+  ignore (Octra_vm.Program_vm.exec_one st
+    (Octra_vm.Program_vm.RMSNORM_Q16_INPLACE (0, 1, 2)));
   let rms = get_mem_array st 100 2 in
   check "q16_rms_positive" (Z.of_int (if rms.(0) > 0 then 1 else 0)) Z.one;
   check "q16_rms_order" (Z.of_int (if rms.(1) > rms.(0) then 1 else 0)) Z.one;
@@ -145,8 +145,8 @@ let test_normalization () =
   set_reg st 1 2;
   set_reg st 2 200;
   set_reg st 3 300;
-  ignore (Octra_vm.Contract_vm.exec_one st
-    (Octra_vm.Contract_vm.LAYERNORM_Q16_INPLACE (0, 1, 2, 3)));
+  ignore (Octra_vm.Program_vm.exec_one st
+    (Octra_vm.Program_vm.LAYERNORM_Q16_INPLACE (0, 1, 2, 3)));
   let layer = get_mem_array st 100 2 in
   check "q16_layer_sum" (Z.of_int (layer.(0) + layer.(1))) Z.zero;
   check "q16_layer_order" (Z.of_int (if layer.(1) > layer.(0) then 1 else 0)) Z.one;
@@ -159,30 +159,30 @@ let test_normalization () =
   set_reg st 0 400;
   set_reg st 1 2;
   set_reg st 2 402;
-  Hashtbl.replace st.Octra_vm.Contract_vm.memory.data 402
-    (Octra_vm.Contract_vm.VString "bad");
-  ignore (Octra_vm.Contract_vm.exec_one st
-    (Octra_vm.Contract_vm.RMSNORM_Q16_INPLACE (0, 1, 2)));
+  Hashtbl.replace st.Octra_vm.Program_vm.memory.data 402
+    (Octra_vm.Program_vm.VString "bad");
+  ignore (Octra_vm.Program_vm.exec_one st
+    (Octra_vm.Program_vm.RMSNORM_Q16_INPLACE (0, 1, 2)));
   check "q16_memory_type_reject"
-    (Z.of_int (if st.Octra_vm.Contract_vm.reverted then 1 else 0)) Z.one
+    (Z.of_int (if st.Octra_vm.Program_vm.reverted then 1 else 0)) Z.one
 
 let test_profile () =
   let open Octra_vm in
   let code = [|
-    Contract_vm.LDI (1, Contract_vm.VInt Z.zero);
-    Contract_vm.EXP_Q16 (0, 1);
-    Contract_vm.LDI (2, Contract_vm.VInt Z.zero);
-    Contract_vm.LDI (3, Contract_vm.VInt (Z.of_int 4));
-    Contract_vm.SOFTMAX_Q16_INPLACE (2, 3);
-    Contract_vm.LDI (4, Contract_vm.VInt Z.zero);
-    Contract_vm.LDI (5, Contract_vm.VInt (Z.of_int 2));
-    Contract_vm.LDI (6, Contract_vm.VInt Z.zero);
-    Contract_vm.LDI (7, Contract_vm.VInt Z.zero);
-    Contract_vm.LAYERNORM_Q16_INPLACE (4, 5, 6, 7);
-    Contract_vm.LDI (8, Contract_vm.VInt Z.zero);
-    Contract_vm.LDI (9, Contract_vm.VInt (Z.of_int 2));
-    Contract_vm.LDI (10, Contract_vm.VInt Z.zero);
-    Contract_vm.RMSNORM_Q16_INPLACE (8, 9, 10);
+    Program_vm.LDI (1, Program_vm.VInt Z.zero);
+    Program_vm.EXP_Q16 (0, 1);
+    Program_vm.LDI (2, Program_vm.VInt Z.zero);
+    Program_vm.LDI (3, Program_vm.VInt (Z.of_int 4));
+    Program_vm.SOFTMAX_Q16_INPLACE (2, 3);
+    Program_vm.LDI (4, Program_vm.VInt Z.zero);
+    Program_vm.LDI (5, Program_vm.VInt (Z.of_int 2));
+    Program_vm.LDI (6, Program_vm.VInt Z.zero);
+    Program_vm.LDI (7, Program_vm.VInt Z.zero);
+    Program_vm.LAYERNORM_Q16_INPLACE (4, 5, 6, 7);
+    Program_vm.LDI (8, Program_vm.VInt Z.zero);
+    Program_vm.LDI (9, Program_vm.VInt (Z.of_int 2));
+    Program_vm.LDI (10, Program_vm.VInt Z.zero);
+    Program_vm.RMSNORM_Q16_INPLACE (8, 9, 10);
   |] in
   (match Code_check.of_code code with
    | Error _ -> Printf.printf "q16_legacy_reject = 1\n%!"
@@ -195,15 +195,15 @@ let test_profile () =
      Printf.printf "q16_program_accept = 0\n%!";
      failwith (Code_check.error_message error));
   let raw = Bytecode.encode [|
-    Contract_vm.EXP_Q16 (0, 1);
-    Contract_vm.SOFTMAX_Q16_INPLACE (2, 3);
-    Contract_vm.LAYERNORM_Q16_INPLACE (4, 5, 6, 7);
-    Contract_vm.RMSNORM_Q16_INPLACE (8, 9, 10);
+    Program_vm.EXP_Q16 (0, 1);
+    Program_vm.SOFTMAX_Q16_INPLACE (2, 3);
+    Program_vm.LAYERNORM_Q16_INPLACE (4, 5, 6, 7);
+    Program_vm.RMSNORM_Q16_INPLACE (8, 9, 10);
   |] in
   (match Bytecode.decode raw with
-  | Ok [|Contract_vm.EXP_Q16 (0, 1); Contract_vm.SOFTMAX_Q16_INPLACE (2, 3);
-         Contract_vm.LAYERNORM_Q16_INPLACE (4, 5, 6, 7);
-         Contract_vm.RMSNORM_Q16_INPLACE (8, 9, 10)|] ->
+  | Ok [|Program_vm.EXP_Q16 (0, 1); Program_vm.SOFTMAX_Q16_INPLACE (2, 3);
+         Program_vm.LAYERNORM_Q16_INPLACE (4, 5, 6, 7);
+         Program_vm.RMSNORM_Q16_INPLACE (8, 9, 10)|] ->
     Printf.printf "q16_wire_roundtrip = 1\n%!"
   | Ok _ ->
     Printf.printf "q16_wire_roundtrip = 0\n%!";
@@ -228,7 +228,7 @@ let test_profile () =
     exit 1
 
 let test_strict_runtime () =
-  let st = Octra_vm.Contract_vm.create_state
+  let st = Octra_vm.Program_vm.create_state
     ~strict_values:true
     ~caller:"oct1111111111111111111111111111111111111111111"
     ~origin:"oct1111111111111111111111111111111111111111111"
@@ -236,9 +236,9 @@ let test_strict_runtime () =
     ~value:Z.zero
     ~storage:(Hashtbl.create 4)
     () in
-  st.Octra_vm.Contract_vm.regs.(1) <- Octra_vm.Contract_vm.VString "1";
-  ignore (Octra_vm.Contract_vm.exec_one st (Octra_vm.Contract_vm.EXP_Q16 (0, 1)));
-  check "q16_exp_strict_type" (Z.of_int (if st.Octra_vm.Contract_vm.reverted then 1 else 0)) Z.one
+  st.Octra_vm.Program_vm.regs.(1) <- Octra_vm.Program_vm.VString "1";
+  ignore (Octra_vm.Program_vm.exec_one st (Octra_vm.Program_vm.EXP_Q16 (0, 1)));
+  check "q16_exp_strict_type" (Z.of_int (if st.Octra_vm.Program_vm.reverted then 1 else 0)) Z.one
 
 let test_output_range () =
   let open Octra_vm in
@@ -252,12 +252,12 @@ let test_output_range () =
   assert (Option.is_some (Fixed_q16.rms ~math:false values gains));
   List.iter (fun math ->
     List.iter (fun instr ->
-      let st = Contract_vm.create_state
+      let st = Program_vm.create_state
           ~caller:"oct1111111111111111111111111111111111111111111"
           ~origin:"oct1111111111111111111111111111111111111111111"
           ~address:"oct2222222222222222222222222222222222222222222"
           ~value:Z.zero ~storage:(Hashtbl.create 4) ~limit:100_000
-          ~ctx:{Contract_vm.default_ctx with math} () in
+          ~ctx:{Program_vm.default_ctx with math} () in
       Array.iteri (fun i value -> set_mem_z st (100 + i) value) values;
       Array.iteri (fun i value -> set_mem_z st (200 + i) value) gains;
       Array.iteri (fun i value -> set_mem_z st (300 + i) value) bias;
@@ -265,12 +265,12 @@ let test_output_range () =
       set_reg st 1 2;
       set_reg st 2 200;
       set_reg st 3 300;
-      ignore (Contract_vm.exec_one st instr);
+      ignore (Program_vm.exec_one st instr);
       assert (st.reverted = math);
       if math then Array.iteri (fun i value ->
-        assert (Hashtbl.find st.memory.data (100 + i) = Contract_vm.VInt value)) values
-    ) [Contract_vm.LAYERNORM_Q16_INPLACE (0, 1, 2, 3);
-       Contract_vm.RMSNORM_Q16_INPLACE (0, 1, 2)]
+        assert (Hashtbl.find st.memory.data (100 + i) = Program_vm.VInt value)) values
+    ) [Program_vm.LAYERNORM_Q16_INPLACE (0, 1, 2, 3);
+       Program_vm.RMSNORM_Q16_INPLACE (0, 1, 2)]
   ) [false; true]
 
 let () =

@@ -261,7 +261,7 @@ let test_proto () =
   let good = run (request ~limit:3 2) |> page in
   let broken = { good with rows = List.rev good.rows } in
   expect "reply order validated" (rejected (Page.of_json (Page.json broken)));
-  let routes = Octra_node_runtime.Status_read_rpc.core_dispatch { status_read = Fun.id } in
+  let routes = Octra_node_runtime.Status_read_rpc.core_dispatch {status_read = ignore; node_read = ignore} in
   expect "node route registered" (List.mem_assoc "octra_epochPage" routes)
 
 let test_journal () =

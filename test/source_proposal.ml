@@ -104,7 +104,7 @@ let verify_history ~txs ~receipts (proposal : Octra_consensus.C_driver.proposal_
   need "paid join changed receipts" (prepared.record.receipts_json = receipts);
   begin match Octra_bootstrap.State_sync.check_range_record ~chain_id:chain
     ~reward_source:(fun _ _ -> Ok reward) ~epoch_id:epoch ~epoch:body
-    ~finality ~rows:encoded ~receipts with
+    ~finality ~rows:encoded receipts with
   | Ok (served, _) -> need "paid range changed record" (served = record)
   | Error reason -> failwith ("paid range refused: " ^ reason)
   end
@@ -124,12 +124,21 @@ let verify_wire ?(accepted = true) ~runtime ~ledger ~root ~env ~txs ~receipts
     receipts_json = receipts} in
   need "finalized bundle refused" (Result.is_ok
     (Consensus_bundle_validation.finalized ~header:proposal.header response));
-  need "history receipts refused" (C.Preverify_receipt_policy.check
+  need "history receipts refused" (C.Preverify_receipt_policy.check ~chain_id:env.chain_id
     ~epoch_id:env.E.epoch_id ~receipts:input.preverify ~rejections:input.rejections txs = Ok ());
   if accepted && List.exists (fun (item : C.Tx_outcome.rejection) -> item.charged
       && C.Preverify_commit.heavy item.tx) input.rejections then begin
+    let confirmed = List.filter (fun tx -> tx.T.op_type = T.CircleCall) txs in
+    let rejected = List.filter (fun (item : C.Tx_outcome.rejection) ->
+      item.charged && item.tx.op_type = T.CircleCall) input.rejections in
+    let work = match C.Fee_state.demand ~rules:(rules ()) ~height:(Int64.of_int env.epoch_id) ~parent_root:root
+      ~confirmed:txs receipts with
+      | Ok sample -> sample
+      | Error reason -> failwith ("paid circle demand: " ^ reason) in
+    need "executed circle fee units differ" (C.Fee_state.units work Circle_compute
+      = Z.of_int (List.length confirmed + List.length rejected));
     need "paid history accepted without proof receipt" (Result.is_error
-      (C.Preverify_receipt_policy.check ~epoch_id:env.epoch_id
+      (C.Preverify_receipt_policy.check ~chain_id:env.chain_id ~epoch_id:env.epoch_id
         ~receipts:[] ~rejections:input.rejections txs));
     verify_history ~txs ~receipts proposal
   end;
@@ -149,8 +158,8 @@ let verify_wire ?(accepted = true) ~runtime ~ledger ~root ~env ~txs ~receipts
       replay_stashed = (fun () -> Lwt.return_unit); sleep = Lwt_unix.sleep};
     max_prev_root_wait_tries = 0; prev_root_wait_delay_seconds = 0.01;
     quarantine_mismatch_threshold = 4; staging_txs = (fun () -> []);
-    cached_bundle = (fun ~proposal_id ->
-      if proposal_id = H.proposal_id proposal.header then Some bundle else None);
+    cached_bundle = (fun ~header ->
+      if header = proposal.header then Some bundle else None);
     validate_preverify_once = (fun ~state_root:_ ~tx_hashes:hashes txs ->
       need "wire preverify identities differ" (hashes = List.map T.hash txs);
       C.Preverify_worker.run_many ~registered:true ~keyed:true
@@ -170,6 +179,7 @@ let verify_wire ?(accepted = true) ~runtime ~ledger ~root ~env ~txs ~receipts
     validator_pubkeys = (fun _ -> List.map (fun member ->
       member.CT.address, Base64.encode_exn member.pubkey) parent.validator_set.validators);
     read_local_ledger_root = (fun () -> Lwt.return root); preview = Preview.run runtime;
+    read_opening_ledger_root = (fun () -> failwith "unexpected opening ledger read");
     prev_eic_root = (fun () -> C.Epoch_index_commitment.genesis_root);
     next_txid = (fun () -> 1L); head_txid_hi = (fun () -> Some 0L); root_to_raw32 = raw;
     set_proposal = (fun txs hashes -> selected := Some (txs, hashes));
@@ -189,7 +199,7 @@ let verify_wire ?(accepted = true) ~runtime ~ledger ~root ~env ~txs ~receipts
       if accepted then Octra_consensus.C_driver.Proposal_accept else Proposal_reject);
     need "validator selection differs" (!selected =
       if accepted then Some (txs, proposal.tx_hashes) else None))
-    [deps; {deps with cached_bundle = (fun ~proposal_id:_ -> None)}]
+    [deps; {deps with cached_bundle = (fun ~header:_ -> None)}]
 
 let check_many ?(program_trust = V.Program_trust.empty) ?(refused = []) ?(paid = [])
     ?(deferred = []) ?(progress = true)
@@ -206,7 +216,7 @@ let check_many ?(program_trust = V.Program_trust.empty) ?(refused = []) ?(paid =
     ~legacy_replay:(fun ~epoch:_ ~address:_ ~cipher:_ -> failwith "unexpected private replay")
     ~private_result_policy:(fun _ -> C.Private_result_policy.Recoverable)
     ~max_fhe:8 ~max_stealth:8 store ledger in
-  let runtime = Preview.{chain_id = chain; program_trust; backend;
+  let runtime = Preview.{chain_id = chain; rules = rules (); backend;
     ready_state_root_at = (fun _ -> failwith "unexpected history read"); ready_max_lag = 0;
     warn = (fun text -> Printf.eprintf "event = source_preview error = %s\n%!" text)} in
   let captures = ref [] in
@@ -225,7 +235,7 @@ let check_many ?(program_trust = V.Program_trust.empty) ?(refused = []) ?(paid =
     read_prev_ledger_root = (fun () -> Lwt.return_some root); cached_head = (fun () -> None);
     current_round = (fun () -> 0); parent_commit = (fun ~epoch_id:_ -> Ok (Some parent));
     parent_txs = (fun _ -> None); frozen_bundle = (fun _ -> None);
-    store_bundle = (fun ~proposal_id:_ ~tx_hashes:_ ~txs ~receipts_json -> saved := Some (txs, receipts_json));
+    publish_bundle = (fun block -> saved := Some (block.txs, block.receipts_json); Ok ());
     staging_txs = (fun ?circles:_ () -> txs);
     evict_preview = (fun ?epoch:_ tx ->
       need "proposal evicted valid source" (List.mem_assoc tx refused);
@@ -302,13 +312,13 @@ let check_many ?(program_trust = V.Program_trust.empty) ?(refused = []) ?(paid =
   let wire_preverify = C.Preverify_commit.receipts_of_strings input.preverify |> unwrap
     |> C.Preverify_commit.create in
   let executed = C.Tx_outcome.executed ~confirmed:txs verified.rejections in
-  begin match run (C.Preverify_commit.check_bound ledger wire_preverify executed) with
+  begin match run (C.Preverify_commit.check_unpaid ledger wire_preverify executed) with
   | Ok () -> ()
   | Error reason -> failwith ("serialized preverify refused: " ^ reason)
   end;
   let select = Apply.{rules = rules ();
     find_finalized = (fun at -> if at = epoch then Some final else None);
-    cached_bundle = (fun id -> if id = proposal_id then
+    cached_bundle = (fun header -> if header = proposal.header then
       Some (List.map T.hash txs, txs, receipts) else None);
     receipt_root_matches = (fun header saved -> header = proposal.header && saved = receipts);
     header_has_empty_bundle = (fun _ -> false);
@@ -329,7 +339,7 @@ let check_many ?(program_trust = V.Program_trust.empty) ?(refused = []) ?(paid =
       | Error (Apply.Override_preverify_failed _) -> true
       | _ -> false);
     need "paid range accepted without proof receipt" (Result.is_error
-      (Octra_bootstrap.State_sync.check_outcome ~epoch_id:epoch receipts txs))
+      (Octra_bootstrap.State_sync.check_outcome ~chain_id:chain ~epoch_id:epoch receipts txs))
   end;
   unchanged ();
   let request, prepared = match !captures with
@@ -416,7 +426,7 @@ let check ~store ~ledger ~env tx =
 
 let apply ?(program_trust = V.Program_trust.empty)
     ?(save_receipt_raw = fun ~tx_hash:_ ~json:_ -> ()) ~store ~ledger request =
-  let wiring = Consensus_driver_wiring.{chain_id = chain;
+  let wiring = Consensus_driver_wiring.{chain_id = chain; rules = rules ();
     ready_state_root_at = (fun _ -> failwith "unexpected history read"); ready_max_lag = 0;
     warn = (fun text -> failwith text);
     run_preview = (fun request ~reward ~env ->

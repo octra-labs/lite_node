@@ -12,12 +12,14 @@ type decoded = {
   rejections : Octra_core.Tx_outcome.rejection list;
 }
 
-type frozen = {
+type 'a frozen_block = {
   header : Octra_consensus.C_types.epoch_header;
   tx_hashes : string list;
-  txs : Transaction.t list;
+  txs : 'a list;
   receipts_json : string list;
 }
+
+type frozen = Transaction.t frozen_block
 
 type stats = {
   stores : int;
@@ -40,8 +42,11 @@ type cached =
 type t
 
 type node_runtime = {
-  cached_bundle : string -> (string list * Transaction.t list * string list) option;
-  wait_bundle : proposal_id:string -> unit Lwt.t;
+  saved_members : Octra_consensus.C_types.epoch_header -> (string list * Transaction.request list * string list) option;
+  wait_members : Octra_consensus.C_types.epoch_header -> unit Lwt.t;
+  restore_members : proposal_id:string -> tx_hashes:string list -> txs:Transaction.request list -> receipts_json:string list -> unit;
+  cached_bundle : Octra_consensus.C_types.epoch_header -> (string list * Transaction.t list * string list) option;
+  wait_bundle : Octra_consensus.C_types.epoch_header -> unit Lwt.t;
   store_bundle :
     proposal_id:string ->
     tx_hashes:string list ->
@@ -93,6 +98,8 @@ val store :
 
 val peek_raw : t -> string -> encoded option
 
+val publish_block : t -> member:('a -> Transaction.request) -> 'a frozen_block -> (unit, string) result
+
 val lookup_raw : t -> string -> encoded option
 
 val cached : t -> string -> cached
@@ -124,7 +131,12 @@ val store_empty_header_with_log :
   Octra_consensus.C_types.epoch_header ->
   unit
 
+val cached_header :
+  ?rules:Octra_core.Rule_graph.t -> t -> Octra_consensus.C_types.epoch_header ->
+  Consensus_bundle_validation.accepted option
+
 val node_runtime :
+  ?rules:Octra_core.Rule_graph.t ->
   t ->
   node_runtime
 
@@ -134,9 +146,9 @@ val parse_txs : encoded -> (Transaction.t list, string) result
 
 val freeze_key : epoch_id:int64 -> round:int -> string
 
-val freeze : t -> string -> frozen -> unit
+val freeze : t -> string -> Transaction.request frozen_block -> unit
 
-val find_frozen : t -> string -> frozen option
+val find_frozen : t -> string -> Transaction.request frozen_block option
 
 val prune_frozen : t -> finalized_epoch:int64 -> unit
 

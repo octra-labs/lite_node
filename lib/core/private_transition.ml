@@ -19,11 +19,13 @@ type verification =
 type usage = {
   fhe : int;
   stealth : int;
+  keys : int;
   debits : Senders.t;
 }
 
 type t = {
   ledger : Ledger.t;
+  wallet : Wallet_material.t option;
   registered : bool;
   epoch_id : int;
   owner_migration_mode : Rule_graph.mode;
@@ -33,7 +35,9 @@ type t = {
   keyed : bool;
   field_policy : P.field_policy;
   result_policy : Private_result_policy.t;
+  output_origin : Rule_graph.output_origin option;
   limits : limits;
+  keys : int option;
   preverify : Preverify_commit.t option;
   legacy_replay :
     epoch:int ->
@@ -44,6 +48,7 @@ type t = {
 }
 
 let create
+    ~rules
     ~registered
     ~preverify
     ~legacy_replay
@@ -57,8 +62,13 @@ let create
     ~field_policy
     ~result_policy
     ~limits =
+  let limits, keys = match Option.fold ~none:(Ok None) ~some:(fun graph -> Private_slots.assigned graph ~epoch:epoch_id) rules with
+    | Ok (Some (slots, keys)) -> {max_fhe = slots.fhe; max_stealth = slots.stealth}, keys
+    | Ok None -> limits, None
+    | Error reason -> invalid_arg reason in
   {
     ledger;
+    wallet = Wallet_material.reader rules ~epoch:epoch_id ledger.Ledger.store;
     registered;
     epoch_id;
     owner_migration_mode;
@@ -68,10 +78,12 @@ let create
     keyed;
     field_policy;
     result_policy;
+    output_origin = Option.bind rules (fun graph -> Rule_graph.wallet_outputs graph ~epoch:epoch_id);
     limits;
+    keys;
     preverify;
     legacy_replay;
-    used = {fhe = 0; stealth = 0; debits = Senders.empty};
+    used = {fhe = 0; stealth = 0; keys = 0; debits = Senders.empty};
   }
 
 let checkpoint t =
@@ -86,11 +98,14 @@ let failure t e =
     | P.Reject -> Error (e.P.tag, e.reason)
     | P.Retry -> raise (P.Worker_retry e.reason)
 
-let cap tag count max =
-  if count >= max then
-    Error (tag, "private operation cap reached")
-  else
-    Ok ()
+let cap t tag count max =
+  if count < max then Ok ()
+  else if Option.is_some t.keys then raise Private_slots.Full
+  else Error (tag, "private operation cap reached")
+
+let key_cap t = match t.keys with
+  | None -> cap t "fhe_epoch_cap" t.used.fhe t.limits.max_fhe
+  | Some keys -> cap t "fhe_epoch_cap" t.used.keys keys
 
 let self tx =
   if String.equal tx.T.from tx.to_ then
@@ -99,13 +114,12 @@ let self tx =
     Error ("private_target_rejected", "private balance operation must be self-targeted")
 
 let key_ready t addr =
-  let open Lwt.Syntax in
-  let* value = Ledger.pvac_key_is_bound t.ledger addr in
-  if value then
-    Lwt.return_ok ()
-  else
-    Lwt.return_error
-      ("pvac_key_unbound", "pvac public key is not bound to consensus state")
+  match t.wallet with
+  | Some reader -> Wallet_material.check reader addr
+  | None ->
+    let open Lwt.Syntax in
+    let+ present = Ledger.pvac_key_is_linked t.ledger addr in
+    if present then Ok () else Error Wallet_material.absent
 
 let debit_open t addr =
   if Senders.mem addr t.used.debits then
@@ -119,8 +133,22 @@ let mark ?debit ?(stealth = false) t =
   let used = t.used in
   let debits = Option.fold ~none:used.debits
     ~some:(fun address -> Senders.add address used.debits) debit in
-  t.used <- {fhe = used.fhe + 1;
+  t.used <- {used with fhe = used.fhe + 1;
     stealth = used.stealth + (if stealth then 1 else 0); debits}
+
+let mark_key t = match t.keys with
+  | None -> mark t
+  | Some _ -> t.used <- {t.used with keys = t.used.keys + 1}
+
+let take t lane = match t.keys, lane with
+  | None, _ -> true
+  | Some _, Resource_lanes.Pvac when t.used.fhe < t.limits.max_fhe ->
+    t.used <- {t.used with fhe = t.used.fhe + 1};
+    true
+  | Some keys, Resource_lanes.Fhe when t.used.keys < keys ->
+    t.used <- {t.used with keys = t.used.keys + 1};
+    true
+  | Some _, _ -> false
 
 let verification t tx =
   match t.preverify with
@@ -203,7 +231,7 @@ let verify_private t tx project verify =
       in
       Lwt.return
         (match binding with
-         | P.Private_bound prepared -> project prepared
+         | P.Private_prepared prepared -> project prepared
          | _ -> None)
   in
   match plan with
@@ -231,9 +259,9 @@ let verified_private t tx ~project ~pack verify =
     Lwt.return (Result.bind result (fun plan ->
       Result.map (fun () -> plan) (receipt_matches expected (pack plan))))
 
-let encrypt t tx =
+let encrypt t ~fee tx =
   let open Lwt.Syntax in
-  match self tx, cap "fhe_epoch_cap" t.used.fhe t.limits.max_fhe with
+  match self tx, cap t "fhe_epoch_cap" t.used.fhe t.limits.max_fhe with
   | Error e, _
   | _, Error e -> Lwt.return_error e
   | Ok (), Ok () ->
@@ -269,7 +297,7 @@ let encrypt t tx =
           match plan with
           | Error _ as result -> Lwt.return result
           | Ok plan ->
-            let* result = P.apply_encrypt_plan t.ledger tx plan in
+            let* result = P.apply_encrypt_plan ~fee t.ledger tx plan in
             begin
               match result with
               | Ok value -> Lwt.return_ok value
@@ -281,14 +309,14 @@ let encrypt t tx =
           | Error e -> Lwt.return_error e
           | Ok _ ->
             mark t;
-            Lwt.return_ok tx.T.ou
+            Lwt.return_ok fee
         end
     end
 
-let decrypt t tx =
+let decrypt t ~fee tx =
   let open Lwt.Syntax in
   match self tx,
-        cap "fhe_epoch_cap" t.used.fhe t.limits.max_fhe,
+        cap t "fhe_epoch_cap" t.used.fhe t.limits.max_fhe,
         debit_open t tx.T.from with
   | Error e, _, _
   | _, Error e, _
@@ -326,7 +354,7 @@ let decrypt t tx =
           match plan with
           | Error _ as result -> Lwt.return result
           | Ok plan ->
-            let* result = P.apply_decrypt_plan t.ledger tx plan in
+            let* result = P.apply_decrypt_plan ~fee t.ledger tx plan in
             begin
               match result with
               | Ok value -> Lwt.return_ok value
@@ -338,7 +366,7 @@ let decrypt t tx =
           | Error e -> Lwt.return_error e
           | Ok _ ->
             mark ~debit:tx.T.from t;
-            Lwt.return_ok tx.T.ou
+            Lwt.return_ok fee
         end
     end
 
@@ -363,7 +391,7 @@ let verify_key t tx replay =
       in
       Lwt.return
         (match binding with
-         | P.Key_switch_bound (P.Prepared_key_switch plan) -> Some plan
+         | P.Key_switch_prepared (P.Prepared_key_switch plan) -> Some plan
          | _ -> None)
   in
   match plan with
@@ -372,11 +400,26 @@ let verify_key t tx replay =
     P.key_switch_plan ~registered:t.registered ~keyed:t.keyed ~math:t.math ~cipher_mode:t.cipher_mode
       ~field_policy:t.field_policy
       ~strict:(t.proof_mode = Rule_graph.Active)
-      ?legacy_public_replay:replay
+      ?history:replay
       t.ledger
       tx
 
-let key_switch t tx =
+let switch_writer t ~fee tx replay check =
+  let open Lwt.Syntax in
+  let ordinary plan = plan, (fun () -> P.apply_key_switch_plan ~registered:t.registered ~fee t.ledger tx plan) in
+  let verify () = match replay with
+    | Some history when t.owner_migration_mode = Rule_graph.Active && t.cipher_mode = Rule_graph.Active
+        && t.proof_mode = Rule_graph.Active ->
+      P.record_switch ~registered:t.registered ~keyed:t.keyed ~math:t.math
+        ~field_policy:t.field_policy ~history ~fee t.ledger tx
+    | _ -> let+ result = verify_key t tx replay in Result.map ordinary result in
+  let prepare () =
+    let+ result = P.prepare_key_switch_plan ~registered:t.registered ~keyed:t.keyed ~math:t.math
+      ~cipher_mode:t.cipher_mode ~field_policy:t.field_policy ~cap:(t.proof_mode = Rule_graph.Active) t.ledger tx in
+    Result.map ordinary result in
+  resolve_plan t check ~verify ~prepare ~pack:(fun (plan, _) -> P.Prepared_key_switch plan)
+
+let key_switch t ~fee tx =
   let open Lwt.Syntax in
   match
     t.owner_migration_mode,
@@ -384,7 +427,7 @@ let key_switch t tx =
       ~field_policy:t.field_policy
       tx,
     self tx,
-    cap "fhe_epoch_cap" t.used.fhe t.limits.max_fhe
+    key_cap t
   with
   | Rule_graph.Prior, true, _, _ ->
     Lwt.return_error
@@ -401,35 +444,14 @@ let key_switch t tx =
     let replay =
       if P.key_switch_requests_legacy_audit ~cipher_mode:t.cipher_mode
           ~field_policy:t.field_policy tx then
-        let cipher =
-          match Ledger.find_opt t.ledger tx.T.from with
-          | Some account ->
-            Option.value ~default:"0" account.Ledger_types.encrypted_balance
-          | None -> "0"
-        in
-        Some
-          (t.legacy_replay
-             ~epoch:t.epoch_id
-             ~address:tx.from
-             ~cipher)
+        Some (t.legacy_replay ~epoch:t.epoch_id)
       else
         None
     in
     let* plan =
       match verification t tx with
       | Error e -> Lwt.return_error e
-      | Ok check ->
-        resolve_plan
-          t
-          check
-          ~verify:(fun () -> verify_key t tx replay)
-          ~prepare:(fun () ->
-            P.prepare_key_switch_plan ~registered:t.registered ~keyed:t.keyed ~math:t.math ~cipher_mode:t.cipher_mode
-              ~field_policy:t.field_policy
-              ~cap:(t.proof_mode = Rule_graph.Active)
-              t.ledger
-              tx)
-          ~pack:(fun plan -> P.Prepared_key_switch plan)
+      | Ok check -> switch_writer t ~fee tx replay check
     in
     let* applied =
       match plan with
@@ -439,15 +461,15 @@ let key_switch t tx =
              failure = { P.tag; reason; user_reason = reason };
              consume_nonce = false;
            })
-      | Ok plan -> P.apply_key_switch_plan t.ledger tx plan
+      | Ok (_, apply) -> apply ()
     in
     begin
       match applied with
       | P.Key_switch_rejected rejected ->
         Lwt.return (failure t rejected.failure)
       | P.Key_switch_applied _ ->
-        mark t;
-        Lwt.return_ok tx.T.ou
+        mark_key t;
+        Lwt.return_ok fee
     end
 
 let compute_stealth_plan t tx =
@@ -527,10 +549,10 @@ let verified_stealth_plan t tx =
     ~pack:(fun plan -> P.Prepared_stealth plan)
     (fun () -> compute_stealth_plan t tx)
 
-let stealth t tx =
+let stealth t ~fee tx =
   let open Lwt.Syntax in
-  match cap "fhe_epoch_cap" t.used.fhe t.limits.max_fhe,
-        cap "stealth_epoch_cap" t.used.stealth t.limits.max_stealth,
+  match cap t "fhe_epoch_cap" t.used.fhe t.limits.max_fhe,
+        cap t "stealth_epoch_cap" t.used.stealth t.limits.max_stealth,
         debit_open t tx.T.from with
   | Error e, _, _
   | _, Error e, _
@@ -539,7 +561,11 @@ let stealth t tx =
     Lwt.return_error
       ("invalid_stealth_target", "stealth transfer must target stealth")
   | Ok (), Ok (), Ok () ->
-    let* key = key_ready t tx.T.from in
+    let* key = match t.output_origin with
+      | None -> key_ready t tx.T.from
+      | Some origin ->
+        let* slot = Store_irmin.check_output_slot t.ledger.store ~first:origin.first in
+        (match slot with Error why -> Lwt.return_error ("output_number", why) | Ok () -> key_ready t tx.T.from) in
     begin
       match key with
       | Error e -> Lwt.return_error e
@@ -550,7 +576,7 @@ let stealth t tx =
           | Error e -> Lwt.return_error e
           | Ok plan ->
             begin
-              match Ledger.debit t.ledger tx.T.from tx.ou tx.nonce with
+              match Ledger.debit t.ledger tx.T.from fee tx.nonce with
               | Error e -> Lwt.return_error ("insufficient_balance", e)
               | Ok () ->
                 begin
@@ -576,7 +602,7 @@ let stealth t tx =
                         ~sender_addr:tx.from
                         ~claim_pub:plan.stealth_claim_pub
                         ~delta_cipher_stored:plan.stealth_delta_cipher
-                        ~amount_hash:P.key_bound_stealth_output_marker
+                        ~amount_hash:P.keyed_stealth_output_marker
                         ~amount_commitment:plan.stealth_amount_commitment
                         ()
                     in
@@ -587,7 +613,7 @@ let stealth t tx =
                           ("stealth output commit failed: " ^ e)
                       | Ok _ ->
                         mark ~debit:tx.from ~stealth:true t;
-                        Lwt.return_ok tx.ou
+                        Lwt.return_ok fee
                     end
                 end
             end
@@ -656,9 +682,9 @@ let verified_claim_plan t tx =
     ~pack:(fun (claim, balance) -> P.Prepared_claim (claim, balance))
     (fun () -> compute_claim_plan t tx)
 
-let claim t tx =
+let claim t ~fee tx =
   let open Lwt.Syntax in
-  match self tx, cap "fhe_epoch_cap" t.used.fhe t.limits.max_fhe with
+  match self tx, cap t "fhe_epoch_cap" t.used.fhe t.limits.max_fhe with
   | Error e, _
   | _, Error e -> Lwt.return_error e
   | Ok (), Ok () ->
@@ -671,9 +697,12 @@ let claim t tx =
         begin
           match plans with
           | Error e -> Lwt.return_error e
+          | Ok (claim, _) when Option.fold ~none:false ~some:(fun (origin : Rule_graph.output_origin) ->
+            Int64.of_int claim.P.claim_output_id < origin.first) t.output_origin ->
+            Lwt.return_error ("output_number", "claim predates wallet opening")
           | Ok (claim, balance) ->
             begin
-              match Ledger.debit t.ledger tx.from tx.ou tx.nonce with
+              match Ledger.debit t.ledger tx.from fee tx.nonce with
               | Error e -> Lwt.return_error ("insufficient_balance", e)
               | Ok () ->
                 begin
@@ -699,7 +728,7 @@ let claim t tx =
                           ("claim output commit failed: " ^ e)
                       | Ok () ->
                         mark t;
-                        Lwt.return_ok tx.ou
+                        Lwt.return_ok fee
                     end
                 end
             end
@@ -707,12 +736,50 @@ let claim t tx =
     end
 
 let process t ~backend ~env tx =
+  let scoped = match backend.Epoch_exec.rules with
+    | Some graph when env.Epoch_exec.chain_id = "octra-mainnet" && (tx.T.op_type = T.StealthOp || tx.op_type = T.ClaimOp)
+      && Rule_graph.table_started graph ~epoch:(Int64.of_int env.epoch_id) ->
+      Option.is_some t.output_origin && t.output_origin = Rule_graph.wallet_outputs graph ~epoch:env.epoch_id
+      && t.epoch_id = env.epoch_id && t.keyed && t.math && t.registered && t.proof_mode = Rule_graph.Active
+      && t.field_policy <> P.First_field && t.result_policy = Private_result_policy.Recoverable
+      && (match verification t tx with Ok (Verify_proof (Some _)) -> true | _ -> false)
+    | _ -> true in
+  if not scoped then Lwt.return_error ("wallet_output_refused", "wallet output requires checked payment terms") else
+  match Fee_state.due backend.prices tx, Fee_state.threshold backend.prices tx with
+  | Error why, _ | _, Error why -> Lwt.fail_with why
+  | Ok due, Ok least ->
+  let fee = due.charge in
   match tx.T.op_type with
-  | T.EncryptOp -> encrypt t tx
-  | T.DecryptOp -> decrypt t tx
-  | T.StealthOp -> stealth t tx
-  | T.ClaimOp -> claim t tx
-  | T.KeySwitch -> key_switch t tx
+  | T.EncryptOp -> encrypt t ~fee tx
+  | T.DecryptOp -> decrypt t ~fee tx
+  | T.StealthOp -> stealth t ~fee tx
+  | T.ClaimOp -> claim t ~fee tx
+  | T.KeySwitch when env.Epoch_exec.chain_id = "octra-mainnet" && T.enters_wallet tx
+      && Option.fold ~none:false ~some:(fun graph -> Rule_graph.table_started graph ~epoch:(Int64.of_int env.epoch_id)) backend.rules ->
+    (match backend.rules, verification t tx, key_cap t with
+     | Some rules, Ok (Verify_proof (Some expected)), Ok () when t.epoch_id = env.epoch_id && t.registered
+         && t.keyed && t.math && t.proof_mode = Rule_graph.Active && t.field_policy <> P.First_field ->
+       let open Lwt.Syntax in
+       let prepared = Option.bind t.preverify (fun gate -> Preverify_commit.key_for_tx gate tx) in
+       let+ paid = Wallet_entry.apply ?prepared ~rules ~epoch:t.epoch_id ~ledger:t.ledger ~expected ~least ~due tx in
+       Result.map (fun fee -> mark_key t; fee) paid
+     | _, _, Error why -> Lwt.return_error why
+     | _ -> Lwt.return_error ("wallet_entry_refused", "wallet entry requires a checked receipt"))
+  | T.KeySwitch when env.Epoch_exec.chain_id = "octra-mainnet" && Tx_envelope.wallet_payment backend.Epoch_exec.rules ~epoch:env.epoch_id tx ->
+    let result = match backend.Epoch_exec.rules with
+      | Some graph when t.epoch_id = env.epoch_id && t.keyed && t.math && t.proof_mode = Rule_graph.Active ->
+        Result.bind (key_cap t) (fun () ->
+          match verification t tx with
+          | Ok (Verify_proof (Some expected)) -> Ok (expected, graph)
+          | _ -> Error ("wallet_renewal_refused", "wallet renewal requires a checked receipt"))
+      | _ -> Error ("wallet_renewal_refused", "wallet renewal is not assigned") in
+    (match result with
+    | Error reason -> Lwt.return_error reason
+    | Ok (expected, rules) ->
+      let open Lwt.Syntax in
+      let+ paid = Wallet_renewal.apply ~ledger:t.ledger ~epoch:t.epoch_id ~expected ~rules ~fee tx in
+      Result.map (fun fee -> mark_key t; fee) paid)
+  | T.KeySwitch -> key_switch t ~fee tx
   | T.RecryptOp ->
     Lwt.return_error
       ("recrypt_disabled", "recrypt transaction profile is not released")

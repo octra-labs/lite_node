@@ -1,6 +1,10 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
+let record_rules chain_id =
+  let module R = Octra_core.Rule_graph in
+  R.create ~chain_id ~root_at:(fun _ -> R.Missing)
+
 let require condition message =
   if not condition then failwith message
 
@@ -492,17 +496,17 @@ program Points {
 |}
 
 let point_code left right = [|
-  Octra_vm.Contract_vm.LDI (1, Octra_vm.Contract_vm.VString left);
-  Octra_vm.Contract_vm.LDI (2, Octra_vm.Contract_vm.VString right);
-  Octra_vm.Contract_vm.FHE_PEDERSEN_IDENTITY 4;
-  Octra_vm.Contract_vm.FHE_PEDERSEN_ADD (3, 1, 2);
-  Octra_vm.Contract_vm.FHE_PEDERSEN_SUB (0, 3, 2);
-  Octra_vm.Contract_vm.STOP;
+  Octra_vm.Program_vm.LDI (1, Octra_vm.Program_vm.VString left);
+  Octra_vm.Program_vm.LDI (2, Octra_vm.Program_vm.VString right);
+  Octra_vm.Program_vm.FHE_PEDERSEN_IDENTITY 4;
+  Octra_vm.Program_vm.FHE_PEDERSEN_ADD (3, 1, 2);
+  Octra_vm.Program_vm.FHE_PEDERSEN_SUB (0, 3, 2);
+  Octra_vm.Program_vm.STOP;
 |]
 
 let run_points ctx code =
   let state =
-    Octra_vm.Contract_vm.create_state
+    Octra_vm.Program_vm.create_state
       ~ctx
       ~strict_values:true
       ~caller:"caller"
@@ -512,22 +516,22 @@ let run_points ctx code =
       ~storage:(Hashtbl.create 1)
       ()
   in
-  Octra_vm.Contract_vm.run state code, state
+  Octra_vm.Program_vm.run state code, state
 
 let square_code count =
   Array.init
     (count + 2)
     (fun index ->
       if index = 0 then
-        Octra_vm.Contract_vm.LDI (0, Octra_vm.Contract_vm.VInt (Z.of_int 2))
+        Octra_vm.Program_vm.LDI (0, Octra_vm.Program_vm.VInt (Z.of_int 2))
       else if index <= count then
-        Octra_vm.Contract_vm.MUL (0, 0, 0)
+        Octra_vm.Program_vm.MUL (0, 0, 0)
       else
-        Octra_vm.Contract_vm.STOP)
+        Octra_vm.Program_vm.STOP)
 
 let run_math ctx code limit =
   let state =
-    Octra_vm.Contract_vm.create_state
+    Octra_vm.Program_vm.create_state
       ~ctx
       ~limit
       ~strict_values:true
@@ -538,7 +542,7 @@ let run_math ctx code limit =
       ~storage:(Hashtbl.create 1)
       ()
   in
-  Octra_vm.Contract_vm.run state code, state
+  Octra_vm.Program_vm.run state code, state
 
 let run_squares ctx count limit =
   run_math ctx (square_code count) limit
@@ -548,69 +552,69 @@ let vector_square_code count =
     ((count * 2) + 6)
     (fun index ->
       if index = 0 then
-        Octra_vm.Contract_vm.LDI (0, Octra_vm.Contract_vm.VInt (Z.of_int 2))
+        Octra_vm.Program_vm.LDI (0, Octra_vm.Program_vm.VInt (Z.of_int 2))
       else if index = 1 then
-        Octra_vm.Contract_vm.MSTORE (0, 0)
+        Octra_vm.Program_vm.MSTORE (0, 0)
       else if index = 2 || index = 3 then
-        Octra_vm.Contract_vm.LDI (index - 1, Octra_vm.Contract_vm.VInt Z.zero)
+        Octra_vm.Program_vm.LDI (index - 1, Octra_vm.Program_vm.VInt Z.zero)
       else if index = 4 then
-        Octra_vm.Contract_vm.LDI (3, Octra_vm.Contract_vm.VInt Z.one)
+        Octra_vm.Program_vm.LDI (3, Octra_vm.Program_vm.VInt Z.one)
       else if index = (count * 2) + 5 then
-        Octra_vm.Contract_vm.STOP
+        Octra_vm.Program_vm.STOP
       else if (index - 5) mod 2 = 0 then
-        Octra_vm.Contract_vm.VECDOT (0, 1, 2, 3)
+        Octra_vm.Program_vm.VECDOT (0, 1, 2, 3)
       else
-        Octra_vm.Contract_vm.MSTORE (0, 0))
+        Octra_vm.Program_vm.MSTORE (0, 0))
 
 let run_vector_squares ctx count limit =
   run_math ctx (vector_square_code count) limit
 
 let matrix_cap_code = [|
-  Octra_vm.Contract_vm.LDI (0, Octra_vm.Contract_vm.VInt Z.zero);
-  Octra_vm.Contract_vm.LDI (1, Octra_vm.Contract_vm.VInt Z.zero);
-  Octra_vm.Contract_vm.LDI (2, Octra_vm.Contract_vm.VInt Z.zero);
-  Octra_vm.Contract_vm.LDI (3, Octra_vm.Contract_vm.VInt (Z.of_int 1001));
-  Octra_vm.Contract_vm.LDI (4, Octra_vm.Contract_vm.VInt (Z.of_int 1000));
-  Octra_vm.Contract_vm.LDI (5, Octra_vm.Contract_vm.VInt Z.one);
-  Octra_vm.Contract_vm.MATMUL (0, 1, 2, 3, 4, 5);
-  Octra_vm.Contract_vm.STOP;
+  Octra_vm.Program_vm.LDI (0, Octra_vm.Program_vm.VInt Z.zero);
+  Octra_vm.Program_vm.LDI (1, Octra_vm.Program_vm.VInt Z.zero);
+  Octra_vm.Program_vm.LDI (2, Octra_vm.Program_vm.VInt Z.zero);
+  Octra_vm.Program_vm.LDI (3, Octra_vm.Program_vm.VInt (Z.of_int 1001));
+  Octra_vm.Program_vm.LDI (4, Octra_vm.Program_vm.VInt (Z.of_int 1000));
+  Octra_vm.Program_vm.LDI (5, Octra_vm.Program_vm.VInt Z.one);
+  Octra_vm.Program_vm.MATMUL (0, 1, 2, 3, 4, 5);
+  Octra_vm.Program_vm.STOP;
 |]
 
 let load_cap_code = [|
-  Octra_vm.Contract_vm.LDI (0, Octra_vm.Contract_vm.VInt Z.zero);
-  Octra_vm.Contract_vm.LDI
-    (1, Octra_vm.Contract_vm.VString (String.make 1_000_001 'x'));
-  Octra_vm.Contract_vm.LDI (2, Octra_vm.Contract_vm.VInt Z.zero);
-  Octra_vm.Contract_vm.LDI
-    (3, Octra_vm.Contract_vm.VInt (Z.of_int 1_000_001));
-  Octra_vm.Contract_vm.LDI (4, Octra_vm.Contract_vm.VInt Z.one);
-  Octra_vm.Contract_vm.LOAD_INT8_BYTES_TO_MEM (0, 1, 2, 3, 4);
-  Octra_vm.Contract_vm.STOP;
+  Octra_vm.Program_vm.LDI (0, Octra_vm.Program_vm.VInt Z.zero);
+  Octra_vm.Program_vm.LDI
+    (1, Octra_vm.Program_vm.VString (String.make 1_000_001 'x'));
+  Octra_vm.Program_vm.LDI (2, Octra_vm.Program_vm.VInt Z.zero);
+  Octra_vm.Program_vm.LDI
+    (3, Octra_vm.Program_vm.VInt (Z.of_int 1_000_001));
+  Octra_vm.Program_vm.LDI (4, Octra_vm.Program_vm.VInt Z.one);
+  Octra_vm.Program_vm.LOAD_INT8_BYTES_TO_MEM (0, 1, 2, 3, 4);
+  Octra_vm.Program_vm.STOP;
 |]
 
 let overlap_code = [|
-  Octra_vm.Contract_vm.LDI (0, Octra_vm.Contract_vm.VInt Z.one);
-  Octra_vm.Contract_vm.LDI (1, Octra_vm.Contract_vm.VInt Z.zero);
-  Octra_vm.Contract_vm.LDI (2, Octra_vm.Contract_vm.VInt (Z.of_int 2));
-  Octra_vm.Contract_vm.LDI (3, Octra_vm.Contract_vm.VInt (Z.of_int 131_072));
-  Octra_vm.Contract_vm.MSTORE (0, 3);
-  Octra_vm.Contract_vm.LDI (3, Octra_vm.Contract_vm.VInt (Z.of_int 196_608));
-  Octra_vm.Contract_vm.MSTORE (1, 3);
-  Octra_vm.Contract_vm.LDI (3, Octra_vm.Contract_vm.VInt (Z.of_int 262_144));
-  Octra_vm.Contract_vm.MSTORE (2, 3);
-  Octra_vm.Contract_vm.ELEMWISE_MUL_INPLACE (0, 1, 2);
-  Octra_vm.Contract_vm.STOP;
+  Octra_vm.Program_vm.LDI (0, Octra_vm.Program_vm.VInt Z.one);
+  Octra_vm.Program_vm.LDI (1, Octra_vm.Program_vm.VInt Z.zero);
+  Octra_vm.Program_vm.LDI (2, Octra_vm.Program_vm.VInt (Z.of_int 2));
+  Octra_vm.Program_vm.LDI (3, Octra_vm.Program_vm.VInt (Z.of_int 131_072));
+  Octra_vm.Program_vm.MSTORE (0, 3);
+  Octra_vm.Program_vm.LDI (3, Octra_vm.Program_vm.VInt (Z.of_int 196_608));
+  Octra_vm.Program_vm.MSTORE (1, 3);
+  Octra_vm.Program_vm.LDI (3, Octra_vm.Program_vm.VInt (Z.of_int 262_144));
+  Octra_vm.Program_vm.MSTORE (2, 3);
+  Octra_vm.Program_vm.ELEMWISE_MUL_INPLACE (0, 1, 2);
+  Octra_vm.Program_vm.STOP;
 |]
 
 let require_bits name expected state =
-  match state.Octra_vm.Contract_vm.regs.(0) with
-  | Octra_vm.Contract_vm.VInt value ->
+  match state.Octra_vm.Program_vm.regs.(0) with
+  | Octra_vm.Program_vm.VInt value ->
     require (Z.numbits value = expected) (name ^ " integer width differs")
   | _ -> failwith (name ^ " result type differs")
 
 let require_memory_int name state index expected =
-  match Hashtbl.find_opt state.Octra_vm.Contract_vm.memory.data index with
-  | Some (Octra_vm.Contract_vm.VInt value) ->
+  match Hashtbl.find_opt state.Octra_vm.Program_vm.memory.data index with
+  | Some (Octra_vm.Program_vm.VInt value) ->
     require (Z.equal value expected) (name ^ " memory value differs")
   | _ -> failwith (name ^ " memory type differs")
 
@@ -635,7 +639,7 @@ let run_bytecode ?(args = []) ?(value = Z.zero) name method_name bytecode =
 
 let rpc_compile name source program =
   let params = `List [`String source; `Bool program] in
-  match Lwt.state (Octra_vm.Contract_rpc.compile_aml_params
+  match Lwt.state (Octra_vm.Program_rpc.compile_aml_params
       ~compiler:Octra_vm.Program_package.Source params) with
   | Lwt.Return (Ok (`Assoc fields)) -> fields
   | Lwt.Return (Ok _) -> failwith (name ^ ": response is invalid")
@@ -649,7 +653,7 @@ let rpc_field name fields field =
   | _ -> failwith (name ^ ": field is absent name = " ^ field)
 
 let rpc_bytecode name source =
-  match Lwt.state (Octra_vm.Contract_rpc.compile_aml_with
+  match Lwt.state (Octra_vm.Program_rpc.compile_aml_with
       ~compiler:Octra_vm.Program_package.Source ~point_ops:true ~loops:false
       ~program:false ~source) with
   | Lwt.Return (Ok (`Assoc fields)) ->
@@ -682,7 +686,7 @@ let verify_lane_test () =
   let release, release_wakener = Lwt.wait () in
   let finished, finished_wakener = Lwt.wait () in
   let first =
-    Octra_vm.Contract_rpc.run_verify (fun () ->
+    Octra_vm.Program_rpc.run_verify (fun () ->
       let open Lwt.Syntax in
       let* () = release in
       Lwt.wakeup_later finished_wakener ();
@@ -693,25 +697,25 @@ let verify_lane_test () =
     | Error error when error.Octra_core.Rpc.code = -32005 -> ()
     | _ -> failwith "concurrent program verification was admitted"
   in
-  expect_busy (Octra_vm.Contract_rpc.run_verify (fun () -> Lwt.return_ok 8));
+  expect_busy (Octra_vm.Program_rpc.run_verify (fun () -> Lwt.return_ok 8));
   Lwt.cancel first;
-  expect_busy (Octra_vm.Contract_rpc.run_verify (fun () -> Lwt.return_ok 8));
+  expect_busy (Octra_vm.Program_rpc.run_verify (fun () -> Lwt.return_ok 8));
   Lwt.wakeup_later release_wakener ();
   Lwt_main.run finished;
   Lwt_main.run (Lwt.pause ());
   match
     Lwt_main.run
-      (Octra_vm.Contract_rpc.run_verify (fun () -> Lwt.return_ok 9))
+      (Octra_vm.Program_rpc.run_verify (fun () -> Lwt.return_ok 9))
   with
   | Ok 9 -> ()
   | _ -> failwith "program verification lane did not reset"
 
 let verify_worker_test () =
   let first =
-    Octra_vm.Contract_rpc.run_verify (fun () ->
+    Octra_vm.Program_rpc.run_verify (fun () ->
       let open Lwt.Syntax in
       let+ result =
-        Octra_vm.Contract_rpc.run_verify_worker (fun () ->
+        Octra_vm.Program_rpc.run_verify_worker (fun () ->
           Unix.sleepf 0.1;
           Ok 10)
       in
@@ -722,7 +726,7 @@ let verify_worker_test () =
   begin
     match
       Lwt_main.run
-        (Octra_vm.Contract_rpc.run_verify (fun () -> Lwt.return_ok 11))
+        (Octra_vm.Program_rpc.run_verify (fun () -> Lwt.return_ok 11))
     with
     | Error error when error.Octra_core.Rpc.code = -32005 -> ()
     | _ -> failwith "program verification worker did not retain its lane"
@@ -764,9 +768,9 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
     (fun () ->
       let ledger = Octra_core.Ledger.create store in
       let view_ctx =
-        Octra_vm.Contract_rpc.make_view_ctx
+        Octra_vm.Program_rpc.make_view_ctx
           ~trusted:[]
-          ~profile:{epoch = 0; math = false; point_ops = false;
+          ~profile:{epoch = 0; math = false; slots = false; archived_image = None; program_bytes = false; program_xcalls = false; wallet_keys = false; point_ops = false;
                     object_cost = false; int_work = Octra_vm.Int_work.Active;
                     fhe_work = Octra_core.Rule_graph.Prior;
                     proof_exec = Octra_core.Rule_graph.Prior;
@@ -778,7 +782,7 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
           ()
       in
       require
-        (view_ctx.Octra_vm.Contract_vm.int_work = Octra_vm.Int_work.Active)
+        (view_ctx.Octra_vm.Program_vm.int_work = Octra_vm.Int_work.Active)
         "view integer work is disabled";
       let accepted, state = run_squares view_ctx 33 1_000_000 in
       require (not accepted && state.reverted)
@@ -805,7 +809,7 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
       require (Hashtbl.length state.memory.data = 0)
         "refused view loader changed memory";
       let accepted, state =
-        run_math Octra_vm.Contract_vm.default_ctx overlap_code 1000
+        run_math Octra_vm.Program_vm.default_ctx overlap_code 1000
       in
       require (accepted && state.effort_used = 22)
         "base overlap work differs";
@@ -815,10 +819,10 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
         "view overlap work differs";
       require_memory_int "view overlap" state 2 (Z.of_int 786_432);
       let owner = "oct" ^ String.make 44 '1' in
-      let address = Octra_vm.Contract.addr_from_code compiled.octb owner 0 in
+      let address = Octra_vm.Program.addr_from_code compiled.octb owner 0 in
       let code_hash = hash compiled.octb in
       Lwt_main.run
-        (Octra_core.Store_irmin.deploy_contract
+        (Octra_core.Store_irmin.deploy_program
            store
            ~address
            ~code_hash
@@ -827,9 +831,9 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
            ~ctype:"CUSTOM"
            ~check:"binary"
            ~bytecode_b64:(Base64.encode_exn compiled.octb));
-      let address2 = Octra_vm.Contract.addr_from_code compiled.octb owner 1 in
+      let address2 = Octra_vm.Program.addr_from_code compiled.octb owner 1 in
       Lwt_main.run
-        (Octra_core.Store_irmin.deploy_contract
+        (Octra_core.Store_irmin.deploy_program
            store
            ~address:address2
            ~code_hash
@@ -840,7 +844,7 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
            ~bytecode_b64:(Base64.encode_exn compiled.octb));
       let program_page params =
         Lwt_main.run
-          (Octra_vm.Contract_rpc.list_contracts_params
+          (Octra_vm.Program_rpc.list_programs_params
              ~store
              ~ledger
              params)
@@ -872,10 +876,10 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
           (String.make 5000 (Char.chr (65 + (index mod 26))))
       done;
       Lwt_main.run
-        (Octra_core.Store_irmin.save_contract_storage store address storage);
+        (Octra_core.Store_irmin.save_program_storage store address storage);
       let page =
         Lwt_main.run
-          (Octra_core.Store_irmin.list_contract_storage_page
+          (Octra_core.Store_irmin.list_program_storage_page
              store
              address
              ~limit:64
@@ -891,9 +895,9 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
       in
       let call params =
         Lwt_main.run
-          (Octra_vm.Contract_rpc.call_params
+          (Octra_vm.Program_rpc.call_params
              ~trusted:[]
-             ~profile:(fun ~epoch:_ -> Ok {epoch = 0; math = false; point_ops = false;
+             ~profile:(fun ~epoch:_ -> Ok {epoch = 0; math = false; slots = false; archived_image = None; program_bytes = false; program_xcalls = false; wallet_keys = false; point_ops = false;
                        object_cost = false; int_work = Octra_vm.Int_work.Active;
                        fhe_work = Octra_core.Rule_graph.Prior;
                        proof_exec = Octra_core.Rule_graph.Prior;
@@ -961,7 +965,7 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
       let verify_record chaindata source =
         match
           Lwt_main.run
-            (Octra_vm.Contract_rpc.verify ~chain_id:"record-test"
+            (Octra_vm.Program_rpc.verify ~rules:(record_rules "record-test")
                ~store
                ~chaindata
                ~addr:address
@@ -990,7 +994,7 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
       let verify_input_rejected files reason =
         match
           Lwt_main.run
-            (Octra_vm.Contract_rpc.verify ~chain_id:"record-test"
+            (Octra_vm.Program_rpc.verify ~rules:(record_rules "record-test")
                ~store
                ~chaindata:(Option.get !chain)
                ~addr:address
@@ -1031,7 +1035,7 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
       let verify_files files =
         match
           Lwt_main.run
-            (Octra_vm.Contract_rpc.verify ~chain_id:"record-test"
+            (Octra_vm.Program_rpc.verify ~rules:(record_rules "record-test")
                ~store
                ~chaindata:(Option.get !chain)
                ~addr:address2
@@ -1063,7 +1067,7 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
       let head_after = Lwt_main.run (Octra_core.Store_irmin.get_head_hash store) in
       require (head_before = head_after) "program verification changed state root";
       require
-        (Lwt_main.run (Octra_core.Store_irmin.get_contract_source store address) = None)
+        (Lwt_main.run (Octra_core.Store_irmin.get_program_source store address) = None)
         "program verification wrote source into state";
       close_chain ();
       let reopened =
@@ -1097,7 +1101,7 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
       begin
         match
           Lwt_main.run
-            (Octra_vm.Contract_rpc.source
+            (Octra_vm.Program_rpc.source
                ~store
                ~chaindata:reopened
                ~addr:address)
@@ -1110,29 +1114,29 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
         | Error error -> failwith error.Octra_core.Rpc.message
       end;
       Lwt_main.run
-        (Octra_core.Store_irmin.save_contract_source
+        (Octra_core.Store_irmin.save_program_source
            store
            address
            nested_loop_source);
       Lwt_main.run
-        (Octra_core.Store_irmin.save_contract_abi
+        (Octra_core.Store_irmin.save_program_abi
            store
            address
            "{\"functions\":[{\"name\":\"prior\"}]}");
       Lwt_main.run
-        (Octra_core.Store_irmin.save_contract_verification
+        (Octra_core.Store_irmin.save_program_verification
            store
            address
            "{\"verified\":true}");
       Lwt_main.run
-        (Octra_core.Store_irmin.save_contract_certificate
+        (Octra_core.Store_irmin.save_program_certificate
            store
            address
            "{\"source\":\"prior\"}");
       let next_code = (compile_linked "program upgrade" stable_source).octb in
       let next_hash = hash next_code in
       Lwt_main.run
-        (Octra_core.Store_irmin.deploy_contract
+        (Octra_core.Store_irmin.deploy_program
            store
            ~address
            ~code_hash:next_hash
@@ -1144,7 +1148,7 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
       begin
         match
           Lwt_main.run
-            (Octra_vm.Contract_rpc.source
+            (Octra_vm.Program_rpc.source
                ~store
                ~chaindata:reopened
                ~addr:address)
@@ -1162,12 +1166,17 @@ let verify_record_test (compiled : Octra_vm.Aml_source.t) =
         | Ok _ -> failwith "upgraded program source response is invalid"
         | Error error -> failwith error.Octra_core.Rpc.message
       end;
+      let module R = Octra_core.Rule_graph in
+      let rules = R.create ~chain_id:"abi-read" ~root_at:(fun _ -> R.Missing) in
+      let profile ~epoch =
+        let mode = Result.get_ok (Octra_vm.Program_rpc.view_profile rules ~epoch) in
+        Ok {mode with point_ops = true} in
       begin
         match
           Lwt_main.run
-            (Octra_vm.Contract_rpc.abi
+            (Octra_vm.Program_rpc.abi
                ~trusted:[]
-               ~point_ops:true
+               ~profile
                ~store
                ~chaindata:reopened
                ~addr:address)
@@ -1197,7 +1206,7 @@ let rpc_multi_bytecode name =
         ];
       ])
   in
-  match Lwt.state (Octra_vm.Contract_rpc.compile_aml_multi_with
+  match Lwt.state (Octra_vm.Program_rpc.compile_aml_multi_with
       ~compiler:Octra_vm.Program_package.Source ~point_ops:true ~loops:false ~json) with
   | Lwt.Return (Ok (`Assoc fields)) ->
     begin
@@ -1212,13 +1221,13 @@ let rpc_multi_bytecode name =
 
 let () =
   let accepted, state =
-    run_squares Octra_vm.Contract_vm.default_ctx 4 1000
+    run_squares Octra_vm.Program_vm.default_ctx 4 1000
   in
   require accepted "base integer work refused";
   require (state.effort_used = 14) "base integer work charge changed";
   require_bits "base integer work" 17 state;
   let accepted, state =
-    run_vector_squares Octra_vm.Contract_vm.default_ctx 4 1000
+    run_vector_squares Octra_vm.Program_vm.default_ctx 4 1000
   in
   require accepted "base vector work refused";
   require (state.effort_used = 60) "base vector work charge changed";
@@ -1287,13 +1296,13 @@ let () =
   begin
     match
       run_bytecode
-        ~args:[Octra_vm.Contract_vm.VString "payload"]
+        ~args:[Octra_vm.Program_vm.VString "payload"]
         ~value:(Z.of_int 17)
         "context name"
         "digest"
         context_name.octb
     with
-    | Octra_vm.Contract_vm.VString value ->
+    | Octra_vm.Program_vm.VString value ->
       require (String.equal value "payload") "context name value differs"
     | _ -> failwith "context name result type differs"
   end;
@@ -1301,13 +1310,13 @@ let () =
   begin
     match
       run_bytecode
-        ~args:[Octra_vm.Contract_vm.VString "payload"]
+        ~args:[Octra_vm.Program_vm.VString "payload"]
         ~value:(Z.of_int 17)
         "RPC context name"
         "digest"
         context_rpc
     with
-    | Octra_vm.Contract_vm.VString value ->
+    | Octra_vm.Program_vm.VString value ->
       require (String.equal value "payload") "RPC context name value differs"
     | _ -> failwith "RPC context name result type differs"
   end;
@@ -1332,7 +1341,7 @@ let () =
     "nested loop compiler differs";
   begin
     match run_bytecode "nested loop" "run" linked_nested.octb with
-    | Octra_vm.Contract_vm.VInt value ->
+    | Octra_vm.Program_vm.VInt value ->
       require (Z.equal value (Z.of_int 210)) "nested loop result differs"
     | _ -> failwith "nested loop result type differs"
   end;
@@ -1380,26 +1389,26 @@ let () =
   in
   require
     (Array.exists
-      (function Octra_vm.Contract_vm.FHE_PEDERSEN_ADD _ -> true | _ -> false)
+      (function Octra_vm.Program_vm.FHE_PEDERSEN_ADD _ -> true | _ -> false)
       point_image.code)
     "point addition opcode absent";
   require
     (Array.exists
-      (function Octra_vm.Contract_vm.FHE_PEDERSEN_SUB _ -> true | _ -> false)
+      (function Octra_vm.Program_vm.FHE_PEDERSEN_SUB _ -> true | _ -> false)
       point_image.code)
     "point subtraction opcode absent";
   require
     (Array.exists
-      (function Octra_vm.Contract_vm.FHE_PEDERSEN_IDENTITY _ -> true | _ -> false)
+      (function Octra_vm.Program_vm.FHE_PEDERSEN_IDENTITY _ -> true | _ -> false)
       point_image.code)
     "point identity opcode absent";
   require
     (Octra_vm.Bytecode.op_tag
-      (Octra_vm.Contract_vm.FHE_PEDERSEN_ADD (0, 1, 2)) = 0x5D
+      (Octra_vm.Program_vm.FHE_PEDERSEN_ADD (0, 1, 2)) = 0x5D
      && Octra_vm.Bytecode.op_tag
-       (Octra_vm.Contract_vm.FHE_PEDERSEN_SUB (0, 1, 2)) = 0x5E
+       (Octra_vm.Program_vm.FHE_PEDERSEN_SUB (0, 1, 2)) = 0x5E
      && Octra_vm.Bytecode.op_tag
-       (Octra_vm.Contract_vm.FHE_PEDERSEN_IDENTITY 0) = 0x5F)
+       (Octra_vm.Program_vm.FHE_PEDERSEN_IDENTITY 0) = 0x5F)
     "point opcode tag differs";
   let point_hit = Option.get (Octra_vm.Opcode_policy.first_point point_image.code) in
   let point_cell = point_image.cells.(point_hit.pc) in
@@ -1427,9 +1436,9 @@ let () =
     | Error error -> failwith (Octra_vm.Code_check.error_message error)
   end;
   let marker_code = [|
-    Octra_vm.Contract_vm.LDI
-      (0, Octra_vm.Contract_vm.VString "\000OCTRA_STATE_V1\000bad");
-    Octra_vm.Contract_vm.STOP;
+    Octra_vm.Program_vm.LDI
+      (0, Octra_vm.Program_vm.VString "\000OCTRA_STATE_V1\000bad");
+    Octra_vm.Program_vm.STOP;
   |] in
   let marker_raw = Octra_vm.Bytecode.encode marker_code in
   begin
@@ -1447,7 +1456,7 @@ let () =
         "active metadata reason differs"
     | Ok _ -> failwith "active malformed metadata accepted"
   end;
-  let trailing_raw = Octra_vm.Bytecode.encode [|Octra_vm.Contract_vm.STOP|] ^ "\000" in
+  let trailing_raw = Octra_vm.Bytecode.encode [|Octra_vm.Program_vm.STOP|] ^ "\000" in
   begin
     match Octra_vm.Bytecode.decode_image ~active:false trailing_raw with
     | Error reason ->
@@ -1494,13 +1503,13 @@ let () =
     | Ok _ | Error _ -> failwith "point opcode wire differs"
   end;
   let active =
-    { Octra_vm.Contract_vm.default_ctx with point_ops = true }
+    { Octra_vm.Program_vm.default_ctx with point_ops = true }
   in
   let ok, state = run_points active code in
   require ok "active point arithmetic reverted";
   begin
-    match state.Octra_vm.Contract_vm.regs.(4) with
-    | Octra_vm.Contract_vm.VString value ->
+    match state.Octra_vm.Program_vm.regs.(4) with
+    | Octra_vm.Program_vm.VString value ->
       let identity =
         Pvac_ffi.pedersen_identity ()
         |> Bytes.to_string
@@ -1510,32 +1519,32 @@ let () =
     | _ -> failwith "point identity result type differs"
   end;
   begin
-    match state.Octra_vm.Contract_vm.regs.(0) with
-    | Octra_vm.Contract_vm.VString value ->
+    match state.Octra_vm.Program_vm.regs.(0) with
+    | Octra_vm.Program_vm.VString value ->
       require (String.equal value left) "point group inverse differs"
     | _ -> failwith "point group result type differs"
   end;
   let inactive_ok, inactive_state =
-    run_points Octra_vm.Contract_vm.default_ctx code
+    run_points Octra_vm.Program_vm.default_ctx code
   in
   require
-    (not inactive_ok && inactive_state.Octra_vm.Contract_vm.reverted)
+    (not inactive_ok && inactive_state.Octra_vm.Program_vm.reverted)
     "inactive point arithmetic executed";
   let short_code = point_code "short" right in
   let short_ok, short_state = run_points active short_code in
   require
-    (not short_ok && short_state.Octra_vm.Contract_vm.reverted)
+    (not short_ok && short_state.Octra_vm.Program_vm.reverted)
     "short point encoding executed";
   let invalid = Base64.encode_exn (String.make 32 '\255') in
   let invalid_code = point_code invalid right in
   let invalid_ok, invalid_state = run_points active invalid_code in
   require
-    (not invalid_ok && invalid_state.Octra_vm.Contract_vm.reverted)
+    (not invalid_ok && invalid_state.Octra_vm.Program_vm.reverted)
     "invalid point encoding executed";
   Printf.printf "status = pass\n%!"
 
 let () =
-  let open Octra_vm.Contract_vm in
+  let open Octra_vm.Program_vm in
   let encoded hex =
     require (String.length hex mod 2 = 0) "vector hex length";
     String.init (String.length hex / 2) (fun i ->

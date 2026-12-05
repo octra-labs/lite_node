@@ -49,4 +49,4 @@ val refs :
 
 val run : deps -> ctx -> unit Lwt.t
 
-val run_node : node_refs -> ctx -> unit Lwt.t
+val run_node : ?rules:Octra_core.Rule_graph.t -> node_refs -> ctx -> unit Lwt.t

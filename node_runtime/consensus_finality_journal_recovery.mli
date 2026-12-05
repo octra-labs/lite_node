@@ -18,6 +18,7 @@ type deps = {
   head_epoch : unit -> int;
   root_at_epoch : int -> string option;
   current_root : unit -> string option;
+  parent_root : Consensus_finality_journal.record -> (string, string) result;
   write_finality : Octra_consensus.C_types.finalize -> unit;
   store_finalized :
     epoch:int ->
@@ -29,11 +30,11 @@ type deps = {
   store_bundle :
     proposal_id:string ->
     tx_hashes:string list ->
-    txs:Octra_core.Transaction.t list ->
+    txs:Octra_core.Transaction.request list ->
     receipts_json:string list ->
     unit;
   set_proposal :
-    Octra_core.Transaction.t list ->
+    Octra_core.Transaction.request list ->
     string list ->
     unit;
   reset_proposal_state : unit -> unit;

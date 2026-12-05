@@ -1,0 +1,18 @@
+(library
+ (name archive_opening)
+ (implements opening_input))
+
+(rule
+ (alias channel_end)
+ (deps (source_tree ../../controls/lib))
+ (action (run python3 -B %{dep:channel_end.py})))
+
+(alias
+ (name runtest)
+ (deps (alias channel_end)))
+
+(rule
+ (target opening_input.ml)
+ (action
+  (with-stdout-to %{target}
+   (run python3 -B %{dep:../../lib/opening_input/embed.py} %{dep:../archive_opening.json} %{dep:../archive_pins.json}))))

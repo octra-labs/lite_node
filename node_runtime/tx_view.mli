@@ -1,9 +1,10 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-val display_from : Octra_core.Transaction.t -> string
+val display_from : 'price Octra_core.Transaction.body -> string
 
 val payload_account_check :
+  ?at:Octra_core.Tx_envelope.entry ->
   bft_mode:bool ->
   bft_window:int ->
   min_ou:Z.t ->
@@ -21,6 +22,11 @@ val mask_stealth_rows : Yojson.Safe.t list -> Yojson.Safe.t list
 val tx_fields :
   decode_message:(string -> string) ->
   Octra_core.Transaction.t ->
+  (string * Yojson.Safe.t) list
+
+val request_fields :
+  decode_message:(string -> string) ->
+  Octra_core.Transaction.request ->
   (string * Yojson.Safe.t) list
 
 val standard_fields :
@@ -92,14 +98,14 @@ type dropped_lookup = {
 }
 
 type transaction_lookup =
-  | Lookup_pending of Octra_core.Transaction.t
+  | Lookup_pending of Octra_core.Transaction.request
   | Lookup_confirmed of int * string
   | Lookup_rejected of rejected_lookup
   | Lookup_dropped of dropped_lookup
   | Lookup_missing
 
 val transaction_lookup :
-  pending:Octra_core.Transaction.t option ->
+  pending:Octra_core.Transaction.request option ->
   confirmed:(int * string) option ->
   rejected:(string * string * string * int * string * string * int * float) option ->
   dropped:(string * string * float * string * string * int * Z.t * Octra_core.Transaction.op_type) option ->
@@ -154,6 +160,12 @@ val submit_params :
   Yojson.Safe.t ->
   (Octra_core.Transaction.t, Octra_core.Rpc.rpc_error) result
 
+val submit_member : metered:bool -> Yojson.Safe.t ->
+  (Octra_core.Transaction.request, Octra_core.Rpc.rpc_error) result
+
+val decode_submit_member : metered:bool -> error:string -> Yojson.Safe.t ->
+  (Octra_core.Transaction.request, string) result
+
 val submit_batch_params :
   Yojson.Safe.t ->
   (Yojson.Safe.t list, Octra_core.Rpc.rpc_error) result
@@ -161,6 +173,8 @@ val submit_batch_params :
 val decode_submit_batch_tx :
   Yojson.Safe.t ->
   (Octra_core.Transaction.t, string) result
+
+val read_member : metered:bool -> Yojson.Safe.t -> (Octra_core.Transaction.request, string) result
 
 val decode_network_tx :
   Yojson.Safe.t ->
@@ -171,7 +185,16 @@ val submit_rpc_error :
   string ->
   Octra_core.Rpc.rpc_error
 
+val fee_short : required:Z.t -> string -> Octra_core.Rpc.rpc_error
+
+type price = Unpriced | Required of { required : Z.t; parent : int } | Unread
+
+val pinned : Octra_core.Fee_state.pin -> price
+
+val charged : Octra_core.Transaction.t -> price -> Z.t option
+
 val submit_accepted :
+  ?price:price ->
   tx_hash:string ->
   Octra_core.Transaction.t ->
   Yojson.Safe.t
@@ -191,6 +214,7 @@ val intake_fee_check :
   (unit, string) result
 
 val low_fee_heavy_hashes :
+  ?at:Octra_core.Tx_envelope.entry ->
   min_ou:Z.t ->
   Octra_core.Transaction.t list ->
   string list
@@ -228,7 +252,7 @@ val staging_submit_effects :
   staging_submit_effects
 
 val address_route_check :
-  Octra_core.Transaction.t ->
+  'price Octra_core.Transaction.body ->
   (unit, string * string) result
 
 val self_route_check :
@@ -294,6 +318,10 @@ val call_params_ok :
   Octra_core.Transaction.t ->
   bool
 
+val order_contents : held:Z.t -> Octra_core.Transaction.fee_order -> (unit, string * string) result Lwt.t
+val submit_clock : now:float -> max_timestamp_drift:float -> observer_rpc_mode:bool ->
+  retry:(unit -> bool) -> float -> (unit, string * string) result
+
 val encrypted_payload_ok :
   Octra_core.Transaction.t ->
   bool
@@ -309,6 +337,8 @@ type payload_limits = {
 val payload_limits : payload_limits
 
 val payload_size_check :
+  ?at:(Octra_core.Rule_graph.t * int64) ->
+  ?timed:bool ->
   limits:payload_limits ->
   Octra_core.Transaction.t ->
   (unit, string * string) result
@@ -316,16 +346,21 @@ val payload_size_check :
 val payload_parse_bytes : Octra_core.Transaction.t -> int option
 
 val payload_check :
+  ?at:(Octra_core.Rule_graph.t * int64) ->
+  ?timed:bool ->
   limits:payload_limits ->
   Octra_core.Transaction.t ->
   (unit, string * string) result Lwt.t
 
 val bft_op_check :
+  ?at:Octra_core.Tx_envelope.entry ->
   bft_mode:bool ->
   Octra_core.Transaction.t ->
   (unit, string * string) result
 
 val duty_retry :
+  ?at:Octra_core.Tx_envelope.entry ->
+  ?timed:bool ->
   now:float ->
   duty:(int64 * Octra_core.Rule_graph.mode) option ->
   bft_mode:bool ->
@@ -333,6 +368,8 @@ val duty_retry :
   bool
 
 val pre_route_check :
+  ?at:Octra_core.Tx_envelope.entry ->
+  ?timed:bool ->
   ?duty:(int64 * Octra_core.Rule_graph.mode) option ->
   now:float ->
   max_timestamp_drift:float ->
@@ -353,6 +390,8 @@ val sender_check :
   (unit, string * string) result
 
 val submit_pre_signature_check :
+  ?at:Octra_core.Tx_envelope.entry ->
+  ?timed:bool ->
   ?duty:(int64 * Octra_core.Rule_graph.mode) option ->
   now:float ->
   max_timestamp_drift:float ->
@@ -409,6 +448,7 @@ val post_signature_check :
   (unit, string * string) result
 
 val submit_signature_check :
+  ?at:Octra_core.Tx_envelope.entry ->
   signing:Octra_core.Tx_signature.t ->
   account_public_key:string option ->
   Octra_core.Transaction.t ->

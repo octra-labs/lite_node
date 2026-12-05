@@ -11,13 +11,17 @@ from pathlib import Path
 from nacl.signing import VerifyKey
 
 from validator_common import FORBIDDEN_KEYS
+from validator_common import HEX64
+from validator_common import JOIN_EPOCH
 from validator_common import ValidatorError
+from validator_common import join_open
 from validator_common import load_network
 from validator_common import load_wallet
 from validator_common import parse_env
 from validator_common import private_mode
 from validator_common import sha256_file
 from validator_common import state_ready
+from validator_common import strict_ready
 from validator_common import validate_checkpoint
 from validator_common import validate_network_binding
 from validator_common import validator_entries
@@ -39,6 +43,8 @@ def require_hashed_file(values, path_key, hash_key):
 
 def validate_gc_keep(values):
     raw = values.get("OCTRA_GC_KEEP_EPOCHS", "8192")
+    if raw == "all" and values.get("OCTRA_CONSENSUS_MODE") == "observer":
+        return None
     try:
         value = int(raw)
     except ValueError as error:
@@ -47,12 +53,13 @@ def validate_gc_keep(values):
         raise ValidatorError("invalid GC keep epochs")
     return value
 
-def validate_ready_marker(data_dir, values, wallet):
+def validate_ready_marker(data_dir, values, wallet, head):
     path = data_dir / "ready_to_vote.json"
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        ready_epoch = int(payload["ready_epoch"])
-        records = int(payload["catchup_records_verified"])
+        epoch = payload["ready_epoch"]
+        ready_epoch = int(epoch)
+        records = payload["catchup_records_verified"]
         state_root = payload["state_root"]
         signer = payload["validator"]
         pubkey = payload["validator_pubkey"]
@@ -77,6 +84,13 @@ def validate_ready_marker(data_dir, values, wallet):
         raise ValidatorError("ready-to-vote marker payload mismatch")
     if ready_epoch < int(values["OCTRA_CHECKPOINT_EPOCH"]):
         raise ValidatorError("ready-to-vote marker predates checkpoint")
+    if (str(ready_epoch) != str(epoch) or type(records) is not int or records <= 0
+        or not isinstance(state_root, str) or not HEX64.fullmatch(state_root)):
+        raise ValidatorError("ready-to-vote marker fields are invalid")
+    if ready_epoch > head["epoch"] or (ready_epoch == head["epoch"] and state_root != head["state_root"]):
+        raise ValidatorError("ready-to-vote marker differs from local head")
+    if ready_epoch == int(values["OCTRA_CHECKPOINT_EPOCH"]) and state_root != values["OCTRA_CHECKPOINT_STATE_ROOT"]:
+        raise ValidatorError("ready-to-vote marker differs from checkpoint")
 
 def validate(values):
     inherited = sorted(key for key in FORBIDDEN_KEYS if key in os.environ)
@@ -92,7 +106,7 @@ def validate(values):
     data_dir = Path(values.get("OCTRA_DATA_DIR", ""))
     if not state_ready(data_dir):
         raise ValidatorError("checkpoint is not ready")
-    validate_checkpoint(data_dir, values, allow_progress=True)
+    head = validate_checkpoint(data_dir, values, allow_progress = True)
     wallet_path = data_dir / "wallet.json"
     wallet = load_wallet(wallet_path)
     require_hashed_file(values, "OCTRA_OPERATOR_BINARY", "OCTRA_BINARY_HASH")
@@ -114,8 +128,8 @@ def validate(values):
     bundle_hash = values.get("OCTRA_OPERATOR_NETWORK_SHA256", "")
     _, _, network = load_network(bundle, bundle_hash)
     validate_network_binding(values, network)
-    members = dict(validator_entries(values.get("OCTRA_VALIDATORS", "")))
-    permissionless = values.get("OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH", "").isdigit()
+    members = dict(validator_entries(values.get("OCTRA_VALIDATORS", ""), values["OCTRA_CHAIN_ID"]))
+    permissionless = join_open(values, head["epoch"])
     if (
         role == "validator"
         and not permissionless
@@ -125,9 +139,9 @@ def validate(values):
     if (
         role == "validator"
         and not permissionless
-        and values.get("OCTRA_VALIDATOR_READY_STRICT") == "1"
+        and strict_ready(values)
     ):
-        validate_ready_marker(data_dir, values, wallet)
+        validate_ready_marker(data_dir, values, wallet, head)
     if values.get("OCTRA_P2P_REQUIRE_BINARY_HASH") != "0":
         raise ValidatorError("binary hash check must be disabled")
     if values.get("OCTRA_BFT_RELEASE_PROFILE") != "devnet_full_v1":
@@ -140,7 +154,7 @@ def validate(values):
         "OCTRA_PRIVATE_RESULT_ACTIVATION_EPOCH",
         "OCTRA_PROPOSAL_PROTOCOL_ACTIVATION_EPOCH",
         "OCTRA_PVAC_MIGRATION_ACTIVATION_EPOCH",
-        "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH",
+        JOIN_EPOCH,
     ]:
         if not values.get(key, "").isdigit():
             raise ValidatorError(f"invalid activation epoch: {key}")

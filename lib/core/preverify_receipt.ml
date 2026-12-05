@@ -392,10 +392,10 @@ let for_tx ~input_hash ~output_hash ~ok ~reason tx =
     ~reason
     ~cost:(Resource_lanes.cost tx)
 
-let make_bound ~tx_hash ~lane ~input_hash ~output_hash ~state ~ok ~reason
-    ~cost =
+let for_state ?private_work ~input_hash ~output_hash ~state ~ok ~reason tx =
+  let lane = Resource_lanes.of_op tx.Transaction.op_type in
   let r = {
-    tx_hash;
+    tx_hash = Transaction.hash tx;
     lane;
     engine =
       begin
@@ -409,22 +409,14 @@ let make_bound ~tx_hash ~lane ~input_hash ~output_hash ~state ~ok ~reason
     circle = None;
     ok;
     reason;
-    cost;
+    cost = Resource_lanes.cost ?private_work tx;
   } in
   match validate r with
   | Ok () -> Ok r
   | Error e -> Error e
 
 let for_tx_bound ~input_hash ~output_hash ~state ~ok ~reason tx =
-  make_bound
-    ~tx_hash:(Transaction.hash tx)
-    ~lane:(Resource_lanes.of_op tx.Transaction.op_type)
-    ~input_hash
-    ~output_hash
-    ~state
-    ~ok
-    ~reason
-    ~cost:(Resource_lanes.cost tx)
+  for_state ~input_hash ~output_hash ~state ~ok ~reason tx
 
 let make_circle ~tx_hash ~input_hash ~output_hash ~circle ~ok ~reason ~cost =
   let r = {

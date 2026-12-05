@@ -19,7 +19,7 @@ let run ~enabled ~store ~exit_fatal =
       Log.info
         "init"
         "event = private_profile_ready bound_keys = %d"
-        report.bound
+        report.keyed
     | missing, corrupt ->
       Log.fatal
         "init"

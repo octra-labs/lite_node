@@ -19,7 +19,7 @@ type node_env = {
   current_epoch : unit -> int;
   epoch_ts : int -> float option;
   driver : unit -> Octra_consensus.C_driver.t option;
-  validator_fallback : int -> (string * string) list;
+  validator_default : int -> (string * string) list;
   ready_state_root_at : int -> string option Lwt.t;
   ready_max_lag : int;
 }
@@ -34,7 +34,7 @@ let read_pre_state effects =
   in
   Lwt.return { ledger_root; consensus_root }
 
-let validator_pubkeys ~driver ~fallback =
+let validator_pubkeys ~driver ~default =
   match driver with
   | Some driver ->
     driver.Octra_consensus.C_driver.engine.Octra_consensus.C_engine.vs.validators
@@ -42,12 +42,12 @@ let validator_pubkeys ~driver ~fallback =
       v.Octra_consensus.C_types.address,
       Base64.encode_exn v.pubkey)
   | None ->
-    fallback ()
+    default ()
 
 let current_validator_pubkeys env =
   validator_pubkeys
     ~driver:(env.driver ())
-    ~fallback:(fun () -> env.validator_fallback (env.current_epoch ()))
+    ~default:(fun () -> env.validator_default (env.current_epoch ()))
 
 let resolve_epoch_ts ~consensus_mode env epoch_id =
   match env.epoch_ts epoch_id with

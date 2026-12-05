@@ -39,13 +39,12 @@ let prepared state empty_bundle_header commit_round finalize =
   { state; empty_bundle_header; commit_round; finalize }
 
 let finalized_state ~consensus_mode ~consensus_finalized ~current_epoch
-    ~find_finalized ~cached_bundle_for_pid ~header_has_empty_bundle =
+    ~find_finalized ~has_body ~header_has_empty_bundle =
   if consensus_mode && consensus_finalized then
     match find_finalized current_epoch with
     | Some finalize ->
       let header = finalize.Octra_consensus.C_types.header in
-      let pid = Octra_consensus.C_hash.proposal_id header in
-      if cached_bundle_for_pid pid then
+      if has_body header then
         prepared Cached_bundle None (Some finalize.commit_round) (Some finalize)
       else if header_has_empty_bundle header then
         prepared Empty_bundle (Some header) (Some finalize.commit_round) (Some finalize)

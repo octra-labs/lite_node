@@ -102,6 +102,27 @@ let round_mark_path path =
 let error exn =
   Printexc.to_string exn
 
+let lookup_kind path =
+  match Unix.lstat path with
+  | stat -> Ok (Some stat.Unix.st_kind)
+  | exception Unix.Unix_error (Unix.ENOENT, _, _) -> Ok None
+  | exception exn -> Error (error exn)
+
+let journal_present path =
+  let* kind = lookup_kind path in
+  match kind with
+  | None -> Ok false
+  | Some Unix.S_DIR -> Ok true
+  | Some _ -> Error "vote log path is not a directory"
+
+let optional_record path file read =
+  let* present = journal_present path in
+  if not present then Ok None else
+  let* kind = lookup_kind file in
+  match kind with
+  | None -> Ok None
+  | Some _ -> Result.map Option.some (read file)
+
 let sync_directory path =
   try
     let fd = Unix.openfile path [Unix.O_RDONLY] 0 in
@@ -191,33 +212,13 @@ let floor = function
   | Memory _ ->
     Ok (Some Int64.min_int)
   | Disk path ->
-    if not (Sys.file_exists path) then Ok None
-    else
-      match directory path with
-      | Error reason -> Error reason
-      | Ok () ->
-        let record = floor_path path in
-        if Sys.file_exists record then
-          match read_floor record with
-          | Ok value -> Ok (Some value)
-          | Error reason -> Error reason
-        else
-          Ok None
+    optional_record path (floor_path path) read_floor
 
 let round_mark = function
   | Memory _ ->
     Ok None
   | Disk path ->
-    if not (Sys.file_exists path) then Ok None
-    else
-      match directory path with
-      | Error reason -> Error reason
-      | Ok () ->
-        let record = round_mark_path path in
-        if Sys.file_exists record then
-          read_round_mark record |> Result.map Option.some
-        else
-          Ok None
+    optional_record path (round_mark_path path) read_round_mark
 
 let vote_of_wire wire =
   try
@@ -505,7 +506,8 @@ let check_existing path (vote : vote) =
 let check_disk path (vote : vote) =
   let* () = directory path in
   let record = Filename.concat path (name vote) in
-  if Sys.file_exists record then
+  let* kind = lookup_kind record in
+  if Option.is_some kind then
     check_existing record vote |> Result.map (fun _ -> ())
   else
     Ok ()
@@ -526,7 +528,8 @@ let keep_disk path (vote : vote) =
   | Ok () ->
     let record = Filename.concat path (name vote) in
     let wire = C_codec.encode_vote vote in
-    if Sys.file_exists record then
+    let* kind = lookup_kind record in
+    if Option.is_some kind then
       check_existing record vote
     else
       match publish_new_record path record wire with
@@ -566,17 +569,33 @@ let find_statement store ~chain_id ~validator ~epoch_id ~round ~vote_type
   | Memory (records, _, _) ->
     Ok (Hashtbl.find_opt records (key expected) |> exact)
   | Disk path ->
-    if not (Sys.file_exists path) then Ok None
-    else
-      let* () = directory path in
-      let record = Filename.concat path (name expected) in
-      if not (Sys.file_exists record) then Ok None
-      else read record |> Result.map (fun stored -> exact (Some stored))
+    optional_record path (Filename.concat path (name expected)) read |> Result.map exact
 
 let belongs ~chain_id ~validator ~epoch_id (vote : vote) =
   String.equal vote.chain_id chain_id
   && String.equal vote.validator validator
   && Int64.equal vote.epoch_id epoch_id
+
+let opening_votes ~data_dir ~chain_id ~epoch_id =
+  let path = Filename.concat data_dir "vote_log" in
+  let prefix = epoch_prefix epoch_id in
+  let entry = function
+    | file when Filename.check_suffix file ".vote" && String.starts_with ~prefix file -> true
+    | _ -> false in
+  let load saved file =
+    let* votes = saved in
+    let* vote = read (Filename.concat path file) in
+    if name vote <> file || vote.epoch_id <> epoch_id || vote.chain_id <> chain_id then
+      Error "opening vote record differs from its position"
+    else Ok (vote :: votes) in
+  try match Unix.lstat path with
+    | stat when stat.st_kind = Unix.S_DIR ->
+      let files = Array.to_list (Sys.readdir path) |> List.filter entry in
+      if List.length files > max_epoch_files then Error "vote log epoch record limit exceeded"
+      else List.fold_left load (Ok []) files
+    | _ -> Error "opening vote path is not a directory"
+    | exception Unix.Unix_error (Unix.ENOENT, _, _) -> Ok []
+  with exn -> Error (error exn)
 
 let round_votes store ~chain_id ~validator ~epoch_id ~round =
   let read_slot vote_type =
@@ -586,8 +605,7 @@ let round_votes store ~chain_id ~validator ~epoch_id ~round =
       | Memory (records, _, _) -> Ok (Hashtbl.find_opt records (key expected))
       | Disk path ->
         let file = Filename.concat path (name expected) in
-        if not (Sys.file_exists file) then Ok None
-        else Result.map Option.some (read file) in
+        optional_record path file read in
     match found with
     | Some vote when not (belongs ~chain_id ~validator ~epoch_id vote)
         || vote.round <> round || vote.vote_type <> vote_type ->
@@ -597,87 +615,58 @@ let round_votes store ~chain_id ~validator ~epoch_id ~round =
   let* precommit = read_slot Precommit in
   Ok (List.filter_map Fun.id [prevote; precommit])
 
-let max_value (values : int list) =
-  List.fold_left
-    (fun current value ->
-      match current with
-      | None -> Some value
-      | Some prior -> Some (max prior value))
-    None
-    values
+let newer round = function
+  | None -> Some round
+  | Some prior -> Some (max prior round)
 
-let with_round_mark epoch_id mark rounds =
-  match mark with
-  | Some (marked_epoch, round) when Int64.equal marked_epoch epoch_id ->
-    round :: rounds
-  | _ -> rounds
+let newest_prevotes (vote : vote) (saved : vote list) =
+  match saved with
+  | [] -> [vote]
+  | first :: _ when vote.round = first.round -> saved
+  | first :: _ when vote.round > first.round -> [vote; first]
+  | _ :: second :: _ when vote.round <= second.round -> saved
+  | first :: _ -> [first; vote]
 
-let max_round store ~chain_id ~validator ~epoch_id =
+let read_resume ~collect store ~chain_id ~validator ~epoch_id =
+  let empty = None, [] in
+  let accept exact (top, saved) (vote : vote) =
+    if not (belongs ~chain_id ~validator ~epoch_id vote) then top, saved else
+    let saved = if collect && vote.vote_type = Prevote
+      && not (Octra_net.Hash_domain.is_nil vote.proposal_id) && exact vote
+      then newest_prevotes vote saved else saved in
+    newer vote.round top, saved in
   match store with
   | Memory (records, _, _) ->
-    Hashtbl.to_seq_values records
-    |> List.of_seq
-    |> List.filter (belongs ~chain_id ~validator ~epoch_id)
-    |> List.map (fun (vote : vote) -> vote.round)
-    |> with_round_mark epoch_id None
-    |> max_value
-    |> fun value -> Ok value
+    Ok (Hashtbl.fold (fun _ vote point -> accept (fun _ -> true) point vote) records empty)
   | Disk path ->
-    if not (Sys.file_exists path) then Ok None
-    else
-      match directory path with
-      | Error reason -> Error reason
-      | Ok () ->
-        (match sync_directory path with
-         | Error reason -> Error reason
-         | Ok () ->
-           try
-             let raw_entries =
-               Sys.readdir path
-               |> Array.to_list
-               |> List.filter (fun entry ->
-                 Filename.check_suffix entry ".vote"
-                 && String.starts_with ~prefix:(epoch_prefix epoch_id) entry)
-             in
-             let* entries =
-               List.fold_left
-                 (fun result entry ->
-                   let* items = result in
-                   match record_position entry with
-                   | Some position when Int64.equal position.epoch_id epoch_id ->
-                     Ok ((entry, position) :: items)
-                   | _ -> Error "vote log record name is invalid")
-                 (Ok [])
-                 raw_entries
-             in
-             if List.length entries > max_epoch_files then
-               Error "vote log epoch record limit exceeded"
-             else
-               let votes =
-                 List.fold_left
-                   (fun result (entry, position) ->
-                     let* values = result in
-                     match read (Filename.concat path entry) with
-                     | Ok vote when Int64.equal vote.epoch_id epoch_id ->
-                       if belongs ~chain_id ~validator ~epoch_id vote then
-                         Ok (vote.round :: values)
-                       else
-                         Ok values
-                     | Ok _ ->
-                       Error "vote log epoch does not match file"
-                     | Error _ ->
-                       Ok (position.round :: values))
-                   (Ok [])
-                   entries
-               in
-               let* rounds = votes in
-               let* mark = round_mark store in
-               rounds
-               |> with_round_mark epoch_id mark
-               |> max_value
-               |> fun value -> Ok value
-           with exn ->
-             Error (error exn))
+    let* present = journal_present path in
+    if not present then Ok empty else
+    let* () = sync_directory path in
+    try
+      let entries = Sys.readdir path |> Array.to_list |> List.filter (fun entry ->
+        Filename.check_suffix entry ".vote" && String.starts_with ~prefix:(epoch_prefix epoch_id) entry) in
+      let* entries = List.fold_left (fun result entry ->
+        let* items = result in
+        match record_position entry with
+        | Some position when Int64.equal position.epoch_id epoch_id -> Ok ((entry, position) :: items)
+        | _ -> Error "vote log record name is invalid") (Ok []) entries in
+      if List.length entries > max_epoch_files then Error "vote log epoch record limit exceeded" else
+      let* top, saved = List.fold_left (fun result (entry, position) ->
+        let* top, saved = result in
+        match read (Filename.concat path entry) with
+        | Ok vote when Int64.equal vote.epoch_id epoch_id ->
+          Ok (accept (fun v -> name v = entry) (top, saved) vote)
+        | Ok _ -> Error "vote log epoch does not match file"
+        | Error _ -> Ok (newer position.round top, saved)) (Ok empty) entries in
+      let* mark = round_mark store in
+      let top = match mark with
+        | Some (height, round) when height = epoch_id -> newer round top
+        | _ -> top in
+      Ok (top, saved)
+    with exn -> Error (error exn)
+
+let max_round store ~chain_id ~validator ~epoch_id =
+  Result.map fst (read_resume ~collect:false store ~chain_id ~validator ~epoch_id)
 
 let value_prunable wire through_epoch =
   match wire with
@@ -691,39 +680,25 @@ let value_prunable wire through_epoch =
       | _ -> true
     with _ -> true
 
+let expired_votes path through_epoch =
+  let collect result entry =
+    let* expired = result in
+    if not (Filename.check_suffix entry ".vote") then Ok expired else
+    let file = Filename.concat path entry in
+    let* vote = read file in
+    if name vote <> entry then Error "vote log record differs from its position"
+    else if vote.epoch_id <= through_epoch then Ok (file :: expired)
+    else Ok expired in
+  Array.fold_left collect (Ok []) (Sys.readdir path)
+
 let prune_disk path through_epoch =
-  if not (Sys.file_exists path) then Ok ()
+  let* present = journal_present path in
+  if not present then Ok ()
   else
-    match directory path with
-    | Error reason -> Error reason
-    | Ok () ->
       try
         let* mark = round_mark (Disk path) in
-        let entries =
-          Sys.readdir path
-          |> Array.to_list
-          |> List.filter (fun entry -> Filename.check_suffix entry ".vote")
-        in
-        let* removed =
-          List.fold_left
-            (fun result entry ->
-              let* removed = result in
-              let record = Filename.concat path entry in
-              let epoch_id =
-                match read record, record_position entry with
-                | Ok vote, _ -> Some vote.epoch_id
-                | Error _, Some position -> Some position.epoch_id
-                | Error _, None -> None
-              in
-              match epoch_id with
-              | Some value when Int64.compare value through_epoch <= 0 ->
-                Unix.unlink record;
-                Ok true
-              | Some _
-              | None -> Ok removed)
-            (Ok false)
-            entries
-        in
+        let* expired = expired_votes path through_epoch in
+        List.iter Unix.unlink expired;
         let* marked =
           match mark with
           | Some (epoch_id, _)
@@ -744,7 +719,7 @@ let prune_disk path through_epoch =
             Octra_log.warn "consensus" "event = proposal_record_failed reason = prune_failed detail = %s"
               (Printexc.to_string error);
             false in
-        if removed || marked || proof_removed || value_removed then sync_directory path else Ok ()
+        if expired <> [] || marked || proof_removed || value_removed then sync_directory path else Ok ()
       with exn ->
         Error (error exn)
 

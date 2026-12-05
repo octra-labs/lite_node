@@ -66,7 +66,16 @@ impl Session {
         {
             return Err(HostFailure::Rejected("circle call policy required".to_owned()));
         }
-        let mut runtime = Runtime::prepare(payload, false, true, None)?;
+        Self::prepared(Runtime::prepare(payload, false, true, None)?, payload)
+    }
+
+    fn prepared(mut runtime: Runtime, payload: &Payload) -> Result<(Self, Result<TypedResumableCall<i32>, WasmiError>), HostFailure> {
+        let result = Self::invoke(&mut runtime, payload)
+            .map_err(|error| priced_check::early(runtime.store.data(), error))?;
+        Ok((Self {runtime, paused: None, serial: 0}, result))
+    }
+
+    fn invoke(runtime: &mut Runtime, payload: &Payload) -> Result<Result<TypedResumableCall<i32>, WasmiError>, HostFailure> {
         let request = decode_b64("request_b64", payload.request_b64.as_deref()
             .ok_or_else(|| "circle request missing".to_owned())?)?;
         let alloc = runtime.instance.get_typed_func::<i32, i32>(&runtime.store, "octra_alloc")
@@ -77,22 +86,21 @@ impl Session {
         if let Some(reason) = runtime.store.data().unavailable.as_ref() {
             return Err(HostFailure::Unavailable(reason.clone()));
         }
-        let pointer = allocated.map_err(|_| "circle allocation failed".to_owned())?;
+        let pointer = allocated.map_err(|_| "circle allocation failed")?;
         let memory = runtime.instance.get_memory(&runtime.store, "memory")
             .ok_or_else(|| "circle memory missing".to_owned())?;
         if pointer < 0 {
-            return Err(HostFailure::Rejected("circle allocation invalid".to_owned()));
+            return Err("circle allocation invalid".into());
         }
         memory.write(&mut runtime.store, pointer as usize, &request)
-            .map_err(|_| "circle allocation invalid".to_owned())?;
+            .map_err(|_| "circle allocation invalid")?;
         runtime.store.data_mut().calls = true;
-        let result = method.call_resumable(&mut runtime.store, (pointer, request.len() as i32));
-        Ok((Self {runtime, paused: None, serial: 0}, result))
+        Ok(method.call_resumable(&mut runtime.store, (pointer, request.len() as i32)))
     }
 
     fn finish(&mut self, code: i32, error: Option<String>) -> Result<(i32, JsonValue), String> {
         let state = self.runtime.store.data();
-        if state.hfhe_receipt_mode == "consume"
+        if state.check_work.is_none() && state.hfhe_receipt_mode == "consume"
             && state.hfhe_receipt_index != state.hfhe_receipt_expected.len()
         {
             return Err("hfhe receipt was not fully consumed".to_owned());
@@ -141,6 +149,14 @@ impl Session {
     fn resume(&mut self, reply: JsonValue) -> Result<(i32, JsonValue), String> {
         if reply.get("id").and_then(JsonValue::as_u64) != Some(self.serial) {
             return Err("circle reply id mismatch".to_owned());
+        }
+        if self.runtime.store.data().check_work.is_some() {
+            let cut = reply.get("check_cut").and_then(JsonValue::as_u64)
+                .ok_or_else(|| "circle check reply missing".to_owned())?;
+            let fuel = self.runtime.store.get_fuel().map_err(|e| e.to_string())?;
+            let left = fuel.checked_sub(cut).ok_or_else(|| "circle check reply exceeds fuel".to_owned())?;
+            self.runtime.store.set_fuel(left).map_err(|e| e.to_string())?;
+            self.runtime.store.data_mut().check_cut += cut;
         }
         if let Some(error) = reply.get("error").and_then(JsonValue::as_str) {
             return self.finish(-1, Some(error.to_owned()));
@@ -211,7 +227,9 @@ impl Port {
                 let payload = serde_json::from_slice::<Payload>(input)
                     .map_err(|error| (1, error.to_string()))?;
                 let (mut session, result) = Session::start(&payload).map_err(|error| match error {
+                    HostFailure::ReceiptMismatch => (0, priced_check::mismatch_reply().to_string()),
                     HostFailure::Rejected(reason) => (1, reason),
+                    HostFailure::Refused(reason, entries) => (0, priced_check::refusal(reason, entries).to_string()),
                     HostFailure::Unavailable(reason) => (2, reason),
                 })?;
                 let output = session.advance(result).map_err(|error| (2, error))?;
@@ -290,6 +308,38 @@ mod tests {
 
     fn payload(ops: &[I<'_>]) -> JsonValue {
         module_input(ops, "host_circle_invoke_len", false)
+    }
+
+    #[test]
+    fn refusal_after_setup() {
+        let value = serde_json::to_vec(&payload(&[])).unwrap();
+        let mut input: Payload = serde_json::from_slice(&value).unwrap();
+        let entry = HfheReceiptEntryJson {
+            method: "fhe_verify_zero".into(), request_hash: "a".repeat(64),
+            response_hash: "b".repeat(64), result: Some(true),
+        };
+        for mode in ["prior", "capture", "consume", "incomplete", "unavailable"] {
+            let mut runtime = Runtime::prepare(&input, false, true, None).unwrap();
+            let state = runtime.store.data_mut();
+            state.check_work = (mode != "prior").then_some(1);
+            state.hfhe_receipt_mode = if mode == "capture" { "capture" } else { "consume" }.into();
+            state.hfhe_receipt_entries = vec![entry.clone()];
+            state.hfhe_receipt_expected = vec![entry.clone()];
+            state.hfhe_receipt_index = usize::from(mode == "consume");
+            if mode == "unavailable" { state.unavailable = Some("local resource".into()); }
+            input.request_b64 = None;
+            let error = Session::prepared(runtime, &input).err().unwrap();
+            match (mode, error) {
+                ("prior", HostFailure::Rejected(reason)) => assert_eq!(reason, "circle request missing"),
+                ("capture" | "consume", HostFailure::Refused(reason, entries)) => {
+                    assert_eq!(reason, "circle request missing");
+                    assert_eq!(entries, [entry.clone()]);
+                }
+                ("incomplete", HostFailure::ReceiptMismatch) => (),
+                ("unavailable", HostFailure::Unavailable(reason)) => assert_eq!(reason, "local resource"),
+                (mode, other) => panic!("unexpected refusal for {mode}: {other}"),
+            }
+        }
     }
 
     #[test]

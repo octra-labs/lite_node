@@ -16,6 +16,72 @@ void check(bool value, const char* reason) {
     if (!value) throw std::runtime_error(reason);
 }
 
+void square_cases() {
+    const auto check_one = [](Fe25519 value) {
+        const auto got = fe_sq(value);
+        const auto product = fe_mul(value, value);
+        check(std::equal(got.v, got.v + 5, product.v), "square carry differs");
+        auto expected = fe_zero(), power = fe_reduce(value);
+        for (auto limb : value.v) {
+            for (unsigned bit = 0; bit < 51; ++bit) {
+                if ((limb >> bit) & 1) expected = fe_add(expected, power);
+                power = fe_add(power, power);
+            }
+            if (limb >> 51) expected = fe_add(expected, power);
+        }
+        uint8_t left[32], right[32];
+        fe_tobytes(left, got);
+        fe_tobytes(right, expected);
+        check(std::equal(left, left + 32, right), "square residue differs");
+    };
+    const uint64_t edge[] = {0, 1, FE_MASK51, FE_MASK51 + 1, 2 * FE_MASK51 + 1};
+    for (size_t n = 0; n < 3125; ++n) {
+        Fe25519 value{};
+        auto code = n;
+        for (auto& limb : value.v) { limb = edge[code % 5]; code /= 5; }
+        check_one(value);
+    }
+    uint64_t state = 1;
+    for (size_t n = 0; n < 1024; ++n) {
+        Fe25519 value{};
+        for (auto& limb : value.v) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            limb = state & (2 * FE_MASK51 + 1);
+        }
+        check_one(value);
+    }
+}
+
+void generator_terms_cases() {
+    const auto compare = [](const ExtPoint& p) {
+        const auto actual = generator_terms(p, fe_inv(p.Z));
+        const auto expected = prover_point(rist_encode(p));
+        check(fe_is_zero(fe_sub(actual.minus, expected.minus))
+            && fe_is_zero(fe_sub(actual.plus, expected.plus))
+            && fe_is_zero(fe_sub(actual.product, expected.product)), "generator coordinates differ");
+    };
+    compare(ext_identity());
+    compare({fe_zero(), fe_neg(fe_one()), fe_one(), fe_zero()});
+    compare({fe_sqrtm1(), fe_zero(), fe_one(), fe_zero()});
+    compare({fe_neg(fe_sqrtm1()), fe_zero(), fe_one(), fe_zero()});
+    unsigned signs = 0;
+    for (const char* domain : {"pvac.bp.gen.G", "pvac.bp.gen.H"}) {
+        for (size_t i = 0; i < 257; ++i) {
+            const auto p = generator_map(domain, i);
+            const auto inverse = fe_inv(p.Z);
+            const bool turn = fe_is_negative(fe_mul(p.T, inverse));
+            const auto first = turn ? fe_mul(p.Y, fe_sqrtm1()) : p.X;
+            signs |= 1u << (2 * unsigned(turn) + unsigned(fe_is_negative(fe_mul(first, inverse))));
+            compare(p);
+            const Fe25519 scale{{i + 2, 0, 0, 0, 0}};
+            compare({fe_mul(p.X, scale), fe_mul(p.Y, scale), fe_mul(p.Z, scale), fe_mul(p.T, scale)});
+        }
+    }
+    check(signs == 15, "generator sign cases missing");
+}
+
 void generator_cases() {
     for (const size_t count : {0, 1, 4095, 4096, 8193, 16389}) {
         std::vector<std::atomic<unsigned>> seen(count);
@@ -419,12 +485,24 @@ void ready_size_cases() {
     std::cout << "event = ready_size status = passed builders = 4\n";
 }
 
-void ready_sum_cases(const ReadyPoints& ready) {
-    for (const size_t count : {1, 2, 3, 7, 1025, 32767, 32768, 65535, 65536, 70000, 524325}) {
-        size_t expected = 1;
-        while (expected < 16 && (size_t{1} << expected) <= count) ++expected;
-        check(ready_width(count) == expected, "ready width differs");
+void window_cases() {
+    const auto work = [](size_t count, size_t width) {
+        size_t total = 0;
+        for (size_t bit = 0; bit < 256; bit += width)
+            total += count + 2 * ((size_t{1} << width) - 1);
+        return total;
+    };
+    for (size_t boundary = 1; boundary <= 2 * ready_capacity; boundary *= 2) {
+        for (size_t count : {boundary - 1, boundary, boundary + 1}) {
+            const size_t selected = ready_width(count);
+            check(selected >= 1 && selected <= 16, "scalar width out of range");
+            for (size_t width = 1; width <= 16; ++width)
+                check(work(count, selected) <= work(count, width), "excess bucket work");
+        }
     }
+}
+
+void ready_sum_cases(const ReadyPoints& ready) {
     const auto start = ready_table().sums();
     const std::array<size_t, 5> counts{3, 7, 1025, 70000, 2 * ready.size() + 1};
     for (const size_t count : counts) {
@@ -503,7 +581,10 @@ void ready_digest_cases(const ReadyPoints& ready) {
 int main(int argc, char** argv) {
     try {
         check(argc == 2 || argc == 3, "saved records required");
+        square_cases();
+        window_cases();
         generator_cases();
+        generator_terms_cases();
         msm_cases();
         records(argv[1]);
 #ifdef EQUATION_TERMS
@@ -514,6 +595,21 @@ int main(int argc, char** argv) {
             check(mode == "ready" || mode == "ready-part" || mode == "ready-full"
                 || mode == "ready-large", "ready mode refused");
             ready_size_cases();
+            if (mode == "ready-part") {
+                ReadyTable uneven;
+                uneven.build(8195);
+                const size_t n = 8195;
+                const auto points = uneven.get(n);
+                ready_digest_cases(*points);
+                const Scalar digit{{7, UINT64_MAX, 11, UINT64_MAX}};
+                std::vector<Scalar> weights(2 * n + 1, sc_zero());
+                for (const auto i : {size_t{0}, n - 1, n, 2 * n - 1, 2 * n}) weights[i] = digit;
+                const std::vector<RistrettoPoint> picked{generators().G(0), generators().G(n - 1),
+                    generators().H(0), generators().H(n - 1), pedersen_B()};
+                check(ready_sum(*points, weights, n, {pedersen_B()}) ==
+                    multi_scalar_mul(std::vector<Scalar>(picked.size(), digit), picked),
+                    "uneven window sum differs");
+            }
             const size_t size = mode == "ready-part" ? 256 : mode == "ready-full" ? 262144
                 : mode == "ready-large" ? ready_capacity : 2048;
             ready_table().build(size);

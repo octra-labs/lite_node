@@ -197,6 +197,22 @@ let timeout_ban () =
   done;
   Guard.is_banned guard ~now:3.0 ~key
 
+let frame_mix () =
+  let module B = Octra_net.P2p_frame_budget in
+  let state = B.create ~now:0. ~peer_class:B.Validator in
+  let take now code bytes = B.admit state ~now ~msg_type:code ~bytes in
+  List.iter (fun code -> require (take 1. code 20 = B.Accept) "frame refused")
+    [Frame.msg_cons_vote; Frame.msg_cons_finalize; Frame.msg_tx_gossip; Frame.msg_cons_vote];
+  begin match take 2. Frame.msg_cons_propose (-1) with
+  | B.Drop reason -> require (reason.frames = 3 && reason.action = B.Close) "consensus refusal changed"
+  | B.Accept -> failwith "invalid size accepted"
+  end;
+  require (B.consensus_mix state = "31:2,32:1") "accepted frame mix differs";
+  require (take 60. Frame.msg_ping 1 = B.Accept && B.consensus_mix state = "31:2,32:1")
+    "another lane cleared the consensus window";
+  require (take 60. Frame.msg_cons_vote 1 = B.Accept && B.consensus_mix state = "31:1")
+    "previous consensus window retained"
+
 let close_waiters () =
   let module Conn = Octra_net.P2p_conn in
   pair (fun fd _ ->
@@ -753,6 +769,7 @@ let () =
        "handshake failed: frame_payload_limit size = 65537 max = 65536"
       = Some "invalid_frame_handshake")
     "pre-auth payload refusal is unscored";
+  frame_mix ();
   require (timeout_ban ()) "handshake timeout ban is absent";
   require (Lwt_main.run (close_waiters ())) "closed peer retains pending sender";
   require (Lwt_main.run (close_idle ())) "closed peer retains idle writer";
@@ -779,4 +796,4 @@ let () =
     Lwt.return_unit);
   run_case "bootstrap_stop" bootstrap_stop;
   run_case "dial_stop" dial_stop;
-  Printf.printf "p2p_preauth = pass cases = 30\n%!"
+  Printf.printf "p2p_preauth = pass cases = 31\n%!"

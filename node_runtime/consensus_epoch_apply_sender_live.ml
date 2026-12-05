@@ -25,6 +25,7 @@ type deps = {
   stealth_defer_count : (string, int) Hashtbl.t;
   deferred_stealth_txs : Transaction.t list ref;
   confirmed_fees : Z.t ref;
+  paid_fees : Z.t list ref;
   short_addr : string -> string;
   log_rejected : Transaction.t -> string -> string -> unit;
   confirm_tx : Transaction.t -> unit;
@@ -49,17 +50,32 @@ let trace_enc_balance ~short op_name addr current_str new_str =
     (String.length current_str)
     (String.length new_str)
 
-let run ?compute deps sender_txs =
+let run ?rules ?compute ?closing deps sender_txs =
+  let open Lwt.Syntax in
+  let env = deps.standard_env () in
+  let receipt_at = match rules with
+    | Some graph when Octra_core.Rule_graph.table_started graph ~epoch:(Int64.of_int env.epoch_id) ->
+      (match Octra_core.Rule_graph.call_result rules ~chain_id:env.chain_id ~epoch:env.epoch_id with
+       | Ok Active -> Some (env.epoch_id, env.epoch_ts)
+       | Ok Prior -> None
+       | Error reason -> failwith reason)
+    | _ -> None in
+  let* profile = Octra_core.Reward_profile.load ~rules ~read:(Octra_core.Store_irmin.get_meta deps.store)
+    ~chain_id:env.chain_id ~epoch:env.epoch_id in
+  let profile = match profile with
+    | Ok profile -> profile
+    | Error reason -> failwith reason in
   Octra_core.Chaos.inject "process_sender_txs:enter";
   let had_encrypted_debit = ref false in
   let handle_sender_tx (raw_ctx : Sender.tx_context) =
     let open Lwt.Syntax in
-    let proof_mode, program_mode, program_overlap, math, fhe_work, wasm_float, proof_exec, proof_key, vm_bytes, program_records =
+    let proof_mode, program_mode, program_overlap, math, fhe_work, wasm_float, proof_exec, proof_key,
+      vm_bytes, program_records, program_inputs, slots, scalar =
       match deps.fold (deps.current_epoch ()) with
       | Ok fold ->
         fold.Octra_core.Epoch_exec.standard_mode, fold.program_mode,
         fold.program_overlap, fold.math, fold.fhe_work, fold.wasm_float, fold.proof_exec,
-        fold.proof_key, fold.vm_bytes, fold.program_records
+        fold.proof_key, fold.vm_bytes, fold.program_records, fold.registered, fold.slots, fold.scalar_work
       | Error reason -> failwith reason
     in
     let completed = ref false in
@@ -107,7 +123,7 @@ let run ?compute deps sender_txs =
           ledger = deps.ledger;
           store = deps.store;
           add_fee = (fun fee ->
-            deps.confirmed_fees := Z.add !(deps.confirmed_fees) fee);
+            Sender.charge ~total:deps.confirmed_fees ~paid:deps.paid_fees fee);
         }
     in
     let confirm_current_tx = ctx.confirm in
@@ -133,21 +149,15 @@ let run ?compute deps sender_txs =
         reason
     in
     let keyed = proof_key = Octra_core.Rule_graph.Active in
-    let scalar_work = Octra_core.Rule_graph.scalar_work_at
-      ~chain_id:(deps.standard_env ()).Octra_core.Epoch_exec.chain_id
-      ~epoch:(deps.current_epoch ()) = Octra_core.Rule_graph.Active in
-    let program_inputs =
-      Octra_core.Rule_graph.program_inputs_at
-        ~chain_id:(deps.standard_env ()).Octra_core.Epoch_exec.chain_id
-        ~epoch:(deps.current_epoch ()) = Octra_core.Rule_graph.Active in
+    let scalar_work = Option.value scalar ~default:(Octra_core.Rule_graph.scalar_work_at
+      ~chain_id:env.chain_id ~epoch:env.epoch_id = Octra_core.Rule_graph.Active) in
+    let capacity = if raw_ctx.tx.op_type <> ProgramDeploy then None else
+      match Octra_core.Rule_graph.deploy_capacity ?rules ~chain_id:env.chain_id env.epoch_id with
+      | Ok value -> value | Error reason -> failwith reason in
     let vm_tx_deps =
-      Consensus_epoch_vm_shell.make_live_sender_vm_tx_deps
-        ~source_create:(Octra_core.Rule_graph.source_create_at
-          ~chain_id:(deps.standard_env ()).Octra_core.Epoch_exec.chain_id
-          ~epoch:(deps.current_epoch ()))
-        ~scalar_work:(Octra_core.Rule_graph.scalar_work_at
-          ~chain_id:(deps.standard_env ()).Octra_core.Epoch_exec.chain_id
-          ~epoch:(deps.current_epoch ()) = Octra_core.Rule_graph.Active)
+      Consensus_epoch_vm_shell.make_live_sender_vm_tx_deps ~rules ~receipt_at ?capacity
+        ~source_create:(fun () -> Octra_core.Rule_graph.source_create_at ~chain_id:env.chain_id ~epoch:env.epoch_id)
+        ~slots ~scalar_work
         Consensus_epoch_vm_shell.{
           program_inputs;
           value_journal = vm_value.value_journal;
@@ -189,13 +199,14 @@ let run ?compute deps sender_txs =
     let epoch_exec_deps =
       Sender.live_epoch_exec_deps
         ~backend:(fun () ->
-          Octra_core.Epoch_exec.make_live_backend
+          let backend = Octra_core.Epoch_exec.make_live_backend ?rules ?closing ~private_result_policy:deps.private_result_policy
             ?compute
             ~fold:deps.fold
             ~proof_mode
             ~math
             deps.store
-            deps.ledger)
+            deps.ledger in
+          Octra_core.Epoch_exec.with_reward_profile backend profile)
         ~standard_env:deps.standard_env
         ~reject:reject_current_tx
         ~confirm:confirm_current_tx
@@ -212,6 +223,7 @@ let run ?compute deps sender_txs =
     let handle_circle_tx () =
       let* admitted =
         Consensus_circle_code_check.admit
+          ?at:(Option.map (fun graph -> graph, deps.current_epoch ()) rules)
           ~scalar_work
           ~resource_errors:(proof_exec = Octra_core.Rule_graph.Active)
           ~store:deps.store
@@ -254,7 +266,7 @@ let run ?compute deps sender_txs =
         }
     in
     let* _ =
-      Octra_core.Tx_savepoint.run
+      Octra_core.Reward_payout.with_deposit ~timed:(Option.is_some profile)
         ~ledger:deps.ledger
         ~store:deps.store
         (fun () ->
@@ -269,7 +281,7 @@ let run ?compute deps sender_txs =
             | CircleKeyRevoke | CircleKeyErase | CircleOutboxOpen
             | CircleRelayClaim | CircleRelayCancel | CircleIngressCommit ->
               handle_circle_tx ()
-            | CircleCall | ContractDeploy | ProgramDeploy | ContractCall
+            | CircleCall | LegacyDeploy | ProgramDeploy | LegacyCall
             | ProgramExec | MultiExec ->
               Consensus_epoch_vm_shell.run_vm_tx vm_tx_deps tx
             | EncryptOp when tx.from = tx.to_ ->
@@ -323,19 +335,7 @@ let run ?compute deps sender_txs =
                   keyed;
                   registered = program_inputs;
                   cipher_mode = deps.cipher_mode;
-                  legacy_replay = (fun address ->
-                    let cipher =
-                      match Octra_core.Ledger.find_opt deps.ledger address with
-                      | Some account ->
-                        Option.value
-                          ~default:"0"
-                          account.Octra_core.Ledger_types.encrypted_balance
-                      | None -> "0"
-                    in
-                    deps.legacy_replay
-                      ~epoch:(deps.current_epoch ())
-                      ~address
-                      ~cipher);
+                  legacy_replay = deps.legacy_replay ~epoch:(deps.current_epoch ());
                   gate = fhe_gate;
                   reject_gate = reject_private_gate;
                   record_rejected = deps.log_rejected;
@@ -416,11 +416,11 @@ let run ?compute deps sender_txs =
               (match result with
               | Ok (Octra_core.Epoch_exec.Confirmed _) -> confirm_current_tx ()
               | Ok (Octra_core.Epoch_exec.Rejected_after_fee rejected) ->
-                deps.confirmed_fees := Z.add !(deps.confirmed_fees) rejected.fee;
+                Sender.charge ~total:deps.confirmed_fees ~paid:deps.paid_fees rejected.fee;
                 reject_current_tx ~persist_state:true rejected.error_type rejected.reason
               | Error (tag, reason) -> reject_current_tx tag reason)
-            | ContractUpgrade ->
-              Consensus_epoch_vm_shell.run_program_upgrade_tx
+            | LegacyUpgrade ->
+              Consensus_epoch_vm_shell.run_program_upgrade_tx ~slots
                 ~scalar_work
                 ~metered:program_inputs
                 ~records:program_records

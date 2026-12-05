@@ -33,6 +33,7 @@ val escrow_address : string
 val empty : t
 val entries : t -> Validator_entry.entry list
 val slashes : t -> slash_record list
+val burned_at : t -> epoch:int64 -> Z.t
 val bond_message :
   chain_id:string ->
   address:string ->
@@ -48,6 +49,7 @@ val verify_bond_proof :
   bond_payload ->
   (string, string) result
 val find : string -> t -> Validator_entry.entry option
+val seated : voters:(string list, string) result -> registry:(t, string) result -> string -> (bool, string) result
 val apply_bond :
   Validator_entry.parameters ->
   chain_id:string ->

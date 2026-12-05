@@ -17,6 +17,9 @@ type policy = {
   fhe_work : Octra_core.Rule_graph.mode;
   proof_exec : Octra_core.Rule_graph.mode;
   proof_key : Octra_core.Rule_graph.mode;
+  registered : bool;
+  slots : bool;
+  scalar_work : bool;
   vm_bytes : Octra_core.Rule_graph.mode;
   program_records : Octra_core.Rule_graph.mode;
   duty_marks : Octra_core.Rule_graph.mode;
@@ -29,6 +32,8 @@ val consensus_id : string
 
 val start : Octra_core.Rule_graph.t -> int64
 val profile_start : Octra_core.Rule_graph.t -> int64
+
+val key_fold : Octra_core.Rule_graph.t -> int -> (Octra_core.Epoch_exec.fold_ctx, string) result
 
 val policy :
   Octra_core.Rule_graph.t ->
@@ -46,5 +51,11 @@ val bind :
   Octra_core.Rule_graph.t ->
   chain_id:string ->
   parent:Octra_consensus.C_types.parent_commit option ->
+  epoch:int ->
+  (int -> (Octra_core.Epoch_exec.fold_ctx, string) result, string) result
+
+val execution :
+  Octra_core.Rule_graph.t ->
+  chain_id:string ->
   epoch:int ->
   (int -> (Octra_core.Epoch_exec.fold_ctx, string) result, string) result

@@ -7,7 +7,7 @@ type tx_deps = {
   find_tx : string -> Octra_core.Transaction.t option;
   sender_pk : Octra_core.Transaction.t -> string option;
   find_account : string -> Octra_core.Ledger.account option;
-  add_tx : Octra_core.Transaction.t -> (string, string) result;
+  add_tx : Octra_core.Transaction.t -> (string, string) result Lwt.t;
   send_payload : string -> unit;
   send_batch : (unit -> string option) list -> unit;
   broadcast_payload : string -> unit;
@@ -15,6 +15,7 @@ type tx_deps = {
   close_peer : unit -> unit;
   now : unit -> float;
   max_drift : float;
+  timed : unit -> bool;
   signing : unit -> Octra_core.Tx_signature.t;
 }
 
@@ -22,7 +23,7 @@ type deps = {
   observer : bool;
   peer_id : string;
   tx : tx_deps;
-  on_consensus : unit -> unit;
+  on_consensus : unit -> unit Lwt.t;
   on_resource_compute : unit -> unit;
 }
 
@@ -48,9 +49,9 @@ let handle_legacy deps frame =
       "epoch_broadcast = decode_failed reason = %s"
       e
 
-let handle_tx ~duty_head ?bft_mode deps frame =
+let handle_tx ~duty_head ?orders ?ingress ?bft_mode deps frame =
   let duty = duty_head () in
-  P2p_tx_handler.handle ~duty ?bft_mode P2p_tx_handler.{
+  P2p_tx_handler.handle ~duty ?orders ?ingress ?bft_mode P2p_tx_handler.{
     guard = deps.tx.guard;
     payload = frame.Octra_net.P2p_frame.payload;
     peer_id = deps.peer_id;
@@ -66,6 +67,7 @@ let handle_tx ~duty_head ?bft_mode deps frame =
     close_peer = deps.tx.close_peer;
     now = deps.tx.now;
     max_drift = deps.tx.max_drift;
+    timed = deps.tx.timed;
     signing = deps.tx.signing;
   }
 
@@ -74,11 +76,11 @@ let handle_unknown frame t =
     (Text.msg_hex t)
     (Text.frame_len frame)
 
-let handle_frame ?(duty_head = fun () -> None) ?bft_mode deps frame =
+let handle_frame ?(duty_head = fun () -> None) ?orders ?ingress ?bft_mode deps frame =
   log_recv frame;
   match P2p_message.classify frame.Octra_net.P2p_frame.msg_type with
   | P2p_message.Legacy_epoch -> handle_legacy deps frame; Lwt.return_unit
-  | P2p_message.Tx_gossip -> handle_tx ~duty_head ?bft_mode deps frame
-  | P2p_message.Consensus -> deps.on_consensus (); Lwt.return_unit
+  | P2p_message.Tx_gossip -> handle_tx ~duty_head ?orders ?ingress ?bft_mode deps frame
+  | P2p_message.Consensus -> deps.on_consensus ()
   | P2p_message.Resource_compute -> deps.on_resource_compute (); Lwt.return_unit
   | P2p_message.Unknown t -> handle_unknown frame t; Lwt.return_unit

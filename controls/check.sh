@@ -107,10 +107,19 @@ fi
 PYTHONDONTWRITEBYTECODE=1 python3 controls/lib/surface.py "$ROOT"
 sh controls/print_style_gate.sh --layout
 sh controls/measure_gate.sh
+sh controls/fee_gate.sh
 PYTHONPATH="$ROOT/controls/lib" PYTHONDONTWRITEBYTECODE=1 python3 -c 'import sync_need, upgrade, validator_bundle, validator_config, validator_enroll, validator_guard, validator_process, validator_recover, validator_rejoin, validator_rpc, validator_status, validator_store'
 if [ "$TESTS" -eq 1 ]; then
-  PYTHONPATH="$ROOT/controls/lib" PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_gc_source test_gc_build test_measure_scan
+  python3 controls/lib/gc_build.py -- dune exec --root . --profile release -j2 test/test_private_ledger.exe -- --prior-cipher || exit 1
+  python3 controls/lib/gc_build.py -- dune build --root . --profile release --force -j2 \
+    @test/runtest-test_lock_rule @test/runtest-test_opening_registry @test/opening_bytes @test/tx_network_checks @test/circle_right
+  python3 controls/lib/gc_build.py -- dune build --root . --profile release --force -j2 @test/circle_checks
+  python3 controls/lib/gc_build.py -- dune build --root . --profile release --force -j2 \
+    @test/roster_switch @test/roster_cut
+  PYTHONDONTWRITEBYTECODE=1 python3 controls/lib/test_signer_birth.py
+  PYTHONPATH="$ROOT/controls/lib" PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_gc_source test_gc_build test_measure_scan test_commit_counts test_fee_scan
   PYTHONPATH="$ROOT/controls/lib" PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_validator_tools test_sync_tip test_sync_http test_sync_start test_upgrade_profile
+  PYTHONPATH="$ROOT/controls/lib" PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_rejoin_head
   sh controls/print_style_gate.sh
   sh controls/image_gate.sh
   sh controls/proof_gate.sh

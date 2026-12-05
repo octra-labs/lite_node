@@ -87,6 +87,30 @@ Proof.
   rewrite same. destruct (lookup key rows); auto. now rewrite IH with (rows := rows).
 Qed.
 
+Theorem signed_order (read : nat -> option Value) keys values :
+  inspect read keys = inr values <->
+  Forall2 (fun key value => read key = Some value) keys values.
+Proof.
+  split.
+  - revert values. induction keys as [|key rest ih]; intros values found; simpl in found.
+    + inversion found. constructor.
+    + destruct (read key) as [value|] eqn:entry; [|discriminate].
+      destruct (inspect read rest) as [missing|rows] eqn:seen; [discriminate|].
+      inversion found; subst. constructor; [exact entry|apply ih; reflexivity].
+  - intros same. induction same as [|key value rest rows entry _ ih].
+    + reflexivity.
+    + simpl. now rewrite entry, ih.
+Qed.
+
+Theorem first_absent (read : nat -> option Value) prefix values key suffix :
+  Forall2 (fun id value => read id = Some value) prefix values ->
+  read key = None -> inspect read (prefix ++ key :: suffix) = inl key.
+Proof.
+  intros known missing. induction known as [|id value rest rows entry _ ih].
+  - simpl. now rewrite missing.
+  - simpl. now rewrite entry, ih.
+Qed.
+
 Theorem duplicate_prefix_preserved : forall prefix key value other suffix index,
   load prefix index = inr other -> Index.find key other <> None ->
   load (prefix ++ (key, value) :: suffix) index = inl key.
@@ -123,5 +147,7 @@ End Materialize.
 
 Print Assumptions load_preserves_first_error.
 Print Assumptions receipt_order_preserved.
+Print Assumptions signed_order.
+Print Assumptions first_absent.
 Print Assumptions duplicate_prefix_preserved.
 Print Assumptions one_serialization_pass.

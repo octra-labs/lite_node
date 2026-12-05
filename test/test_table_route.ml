@@ -90,7 +90,7 @@ let run bft epoch =
       check label (match result with Error ("circle_runtime_invalid", text) ->
         Option.fold ~none:true ~some:(String.equal text) reason | _ -> false);
       check "refusal changed state" (saved = state ()) in
-    let payload code = Circle.{runtime = Wasm_v1; privacy_class = Public;
+    let payload code = Circle.{runtime = Wasm; privacy_class = Public;
       browser_mode = Native_sealed; resource_mode = Public_resources;
       code_b64 = Some code; policy_hash = None; members_root = None;
       export_policy = None; limits = default_limits} in
@@ -155,10 +155,10 @@ let run bft epoch =
       List.iter (fun table_mode ->
         let profile ~epoch:at =
           check "descriptor used wrong epoch" (at = epoch + 1);
-          Ok Octra_vm.Contract_rpc.{epoch = at; point_ops = false; math = false;
+          Ok (Octra_vm.Program_rpc.{epoch = at; slots = false; archived_image = None; program_bytes = false; program_xcalls = false; wallet_keys = false; point_ops = false; math = false;
             object_cost = false; int_work = Octra_vm.Int_work.Prior;
             fhe_work = Rule.Prior; proof_exec = Rule.Prior; proof_key = table_mode;
-            wasm_float = Rule.Prior} in
+            wasm_float = Rule.Prior}, None) in
         let reply = Lwt_main.run (Octra_node_runtime.Circle_read_rpc.program_rpc
           ~authenticated:false ~describe:true ~profile store (`List [`String large_id])) in
         check "descriptor ignored table mode"

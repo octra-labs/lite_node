@@ -47,9 +47,12 @@ let worker_retry ?(wait = Lwt_unix.sleep) ?(report = fun _ _ -> ()) apply =
 
 type failure_action = Reject | Retry
 
+type history_lookup = address:string -> cipher:string -> Pvac_legacy_public_replay.decision
+
 type field_policy =
   | First_field
   | Unique_fields
+  | Public_debit_fields
 
 let field_policy_of_mode = function
   | Rule_graph.Prior -> First_field
@@ -58,6 +61,12 @@ let field_policy_of_mode = function
 let field_policy_key = function
   | First_field -> "first"
   | Unique_fields -> "unique"
+  | Public_debit_fields -> "public_debit"
+
+let fields_at graph ~epoch =
+  Result.bind (Rule_graph.public_debit graph ~epoch) (function
+    | Rule_graph.Active -> Ok Public_debit_fields
+    | Rule_graph.Prior -> Result.map field_policy_of_mode (Rule_graph.private_payload graph ~epoch))
 
 type balance_plan = {
   current_cipher : string;
@@ -132,7 +141,7 @@ type private_source = {
   source_tx_hash : string;
   source_op : private_op;
   source_account : private_account;
-  source_pubkey : string option;
+  source_key : [ `Digest of string | `File of string ] option;
   source_claim : private_claim;
   source_policy : Private_result_policy.t;
   source_fields : field_policy;
@@ -233,20 +242,26 @@ type private_artifact =
       private_rejection : private_rejection;
     }
 
+let plan_bytes = function
+  | Verified_private {private_source = {source_registered = true; _}; _} as plan ->
+    let words = Obj.reachable_words (Obj.repr plan) and width = Sys.word_size / 8 in
+    if words <= max_int / width then Some (words * width) else None
+  | Verified_private _ | Rejected_private _ -> None
+
 type private_binding =
-  | Private_bound of prepared
+  | Private_prepared of prepared
   | Private_source_changed
   | Private_artifact_invalid of private_rejection
 
 type key_switch_binding =
-  | Key_switch_bound of prepared
+  | Key_switch_prepared of prepared
   | Key_switch_source_changed
   | Key_switch_artifact_invalid of failure
 
-let key_bound_stealth_output_marker = "pvac_key_bound_output_v1"
+let keyed_stealth_output_marker = "pvac_key_bound_output_v1"
 
-let stealth_output_is_key_bound (so : Ledger_types.stealth_output) =
-  String.equal so.Ledger_types.amount_hash key_bound_stealth_output_marker
+let stealth_output_is_keyed (so : Ledger_types.stealth_output) =
+  String.equal so.Ledger_types.amount_hash keyed_stealth_output_marker
 
 type encrypt_payload = {
   cipher : string;
@@ -255,12 +270,14 @@ type encrypt_payload = {
   blinding : string;
 }
 
+type debit_proof = Cipher_range of string option | Public_range of string
+
 type decrypt_payload = {
   cipher : string;
   amount_commitment : string;
   zero_proof : string;
   blinding : string;
-  range_proof_balance : string option;
+  range : debit_proof;
 }
 
 type key_switch_migration =
@@ -305,7 +322,7 @@ let json_member field_policy json name =
     begin
       match field_policy with
       | First_field -> Ok (List.assoc_opt name fields)
-      | Unique_fields ->
+      | Unique_fields | Public_debit_fields ->
         begin
           match
             List.filter_map
@@ -503,7 +520,7 @@ let claim_gate claimer (so : Ledger_types.stealth_output) (claim : SC.t) =
     error "invalid_claim_secret" "claim ownership verification failed: you are not the intended recipient"
   else if String.length so.Ledger_types.amount_commitment = 0 then
     error "no_amount_commitment" "stealth output has no stored amount_commitment (not a V5 output)"
-  else if not (stealth_output_is_key_bound so) then
+  else if not (stealth_output_is_keyed so) then
     error "legacy_stealth_output"
       "stealth output predates key-bound PVAC send verification; legacy output migration is required"
   else Ok ()
@@ -545,6 +562,18 @@ let parse_encrypt field_policy raw =
         ("encrypt: cannot parse encrypted_data: " ^ e)
         ~user_reason:"encrypt: malformed encrypted_data"
 
+let debit_range fields json =
+  let previous () = Result.map (fun proof -> Cipher_range proof) (optional_string_field fields json "range_proof_balance") in
+  if fields <> Public_debit_fields then previous () else
+  let ( let* ) = Result.bind in
+  let* proof = json_member fields json "public_range_proof" in
+  match proof with
+  | None -> previous ()
+  | Some (`String raw) ->
+    let* old = json_member fields json "range_proof_balance" in
+    if old = None then Ok (Public_range raw) else Error "multiple withdrawal proofs"
+  | Some _ -> Error "public range proof must be a string"
+
 let parse_decrypt field_policy raw =
   match json_payload "decrypt" raw with
   | Error e -> Error e
@@ -555,9 +584,8 @@ let parse_decrypt field_policy raw =
       field field_policy json "blinding" with
     | Ok cipher, Ok amount_commitment, Ok zero_proof, Ok blinding ->
       begin
-        match optional_string_field field_policy json "range_proof_balance" with
-        | Ok range_proof_balance ->
-          Ok { cipher; amount_commitment; zero_proof; blinding; range_proof_balance }
+        match debit_range field_policy json with
+        | Ok range -> Ok { cipher; amount_commitment; zero_proof; blinding; range }
         | Error e ->
           error "malformed_transaction"
             ("decrypt: cannot parse encrypted_data: " ^ e)
@@ -720,6 +748,14 @@ let parse_claim field_policy raw =
 
 let private_verifier = "pvac_private_preverify"
 
+let output_number raw =
+  match safe_json raw with
+  | Ok json ->
+    (match json_member Unique_fields json "output_id", version Unique_fields json with
+    | Ok (Some (`Int id)), Ok 5 when id >= 0 -> Ok (Int64.of_int id)
+    | _ -> Error "claim output number is invalid")
+  | Error _ -> Error "claim output number is invalid"
+
 let private_op tx =
   match tx.T.op_type with
   | T.EncryptOp -> Some Private_encrypt
@@ -771,13 +807,13 @@ let private_source ~registered ~keyed ?(math = false) ~field_policy ~strict ~res
          "private artifact operation is not supported")
   | Some source_op ->
     let source_account = private_account ledger tx.T.from in
-    let* source_pubkey = Ledger.get_pvac_pubkey ~registered ledger tx.T.from in
+    let* source_key = Ledger.pvac_plan_key ~registered ledger tx.T.from in
     let* source_claim = private_claim_source field_policy ledger tx in
     Lwt.return_ok {
       source_tx_hash = T.hash tx;
       source_op;
       source_account;
-      source_pubkey;
+      source_key;
       source_claim;
       source_policy = result_policy;
       source_fields = field_policy;
@@ -792,7 +828,7 @@ let private_source_equal left right =
   String.equal left.source_tx_hash right.source_tx_hash
   && left.source_op = right.source_op
   && left.source_account = right.source_account
-  && Option.equal String.equal left.source_pubkey right.source_pubkey
+  && left.source_key = right.source_key
   && left.source_claim = right.source_claim
   && left.source_policy = right.source_policy
   && left.source_fields = right.source_fields
@@ -994,6 +1030,7 @@ let decrypt_balance_plan
     result_policy
     blob
     current
+    amount
     (payload : decrypt_payload) =
   let cipher = payload.cipher in
   Proof_pool.run ~priority:worker_priority
@@ -1004,22 +1041,17 @@ let decrypt_balance_plan
         ("decrypt: " ^ e)
         ~user_reason:("decrypt: bound zero proof failed: " ^ e)
     | Ok pk ->
-      match FB.decode_cipher ~cap cipher with
-      | Error e ->
-        error "decrypt_cipher_failed" ("cannot decode delta cipher: " ^ e)
-      | Ok delta ->
-        match
-          FB.withdraw_with_pubkey
-            ~cap
-            ~result_policy
-            pk
-            ~current_cipher:(Some current)
-            ~delta_cipher:delta
-        with
-        | Error e ->
-          error "decrypt_cipher_failed" ("encrypted balance subtract failed: " ^ e)
-        | Ok next_cipher ->
-          Ok { current_cipher = current; next_cipher })
+      let save = function
+        | Error e -> error "decrypt_cipher_failed" ("encrypted balance subtract failed: " ^ e)
+        | Ok next_cipher -> Ok { current_cipher = current; next_cipher } in
+      match payload.range with
+      | Public_range _ ->
+        save (Result.bind (FB.decode_cipher ~strict:true ~cap current) (fun opening ->
+          FB.encode_private_result result_policy (Pvac_ffi.ct_sub_const ~math:true pk opening (Z.to_int64 amount))))
+      | Cipher_range _ ->
+        match FB.decode_cipher ~cap cipher with
+        | Error e -> error "decrypt_cipher_failed" ("cannot decode delta cipher: " ^ e)
+        | Ok delta -> save (FB.withdraw_with_pubkey ~cap ~result_policy pk ~current_cipher:(Some current) ~delta_cipher:delta))
 
 let verify_decrypt ~keyed ?(math = false)
     ~strict
@@ -1034,13 +1066,13 @@ let verify_decrypt ~keyed ?(math = false)
   | Error e -> Lwt.return (Error e)
   | Ok () ->
     begin
-      match payload.range_proof_balance with
-      | None ->
+      match payload.range with
+      | Cipher_range None ->
         Lwt.return
           (error "bad_range_proof_balance"
             "decrypt: range_proof_balance required: proves remaining encrypted balance >= 0"
             ~user_reason:"decrypt: range_proof_balance required: proves remaining encrypted balance >= 0")
-      | Some range_proof ->
+      | Cipher_range (Some range_proof) | Public_range range_proof ->
         let* verified =
           VW.verify_encrypt_classified_with_priority ~keyed ~math
             worker_priority
@@ -1069,6 +1101,7 @@ let verify_decrypt ~keyed ?(math = false)
                 result_policy
                 blob
                 current
+                amount
                 payload
             in
             begin
@@ -1119,6 +1152,8 @@ let prepare_decrypt_plan ~registered
   else
     match parse_decrypt field_policy tx.T.encrypted_data with
     | Error e -> Lwt.return (Error e)
+    | Ok { range = Public_range _; _ } ->
+      Lwt.return (error "bad_range_proof_balance" "public withdrawal requires verified proofs")
     | Ok payload ->
       let* blob_result = load_pk_blob ~registered ledger tx.T.from "bad_zero_proof" "decrypt" in
       match blob_result with
@@ -1129,7 +1164,7 @@ let prepare_decrypt_plan ~registered
         | Ok current ->
           match guard_private_input ~cap current "decrypt_cipher_failed" "decrypt" with
           | Error e -> Lwt.return (Error e)
-          | Ok () -> decrypt_balance_plan ~cap result_policy blob current payload
+          | Ok () -> decrypt_balance_plan ~cap result_policy blob current tx.T.amount payload
 
 let decrypt_plan ~registered ~keyed ?(math = false)
     ~field_policy
@@ -1171,12 +1206,11 @@ let current_plan ledger addr tag plan =
   | Ok current when String.equal current plan.current_cipher -> Ok ()
   | Ok _ -> error tag "encrypted balance changed during proof verification"
 
-let apply_encrypt_plan ledger tx plan =
+let apply_encrypt_plan ~fee ledger tx plan =
   match current_plan ledger tx.T.from "encrypt_balance_failed" plan with
     | Error e -> Lwt.return (Error e)
     | Ok () ->
-      let total_cost = Z.add tx.T.amount tx.T.ou in
-      match Ledger.debit ledger tx.T.from total_cost tx.T.nonce with
+      match Ledger.debit ledger tx.T.from (Z.add tx.T.amount fee) tx.T.nonce with
       | Error err -> Lwt.return (error "insufficient_balance" err)
       | Ok () ->
         (match Ledger.update_enc_balance ledger tx.T.from plan.next_cipher with
@@ -1193,13 +1227,13 @@ let apply_encrypt ~registered ~keyed ?(math = false)
   let* plan = encrypt_plan ~registered ~keyed ~math ~field_policy ~strict ~result_policy ledger tx in
   match plan with
   | Error e -> Lwt.return (Error e)
-  | Ok plan -> apply_encrypt_plan ledger tx plan
+  | Ok plan -> apply_encrypt_plan ~fee:tx.T.ou ledger tx plan
 
-let apply_decrypt_plan ledger tx plan =
+let apply_decrypt_plan ~fee ledger tx plan =
   match current_plan ledger tx.T.from "decrypt_cipher_failed" plan with
     | Error e -> Lwt.return (Error e)
     | Ok () ->
-      match Ledger.debit ledger tx.T.from tx.T.ou tx.T.nonce with
+      match Ledger.debit ledger tx.T.from fee tx.T.nonce with
       | Error err -> Lwt.return (error "insufficient_balance" err)
       | Ok () ->
         match Ledger.credit ledger tx.T.from tx.T.amount with
@@ -1219,7 +1253,7 @@ let apply_decrypt ~registered ~keyed ?(math = false)
   let* plan = decrypt_plan ~registered ~keyed ~math ~field_policy ~strict ~result_policy ledger tx in
   match plan with
   | Error e -> Lwt.return (Error e)
-  | Ok plan -> apply_decrypt_plan ledger tx plan
+  | Ok plan -> apply_decrypt_plan ~fee:tx.T.ou ledger tx plan
 
 let legacy_public_replay_amount = function
   | Some replay when replay.Pvac_legacy_public_replay.can_public_migrate ->
@@ -1243,7 +1277,7 @@ let verify_legacy_public_migration ~keyed ?(math = false) ~worker_priority ~stri
   | Some new_cipher, Some new_zero_proof, Some amount_commitment, Some amount_blinding ->
     begin
       match PM.classify_cipher ~cap:strict new_cipher with
-    | PM.V3 ->
+    | PM.Proven_cipher ->
       VW.verify_encrypt_classified_with_priority ~keyed ~math worker_priority
         ~strict
         ~pubkey:new_pubkey
@@ -1268,7 +1302,7 @@ let verify_legacy_commitment_migration ~keyed ?(math = false) ~worker_priority ~
     else
       begin
         match PM.classify_cipher ~cap:strict new_cipher with
-      | PM.V3 ->
+      | PM.Proven_cipher ->
         VW.verify_claim_classified_with_priority ~keyed ~math worker_priority
           ~strict
           ~pubkey:new_pubkey
@@ -1295,7 +1329,7 @@ let verify_legacy_zero_reset ~keyed ?(math = false) ~worker_priority ~strict new
     | Some new_cipher, Some new_zero_proof, Some amount_commitment, Some amount_blinding ->
       begin
         match PM.classify_cipher ~cap:strict new_cipher with
-      | PM.V3 ->
+      | PM.Proven_cipher ->
         VW.verify_encrypt_classified_with_priority ~keyed ~math worker_priority
           ~strict
           ~pubkey:new_pubkey
@@ -1373,7 +1407,7 @@ let prepared_legacy_zero_reset ~cap payload =
     | Some new_cipher, Some _, Some _, Some _ ->
       begin
         match PM.classify_cipher ~cap new_cipher with
-        | PM.V3 -> Ok new_cipher
+        | PM.Proven_cipher -> Ok new_cipher
         | _ ->
           error
             "key_switch_rejected"
@@ -1389,7 +1423,7 @@ let prepared_legacy_commitment ~cap payload =
   | Some new_cipher, Some _ when FB.cipher_is_wrapped_scalar ~cap new_cipher ->
     begin
       match PM.classify_cipher ~cap new_cipher with
-      | PM.V3 -> Ok new_cipher
+      | PM.Proven_cipher -> Ok new_cipher
       | _ ->
         error
           "key_switch_rejected"
@@ -1414,7 +1448,7 @@ let prepared_legacy_public ~cap payload =
   | Some new_cipher, Some _, Some _, Some _ ->
     begin
       match PM.classify_cipher ~cap new_cipher with
-      | PM.V3 -> Ok new_cipher
+      | PM.Proven_cipher -> Ok new_cipher
       | _ ->
         error
           "key_switch_rejected"
@@ -1591,7 +1625,7 @@ let verify_cipher_proof ~keyed ~math ~worker_priority ~current_cipher ~old_key ~
         "old encrypted balance proof failed: " failure)
     | Ok () ->
       let* new_checked = VW.classified_result ~keyed ~math ~priority:worker_priority
-        (Pvac_verify_protocol.Range_bound {
+        (Pvac_verify_protocol.Range_keyed {
           pubkey = new_key; cipher; proof = new_proof; commitment; strict = true;
         }) in
       match new_checked with
@@ -1599,10 +1633,17 @@ let verify_cipher_proof ~keyed ~math ~worker_priority ~current_cipher ~old_key ~
           "new encrypted balance range proof failed: " failure)
       | Ok () -> Lwt.return_ok cipher
 
+let record_matches mode decision =
+  match mode, decision with
+  | Public_history, Some _ -> Result.is_ok (legacy_public_replay_amount decision)
+  | Commitment_history, Some _ -> Result.is_ok (legacy_audit_commitment decision)
+  | Verified_zero_reset, Some row -> row.can_public_migrate && row.public_net = Some Z.zero
+  | _ -> false
+
 let verify_key_switch_plan ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_graph.Prior)
     ~field_policy
     ~strict
-    ?legacy_public_replay
+    ?history
     ?snapshot
     ?(worker_priority = Compute_pool.Required)
     ledger
@@ -1648,6 +1689,8 @@ let verify_key_switch_plan ~registered ~keyed ?(math = false) ?(cipher_mode = Ru
               snapshot_cipher = current_cipher;
               snapshot_pubkey = old_pk;
             } in
+            let legacy_public_replay = Option.map (fun lookup ->
+              lookup ~address:tx.T.from ~cipher:source.snapshot_cipher) history in
             let* result =
             let* migration_status =
               Proof_pool.run
@@ -1664,7 +1707,7 @@ let verify_key_switch_plan ~registered ~keyed ?(math = false) ?(cipher_mode = Ru
             if payload.migration = Cipher_proof then
               begin
                 match migration_status.cipher_class, migration_status.key_class, old_pk with
-                | PM.V3, PM.Historical, Some old_key ->
+                | PM.Proven_cipher, PM.Historical, Some old_key ->
                   let* checked = verify_cipher_proof ~keyed ~math ~worker_priority
                     ~current_cipher ~old_key ~new_key:new_pubkey payload in
                   Lwt.return (Result.bind checked (fun new_cipher ->
@@ -1706,7 +1749,7 @@ let verify_key_switch_plan ~registered ~keyed ?(math = false) ?(cipher_mode = Ru
                   Lwt.return (error "key_switch_rejected" "legacy zero reset lost new cipher"))
               else if payload.migration = Historical_owner_proof then
                 if
-                  migration_status.cipher_class <> PM.V3
+                  migration_status.cipher_class <> PM.Proven_cipher
                   || migration_status.key_class <> PM.Historical
                 then
                   Lwt.return
@@ -1786,7 +1829,7 @@ let verify_key_switch_plan ~registered ~keyed ?(math = false) ?(cipher_mode = Ru
                   (error
                     "key_switch_rejected"
                     migration_status.reason)
-            else if not (PM.can_bound_migrate migration_status) then
+            else if not (PM.can_keyed_migrate migration_status) then
               Lwt.return (error "key_switch_rejected" migration_status.reason)
             else
               (match payload.source_cipher_hash with
@@ -1869,7 +1912,10 @@ let verify_key_switch_plan ~registered ~keyed ?(math = false) ?(cipher_mode = Ru
                     (error "key_switch_rejected"
                       "encrypted balance migration requires new_cipher, old_zero_proof, new_zero_proof and amount_commitment"))
             in
-            Lwt.return (Result.map (fun plan -> plan, source) result)
+            Lwt.return (Result.map (fun (plan : key_switch_plan) ->
+              let recorded = strict && cipher_mode = Rule_graph.Active && Option.is_some plan.new_cipher
+                && record_matches payload.migration legacy_public_replay in
+              plan, source, recorded) result)
     end
 
 let prepare_key_switch_plan_uncached ~registered ~keyed ~cipher_mode ~cap field_policy ledger tx =
@@ -1919,7 +1965,7 @@ let prepare_key_switch_plan_uncached ~registered ~keyed ~cipher_mode ~cap field_
           let history = PM.history_route ~active:(cipher_mode = Rule_graph.Active) status in
           let prepared =
             if payload.migration = Cipher_proof then
-              if status.cipher_class <> PM.V3 || status.key_class <> PM.Historical then
+              if status.cipher_class <> PM.Proven_cipher || status.key_class <> PM.Historical then
                 error "key_switch_rejected"
                   "cipher migration requires a proven balance and historical registered key"
               else
@@ -1938,7 +1984,7 @@ let prepare_key_switch_plan_uncached ~registered ~keyed ~cipher_mode ~cap field_
                 Result.map Option.some (prepared_legacy_zero_reset ~cap payload)
               else if payload.migration = Historical_owner_proof then
                 if
-                  status.cipher_class <> PM.V3
+                  status.cipher_class <> PM.Proven_cipher
                   || status.key_class <> PM.Historical
                 then
                   error
@@ -1960,7 +2006,7 @@ let prepare_key_switch_plan_uncached ~registered ~keyed ~cipher_mode ~cap field_
                 error
                   "key_switch_rejected"
                   status.reason
-            else if not (PM.can_bound_migrate status) then
+            else if not (PM.can_keyed_migrate status) then
               error "key_switch_rejected" status.reason
             else
               Result.map Option.some
@@ -2005,7 +2051,7 @@ let prepare_key_switch_plan ~registered ~keyed ?(math = false) ?(cipher_mode = R
 let key_switch_plan ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_graph.Prior)
     ~field_policy
     ~strict
-    ?legacy_public_replay
+    ?history
     ledger
     tx =
   let open Lwt.Syntax in
@@ -2041,13 +2087,13 @@ let key_switch_plan ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_grap
       verify_key_switch_plan ~registered ~keyed ~math ~cipher_mode
         ~field_policy
         ~strict
-        ?legacy_public_replay
+        ?history:(if legacy then history else None)
         ledger
         tx
     in
     match result with
     | Error error -> Lwt.return_error error
-    | Ok (plan, source) ->
+    | Ok (plan, source, _) ->
       let* () =
         match cache_key with
         | None -> Lwt.return_unit
@@ -2103,7 +2149,7 @@ let preverify_key_switch_artifact ~registered ~keyed ?(math = false) ?(cipher_mo
       in
       begin
         match result with
-        | Ok (artifact_plan, artifact_snapshot) ->
+        | Ok (artifact_plan, artifact_snapshot, _) ->
           Lwt.return_ok
             (Verified_key_switch {
                artifact_tx_hash;
@@ -2174,7 +2220,7 @@ let bind_key_switch_artifact ~registered ~keyed ?(math = false) ?(cipher_mode = 
                 remember_key_switch_plan key plan;
                 Lwt.return_unit
             in
-            Lwt.return (Key_switch_bound (Prepared_key_switch plan))
+            Lwt.return (Key_switch_prepared (Prepared_key_switch plan))
           end
           else
             Lwt.return Key_switch_source_changed
@@ -2200,22 +2246,31 @@ let bind_key_switch_artifact ~registered ~keyed ?(math = false) ?(cipher_mode = 
 let key_switch_plan_for_apply ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_graph.Prior)
     ~field_policy
     ~strict
-    ?legacy_public_replay
+    ?history
     ledger
     tx =
   let open Lwt.Syntax in
   if keyed || strict || key_switch_requests_legacy_audit ~cipher_mode ~field_policy tx
      || key_switch_requests_cipher_proof ~field_policy tx then
-    key_switch_plan ~registered ~keyed ~math ~cipher_mode ~field_policy ~strict ?legacy_public_replay ledger tx
+    key_switch_plan ~registered ~keyed ~math ~cipher_mode ~field_policy ~strict ?history ledger tx
   else
     let* key = key_switch_cache_key ~registered ~keyed ~math ~cipher_mode field_policy strict ledger tx in
     match Hashtbl.find_opt key_switch_cache key with
     | Some entry -> Lwt.return_ok entry.plan
     | None ->
-      key_switch_plan ~registered ~keyed ~math ~cipher_mode ~field_policy ~strict ?legacy_public_replay ledger tx
+      key_switch_plan ~registered ~keyed ~math ~cipher_mode ~field_policy ~strict ?history ledger tx
 
-let apply_key_switch_plan ledger tx (plan : key_switch_plan) =
+let write_key_switch ~recorded ~registered ~fee ledger tx (plan : key_switch_plan) =
   let open Lwt.Syntax in
+  let reject reason = Key_switch_rejected {
+    failure = {tag = "key_switch_rejected"; reason; user_reason = reason}; consume_nonce = false} in
+  let* source_key = Ledger.get_pvac_key_hash ledger tx.T.from in
+  let* same_key =
+    if registered then
+      Lwt.return (Option.equal String.equal source_key (Option.map PR.full_key_hash plan.old_pubkey))
+    else
+      let+ current = Ledger.get_pvac_pubkey ~registered ledger tx.T.from in
+      Option.equal String.equal current plan.old_pubkey in
   match current_cipher ledger tx.T.from "key_switch_rejected" with
     | Error failure ->
       Lwt.return (Key_switch_rejected { failure; consume_nonce = false })
@@ -2226,8 +2281,12 @@ let apply_key_switch_plan ledger tx (plan : key_switch_plan) =
         user_reason = "encrypted balance changed during key switch verification";
       } in
       Lwt.return (Key_switch_rejected { failure; consume_nonce = false })
+    | Ok _ when not same_key ->
+      Lwt.return (reject "source key changed during key switch verification")
+    | Ok cipher when cipher <> "" && cipher <> "0" && Option.is_none source_key && not recorded ->
+      Lwt.return (reject "encrypted balance has no registered source key")
     | Ok _ ->
-      match Ledger.debit ledger tx.T.from tx.T.ou tx.T.nonce with
+      match Ledger.debit ledger tx.T.from fee tx.T.nonce with
       | Error reason ->
         let failure = { tag = "key_switch_failed"; reason; user_reason = reason } in
         Lwt.return (Key_switch_rejected { failure; consume_nonce = false })
@@ -2249,10 +2308,20 @@ let apply_key_switch_plan ledger tx (plan : key_switch_plan) =
             migrated_cipher;
           })
 
+let apply_key_switch_plan ~registered ~fee ledger tx plan =
+  write_key_switch ~recorded:false ~registered ~fee ledger tx plan
+
+let record_switch ~registered ~keyed ~math ~field_policy ~history ~fee ledger tx =
+  let open Lwt.Syntax in
+  let+ result = verify_key_switch_plan ~registered ~keyed ~math ~cipher_mode:Rule_graph.Active
+    ~field_policy ~strict:true ~history ledger tx in
+  Result.map (fun (plan, _, recorded) ->
+    plan, (fun () -> write_key_switch ~recorded ~registered ~fee ledger tx plan)) result
+
 let apply_key_switch ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_graph.Prior)
     ~field_policy
     ~strict
-    ?legacy_public_replay
+    ?history
     ledger
     tx =
   let open Lwt.Syntax in
@@ -2260,14 +2329,14 @@ let apply_key_switch ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_gra
     key_switch_plan_for_apply ~registered ~keyed ~math ~cipher_mode
       ~field_policy
       ~strict
-      ?legacy_public_replay
+      ?history
       ledger
       tx
   in
   match plan with
   | Error failure ->
     Lwt.return (Key_switch_rejected { failure; consume_nonce = false })
-  | Ok plan -> apply_key_switch_plan ledger tx plan
+  | Ok plan -> apply_key_switch_plan ~registered ~fee:tx.T.ou ledger tx plan
 
 let prepare_stealth_plan ~registered
     ~field_policy
@@ -2828,7 +2897,7 @@ let bind_private_artifact ~registered ~keyed ?(math = false)
     begin
       match artifact with
       | Verified_private verified ->
-        Lwt.return (Private_bound verified.private_prepared)
+        Lwt.return (Private_prepared verified.private_prepared)
       | Rejected_private rejected ->
         Lwt.return
           (Private_artifact_invalid rejected.private_rejection)

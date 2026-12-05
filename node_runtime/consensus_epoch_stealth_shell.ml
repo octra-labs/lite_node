@@ -363,7 +363,7 @@ let live_ledger_tx_deps (args : live_ledger_tx_args) : tx_deps =
         ~sender_addr:tx.Transaction.from
         ~claim_pub:plan.stealth_claim_pub
         ~delta_cipher_stored:plan.stealth_delta_cipher
-        ~amount_hash:Octra_core.Private_ledger.key_bound_stealth_output_marker
+        ~amount_hash:Octra_core.Private_ledger.keyed_stealth_output_marker
         ~amount_commitment:plan.stealth_amount_commitment
         ());
     accept = (fun tx output_id plan ->

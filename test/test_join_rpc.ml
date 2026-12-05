@@ -1017,9 +1017,10 @@ let test_http_range_sources () =
           ~expected_validator_set_hash:(fun _ -> Ok trusted_validator_set_hash)
           ~start_txid:7L;
         read_query_root = (fun () -> Lwt.return (raw 'p'));
+        continuity = Octra_consensus.C_catchup.verify_chain_continuity;
         range_query = {
           sleep = (fun _ -> Lwt.return_unit);
-          query_range = (fun ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
+          query_range = (fun ~page_probe:_ ~from_epoch:_ ~max_epochs:_ ~timeout_seconds:_
               ~validate:_ ~prove:_ -> Lwt.return_none);
           http_range = (fun ~budget ->
             expect "early HTTP did not pass its deadline" (budget <= 1.);
@@ -1421,8 +1422,7 @@ let test_run_node_catchup_ready () =
       Lwt.return (head_json ~epoch:11L ~root:(hex_of_raw (raw 'r'))));
     current_epoch = (fun () -> 12);
     local_root = (fun () -> hex_of_raw (raw 'r'));
-    base_eic_root = (fun () -> fail "ready base eic");
-    next_txid = (fun () -> fail "ready txid");
+    cursor = (fun ~from_epoch:_ -> fail "ready cursor");
     put_proposer = (fun _ _ -> fail "ready proposer");
     put_root = (fun _ _ -> fail "ready root");
     stage_finality = (fun _ -> fail "ready finality stage");
@@ -1472,8 +1472,8 @@ let test_join_budget () =
     fetch_json;
     current_epoch = (fun () -> 12);
     local_root = (fun () -> hex_of_raw (raw 'p'));
-    base_eic_root = (fun () -> Octra_core.Epoch_index_commitment.genesis_root);
-    next_txid = (fun () -> 7L);
+    cursor = (fun ~from_epoch -> {epoch = from_epoch; prev_root = hex_of_raw (raw 'p');
+      eic = Octra_core.Epoch_index_commitment.genesis_root; txid = 7L});
     put_proposer = (fun _ _ -> incr writes);
     put_root = (fun _ _ -> incr writes);
     stage_finality = (fun _ -> incr writes; fail "expired join reached apply");
@@ -1528,8 +1528,8 @@ let test_node_catchup_apply () =
         Lwt.return (range_json [record_json ()]));
     current_epoch = (fun () -> !local_next);
     local_root = (fun () -> !local_root);
-    base_eic_root = (fun () -> Octra_core.Epoch_index_commitment.genesis_root);
-    next_txid = (fun () -> 7L);
+    cursor = (fun ~from_epoch -> {epoch = from_epoch; prev_root = !local_root;
+      eic = Octra_core.Epoch_index_commitment.genesis_root; txid = 7L});
     put_proposer = (fun epoch proposer ->
       events := Printf.sprintf "proposer:%d:%s" epoch proposer.creator_addr :: !events);
     put_root = (fun epoch root ->
@@ -1585,7 +1585,9 @@ let test_node_catchup_apply () =
   expect "node apply ready"
     (!ready = Some ("http://leader", 12L, hex_of_raw (raw 's'), 1))
 
-let runtime_deps ?(env = fun _ -> None) ?(head = fun () -> None) touched =
+let chain_env = function "OCTRA_CHAIN_ID" -> Some "octra-test" | _ -> None
+
+let runtime_deps ?(env = chain_env) ?(head = fun () -> None) touched =
   Join.{
     env;
     expected_validator_set_hash = (fun _ ->
@@ -1596,6 +1598,7 @@ let runtime_deps ?(env = fun _ -> None) ?(head = fun () -> None) touched =
     next_txid = (fun () -> touched := true; 7L);
     put_proposer = (fun _ _ -> touched := true);
     put_root_raw = (fun _ _ -> touched := true);
+    put_final = (fun ~epoch:_ ~validator_set:_ _ -> touched := true);
     write_entry = (fun _ -> touched := true);
     apply = (fun ~txs:_ ~receipts_json:_ ~proposer_info:_ ~reward:_ ~epoch_ts:_
         ~validator_set:_ ~parent_commit:_ ->
@@ -1632,9 +1635,10 @@ let test_node_deps_head_roots () =
   let deps = Join.node_deps_of_runtime runtime in
   expect "runtime chain" (deps.chain_id = "octra-test");
   expect "runtime local root" (deps.local_root () = hex_of_raw (raw 'r'));
-  expect "runtime base eic" (deps.base_eic_root () = "eic-root");
+  let cursor = deps.cursor ~from_epoch:12L in
+  expect "runtime base eic" (cursor.eic = "eic-root");
   expect "runtime local eic" (deps.local_eic () = Some "eic-root");
-  expect "runtime txid" (deps.next_txid () = 99L);
+  expect "runtime txid" (cursor.txid = 99L);
   deps.put_proposer 12 { Octra_core.Epochlog.creator_addr = "oct_creator"; commit_round = 4 };
   deps.put_root 12 (hex_of_raw (raw 'q'));
   expect "runtime proposer" (!proposer_seen = Some (12, "oct_creator"));
@@ -1701,7 +1705,7 @@ let test_pending_start () =
     env = (function
       | "OCTRA_JOIN_RPC" -> Some "http://primary"
       | "OCTRA_CONSENSUS_PORT" -> Some "19000"
-      | _ -> None);
+      | name -> chain_env name);
   } in
   expect "join yields to pending journal"
     (Lwt_main.run (Join.run_configured_node_catchup runtime) = None && not !touched);
@@ -1717,6 +1721,7 @@ let test_pending_start () =
     head_epoch = (fun () -> 12);
     root_at_epoch = (fun epoch -> if epoch = 12 then Some (raw 's') else None);
     current_root = (fun () -> Some (raw 's'));
+    parent_root = (fun r -> Ok r.finalize.header.prev_state_root);
     write_finality = (fun _ -> unused ());
     store_finalized = (fun ~epoch:_ ~validator_set:_ _ -> unused ());
     store_proposer = (fun _ -> unused ());
@@ -1763,7 +1768,7 @@ let test_join_conflict () =
       ~cursor:(cursor ()) (parse_one_record ()) in
     let runtime = { (runtime_deps (ref false)) with
       data_dir = dir;
-      env = (function "OCTRA_JOIN_RPC" -> Some "http://primary,http://secondary" | _ -> None);
+      env = (function "OCTRA_JOIN_RPC" -> Some "http://primary,http://secondary" | name -> chain_env name);
       current_epoch = (fun () -> !height);
       head = (fun () ->
         Some { (head ~state_root:(hex_of_raw (raw (if !height = 12 then 'p' else 's'))) ()) with
@@ -1810,10 +1815,11 @@ let test_http_pending () =
       ~cursor:(cursor ()) record in
     let cert = record.finality.finalize in
     Journal.persist_certificate dir ~validator_set:finality_validator_set cert;
-    Journal.persist_bundle dir cert {
-      tx_hashes = record.tx_hashes; txs = prepared.txs;
+    let bundle = Journal.{
+      tx_hashes = record.tx_hashes; txs = [Transaction.Exact (tx 1); Transaction.Exact (tx 2)];
       receipts_json = record.receipts_json;
-    };
+    } in
+    Journal.persist_bundle dir cert bundle;
     if damaged then begin
       let path = Filename.concat dir "finality/pending_finalized.json" in
       let fields = Yojson.Safe.Util.to_assoc (Yojson.Safe.from_file path) in
@@ -1830,7 +1836,7 @@ let test_http_pending () =
       env = (function
         | "OCTRA_JOIN_RPC" -> Some "http://primary"
         | "OCTRA_CONSENSUS_PORT" -> Some "0"
-        | _ -> None);
+        | name -> chain_env name);
       current_epoch = (fun () -> !height);
       head = (fun () ->
         Some { (head ~state_root:(hex_of_raw (raw (if !height = 12 then 'p' else 's'))) ()) with
@@ -1845,6 +1851,7 @@ let test_http_pending () =
       next_txid = (fun () -> 7L);
       put_proposer = (fun _ _ -> ());
       put_root_raw = (fun _ _ -> ());
+      put_final = (fun ~epoch:_ ~validator_set:_ _ -> ());
       sleep = (fun _ -> fail "local recovery must not retry");
       apply = (fun ~txs ~receipts_json ~proposer_info ~reward:_ ~epoch_ts:_
           ~validator_set:_ ~parent_commit:_ ->
@@ -1869,6 +1876,7 @@ let test_http_pending () =
       (Option.map (fun entry -> entry.Log.round) (Log.last_entry_fast dir) = Some 4);
     match Journal.read_committed_epoch ~chain_id:"octra-test" ~epoch:12L dir with
     | Journal.Valid stored ->
+      expect "journal retains both exact payments and receipts" (stored.bundle = Some bundle);
       let record = { record with finality = { record.finality with finalize = stored.finalize } } in
       ignore (Join.prepare_record ~chain_id:"octra-test"
         ~expected_validator_set_hash:trusted_validator_set_hash ~cursor:(cursor ()) record)
@@ -1886,7 +1894,7 @@ let test_wiring_no_env () =
   let state = Octra_node_runtime.Consensus_finality_state.create () in
   ignore (Lwt_main.run
     (Join.run_configured_node_wiring Join.{
-       env = (fun _ -> None);
+       env = chain_env;
        expected_validator_set_hash = (fun _ ->
          Ok trusted_validator_set_hash);
        fetch_json = (fun _ -> touched := true; Lwt.return `Null);
@@ -1922,7 +1930,7 @@ let test_catchup_sources_exhausted () =
       (runtime_deps
          ~env:(function
            | "OCTRA_STATE_SYNC_SOURCES" -> Some "http://leader,http://reserve"
-           | _ -> None)
+           | name -> chain_env name)
          ~head:(fun () -> Some local_head)
          touched) with
       fetch_json = (fun url ->
@@ -1949,7 +1957,7 @@ let test_ready_params () =
   let config_hash = hex_of_raw (raw 'c') in
   let snapshot : R.enrollment_snapshot = {
     head_epoch = 1_503_093;
-    head_proposal_id = None;
+    head_proposal_id = None; recent = [];
     state_root = hex_of_raw (raw 'r');
     chain_id;
     config_hash;
@@ -1965,7 +1973,7 @@ let test_ready_params () =
     };
   } in
   let read snapshot =
-    Lwt_main.run (R.validator_enrollment
+    Lwt_main.run (R.validator_enrollment ~rules:None
       ~snapshot ~validator_address:"oct_test" ~validator_pubkey:pubkey)
   in
   let value = match read (Ok snapshot) with

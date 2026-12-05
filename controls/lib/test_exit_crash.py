@@ -98,7 +98,8 @@ def run_child(root, cut, renew, operation):
         common.json, "dump", side_effect = save,
     ), mock.patch.object(common.os, "replace", side_effect = rename), mock.patch.object(
         common.os, "fsync", side_effect = flush,
-    ), mock.patch.object(control, "transaction", return_value = None), mock.patch.object(
+    ), mock.patch.object(control, "verify_payment", autospec = True), mock.patch.object(
+        control, "transaction", return_value = None), mock.patch.object(
         control, "call", side_effect = rpc,
     ):
         if operation == "validator_bond":

@@ -209,7 +209,7 @@ let inspect_store data_dir expected_commit expected_root =
         let pvac = Lwt_main.run (Irmin.inspect_pvac_blobs store) in
         if pvac.missing <> [] then fail "PVAC blob is missing"
         else if pvac.corrupt <> [] then fail "PVAC blob is corrupt"
-        else Ok (accounts, supply, pvac.bound))
+        else Ok (accounts, supply, pvac.keyed))
 
 let write_ready path report =
   let body =

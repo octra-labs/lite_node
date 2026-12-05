@@ -206,7 +206,7 @@ let epoch_proof_of_header
   else Error "epoch proof verification failed"
 
 let epoch_proof ~chain_id chaindata eid =
-  match Octra_core.Store_chaindata.get_bound_epoch_header chaindata eid with
+  match Octra_core.Store_chaindata.checked_epoch_header chaindata eid with
   | Error e -> Lwt.return (Error e)
   | Ok h ->
     let _, epoch_index_root =

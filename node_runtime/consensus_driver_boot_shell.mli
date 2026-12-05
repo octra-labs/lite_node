@@ -19,12 +19,10 @@ type deps = {
   env_int : string -> int -> int;
   data_dir : string;
   chain_id : string;
-  sync_validators :
-    unit ->
-    (Octra_consensus.C_types.validator_set, string) result;
-  sync_exporters :
-    unit ->
-    (Octra_consensus.C_types.validator_set, string) result;
+  snapshot : unit -> (Sync_cert.trust, string) result;
+  opening_voters : Octra_consensus.C_types.validator_set option;
+  opening_parent : Octra_consensus.C_types.parent_commit option;
+  opening_signer : Octra_consensus.C_opening_pipe.t option;
   store : Octra_core.Store_irmin.t;
   chaindata : Octra_core.Store_chaindata.t;
   consensus_mode : bool;
@@ -67,7 +65,11 @@ type deps = {
     ?catch_exn:bool ->
     Consensus_proposal.build_preview_request ->
     (Octra_core.Epoch_exec.exec_result, string) result Lwt.t;
+  rules : Octra_core.Rule_graph.t;
+  method_preview : Consensus_proposal.method_preview;
   prepare_at : Consensus_driver_wiring.prepare_at;
+  proposal_fees : Octra_core.Fee_opening.t -> parent:Octra_core.Head_record.t ->
+    (Octra_core.Fee_state.block, string) result Lwt.t;
   apply_catchup_record :
     Consensus_catchup_shell.validated_record ->
     unit Lwt.t;
@@ -111,15 +113,18 @@ val repair_set : ?policy:Octra_consensus.C_quorum_policy.t -> deps -> int64 ->
 val pending_runtime :
   deps ->
   (Octra_consensus.C_driver.t -> target_epoch:int64 -> reason:string -> unit Lwt.t) ->
-  epoch:int64 ->
-  (Consensus_pending_commit_recovery.node_driver_runtime, string) result
+  Consensus_pending_commit_recovery.node_driver_runtime
 
 val health_root_set : deps -> int64 -> Octra_consensus.C_types.validator_set option
 
 val health_head_time : deps -> int -> float option
 
+val range_qcs : deps -> Octra_consensus.C_codec.catchup_epoch_record list ->
+  (Octra_consensus.C_codec.catchup_epoch_record list, string) result
+
 val committed_reads :
   readable:(unit -> bool) ->
+  root_at:(int -> string option) ->
   Consensus_driver_read.deps ->
   Consensus_driver_read.deps
 
@@ -136,7 +141,7 @@ val enabled :
   int ->
   bool
 
-val run : ?genesis:Genesis_start.t -> deps -> unit
+val run : ?genesis:Genesis_start.t -> ?local:Octra_net.P2p_advertise.t -> deps -> unit
 
 val root_replay : deps -> Sync_need.t -> (bool, string) result
 

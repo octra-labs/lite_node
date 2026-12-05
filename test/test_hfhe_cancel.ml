@@ -19,7 +19,7 @@ let ready owner =
     | _ -> Thread.delay 0.01; wait () in
   wait ()
 
-let large path destination =
+let large ?(observe = false) path destination =
   let raw = In_channel.with_open_bin path In_channel.input_all in
   need "large proof digest differs" (Digestif.SHA256.(to_hex (digest_string raw))
     = "57fa6b9809d67f78c3414ac4f24807616951ef0e6b6b506ec9573a20485d35de");
@@ -47,10 +47,21 @@ let large path destination =
     need "large parent exceeds reserve" (resident > 0 && resident < K.reserve_mb);
     let peak = Atomic.make resident in
     let finished = Atomic.make false in
+    let seen = ref None in
     let sampler = Thread.create (fun () ->
       while not (Atomic.get finished) do
-        List.iter (fun child -> Option.iter (fun memory ->
-          Atomic.set peak (max (Atomic.get peak) memory)) (F.total_rss parent child)) (F.children parent);
+        List.iter (fun child ->
+          if observe then begin
+            let at = Mtime_clock.now_ns () in
+            match !seen with
+            | None ->
+              seen := Some (child, at);
+              Printf.printf "event = proof_sample phase = first child = %d at_ns = %Ld\n%!" child at
+            | Some (pid, _) when pid = child -> seen := Some (pid, at)
+            | Some _ -> ()
+          end;
+          Option.iter (fun memory -> Atomic.set peak (max (Atomic.get peak) memory))
+            (F.total_rss parent child)) (F.children parent);
         Thread.delay 0.01
       done) () in
     let started = F.now () in
@@ -61,6 +72,10 @@ let large path destination =
       | _ -> failwith "large proof check unavailable");
       need "large proof skipped prepared table" ((K.stats owner).prepared = 1));
     let elapsed = F.now () -. started in
+    if observe then begin
+      let child, at = Option.get !seen in
+      Printf.printf "event = proof_sample phase = last child = %d at_ns = %Ld\n%!" child at
+    end;
     need "large proof retained parent bytes" (F.rss parent <= resident + 8);
     need "large proof retained child" (F.children parent = []);
     (match K.run owner ~control:(Atomic.make C.Proof_link.Continue)
@@ -205,6 +220,7 @@ let saved () =
 
 let () =
   if Array.length Sys.argv = 4 && Sys.argv.(1) = "--large" then large Sys.argv.(2) Sys.argv.(3)
-  else if Array.length Sys.argv = 3 && Sys.argv.(1) = "--case" then
-    Test_workspace.with_dir "proof_large" (fun dir -> large Sys.argv.(2) (Filename.concat dir "result.json"))
+  else if Array.length Sys.argv = 3 && List.mem Sys.argv.(1) ["--case"; "--observe"] then
+    Test_workspace.with_dir "proof_large" (fun dir ->
+      large ~observe:(Sys.argv.(1) = "--observe") Sys.argv.(2) (Filename.concat dir "result.json"))
   else saved ()

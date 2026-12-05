@@ -163,6 +163,9 @@ let append sink value =
 
 let add_pvac sink path value =
   match path with
+  | ["pvac_hashes"; "opening"; address] when Crypto.Address.is_valid_address address && Irmin_store.key_digest value ->
+      sink.pvac_hashes <- value :: sink.pvac_hashes
+  | "pvac_hashes" :: "opening" :: _ -> failwith "invalid opening key reference"
   | ["pvac_hashes"; _] when value <> "none" ->
       if lower_hex_64 value then
         sink.pvac_hashes <- value :: sink.pvac_hashes
@@ -281,15 +284,19 @@ let rec write_shared sink seen tree prefix =
         Lwt.return_unit) entries
 
 let collect_pvac sink tree =
-  let* tree = Store.Tree.find_tree tree ["pvac_hashes"] in
-  match tree with
-  | None -> Lwt.return_unit
-  | Some tree ->
-      let* entries = sorted_entries tree in
+  let collect path =
+    let* sub = Store.Tree.find_tree tree path in
+    match sub with
+    | None -> Lwt.return_unit
+    | Some dir ->
+      let* entries = sorted_entries dir in
       Lwt_list.iter_s (fun (name, child) ->
         let* value = Store.Tree.find child [] in
-        Option.iter (add_pvac sink ["pvac_hashes"; name]) value;
-        Lwt.return_unit) entries
+        Option.iter (add_pvac sink (path @ [name])) value;
+        Lwt.return_unit) entries in
+  let* () = collect ["pvac_hashes"] in
+  let* dir = Store.Tree.find_tree tree ["pvac_hashes"; "opening"] in
+  Irmin_store.public_refs dir (fun _ hash -> sink.pvac_hashes <- hash :: sink.pvac_hashes)
 
 let discard channel path =
   let owned = try Some (Unix.fstat (Unix.descr_of_out_channel channel))

@@ -2,7 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 module W = Octra_vm.Proof_wait
-module VM = Octra_vm.Contract_vm
+module VM = Octra_vm.Program_vm
 
 let expect ok = if not ok then failwith "proof reply lifecycle differs"
 

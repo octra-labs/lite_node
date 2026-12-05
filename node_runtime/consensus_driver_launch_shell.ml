@@ -205,17 +205,18 @@ let health_runtime_of_node (runtime : runtime) =
       else Lwt.return_false);
   }
 
-let create_driver ?resolve ?set_epoch runtime =
+let create_driver ~policy ?opening_height ?opening_signer ?time_for ?resolve ?set_epoch runtime =
   let config =
     Consensus_driver_wiring.node_driver_config runtime.driver_config
   in
-  let policy = Octra_consensus.C_quorum_policy.for_chain config.chain_id in
-  let create = match resolve with
-    | _ when not (Octra_consensus.C_quorum_policy.seatless policy runtime.start_height) ->
-      Octra_consensus.C_driver.create
-    | None -> Octra_consensus.C_driver.create
-    | Some resolve -> Octra_consensus.C_driver.create_trusted ~set_epoch ~resolve in
-  create
+  let resolve = if Octra_consensus.C_quorum_policy.seatless policy runtime.start_height then resolve else None in
+  let set_epoch = Option.bind resolve (fun _ -> set_epoch) in
+  Octra_consensus.C_driver.create_for_policy ?opening_height ?opening_signer ?time_for ?resolve ?set_epoch
+    ~parent_pending:runtime.recovery_pending
+    ~parent_pull_ready:(fun () ->
+      let state = runtime.health.runtime_state in
+      not !(runtime.health.catchup_active) && not (Consensus_runtime_state.quarantine_active state)
+      && Consensus_runtime_state.state_attested state) policy
     ~config
     ~validator_set:runtime.stake_set
     ~swarm:runtime.swarm
@@ -228,8 +229,8 @@ let publish slot on_driver driver =
   slot := Some driver;
   on_driver driver
 
-let run ?resolve ?set_epoch runtime =
-  let driver = create_driver ?resolve ?set_epoch runtime in
+let run ~policy ?opening_height ?opening_signer ?time_for ?resolve ?set_epoch runtime =
+  let driver = create_driver ~policy ?opening_height ?opening_signer ?time_for ?resolve ?set_epoch runtime in
   Octra_consensus.C_driver.set_validator_set_activation_handler
     driver
     runtime.activate_validator_set;

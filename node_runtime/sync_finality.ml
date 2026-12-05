@@ -96,7 +96,7 @@ let floor_matches (checkpoint : Checkpoint.body) floor =
   && checkpoint.epoch_index_root = Some (Floor.epoch_index_root floor)
 
 let seed ~data_dir ~chain_id ~floor ~head ~root:local_root ~txid
-    ~trusted ~exporters ~active =
+    ~authority ~active =
   let path = State_sync.anchor_path data_dir in
   let* present = anchor_file path in
   if not present then Ok Missing
@@ -111,13 +111,16 @@ let seed ~data_dir ~chain_id ~floor ~head ~root:local_root ~txid
       root "state sync history floor is ahead"
     | Some floor when head > Floor.epoch floor -> Ok Advanced
     | Some floor ->
-      let* trusted = trusted () |> map_root in
-      let* exporters = exporters () |> map_root in
+      let* trust = authority () |> map_root in
+      let rules = trust.Sync_cert.rules in
+      if trust.chain <> chain_id || trust.config <> Floor.config_hash floor then
+        root "state sync checkpoint assignment differs"
+      else
       let* certificate = Manifest.load_certificate path |> map_root in
       let* certificate =
-        Manifest.verify_reference_certificate
-          ~validator_set:trusted
-          ~exporter_set:exporters
+        Manifest.verify_reference_certificate ?rules
+          ~validator_set:trust.validators
+          ~exporter_set:trust.exporters
           certificate
         |> map_root
       in
@@ -142,8 +145,9 @@ let seed ~data_dir ~chain_id ~floor ~head ~root:local_root ~txid
             match Manifest.finality certificate with
             | None -> root "state sync finality anchor is missing"
             | Some encoded ->
+              let* policy = Octra_core.Tx_envelope.quorum_at ?rules ~chain_id checkpoint.epoch |> map_root in
               let* anchor =
-                Anchor.verify ~validator_set:trusted checkpoint encoded
+                Anchor.verify ?policy ~validator_set:trust.validators checkpoint encoded
                 |> map_root
               in
               let anchor_set = Anchor.validator_set anchor in
@@ -164,7 +168,7 @@ let seed ~data_dir ~chain_id ~floor ~head ~root:local_root ~txid
                 let active = anchor_set in
                 let finalize = Anchor.finality anchor in
                 let finalize =
-                  match Journal.read_committed_epoch_validated ~chain_id
+                  match Journal.read_committed_epoch_validated ?rules ~chain_id
                     ~validator_set:active ~epoch:finalize.epoch_id data_dir with
                   | Journal.Valid record when Journal.same_block record.finalize finalize ->
                     record.finalize
@@ -176,7 +180,7 @@ let seed ~data_dir ~chain_id ~floor ~head ~root:local_root ~txid
                 let* log_current = preflight_log data_dir finalize in
                 begin
                   match
-                    Journal.seed
+                    Journal.seed ?rules
                       ~chain_id
                       ~validator_set:active
                       ~finalize

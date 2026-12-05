@@ -157,8 +157,7 @@ type node_deps = {
   fetch_json : string -> Yojson.Safe.t Lwt.t;
   current_epoch : unit -> int;
   local_root : unit -> string;
-  base_eic_root : unit -> string;
-  next_txid : unit -> int64;
+  cursor : from_epoch:int64 -> cursor;
   put_proposer : int -> Octra_core.Epochlog.proposer_info -> unit;
   put_root : int -> string -> unit;
   stage_finality : prepared -> prepared;
@@ -184,6 +183,7 @@ type node_runtime_deps = {
   next_txid : unit -> int64;
   put_proposer : int -> Octra_core.Epochlog.proposer_info -> unit;
   put_root_raw : int -> string -> unit;
+  put_final : epoch:int -> validator_set:Octra_consensus.C_types.validator_set -> Octra_consensus.C_types.finalize -> unit;
   write_entry : Octra_consensus.Finality_log.entry -> unit;
   apply : apply;
   sleep : float -> unit Lwt.t;
@@ -299,6 +299,7 @@ val http_range :
   Octra_consensus.C_driver.catchup_range_response_record option Lwt.t
 
 val proved_head :
+  ?policy:Octra_consensus.C_quorum_policy.t ->
   chain_id:string ->
   validator_hash:(int64 -> string) ->
   head ->
@@ -306,6 +307,7 @@ val proved_head :
   bool
 
 val http_head :
+  ?policy:Octra_consensus.C_quorum_policy.t ->
   ?health:Sync_sources.t ->
   ?fetch_json:(string -> Yojson.Safe.t Lwt.t) ->
   ?timeout:float ->
@@ -323,6 +325,7 @@ val sync_plan :
   sync_plan
 
 val prepare_record :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   expected_validator_set_hash:string ->
   cursor:cursor ->
@@ -335,6 +338,7 @@ val finality_entry :
   Octra_consensus.Finality_log.entry
 
 val apply_records :
+  ?rules:Octra_core.Rule_graph.t ->
   apply_deps ->
   cursor:cursor ->
   record list ->
@@ -346,12 +350,14 @@ val run_catchup :
   outcome Lwt.t
 
 val run_node_catchup :
+  ?rules:Octra_core.Rule_graph.t ->
   ?budget:float ->
   node_deps ->
   string ->
   outcome Lwt.t
 
 val node_deps_of_runtime :
+  ?rules:Octra_core.Rule_graph.t ->
   node_runtime_deps ->
   node_deps
 
@@ -360,10 +366,12 @@ val node_runtime_deps :
   node_runtime_deps
 
 val run_configured_node_catchup :
+  ?rules:Octra_core.Rule_graph.t ->
   node_runtime_deps ->
   outcome option Lwt.t
 
 val run_configured_node_wiring :
+  ?rules:Octra_core.Rule_graph.t ->
   node_runtime_wiring ->
   outcome option Lwt.t
 

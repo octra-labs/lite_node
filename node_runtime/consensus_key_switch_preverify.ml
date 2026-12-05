@@ -55,7 +55,7 @@ let create ~registered ~keyed ~field_policy ~strict ~math ~cipher_mode ledger =
             in
             Lwt.return_ok
               (match binding with
-               | Private_ledger.Key_switch_bound _ ->
+               | Private_ledger.Key_switch_prepared _ ->
                  Pool.Verification_ready artifact
                | Private_ledger.Key_switch_source_changed ->
                  Pool.Verification_stale
@@ -76,7 +76,7 @@ let create ~registered ~keyed ~field_policy ~strict ~math ~cipher_mode ledger =
         in
         Lwt.return
           (match binding with
-           | Private_ledger.Key_switch_bound prepared -> Pool.Bound prepared
+           | Private_ledger.Key_switch_prepared prepared -> Pool.Prepared prepared
            | Private_ledger.Key_switch_source_changed -> Pool.Source_changed
            | Private_ledger.Key_switch_artifact_invalid failure ->
              Pool.Source_invalid failure.Private_ledger.reason));

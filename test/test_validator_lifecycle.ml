@@ -668,7 +668,7 @@ let run_slashing store =
   set "total_supply" (Z.to_string total_before);
   set "emission_remaining" (Z.to_string initial);
   set Octra_core.Emission_schedule.standard_key
-    Octra_core.Emission_schedule.standard_name;
+    "security_curve";
   set Octra_core.Emission_schedule.activation_key (string_of_int epoch_id);
   set Octra_core.Emission_schedule.initial_key (Z.to_string initial);
   set Octra_core.Emission_schedule.retired_key "0";
@@ -707,9 +707,7 @@ let run_slashing store =
     X.make_live_backend
       ~emission_policy:E.Allow
       ~emission_schedule:
-        (Octra_core.Emission_schedule.Security_curve {
-          activation_epoch = epoch_id;
-        })
+        (Archive_terms.schedule epoch_id)
       ~validator_policy:policy
       store
       ledger
@@ -846,7 +844,7 @@ let run_slash_rollback store =
   let backend =
     X.make_live_backend
       ~emission_policy:E.Allow
-      ~emission_schedule:Octra_core.Emission_schedule.Inactive
+      ~emission_schedule:Octra_core.Emission_schedule.inactive
       ~validator_policy:policy
       store
       ledger
@@ -959,7 +957,7 @@ let run_ready_active ~delay store =
   let execute store ledger env txs =
     let open Lwt.Syntax in
     let backend = X.make_live_backend ~emission_policy:E.Guard
-      ~emission_schedule:Octra_core.Emission_schedule.Inactive
+      ~emission_schedule:Octra_core.Emission_schedule.inactive
       ~legacy_total_supply:(Z.to_string (L.get_total_supply ledger))
       ~validator_policy:policy ~fold store ledger in
     let* result = X.run ~backend ~env ~txs ~process_tx:X.process_standard_tx in
@@ -1223,7 +1221,8 @@ let run_weight_guard store =
   let identities = List.init 7 (fun _ -> identity ()) in
   let parameters = {Policy.parameters with activation_delay = 1L} in
   let policy = Policy.Bonded {activation_epoch = 64; parameters;
-    snapshot_interval = 1L; evidence_epochs = Policy.evidence_epochs} in
+    snapshot_interval = 1L; evidence_epochs = Policy.evidence_epochs; exit_wait = Policy.exit_wait;
+    exit_window = Policy.exit_window} in
   let backend = X.make_live_backend ~validator_policy:policy ~fold:X.prior_fold store (L.create store) in
   let env epoch_id = X.{chain_id; epoch_id; proposer_addr = (List.hd identities).address;
     validator_addrs = List.map (fun (item : identity) -> item.address) identities;
@@ -1549,7 +1548,8 @@ let run_pending_guard ?(at_start = false) ~expect_rejection store =
   let next = update due (due + 8) repaired in
   let parameters = {Policy.parameters with activation_delay = 8L} in
   let policy = Policy.Bonded {activation_epoch = activation; parameters;
-    snapshot_interval = 4L; evidence_epochs = Policy.evidence_epochs} in
+    snapshot_interval = 4L; evidence_epochs = Policy.evidence_epochs; exit_wait = Policy.exit_wait;
+    exit_window = Policy.exit_window} in
   let current = Update.of_string active |> expect_ok "pending active update"
     |> Update.validator_set |> expect_ok "pending active set" in
   let fold epoch = X.prior_fold epoch |> Result.map (fun ctx -> X.{ctx with
@@ -1563,7 +1563,7 @@ let run_pending_guard ?(at_start = false) ~expect_rejection store =
   let ledger = L.create store in
   let backend ?(epoch = due) store ledger =
     let value = X.make_live_backend ~validator_policy:policy ~fold
-      ~emission_policy:E.Guard ~emission_schedule:Octra_core.Emission_schedule.Inactive store ledger in
+      ~emission_policy:E.Guard ~emission_schedule:Octra_core.Emission_schedule.inactive store ledger in
     {value with X.voting_set = Some (epoch, current)} in
   let execute store ledger = X.run_core ~reward:None ~preverify:None
     ~backend:(backend store ledger) ~env:(env due) ~txs:[]
@@ -1715,7 +1715,7 @@ let run_signed_set store =
     ]
 
     let check_curve () =
-      let duration = Z.of_int 47_304_000 in
+      let duration = Z.of_int Archive_terms.duration in
       expect "signed reserve scale differs" (Z.equal reserve (Z.mul (Z.of_int 1000) duration));
       List.iter (fun elapsed ->
         let k = Z.of_int elapsed in
@@ -1945,7 +1945,7 @@ let run_signed_set store =
     fun store ledger txs ->
       let open Lwt.Syntax in
       let backend = X.make_live_backend ~emission_policy:E.Allow
-        ~emission_schedule:(Octra_core.Emission_schedule.Security_curve {activation_epoch = start - 1})
+        ~emission_schedule:(Archive_terms.schedule (start - 1))
         ~validator_policy:policy ~fold ~voting_set:(epoch, current) store ledger in
       let* value = X.run_core ~reward:(Some reward) ~preverify:None ~backend ~env ~txs
         ~process_tx:(X.confirmed_process X.process_standard_tx) in
@@ -2101,7 +2101,7 @@ let run_certified_eviction ~historical store =
     (Int64.of_int (epoch + 1000)) current in
   let env = eviction_env ~chain_id ~epoch_id:epoch ~proposer:reporter.address current in
   let backend = X.make_live_backend ~emission_policy:E.Allow
-    ~emission_schedule:Octra_core.Emission_schedule.Inactive ~validator_policy:policy
+    ~emission_schedule:Octra_core.Emission_schedule.inactive ~validator_policy:policy
     ~voting_set:(epoch, current) store ledger in
   let applied = if historical then epoch - 1 else epoch in
   let evidence = conflict ~chain_id ~epoch:(Int64.of_int (applied - 1)) offender in
@@ -2185,7 +2185,7 @@ let run_evidence_capacity weights selected accepted store =
     [Registry.meta_key, Registry.to_string (eviction_registry rows []);
      "total_supply", Z.to_string total; "emission_remaining", "0";
      Octra_core.Emission_schedule.retired_key, Z.to_string retired;
-     Octra_core.Emission_schedule.standard_key, Octra_core.Emission_schedule.standard_name;
+     Octra_core.Emission_schedule.standard_key, "security_curve";
      Octra_core.Emission_schedule.activation_key, string_of_int epoch;
      Octra_core.Emission_schedule.initial_key, "0"];
   let env = eviction_env ~chain_id ~epoch_id:epoch ~proposer:reporter.address current in
@@ -2204,7 +2204,7 @@ let run_evidence_capacity weights selected accepted store =
     ~amount:(Z.of_int 7) ~nonce:1 ~message:"" ~op_type:T.Standard |> sign sender in
   let execute store ledger =
     let backend = X.make_live_backend ~emission_policy:E.Allow
-      ~emission_schedule:(Octra_core.Emission_schedule.Security_curve {activation_epoch = epoch})
+      ~emission_schedule:(Archive_terms.schedule epoch)
       ~validator_policy:policy
       ~voting_set:(epoch, current) store ledger in
     let reward = X.{proposer_addr = reporter.address;
@@ -2424,7 +2424,7 @@ let test_slash_reward_retention () =
     proposer_public_key = Some (Base64.encode_exn first.consensus_public);
     validators = List.map (fun (person : identity) -> X.{address = person.address;
       public_key = Some (Base64.encode_exn person.consensus_public); weight = Z.one}) [first; second]} in
-  let raw = X.build_reward_plan ~fee_burn_active:false ~supply_retired:Z.zero ~validator_count:2
+  let raw = Octra_core.Epoch_exec.build_reward_plan_with_base ~base_reward:Z.zero ~fee_burn_active:false ~supply_retired:Z.zero ~validator_count:2
     ~emission_remaining:Z.zero ~confirmed_fees:(Z.of_int 37) ~prev_supply:(Z.of_int 1000)
     |> expect_ok "retention reward plan" in
   let credits registry = X.prepare_reward_plan ~chain_id ~epoch_id:(epoch + 1)
@@ -2455,7 +2455,8 @@ let test_slash_reward_retention () =
     let backend = X.make_live_backend ~emission_policy:E.Allow ~fold
       ~voting_set:(epoch + 1, current)
       ~validator_policy:(Policy.Bonded {activation_epoch = 0; parameters = Policy.parameters;
-        snapshot_interval = 64L; evidence_epochs = window}) store ledger in
+        snapshot_interval = 64L; evidence_epochs = window; exit_wait = Policy.exit_wait;
+        exit_window = Policy.exit_window}) store ledger in
     let env = eviction_env ~chain_id ~epoch_id:(epoch + 1) ~proposer:reporter.address current in
     let tx = transaction ~ou:Z.one ~from:reporter.address
       ~public_key:(Base64.encode_exn reporter.consensus_public) ~to_:second.address
@@ -2643,7 +2644,7 @@ let run_registry_change ?(historical = false) ?(expiry = false) ?(promotion = fa
   let execute txs store ledger =
     let open Lwt.Syntax in
     let backend = X.make_live_backend ~validator_policy ~fold ~voting_set:(epoch, current)
-      ~emission_policy:E.Guard ~emission_schedule:Octra_core.Emission_schedule.Inactive store ledger in
+      ~emission_policy:E.Guard ~emission_schedule:Octra_core.Emission_schedule.inactive store ledger in
     let* result = X.run_core ~reward:None ~preverify:None ~backend ~env ~txs
       ~process_tx:(X.confirmed_process X.process_standard_tx) in
     match result with
@@ -2687,6 +2688,64 @@ let run_registry_change ?(historical = false) ?(expiry = false) ?(promotion = fa
   let applied = Lwt_main.run (execute [operation; ordinary] store ledger)
     |> expect_ok (label ^ ": apply") in
   check "preview and apply differ" (applied = (result, projected))
+
+let check_live_encrypt (runtime : Octra_node_runtime.Consensus_epoch_apply_shared.node_runtime) signer =
+  let module Shared = Octra_node_runtime.Consensus_epoch_apply_shared in
+  let module G = Octra_core.Rule_graph in
+  let chain_id = "octra-mainnet" and epoch = 43 in
+  let plan = G.{anchor_epoch = 42; anchor_state_root = String.make 64 'a'; activation_epoch = epoch} in
+  let root_at at = if at = plan.anchor_epoch then G.Root plan.anchor_state_root else G.Missing in
+  let required = ["validator_quorum"; "stake"; "seatless"; "standard"; "math"; "proof_key"; "cipher_migration"] in
+  let rows = G.startup_checks (G.create ~chain_id ~root_at) |> List.map (fun (c : G.check) ->
+    c.name, if List.mem c.name required then Some plan else None) in
+  let table = G.open_table ~chain_id ~root_at ~round_epoch:(Some 43L)
+    ~table_hash:"c1cb0c74d3cf8439c1356f91ea882127d25128a734403da09f76288b962a4730" rows
+    |> expect_ok "live encrypt table" in
+  let rules = G.bind_balance table ~encrypt:true ~decrypt:false ~old_head_hash:(String.make 64 'b')
+    ~ready_config_hash:(String.make 64 'c') ~money_profile_hash:(String.make 64 'd')
+    ~continuation_hash:"e82dcf7f29b5905ff39536bf1de7e37135c61a4bfad14702f991047b1b9ea0f7"
+    |> expect_ok "live encrypt permission" in
+  let module P = Pvac_ffi in
+  let module F = Octra_core.Crypto.FheBalance in
+  let seed = Bytes.make 32 in
+  let b64 raw = Base64.encode_exn (Bytes.to_string raw) in
+  let pk, sk = P.keygen_from_seed (P.default_params ()) (seed 'k') in
+  let cipher = P.enc_value_seeded pk sk 1L (seed 'e') and blind = seed 'b' in
+  let data = Yojson.Safe.to_string (`Assoc ["cipher", `String (F.encode_cipher cipher);
+    "amount_commitment", `String (b64 (P.pedersen_commit_amount 1L blind)); "blinding", `String (b64 blind);
+    "zero_proof", `String (F.encode_zero_proof (P.make_zero_proof_bound ~keyed:true ~math:true pk sk cipher 1L blind))]) in
+  let public = Base64.encode_exn signer.consensus_public in
+  let tx = T.sign_with_privkey T.{from = signer.address; to_ = signer.address; public_key = Some public;
+    amount = Z.one; ou = Z.of_int 3000; nonce = 1; timestamp = 430.; signature = ""; message = None;
+    op_type = EncryptOp; encrypted_data = Some data}
+    (Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets signer.consensus_private)) in
+  expect "live encrypt signature differs" (T.verify tx public);
+  expect_ok "proposal graph refused encrypt" (Octra_core.Tx_envelope.check_balance ~rules ~chain_id ~epoch [tx]);
+  let entered = ref false in
+  let runtime = {runtime with rules; current_epoch = (fun () -> epoch);
+    standard_env = (fun () -> entered := true; failwith "encrypt reached live execution")} in
+  let snapshot () =
+    let store = runtime.store and account = L.find runtime.ledger signer.address in
+    Lwt_main.run (S.state_hash store), Lwt_main.run (S.get_commit_hash store),
+    Lwt_main.run (S.get_batch_tree_hash store), account.balance, account.encrypted_balance, account.nonce,
+    !(runtime.confirmed_fees), !(runtime.paid_fees), !(runtime.total_tx_count),
+    !(runtime.pending_tx_saves), !(runtime.processed_hashes) in
+  let before = snapshot () in
+  let refusal = try ignore (Lwt_main.run (Shared.run_node runtime [tx])); None
+    with Failure reason -> Some reason in
+  expect "encrypt passed the installed executor preflight" (not !entered);
+  expect "live encrypt refusal differs" (refusal = Some "transaction envelope: private transfers not active");
+  expect "live encrypt refusal changed ledger or receipts" (snapshot () = before);
+  let assigned = G.bind_balance table ~encrypt:true ~decrypt:false ~renew:true ~old_head_hash:(String.make 64 'b')
+    ~ready_config_hash:(String.make 64 'c') ~money_profile_hash:(String.make 64 'd')
+    ~continuation_hash:"497eaf47fd859ebd9fb61052c780065ece33e4c468ae54a369c324fb9d9c3e93"
+    |> expect_ok "renewal scope" in
+  let marked = T.sign_with_privkey {tx with op_type = KeySwitch; amount = Z.zero; message = Some "wallet_renewal"}
+    (Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets signer.consensus_private)) in
+  let local = {runtime with rules = assigned; consensus_mode = false} in
+  let result = try ignore (Lwt_main.run (Shared.run_node local [marked])); None with Failure why -> Some why in
+  expect "wallet renewal without consensus differed"
+    (result = Some "transaction envelope: private transfers not active" && not !entered && snapshot () = before)
 
 let run_live_penalty store =
   let module C = Octra_consensus.C_types in
@@ -2738,12 +2797,14 @@ let run_live_penalty store =
         consensus_mode = true; max_fhe_per_epoch = 1; max_stealth_per_epoch = 1;
         max_stealth_defer = 0; stealth_inline_verify_allowed = false;
         fhe_in_epoch_counter = ref 0; stealth_in_epoch_counter = ref 0; stealth_defer_count = Hashtbl.create 1;
-        pending_tx_saves = ref []; total_tx_count = confirmed; confirmed_fees = fees; processed_hashes = ref [];
+        pending_tx_saves = ref []; total_tx_count = confirmed; confirmed_fees = fees;
+        paid_fees = ref []; processed_hashes = ref [];
         short = Fun.id; log_shared = (fun ~tx_count:_ -> ()); fatal = failwith;
         exit = (fun () -> failwith "live penalty exited"); notify_new_account = ignore;
         notify_confirmed = (fun _ _ -> ()); notify_rejected = (fun tx reason -> rejected := (T.hash tx, reason) :: !rejected);
         legacy_replay = (fun ~epoch:_ ~address:_ ~cipher:_ -> failwith "live penalty private read");
         private_result_policy = (fun _ -> Octra_core.Private_result_policy.Recoverable)} in
+      check_live_encrypt runtime offender;
       expect_ok "live penalty journal" (L.begin_journal ledger);
       Lwt_main.run (S.begin_epoch_batch store);
       Data.begin_batch chaindata;

@@ -30,8 +30,9 @@ type result = {
   preverify_receipts_json : string list;
   epoch_rejections : Octra_core.Tx_outcome.rejection list;
   epoch_start : float;
-  pending_tx_saves : (Octra_core.Transaction.t * int) list ref;
+  pending_tx_saves : Octra_core.Transaction.request list ref;
   confirmed_fees : Z.t ref;
+  paid_fees : Z.t list ref;
   processed_hashes : string list ref;
   pre_state_hash : string;
   pre_consensus_root : string;

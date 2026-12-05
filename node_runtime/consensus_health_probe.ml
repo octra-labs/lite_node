@@ -117,17 +117,19 @@ let root_quorum_has_quorum = function
   | No_root
   | Missing_quorum _ -> false
 
-let target_ceiling ~head ~head_time ~now ~allowance =
+let target_ceiling ~time_for ~head ~head_time ~now ~allowance =
+  let maximum = Int64.of_int (max_int - 1) in
   match head_time with
-  | Some time when head >= 0L && allowance >= 0
+  | Some time when head >= 0L && head <= maximum && allowance >= 0
       && Float.is_finite time && Float.is_finite now
       && time >= 0. && now >= time ->
     let steps = ceil ((now -. time) /. Octra_consensus.Epoch_time.interval_seconds) in
-    if not (Float.is_finite steps) || steps >= Int64.to_float Int64.max_int then None
-    else
-      let total = Z.(add (of_int64 head)
-        (add (of_int64 (Int64.of_float steps)) (of_int allowance))) in
-      if Z.fits_int64 total then Some (Z.to_int64 total) else None
+    if not (Float.is_finite steps) || steps >= Int64.to_float Int64.max_int then None else
+    let total = Z.(add (of_int64 head) (add (of_int64 (Int64.of_float steps)) (of_int allowance))) in
+    if not (Z.fits_int64 total) then None else
+    let last = Int64.min maximum (Z.to_int64 total) in
+    if time_for ~epoch_id:(Int64.succ last) = Octra_consensus.Epoch_time.Ready
+    then Some maximum else Some last
   | None | Some _ -> None
 
 let peer_heads ~weights ~ceiling responses =

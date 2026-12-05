@@ -90,8 +90,7 @@ let test_key_actor store =
       let* () = if registered then Lwt.return_unit else pending in
       S.get_pvac_pubkey ~registered store addr);
     hash_pubkey = S.pvac_hash;
-    classify_cipher = (fun _ -> M.Empty);
-    classify_key = (function None -> M.Missing | Some "local-key" -> M.Historical | Some _ -> M.Current);
+    inspect_key = (function None -> M.Without_source M.Missing | Some "local-key" -> M.Historical_commitment | Some _ -> M.Without_source M.Current);
   } in
   Fun.protect ~finally:(fun () -> run (A.shutdown actor)) (fun () ->
     let query registered = A.query actor ~registered ~addr ~key_hash:None ~cipher:"0" in
@@ -100,7 +99,7 @@ let test_key_actor store =
     let first, second = run (Lwt.both before after) in
     check "actor lost captured key mode" ((get first).M.key_class = M.Historical && (get second).key_class = M.Missing);
     check "actor reused cross-mode key" (!reads = [true; false]);
-    check "actor warm cache crossed mode" ((get (run (query false))).key_class = M.Historical);
+    check "actor warm cache lost source commitment" ((get (run (query false))).source_commitment);
     check "actor reread cached mode" (!reads = [true; false]));
   let rpc registered = run (Octra_node_runtime.Account_read_rpc.pvac_pubkey ~registered store ~addr) in
   check "RPC key lookup ignored mode" (rpc false <> rpc true);
@@ -187,7 +186,7 @@ let test_single_failure () =
             max_fhe_per_epoch = 4; max_stealth_per_epoch = 4; max_stealth_defer = 2;
             stealth_inline_verify_allowed = false; fhe_in_epoch_counter = ref 0;
             stealth_in_epoch_counter = ref 0; stealth_defer_count = Hashtbl.create 1;
-            deferred_stealth_txs = deferred; confirmed_fees = fees; short_addr = Fun.id;
+            deferred_stealth_txs = deferred; confirmed_fees = fees; paid_fees = ref []; short_addr = Fun.id;
             log_rejected = (fun _ tag _ -> rejected := tag :: !rejected);
             confirm_tx = (fun tx -> confirmed := tx :: !confirmed);
             notify_new_account = ignore; notify_confirmed = (fun _ _ -> ());
@@ -203,13 +202,13 @@ let test_single_failure () =
             process_sender = (fun txs ->
               processed := (List.hd txs).T.from :: !processed;
               Live.run live txs);
-            confirm_tx = ignore; reject_tx = (fun _ _ _ -> ());
+            confirm_tx = (fun _ ~fee:_ -> ()); reject_tx = (fun _ ~fee:_ _ _ -> ());
             notify_confirmed = (fun _ _ -> ()); notify_rejected = (fun _ _ -> ());
             program_trust = Octra_vm.Program_trust.empty; circle_mode = G.Prior;
             wasm_compute_mode = G.Prior; object_cost = false; owner_migration_mode = G.Prior;
             cipher_mode = G.Prior; proof_mode = G.Prior; math = false;
             private_field_policy = P.Unique_fields; private_result_policy = live.private_result_policy;
-            legacy_replay = live.legacy_replay; add_rejected_fee = ignore;
+            legacy_replay = live.legacy_replay;
             advance_validator_set = (fun () -> Lwt.return_unit)} in
           run (Shared.run_runtime runtime [ordinary; stealth]);
           check "failed cache reached Single exit" (!fatal = [] && !exits = 0);
@@ -265,7 +264,7 @@ let () =
   let pending, _ = Lwt.wait () in
   Fun.protect ~finally:(fun () -> Lwt_engine.set ~transfer:false engine) (fun () ->
     check "local I/O deadline became program error"
-      (try ignore (Octra_vm.Contract.run_s pending); false
+      (try ignore (Octra_vm.Program.run_s pending); false
        with C.Exec_resource.Unavailable Host -> true));
   check "I/O test did not exhaust pump" (!ticks = 100001);
   Test_workspace.with_dir "private-keys" (fun dir ->

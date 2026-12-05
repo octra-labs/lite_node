@@ -279,13 +279,13 @@ let test_store_read dir =
     let read id () =
       for _ = 1 to 2000 do
         expect "shared store read lost epoch"
-          (match Store.get_bound_epoch_header store id with
+          (match Store.checked_epoch_header store id with
            | Ok header -> header.Epochlog.id = id
            | Error _ -> false)
       done in
     parallel [read 1; read 2; read 1];
     expect "missing store epoch was accepted"
-      (Store.get_bound_epoch_header store 3 = Error "epoch not found"))
+      (Store.checked_epoch_header store 3 = Error "epoch not found"))
 
 let test_store_index dir =
   let module Store = Octra_core.Store_chaindata in
@@ -294,9 +294,9 @@ let test_store_index dir =
     Octra_core.Chaindata_index.buffer_epoch (Store.index store) 1 "{";
     Store.commit_batch store;
     expect "invalid index was treated as missing"
-      (Store.get_bound_epoch_header store 1 = Error "epoch index header invalid");
+      (Store.checked_epoch_header store 1 = Error "epoch index header invalid");
     expect "invalid index changed another epoch"
-      (Result.is_ok (Store.get_bound_epoch_header store 2)))
+      (Result.is_ok (Store.checked_epoch_header store 2)))
 
 let test_store_io dir =
   let module Store = Octra_core.Store_chaindata in
@@ -306,7 +306,7 @@ let test_store_io dir =
     Unix.close fd;
     Fun.protect ~finally:(fun () -> Unix.dup2 saved fd; Unix.close saved) (fun () ->
       expect "epoch IO failure escaped the reader"
-        (Store.get_bound_epoch_header store 1 = Error "epoch log read failed")))
+        (Store.checked_epoch_header store 1 = Error "epoch log read failed")))
 
 let run root =
   let failures = ref 0 in

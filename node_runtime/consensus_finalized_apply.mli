@@ -19,24 +19,21 @@ type deps = {
     Consensus_finality_journal.bundle ->
     unit;
   chaos_after_finality_log : unit -> unit;
-  cached_bundle : proposal_id:string -> bool;
   cached_bundle_data :
-    proposal_id:string ->
-    (string list * Octra_core.Transaction.t list * string list) option;
-  cached_bundle_len : proposal_id:string -> int;
+    C_types.epoch_header ->
+    (string list * Octra_core.Transaction.request list * string list) option;
   header_has_empty_bundle : C_types.epoch_header -> bool;
   store_empty_bundle : C_types.epoch_header -> unit;
   query_bundle :
-    epoch_id:int64 ->
-    proposal_id:string ->
+    C_types.epoch_header ->
     validate:(C_driver.bundle_response_record -> bool) ->
     C_driver.bundle_response_record option Lwt.t;
   store_accepted_bundle :
     proposal_id:string ->
-    Bundle_fetch.accepted ->
+    Bundle_fetch.certified ->
     unit;
   sleep : float -> unit Lwt.t;
-  range_bundle : C_types.epoch_header -> timeout:float -> Bundle_fetch.accepted option Lwt.t;
+  range_bundle : C_types.epoch_header -> timeout:float -> Bundle_fetch.certified option Lwt.t;
   bundle_wait_timeout_seconds : float;
   bundle_wait_expired : epoch_id:int64 -> unit;
   post_finalize : epoch_id:int64 -> proposed_root:string -> Consensus_post_finalize.result Lwt.t;
@@ -56,20 +53,18 @@ type node_deps = {
     Consensus_finality_journal.bundle ->
     unit;
   chaos_after_finality_log : unit -> unit;
-  cached_bundle : proposal_id:string -> bool;
   cached_bundle_data :
-    proposal_id:string ->
-    (string list * Octra_core.Transaction.t list * string list) option;
-  cached_bundle_len : proposal_id:string -> int;
-  wait_bundle : proposal_id:string -> unit Lwt.t;
+    C_types.epoch_header ->
+    (string list * Octra_core.Transaction.request list * string list) option;
+  wait_bundle : C_types.epoch_header -> unit Lwt.t;
   header_has_empty_bundle : C_types.epoch_header -> bool;
   store_empty_bundle : C_types.epoch_header -> unit;
   driver : unit -> C_driver.t option;
-  set_proposal : Octra_core.Transaction.t list -> string list -> unit;
+  set_proposal : Octra_core.Transaction.request list -> string list -> unit;
   store_proposal_bundle :
     proposal_id:string ->
     tx_hashes:string list ->
-    txs:Octra_core.Transaction.t list ->
+    txs:Octra_core.Transaction.request list ->
     receipts_json:string list ->
     unit;
   sleep : float -> unit Lwt.t;
@@ -79,14 +74,20 @@ type node_deps = {
 }
 
 val node_deps :
+  ?rules:Octra_core.Rule_graph.t ->
   node_deps ->
   deps
 
+val peer_body : ?rules:Octra_core.Rule_graph.t -> header:C_types.epoch_header ->
+  C_driver.bundle_response_record -> (Consensus_finality_journal.bundle, string) result
+
 val range_payload :
+  ?rules:Octra_core.Rule_graph.t ->
   header:C_types.epoch_header -> C_driver.catchup_range_response_record ->
-  Bundle_fetch.accepted option
+  Bundle_fetch.certified option
 
 val run :
+  ?rules:Octra_core.Rule_graph.t ->
   deps ->
   validator_set:C_types.validator_set ->
   C_types.finalize ->

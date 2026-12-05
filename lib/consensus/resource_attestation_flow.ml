@@ -35,9 +35,9 @@ let encode_gossip (gossip : gossip) =
 
 let decode_gossip payload =
   Octra_net.Oce1.decode (fun cursor ->
-    let chain_id = Octra_net.Oce1.get_string_bounded ~max:max_chain_id_bytes cursor in
+    let chain_id = Octra_net.Oce1.get_string_limited ~max:max_chain_id_bytes cursor in
     let seen_epoch = Octra_net.Oce1.get_u64 cursor in
-    let encoded = Octra_net.Oce1.get_string_bounded ~max:max_attestation_bytes cursor in
+    let encoded = Octra_net.Oce1.get_string_limited ~max:max_attestation_bytes cursor in
     let attestation = Resource_attestations.decode_attestation encoded in
     { chain_id; seen_epoch; attestation }) payload
 

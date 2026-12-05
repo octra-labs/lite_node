@@ -313,10 +313,11 @@ let sites () =
   let boot = read 5 in
   let code = body boot "pending_runtime" in
   holds "consensus_driver_boot_shell.ml" "pending_runtime" code [
-    "Result.map (fun validator_set -> Consensus_pending_commit_recovery.{";
-    "Octra_consensus.C_types.promise_at ~chain_id:deps.chain_id ~epoch_id:epoch validator_set responders);";
-    "Octra_consensus.C_measure.promise_text (Octra_consensus.C_types.space ~chain_id:deps.chain_id ~epoch_id:epoch validator_set);";
-    "}) (Consensus_validator_anchor.expected_set ~eviction_source:(eviction_source deps) anchor ~epoch)";
+    "let* policy = finality_policy deps epoch in";
+    "let* set = select epoch in";
+    "T.space ~policy ~chain_id:deps.chain_id ~epoch_id:epoch set";
+    "T.promise_at ~policy ~chain_id:deps.chain_id ~epoch_id:epoch set";
+    "Octra_consensus.C_measure.promise_text space";
   ];
   lacks "consensus_driver_boot_shell.ml" "pending_runtime" code (".quorum" :: compared)
 

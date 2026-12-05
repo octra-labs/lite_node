@@ -16,13 +16,13 @@ let boot ?(single = false) ?(overrides = []) dir =
         match Start.recover ~data_dir:dir (fun () ->
           Boot.run_store {data_dir = dir; store; exit_fatal};
           Boot.run_node {
-            data_dir = dir; store; chaindata; ledger = Octra_core.Ledger.create store;
+            data_dir = dir; store; chaindata;
             total_tx_count = ref 0; observer_mode = true;
             wallet = {address = "octFROM"; pub = ""};
             consensus_mode = not single; voting_consensus_mode = false;
             consensus_port_configured = (fun () -> true);
             validators = (fun () -> []); int_value = (fun _ value -> value);
-            env = (fun name -> if List.mem name overrides then Some "1" else None);
+            env = (fun name -> if List.mem name overrides then Some "1" else C.devnet_env name);
             exit_fatal;
           }) with
         | Ok _ -> ()
@@ -104,7 +104,7 @@ let override_policy () =
       List.iter (fun skip_recovery ->
         List.iter (fun skip_indexes ->
           let actual = Boot.recovery_override_error ~consensus_mode
-            ~recovery_required ~skip_recovery ~skip_reconcile:skip_indexes in
+            ~recovery_required ~skip_recovery ~skip_index_match:skip_indexes in
           let refused = (consensus_mode || recovery_required)
             && (skip_recovery || skip_indexes) in
           C.expect "recovery override policy differs"

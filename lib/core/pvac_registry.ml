@@ -6,7 +6,7 @@ module FB = Crypto.FheBalance
 type status = {
   has_pvac_pubkey : bool;
   pubkey_size : int option;
-  canonical_binding : bool;
+  key_linked : bool;
   pubkey_format : string option;
 }
 
@@ -23,6 +23,20 @@ type kat_check =
     }
 
 let max_pubkey_bytes = 5_000_000
+
+let stored_key_limit () = max (Pvac_ffi.balance_key_size ()) Pvac_verify_protocol.max_pubkey_bytes
+
+let read_wallet_key bytes =
+  if String.length bytes > stored_key_limit () then None else
+  try Pvac_ffi.read_wallet_key bytes with Failure _ -> raise (Exec_resource.Unavailable Host)
+
+let wallet_wire bytes =
+  String.length bytes <= max_pubkey_bytes &&
+  (try Pvac_ffi.wallet_key_wire bytes with Failure _ -> raise (Exec_resource.Unavailable Host))
+
+let wallet_work input =
+  let image = Pvac_ffi.balance_key_size () in
+  Compute_memory.add (Compute_memory.add image image) (Compute_memory.add input input)
 
 let expected_kat () = FB.aes_kat_hex ()
 
@@ -101,12 +115,12 @@ let key_blob ~keyed raw =
     Result.map (fun () -> Bytes.to_string (Pvac_ffi.serialize_pubkey pk))
       (check_key ~keyed pk)
 
-let status_of_blob ~canonical_binding = function
+let status_of_blob ~key_linked = function
   | None ->
     {
       has_pvac_pubkey = false;
       pubkey_size = None;
-      canonical_binding = false;
+      key_linked = false;
       pubkey_format = None;
     }
   | Some blob ->
@@ -119,7 +133,7 @@ let status_of_blob ~canonical_binding = function
     {
       has_pvac_pubkey = true;
       pubkey_size = Some (String.length blob);
-      canonical_binding;
+      key_linked;
       pubkey_format;
     }
 

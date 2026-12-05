@@ -39,6 +39,7 @@ val drain :
   unit Lwt.t
 
 val replay_while_safe :
+  parent_root:(C_types.validator_set -> C_types.finalize -> (string, string) result) ->
   deps ->
   source:string ->
   unit Lwt.t
@@ -48,5 +49,6 @@ val node_deps :
   deps
 
 val node_runner :
+  parent_root:(C_types.validator_set -> C_types.finalize -> (string, string) result) ->
   node_deps ->
   runner

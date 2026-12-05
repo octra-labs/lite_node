@@ -3,11 +3,16 @@
 
 type bundle = {
   tx_hashes : string list;
-  txs : Octra_core.Transaction.t list;
+  txs : Octra_core.Transaction.request list;
   receipts_json : string list;
 }
 
+val quorum :
+  ?rules:Octra_core.Rule_graph.t -> ?policy:Octra_consensus.C_quorum_policy.t ->
+  chain_id:string -> int64 -> (Octra_consensus.C_quorum_policy.t option, string) result
+
 val validate_bundle :
+  ?rules:Octra_core.Rule_graph.t ->
   Octra_consensus.C_types.finalize -> bundle -> (unit, string) result
 
 type record = {
@@ -71,12 +76,14 @@ val persist_certificate :
   unit
 
 val persist_bundle :
+  ?rules:Octra_core.Rule_graph.t ->
   string ->
   Octra_consensus.C_types.finalize ->
   bundle ->
   unit
 
 val read_validated :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
   string ->
@@ -87,6 +94,7 @@ val read_pending_epoch :
   (int64 option, string) result
 
 val read_selected :
+  ?rules:Octra_core.Rule_graph.t ->
   ?repair:(int * string) ->
   chain_id:string ->
   expected_set:(int64 -> (Octra_consensus.C_types.validator_set, string) result) ->
@@ -94,6 +102,7 @@ val read_selected :
   (read_result, read_error) result
 
 val seed :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
   finalize:Octra_consensus.C_types.finalize ->
@@ -101,12 +110,14 @@ val seed :
   (seed_result, seed_fault) result
 
 val read_committed_validated :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   entry:Octra_consensus.Finality_log.entry ->
   string ->
   read_result
 
 val attested_root :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
   head:int ->
@@ -116,12 +127,14 @@ val attested_root :
   (string, string) result
 
 val read_committed_epoch :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   epoch:int64 ->
   string ->
   read_result
 
 val read_committed_epoch_validated :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
   epoch:int64 ->
@@ -129,6 +142,9 @@ val read_committed_epoch_validated :
   read_result
 
 val read_at_head :
+  ?rules:Octra_core.Rule_graph.t ->
+  ?policy:Octra_consensus.C_quorum_policy.t ->
+  ?on_prepared:(string -> unit) ->
   chain_id:string ->
   epoch:int64 ->
   state_root:string ->
@@ -137,6 +153,7 @@ val read_at_head :
   read_result
 
 val rebind_committed :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
   entry:Octra_consensus.Finality_log.entry ->
@@ -144,6 +161,7 @@ val rebind_committed :
   (rebind_result, string) result
 
 val proof_needed :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
   entry:Octra_consensus.Finality_log.entry ->
@@ -151,6 +169,7 @@ val proof_needed :
   bool
 
 val check_proof :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
   entry:Octra_consensus.Finality_log.entry ->
@@ -159,6 +178,7 @@ val check_proof :
   (unit, string) result
 
 val repair_committed :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
   entry:Octra_consensus.Finality_log.entry ->
@@ -167,6 +187,7 @@ val repair_committed :
   (proof_result, string) result
 
 val check_file :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set_hash:string ->
   entry:Octra_consensus.Finality_log.entry ->
@@ -175,6 +196,7 @@ val check_file :
   (unit, string) result
 
 val repair_file :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set_hash:string ->
   entry:Octra_consensus.Finality_log.entry ->
@@ -183,6 +205,7 @@ val repair_file :
   (proof_result, string) result
 
 val read_history_epoch_validated :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
   epoch:int64 ->
@@ -194,6 +217,7 @@ val replayable :
   (record, string) result
 
 val read_replay_backlog :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   expected_set:(int64 -> (Octra_consensus.C_types.validator_set, string) result) ->
   head_epoch:int64 ->
@@ -202,18 +226,21 @@ val read_replay_backlog :
   (record list, string) result
 
 val committed_for :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   entry:Octra_consensus.Finality_log.entry ->
   string ->
   (unit, string) result
 
 val rewind_committed :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   entry:Octra_consensus.Finality_log.entry ->
   string ->
   (unit, string) result
 
 val restore_committed_from_history :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
   epoch:int64 ->
@@ -225,25 +252,31 @@ val remove :
   unit
 
 val drop_invalid_unapplied :
+  ?rules:Octra_core.Rule_graph.t ->
   string ->
   head:int ->
   (int, string) result
+
+val path : string -> string
 
 val pending :
   string ->
   bool
 
 val promote :
+  ?rules:Octra_core.Rule_graph.t ->
   string ->
   unit
 
 val promote_applied :
+  ?rules:Octra_core.Rule_graph.t ->
   string ->
   epoch:int64 ->
   state_root:string ->
   unit
 
 val resume_join :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   set_hash:(int64 -> (string, string) result) ->
   head:int ->
@@ -253,6 +286,7 @@ val resume_join :
   unit
 
 val prepare :
+  ?rules:Octra_core.Rule_graph.t ->
   string ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->
@@ -260,6 +294,7 @@ val prepare :
   Octra_consensus.C_types.finalize
 
 val stage :
+  ?rules:Octra_core.Rule_graph.t ->
   string ->
   chain_id:string ->
   validator_set:Octra_consensus.C_types.validator_set ->

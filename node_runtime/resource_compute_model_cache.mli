@@ -70,7 +70,7 @@ module Owner : sig
     bytes : int64;
   }
 
-  type token = { id : string; generation : int64; key : string }
+  type token = { id : string; generation : int64; key : string; working_bytes : int64 }
   type plan = {
     token : token;
     request : Resource_compute_provider_rpc.prepare;
@@ -84,6 +84,7 @@ module Owner : sig
     loading : plan option;
     next : int64;
     limit : int;
+    memory_bytes : int64;
     closed : bool;
     seen : string list;
   }
@@ -100,7 +101,7 @@ module Owner : sig
     | Release : token * bool -> unit message
     | Close : unit message
 
-  val create : int -> state
+  val create : memory_bytes:int64 -> int -> state
   val prepared : model -> Resource_compute_provider_rpc.prepare -> bool
   val executable : model -> Resource_compute_provider_rpc.execute -> bool
   val delta : state -> 'reply message -> state * 'reply

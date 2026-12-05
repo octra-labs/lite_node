@@ -25,7 +25,7 @@ type finalize_request = {
   epoch_start : float;
   proposer_addr : string;
   validator_addr : string;
-  confirmed_txs : Transaction.t list;
+  confirmed_txs : Transaction.request list;
   deferred_count : int;
   state_hash : string;
   short : string -> string;
@@ -43,19 +43,13 @@ let parent tree =
   | h :: _ -> Some h
   | [] -> None
 
-let txs_serialized txs =
-  List.map (fun tx -> Yojson.Safe.to_string (Transaction.to_yojson tx)) txs
-
-let tx_hashes_pairs txs =
-  List.map (fun tx ->
-    let json = Yojson.Safe.to_string (Transaction.to_yojson tx) in
-    Transaction.hash tx, json) txs
+let member_material requests =
+  let pairs = List.map (fun request ->
+    Transaction.request_id request, Transaction.request_bytes request) requests in
+  {txs_serialized = List.map snd pairs; tx_hashes_pairs = pairs}
 
 let tx_material txs =
-  {
-    txs_serialized = txs_serialized txs;
-    tx_hashes_pairs = tx_hashes_pairs txs;
-  }
+  member_material (List.map (fun tx -> Transaction.Exact tx) txs)
 
 let metrics =
   Node.{ ths = 1.0; npt = 1.0; svb = 1.0; sp = 1.0; cps = 1.0 }
@@ -94,7 +88,7 @@ let finalized_line request ~confirmed_count ~epoch_elapsed =
 
 let finalize_epoch effects request =
   let confirmed_count = List.length request.confirmed_txs in
-  let tx_material = tx_material request.confirmed_txs in
+  let tx_material = member_material request.confirmed_txs in
   let node =
     node
       ~epoch_id:request.epoch_id

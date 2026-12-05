@@ -3,6 +3,8 @@
 (rule
  (targets source_stamp.ml)
  (deps
+  runtime/contract_vm.ml
+  runtime/contract.ml
   (source_tree compiler)
   (source_tree aml)
   (source_tree policy)
@@ -26,7 +28,7 @@ for path in paths:
     item = hashlib.sha256(body).hexdigest()
     digest.update((item + '  ' + path.as_posix() + '\\n').encode())
 actual = digest.hexdigest()
-expected = 'cf3a6384a7f8d00ece9044c036b181fe106402ca9d1a383ca19b94d7529806a3'
+expected = '1f3d4f9381d9ae87578c0a1a9bf24fa7c78b10b12033d7eae7534ea662f53d7e'
 if actual != expected:
     sys.exit('source compiler content differs actual = ' + actual)
 print('let id = ' + repr(actual).replace(chr(39), chr(34)))"))))

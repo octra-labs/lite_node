@@ -14,8 +14,7 @@ let query epoch = Range.{
   part = None;
   hash = None;
   head = None;
-  pubkeys = [];
-  activation = None;
+  origin = Historical ([], None);
 }
 
 let reply = Ok Range.{ body = "{}"; status = "ok"; records = 0; encoded = None }

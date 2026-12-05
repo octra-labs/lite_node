@@ -3,6 +3,7 @@
 
 type request =
   | Read_key of bool * string
+  | Read_wallet of string
   | Read_cipher of bool * bool * string
   | Add of string * string * string
   | Sub of string * string * string
@@ -60,6 +61,7 @@ let decode raw =
 let flag value = if value then "1" else "0"
 
 let request_bytes = function
+  | Read_wallet raw -> encode ["read_wallet"; raw]
   | Read_key (registry, raw) -> encode ["read_key"; flag registry; raw]
   | Read_cipher (strict, cap, raw) -> encode ["read_cipher"; flag strict; flag cap; raw]
   | Add (key, left, right) -> encode ["add"; key; left; right]
@@ -80,6 +82,7 @@ let request_of_bytes raw =
   Result.bind (decode raw) (fun fields ->
     try
       let value = match fields with
+        | ["read_wallet"; raw] -> Read_wallet raw
         | ["read_key"; registry; raw] -> Read_key (boolean registry, raw)
         | ["read_cipher"; strict; cap; raw] -> Read_cipher (boolean strict, boolean cap, raw)
         | ["add"; key; left; right] -> Add (key, left, right)
@@ -111,7 +114,7 @@ let map_key apply = function
   | Add_int (math, key, cipher, value) -> Add_int (math, apply key, cipher, value)
   | Sub_int (math, key, cipher, value) -> Sub_int (math, apply key, cipher, value)
   | Commit (key, cipher) -> Commit (apply key, cipher)
-  | (Read_key _ | Read_cipher _) as request -> request
+  | (Read_key _ | Read_wallet _ | Read_cipher _) as request -> request
 
 let key_ref raw = "\000octra_key:" ^ hash raw
 
@@ -140,6 +143,11 @@ let eval ?(key = fun bytes -> Pvac_ffi.deserialize_pubkey (Bytes.of_string bytes
     ?(of_key = Fhe_image.of_key) ?(of_cipher = Fhe_image.of_cipher) request =
   let module P = Pvac_ffi in
   let compute = match request with
+    | Read_wallet bytes ->
+      fun () -> (match Pvac_registry.read_wallet_key bytes with
+        | None -> invalid_arg "wallet key profile differs"
+        | Some key ->
+          try `Image (of_key key) with Invalid_argument _ | Failure _ -> raise (Exec_resource.Unavailable Host))
     | Read_key (registry, bytes) ->
       fun () -> `Key (if registry then
         match Pvac_registry.load_pubkey bytes with
@@ -183,6 +191,7 @@ let eval ?(key = fun bytes -> Pvac_ffi.deserialize_pubkey (Bytes.of_string bytes
     | Stack_overflow -> Error Stack
     | Invalid_argument _ | Failure _ -> Error Invalid in
   Result.map (function
+    | `Image image -> Key image
     | `Key key -> Key (of_key key)
     | `Cipher cipher -> Cipher (of_cipher cipher)
     | `Digest bytes -> Digest (Bytes.to_string bytes)) result
@@ -253,6 +262,7 @@ let session_eval ?(decode = fun bytes -> Pvac_ffi.deserialize_pubkey (Bytes.of_s
   fun request ->
     try
       match request with
+      | Read_wallet _ -> eval ~of_key:encode request
       | Read_key (registry, bytes) ->
         if registry then begin
           match Pvac_registry.validate_shape bytes with

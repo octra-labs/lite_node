@@ -8,6 +8,7 @@ type cipher = Octra_core.Fhe_image.cipher
 type request =
   | Load_key of string
   | Read_key of string
+  | Read_wallet of string
   | Write_key of key
   | Write_secret of string
   | Read_cipher of bool * bool * string
@@ -36,7 +37,7 @@ module Calc = Octra_core.Fhe_calc
 module Memory = Octra_core.Compute_memory
 
 let input_bytes = function
-  | Load_key raw | Read_key raw | Write_secret raw | Read_cipher (_, _, raw) -> String.length raw
+  | Load_key raw | Read_key raw | Read_wallet raw | Write_secret raw | Read_cipher (_, _, raw) -> String.length raw
   | Write_key key -> String.length key.data
   | Write_cipher cipher -> String.length cipher.data
   | Add (key, left, right) | Sub (key, left, right) ->
@@ -86,6 +87,7 @@ let prepare = function
     Proof (if math then Octra_core.Pvac_verify_protocol.Math request else request)
   | Load_key raw -> Native (Calc.Read_key (true, raw))
   | Read_key raw -> Native (Calc.Read_key (false, raw))
+  | Read_wallet raw -> Native (Calc.Read_wallet raw)
   | Read_cipher (strict, cap, raw) -> Native (Calc.Read_cipher (strict, cap, raw))
   | Write_key key -> Local (Text (Base64.encode_exn key.data))
   | Write_secret bytes -> Local (Text (Base64.encode_exn bytes))
@@ -116,7 +118,7 @@ let accept request = function
   | Error Calc.Stack -> Error (Resource Stack)
   | Ok value ->
     match request, value with
-    | (Load_key _ | Read_key _), Calc.Key key -> Ok (Key key)
+    | (Load_key _ | Read_key _ | Read_wallet _), Calc.Key key -> Ok (Key key)
     | (Read_cipher _ | Add _ | Sub _ | Mul _ | Scale _ | Divide _ | Add_int _ | Sub_int _),
         Calc.Cipher cipher -> Ok (Cipher cipher)
     | Commit _, Calc.Digest raw -> Ok (Text (Base64.encode_exn raw))
@@ -171,16 +173,12 @@ let isolated ?session ~control ~deadline request =
     match prepare request with
     | Local value -> Ok value
     | Proof wire ->
-      begin match Worker.worker_path () with
-      | None -> Error (Resource Host)
-      | Some worker ->
-        let deadline = Int64.to_float deadline /. 1e9 in
-        begin match Worker.run_process ~control ~deadline worker wire with
-        | Worker.Completed response -> Ok (Verified response.accepted)
-        | Worker.Memory_exceeded -> Error (Resource Memory)
-        | Worker.Timed_out | Worker.Busy | Worker.Unavailable _ | Worker.Failed _ ->
-          Error (Resource Host)
-        end
+      let deadline = Int64.to_float deadline /. 1e9 in
+      begin match Worker.run_unmanaged ~control ~deadline wire with
+      | Worker.Completed response -> Ok (Verified response.accepted)
+      | Worker.Memory_exceeded -> Error (Resource Memory)
+      | Worker.Timed_out | Worker.Busy | Worker.Unavailable _ | Worker.Failed _ ->
+        Error (Resource Host)
       end
     | Native wire ->
       match Worker.worker_path () with

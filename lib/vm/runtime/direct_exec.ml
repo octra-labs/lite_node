@@ -63,6 +63,7 @@ let run spec io =
       | Stack_overflow
       | Lwt.Canceled
       | Octra_core.Exec_resource.Unavailable _
+      | Octra_core.Private_slots.Full
       | Out_of_memory -> Lwt.fail exn
       | _ ->
         io.crash

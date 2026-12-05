@@ -66,5 +66,24 @@ val irmin_path :
   string ->
   string
 
+type restart
+
+val startup_rules : ?received:Octra_core.Head_manifest.t -> ?restart:restart -> chain_id:string -> ready_config_hash:string -> data_dir:string ->
+  floor:Octra_core.History_floor.t option -> Octra_core.Store_chaindata.t ->
+  (Octra_core.Rule_graph.t * (int * string) list, string) result
+
+val release_restart : restart -> unit
+val archive : restart -> Octra_core.Rule_graph.stopped option
+
+val history_start : ?restart:restart -> Octra_core.Store_chaindata.t -> (int, string) result
+
+val reserve_mainnet :
+  lock_wait:float -> plan:Octra_core.Rule_graph.activation ->
+  profile:(epoch:int -> string option) -> string -> restart
+
 val open_stores :
-  ?lock_wait:float -> string -> Octra_core.Store_chaindata.t * Octra_core.Store_irmin.t
+  ?restart:restart -> ?lock_wait:float -> string ->
+  Octra_core.Store_chaindata.t * Octra_core.Store_irmin.t
+
+val reserve_restart :
+  trust:Sync_cert.trust -> env:(string -> string option) -> lock_wait:float -> string -> restart

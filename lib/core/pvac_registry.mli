@@ -4,7 +4,7 @@
 type status = {
   has_pvac_pubkey : bool;
   pubkey_size : int option;
-  canonical_binding : bool;
+  key_linked : bool;
   pubkey_format : string option;
 }
 
@@ -21,6 +21,12 @@ type kat_check =
     }
 
 val max_pubkey_bytes : int
+val stored_key_limit : unit -> int
+val read_wallet_key : string -> Pvac_ffi.pubkey option
+
+val wallet_wire : string -> bool
+
+val wallet_work : int -> int
 
 val expected_kat : unit -> string
 
@@ -46,6 +52,6 @@ val check_key : keyed:bool -> Pvac_ffi.pubkey -> (unit, string) result
 
 val key_blob : keyed:bool -> string -> (string, string) result
 
-val status_of_blob : canonical_binding:bool -> string option -> status
+val status_of_blob : key_linked:bool -> string option -> status
 
 val register_decision : existing:string option -> incoming:string -> register_decision

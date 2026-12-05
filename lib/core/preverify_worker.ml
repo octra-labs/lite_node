@@ -93,36 +93,34 @@ let circle_output_hash tx circle status =
     "octra:circle_preverify_output:v1"
     (T.hash tx ^ "\000" ^ circle_payload tx circle ^ "\000" ^ status)
 
-let receipt tx state prepared =
-  let state = {
-    state with
-    R.transition_hash =
-      Some (Private_ledger.hash_prepared prepared);
-  } in
-  match R.for_tx_bound
+let state_receipt ?private_work tx state =
+  R.for_state
+    ?private_work
     ~input_hash:(bound_input_hash tx state)
     ~output_hash:(bound_output_hash tx state "ok")
     ~state
     ~ok:true
     ~reason:""
-    tx with
-  | Ok r -> Ready r
-  | Error e -> Skip e
+    tx
 
-let transition_receipt tx state transition_hash =
+let transition_receipt ?private_work tx state transition_hash =
   let state = {
     state with
     R.transition_hash = Some transition_hash;
   } in
-  match R.for_tx_bound
-    ~input_hash:(bound_input_hash tx state)
-    ~output_hash:(bound_output_hash tx state "ok")
-    ~state
-    ~ok:true
-    ~reason:""
-    tx with
+  match state_receipt ?private_work tx state with
   | Ok receipt -> Ready receipt
   | Error error -> Skip error
+
+let receipt ~registered ?private_work tx (state : R.state) prepared =
+  match prepared with
+  | Private_ledger.Prepared_key_switch plan when registered ->
+    let key = Option.fold ~none:R.zero_hash ~some:Pvac_registry.full_key_hash plan.old_pubkey in
+    let cipher = Digestif.SHA256.(digest_string plan.source_cipher |> to_hex) in
+    if state.pvac_key_hash <> key || state.source_cipher_hash <> cipher then
+      Defer "key_switch_source_changed"
+    else transition_receipt ?private_work tx state (Private_ledger.hash_prepared prepared)
+  | _ -> transition_receipt ?private_work tx state (Private_ledger.hash_prepared prepared)
 
 let circle_receipt tx circle =
   match R.make_circle
@@ -217,23 +215,11 @@ let verify_private ~registered ~keyed ~math strict field_policy result_policy le
 
 let verify_key_switch ~registered ~keyed ~math ~cipher_mode strict field_policy ?legacy_replay ledger tx =
   let open Lwt.Syntax in
-  let replay =
-    if
-      Private_ledger.key_switch_requests_legacy_audit ~cipher_mode ~field_policy tx
-    then
-      match legacy_replay, sender_enc ledger tx.T.from with
-      | Some lookup, Ok cipher ->
-        Some (lookup ~address:tx.T.from ~cipher)
-      | Some _, Error _
-      | None, _ -> None
-    else
-      None
-  in
   let* plan =
     Private_ledger.key_switch_plan ~registered ~keyed ~math ~cipher_mode
       ~field_policy
       ~strict
-      ?legacy_public_replay:replay
+      ?history:legacy_replay
       ledger
       tx
   in
@@ -345,7 +331,7 @@ let cell_check action =
     | Private_ledger.Worker_retry reason -> Lwt.return_error (`Unavailable reason)
     | _ -> Lwt.return_error (`Unavailable "circle_cell_preverify_exception"))
 
-let run ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_graph.Prior)
+let run ?private_work ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_graph.Prior)
     ~field_policy
     ~strict
     ?ledger
@@ -404,7 +390,7 @@ let run ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_graph.Prior)
               let* transition_hash =
                 verify ~pre_state_hash ~pre_state_root tx
               in
-              Lwt.return (Result.map (transition_receipt tx state) transition_hash)) in
+              Lwt.return (Result.map (transition_receipt ?private_work tx state) transition_hash)) in
           Lwt.return (match result with
             | Ok verdict -> verdict
             | Error (`Invalid error) -> Skip error
@@ -437,7 +423,7 @@ let run ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_graph.Prior)
             let* state = source_binding ledger pre_state_hash tx in
             begin
               match state with
-              | Ok state -> Lwt.return (receipt tx state prepared)
+              | Ok state -> Lwt.return (receipt ~registered ?private_work tx state prepared)
               | Error e -> Lwt.return (Skip e)
             end
           | _ -> Lwt.return (Skip "state_binding_required")
@@ -624,7 +610,7 @@ let checked_of_single_batch tx batch =
   | _ ->
     Error "invalid_single_preverify_batch"
 
-let run_many ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_graph.Prior)
+let run_many ?at ?private_work ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_graph.Prior)
     ~field_policy
     ~strict
     ?ledger
@@ -642,12 +628,15 @@ let run_many ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_graph.Prior
     | None -> Lwt.return R.zero_hash
   in
   let pre_state_hash = state_hash pre_state_root in
+  let wallet = match at, ledger with
+    | Some (graph, epoch), Some book -> Wallet_material.reader (Some graph) ~epoch book.Ledger.store
+    | _ -> None in
   let verify tx =
     if not (Q.needs_preverify tx) then
       Lwt.return (Checked_ready { tx; receipt = None })
     else
-      let* verdict =
-        run ~registered ~keyed ~math ~cipher_mode
+      let work () =
+        run ?private_work ~registered ~keyed ~math ~cipher_mode
           ~field_policy
           ~strict
           ?ledger
@@ -660,6 +649,15 @@ let run_many ~registered ~keyed ?(math = false) ?(cipher_mode = Rule_graph.Prior
           ~result_policy
           tx
       in
+      let* verdict = match wallet with
+        | Some reader when Wallet_material.payment tx.op_type ->
+          let* key = Lwt.catch (fun () -> Lwt.map Option.some (Wallet_material.check reader tx.from))
+            (function Exec_resource.Unavailable Host -> Lwt.return_none | error -> Lwt.fail error) in
+          (match key with
+          | None -> Lwt.return (Defer "wallet public key unavailable")
+          | Some (Error (_, why)) -> Lwt.return (Skip why)
+          | Some (Ok ()) -> work ())
+        | _ -> work () in
       match verdict with
       | Ready receipt ->
         Lwt.return (Checked_ready { tx; receipt = Some receipt })

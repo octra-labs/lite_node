@@ -105,7 +105,7 @@ let size_checks () =
     Historical_migration_claim {pubkey; cipher; proof; commitment; strict = true}, size;
     Range {pubkey; cipher; proof; strict = true}, 14;
     Zero {pubkey; cipher; proof}, 14;
-    Range_bound {pubkey; cipher; proof; commitment; strict = true}, size;
+    Range_keyed {pubkey; cipher; proof; commitment; strict = true}, size;
     Circle_cell {pubkey; cipher; proof; ciphertext_commitment = commitment;
       proof_kind = Circle_range; amount_commitment = commitment; strict = false}, size + 10] in
   List.iter (fun (request, expected) ->
@@ -142,6 +142,10 @@ let pool_checks () =
   need "shared pool total lost" (denied = None);
   need "sync quota bypass" (C.run_sync ~bytes:1 right C.Required (fun () -> ()) = None);
   need "try sync quota bypass" (C.try_run_sync ~bytes:1 right C.Required (fun () -> ()) = None);
+  let prior = C.stats left in
+  let queued = C.run_async ~wait:false ~bytes:0 left C.Required (fun () -> failwith "required waiter bypassed queue") in
+  need "busy proof joined queue" (Lwt.state queued = Lwt.Return None && C.stats left = prior);
+  usage memory 100 3;
   Lwt.cancel waiting;
   usage memory 75 2;
   need "busy try sync ran" (C.try_run_sync ~bytes:20 left C.Required (fun () -> ()) = None);
@@ -150,6 +154,10 @@ let pool_checks () =
   usage memory 75 2;
   Lwt.wakeup finish ();
   let* _ = other in
+  usage memory 0 0;
+  let* available = C.run_async ~wait:false ~bytes:40 left C.Required (fun () ->
+    usage memory 40 1; Lwt.return 7) in
+  need "available proof slot refused" (available = Some 7);
   usage memory 0 0;
   let* () = Lwt.catch (fun () ->
     let* _ = C.run_async ~bytes:100 left C.Required (fun () -> failwith "test error") in
@@ -460,7 +468,7 @@ let task_checks () =
   Lwt.return_unit
 
 let vm_checks () =
-  let module VM = Octra_vm.Contract_vm in
+  let module VM = Octra_vm.Program_vm in
   let module R = Octra_core.Exec_resource in
   let held = take M.shared false (M.limit_of_getenv Sys.getenv_opt - 2) in
   let* () = Lwt_list.iter_s (fun (async, proof_exec) ->

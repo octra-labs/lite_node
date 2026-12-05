@@ -19,6 +19,9 @@ val preview : ?replay:(string -> bool) -> ?allow:(string -> bool) ->
   ?omit:(string -> unit) ->
   accept:(unit -> bool) -> defer:(string -> resource -> unit) ->
   (unit -> 'a Lwt.t) -> ('a * bool) Lwt.t
+val can_defer : unit -> bool
+val partial_preview : unit -> bool
+val offer_expiry : unit -> (string * (unit -> bool)) option
 val next : ?hash:string -> unit -> bool
 val defer : string -> resource -> bool
 val omit : string -> bool

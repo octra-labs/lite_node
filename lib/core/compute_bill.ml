@@ -90,14 +90,14 @@ let decode_request raw =
       if fuel <= 0 || fuel > max_fuel || count <= 0 || count > 64 then
         Error "compute payment limits"
       else Ok (fuel, List.init count (fun _ ->
-        Octra_net.Oce1.get_string_bounded ~max:max_wire cursor))) decoded
+        Octra_net.Oce1.get_string_limited ~max:max_wire cursor))) decoded
   with Invalid_argument _ | Failure _ -> Error "compute payment encoding"
 
-let fee raw =
-  match decode_request raw with
-  | Error _ -> Z.of_int 10_000_000
-  | Ok (fuel, _) -> Z.add (Z.div (Z.of_int64 model_limit) (Z.of_int 16))
-      (Z.of_int (10_000 + fuel + 2 * String.length raw))
+let quote raw =
+  Result.map (fun (fuel, _) -> Z.add (Z.div (Z.of_int64 model_limit) (Z.of_int 16))
+    (Z.of_int (10_000 + fuel + 2 * String.length raw))) (decode_request raw)
+
+let fee raw = Result.value (quote raw) ~default:(Z.of_int 10_000_000)
 
 let verify ~epoch ~(header : Protocol.header) ~validators ~selected ~votes ~measured =
   let request = header.request in

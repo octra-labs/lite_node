@@ -27,18 +27,18 @@ type node_deps = {
     Consensus_finality_journal.bundle ->
     unit;
   chaos_after_finality_log : unit -> unit;
-  cached_bundle_for_pid :
-    string ->
-    (string list * Octra_core.Transaction.t list * string list) option;
-  wait_bundle : proposal_id:string -> unit Lwt.t;
+  cached_body :
+    Octra_consensus.C_types.epoch_header ->
+    (string list * Octra_core.Transaction.request list * string list) option;
+  wait_bundle : Octra_consensus.C_types.epoch_header -> unit Lwt.t;
   header_has_empty_bundle : Octra_consensus.C_types.epoch_header -> bool;
   store_empty_bundle : Octra_consensus.C_types.epoch_header -> unit;
   driver : unit -> Octra_consensus.C_driver.t option;
-  set_proposal : Octra_core.Transaction.t list -> string list -> unit;
+  set_proposal : Octra_core.Transaction.request list -> string list -> unit;
   store_proposal_bundle :
     proposal_id:string ->
     tx_hashes:string list ->
-    txs:Octra_core.Transaction.t list ->
+    txs:Octra_core.Transaction.request list ->
     receipts_json:string list ->
     unit;
   deactivate_gap : unit -> unit;
@@ -100,11 +100,14 @@ type t = {
 val create : deps -> t
 
 val create_node :
+  ?rules:Octra_core.Rule_graph.t ->
+  ?head:(unit -> Octra_core.Head_manifest.t option) ->
   ?before_apply:(Octra_consensus.C_types.validator_set ->
     Octra_consensus.C_types.finalize -> unit Lwt.t) -> node_deps -> t
 
-val node_deps_of_runtime : node_runtime -> node_deps
+val node_deps_of_runtime : ?rules:Octra_core.Rule_graph.t -> node_runtime -> node_deps
 
 val create_node_runtime :
+  rules:Octra_core.Rule_graph.t ->
   ?before_apply:(Octra_consensus.C_types.validator_set ->
     Octra_consensus.C_types.finalize -> unit Lwt.t) -> node_runtime -> t

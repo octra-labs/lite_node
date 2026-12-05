@@ -14,3 +14,14 @@ let validate runner = Validate runner
 
 let run_build (Build runner) = runner
 let run_validate (Validate runner) = runner
+
+let for_pools ~private_pool ~key_pool run =
+  let select payments keys tx =
+    let open Lwt.Syntax in
+    let* result = payments private_pool tx in
+    match result with
+    | Octra_core.Preverify_availability.Unmanaged -> keys key_pool tx
+    | Pending | Ready _ | Invalid _ -> Lwt.return result in
+  let proposal = select Consensus_private_preverify.observe Consensus_key_switch_preverify.observe in
+  let check = select Consensus_private_preverify.await Consensus_key_switch_preverify.await in
+  Build (run proposal), Validate (run check)

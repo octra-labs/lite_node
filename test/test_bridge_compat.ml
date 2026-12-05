@@ -4,7 +4,7 @@
 module C = Octra_core
 module V = Octra_vm
 module S = C.Store_irmin
-module VM = V.Contract_vm
+module VM = V.Program_vm
 module E = V.Tx_effects
 
 let run = Lwt_main.run
@@ -36,7 +36,7 @@ let check source historical active async_exec =
       run (C.Ledger.flush_dirty_lwt ledger);
       run (S.begin_epoch_batch store);
       let effect = E.create ~ledger ~store in
-      let address, created = V.Contract.deploy ~journal:(E.program effect) ~params:[text guardian]
+      let address, created = V.Program.deploy ~journal:(E.program effect) ~params:[text guardian]
         store owner "CUSTOM" [||] raw 1 in
       need "bridge constructor refused" created.success;
       ok (E.ensure_account effect address);
@@ -47,7 +47,7 @@ let check source historical active async_exec =
         scalar_work = true; fhe_work = C.Rule_graph.Active; proof_exec = C.Rule_graph.Active;
         proof_key = C.Rule_graph.Active; wasm_float = C.Rule_graph.Active} in
       let balance who = (Option.get (C.Ledger.find_opt ledger who)).balance in
-      let storage () = run (S.load_contract_storage store address) |> rows in
+      let storage () = run (S.load_program_storage store address) |> rows in
       let calls = ref 0 in
       let max_effort = ref 0 in
       let invoke ?(caller = user) ?(value = Z.zero) ?(epoch = 100) ?(transfer = true)
@@ -62,9 +62,9 @@ let check source historical active async_exec =
           byte_work = (if active then Some (V.Byte_work.create V.Byte_work.consensus_limits) else None);
           get_balance = E.balance effect; do_transfer = move} in
         let call = if async_exec then
-          fun () -> run (V.Contract.execute_call_async ~ctx ~journal:(E.program effect)
+          fun () -> run (V.Program.execute_call_async ~ctx ~journal:(E.program effect)
             store address method_name params caller value)
-        else fun () -> V.Contract.execute_call ~ctx ~journal:(E.program effect)
+        else fun () -> V.Program.execute_call ~ctx ~journal:(E.program effect)
             store address method_name params caller value in
         let receipt = call () in
         incr calls;
@@ -159,7 +159,7 @@ module Deployed = struct
   module Fields = Map.Make (String)
   module J = Yojson.Safe.Util
 
-  type mode = Safety | Compat
+  type mode = Safety | Compat | Read
 
   let roles = ["owner"; "guardian"; "unlock_operator"]
   let numbers = ["paused"; "total_locked"; "lock_nonce"; "daily_locked";
@@ -328,7 +328,7 @@ module Deployed = struct
     {network; address; code_hash = expected; encoded; metadata = Yojson.Safe.to_string info;
       version = string "version" info; balance; storage; scope; epoch}
 
-  let state session = run (S.load_contract_storage session.store session.input.address) |> rows
+  let state session = run (S.load_program_storage session.store session.input.address) |> rows
   let balance session who = (Option.get (C.Ledger.find_opt session.ledger who)).balance
   let snapshot session = state session, List.map (fun who -> who, balance session who) session.accounts
   let digest state = `Assoc (List.map (fun (key, value) -> key, text value) state)
@@ -343,7 +343,7 @@ module Deployed = struct
     {ctx with current_epoch = session.input.epoch; node_id = session.input.address;
       byte_work = (if session.active then Some (V.Byte_work.create V.Byte_work.consensus_limits) else None)}
 
-  let record session ?(transfers = []) label (receipt : V.Contract.exec_result) =
+  let record session ?(transfers = []) label (receipt : V.Program.exec_result) =
     session.max_effort := max !(session.max_effort) receipt.effort_used;
     let storage, balances = snapshot session in
     let events = List.map (fun (event : VM.event_record) ->
@@ -352,7 +352,7 @@ module Deployed = struct
       Option.map VM.to_string receipt.return_value, events,
       digest storage, balances, transfers) :: !(session.trace)
 
-  let with_call session ~caller ~value ~transfer name params inspect =
+  let with_call ?limit session ~caller ~value ~transfer name params inspect =
     let effect = E.create ~ledger:session.ledger ~store:session.store in
     Fun.protect ~finally:(fun () -> E.discard effect) (fun () ->
       let transfers = ref [] in
@@ -363,9 +363,9 @@ module Deployed = struct
       need "deployed value input refused" (value = Z.zero || move caller session.input.address value);
       let ctx = { (profile session) with get_balance = E.balance effect; do_transfer = move } in
       let receipt = if session.async_exec then
-        run (V.Contract.execute_call_async ~ctx ~journal:(E.program effect)
+        run (V.Program.execute_call_async ?limit ~ctx ~journal:(E.program effect)
           session.store session.input.address name params caller value)
-        else V.Contract.execute_call ~ctx ~journal:(E.program effect)
+        else V.Program.execute_call ?limit ~ctx ~journal:(E.program effect)
           session.store session.input.address name params caller value in
       inspect effect receipt (List.rev !transfers))
 
@@ -387,8 +387,8 @@ module Deployed = struct
     let before = snapshot session in
     let ctx = { (profile session) with get_balance = balance session } in
     let receipt = if session.async_exec then
-      run (V.Contract.view_async ~ctx ~limit:1_000_000 session.store session.input.address name params user)
-      else V.Contract.execute_view_call ~ctx ~limit:1_000_000
+      run (V.Program.view_async ~ctx ~limit:1_000_000 session.store session.input.address name params user)
+      else V.Program.execute_view_call ~ctx ~limit:1_000_000
         session.store session.input.address name params user in
     need ("deployed view refused: " ^ name ^ " effort = " ^ string_of_int receipt.effort_used
       ^ " error = " ^ Option.value receipt.error ~default:"none") receipt.success;
@@ -424,7 +424,7 @@ module Deployed = struct
         [text recipient; text "1000000"; text burn])
 
   let daily_bytecode code name label key cap =
-    let pc = match V.Contract.extract_method_target code name with
+    let pc = match V.Program.extract_method_target code name with
       | Some pc -> pc
       | None -> failwith ("deployed daily method missing: " ^ name) in
     let expected = [|VM.JDEST label; VM.LDI (1, VM.VInt cap); VM.SLOAD (2, key);
@@ -443,7 +443,7 @@ module Deployed = struct
       | _ -> failwith "deployed daily cap hash unknown" in
     let raw = Base64.decode_exn input.encoded in
     need "deployed daily raw hash differs" (sha raw = input.code_hash);
-    let code = V.Bytecode.decode_exn raw |> V.Contract.fix_jumps in
+    let code = V.Bytecode.decode_exn raw |> V.Program.fix_jumps in
     let caps = ["daily_lock_remaining", 2700, "daily_locked", Z.of_string lock_cap;
       "daily_unlock_remaining", 2800, "daily_unlocked", Z.of_string unlock_cap] in
     List.iter (fun (name, label, key, cap) -> daily_bytecode code name label key cap) caps;
@@ -461,9 +461,9 @@ module Deployed = struct
     let raw = Base64.decode_exn input.encoded in
     need "deployed transfer raw hash differs" (sha raw = input.code_hash);
     let code = V.Bytecode.decode_exn raw in
-    let fixed = V.Contract.fix_jumps code in
+    let fixed = V.Program.fix_jumps code in
     need "deployed unlock target differs"
-      (V.Contract.extract_method_target fixed "unlock_trusted" = Some 334);
+      (V.Program.extract_method_target fixed "unlock_trusted" = Some 334);
     code_slice code 334 [|VM.JDEST 1200|];
     code_slice code 425 [|VM.TRANSFER (4, 1, 2); VM.EMIT ("Unlocked", [1; 2; 3]);
       VM.CALL_INT (4, 700); VM.LDI (4, VM.VBool true); VM.MOV (0, 4); VM.STOP; VM.STOP|];
@@ -490,7 +490,7 @@ module Deployed = struct
       (Fields.of_seq (List.to_seq before)) updates |> Fields.bindings in
     need "deployed state delta differs" (state session = expected)
 
-  let check_event session (receipt : V.Contract.exec_result) name values =
+  let check_event session (receipt : V.Program.exec_result) name values =
     match receipt.events with
     | [event] -> need "deployed event differs" (event.contract = session.input.address
         && event.depth = 0 && event.event = name && List.map VM.to_string event.values = values)
@@ -599,21 +599,25 @@ module Deployed = struct
     run (S.write store ["contracts"; input.address; "bytecode"] input.encoded);
     let storage = Hashtbl.create (Fields.cardinal input.storage) in
     Fields.iter (Hashtbl.add storage) input.storage;
-    run (S.save_contract_storage store input.address storage);
+    run (S.save_program_storage store input.address storage);
     List.sort_uniq String.compare (input.address :: user :: recipient :: actors)
 
-  let with_session scenario input active async_exec inspect =
+  let with_closed_session ?limit ~closed scenario input active async_exec inspect =
     Printf.printf
-      "event = bridge_replay scenario = %s network = %s scope = %s active = %b async = %b execution = vm limit = 1000000\n%!"
-      scenario input.network input.scope active async_exec;
+      "event = bridge_replay scenario = %s network = %s scope = %s active = %b async = %b execution = vm limit = %s\n%!"
+      scenario input.network input.scope active async_exec (Option.fold ~none:"default" ~some:string_of_int limit);
     Test_workspace.with_dir "bridge_deployed" (fun path ->
       let store = run (S.open_store (Filename.concat path "store")) in
-      Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
+      let result = Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
         let ledger = C.Ledger.create store in
         let accounts = install input store ledger in
         let session = {input; store; ledger; active; async_exec; accounts; trace = ref []; max_effort = ref 0} in
         need "imported storage differs" (state session = Fields.bindings input.storage);
-        inspect session))
+        inspect session) in
+      closed path result)
+
+  let with_session scenario input active async_exec inspect =
+    with_closed_session ~closed:(fun _ result -> result) scenario input active async_exec inspect
 
   let normal_case session =
     let burn = "local-" ^ session.input.code_hash in
@@ -671,10 +675,148 @@ module Deployed = struct
     List.iter (fun (active, async_exec) -> need "deployed context results differ"
       (check input active async_exec = prior)) [false, true; true, false; true, true]
 
+  let archive_input path pin =
+    let bytes = In_channel.with_open_bin path In_channel.input_all in
+    need "archive image input differs" (sha bytes = pin);
+    let report = Yojson.Safe.from_string bytes in
+    let row = field "program" report in
+    let metadata = Base64.decode_exn (string "metadata_b64" row) in
+    let meta = Yojson.Safe.from_string metadata in
+    let code_hash = "1479b1e69a6fa011fa423a861f91ed52e1441f31ffb2831b9e29c51d870c9793" in
+    let address = "oct5MrNfjiXFNRDLwsodn8Zm9hDKNGAYt3eQDCQ52bSpCHq" in
+    let encoded = string "bytecode_b64" row in
+    need "archive bridge identity differs" (string "address" meta = address && string "address" row = address
+      && string "code_hash" meta = code_hash && sha (Base64.decode_exn encoded) = code_hash);
+    let storage = List.fold_left (fun fields -> function
+      | `List [`String key; `String value] ->
+        let key = Base64.decode_exn key in
+        need "archive bridge key repeated" (not (Fields.mem key fields));
+        Fields.add key (Base64.decode_exn value) fields
+      | _ -> failwith "archive bridge cell differs") Fields.empty (J.to_list (field "storage_b64" row)) in
+    validate_storage storage;
+    report, {address; network = "mainnet"; code_hash; encoded; metadata; storage;
+      version = string "version" meta; balance = Z.of_string (string "balance_raw" row);
+      scope = "archive"; epoch = integer "epoch" report}
+
+  let archive_unlock path pin =
+    let _, input = archive_input path pin in
+    let address = input.address and storage = input.storage in
+    let check active async_exec = with_session "archive_unlock" input active async_exec (fun session ->
+      let burn = "archive-" ^ pin and paid = z 1_000_000 in
+      let caller = stored storage "unlock_operator" in
+      need "archive burn already present" (not (Fields.mem ("processed_unlocks:" ^ burn) storage));
+      let receiver = balance session recipient in
+      let receipt = invoke session ~caller true "unlock_trusted" [text recipient; text "1000000"; text burn] in
+      check_event session receipt "Unlocked" [recipient; "1000000"; burn];
+      need "archive transfer balance differs" (balance session address = Z.sub input.balance paid
+        && balance session recipient = Z.add receiver paid);
+      let after = state session in
+      need "archive unlock accounting differs" (List.assoc ("processed_unlocks:" ^ burn) after = "1"
+        && Z.of_string (List.assoc "total_locked" after) = Z.sub (amount storage "total_locked") paid
+        && Z.of_string (List.assoc "total_unlocked" after) = Z.add (amount storage "total_unlocked") paid
+        && Z.of_string (List.assoc "unlock_count" after) = Z.succ (amount storage "unlock_count"));
+      replay_refusal session burn;
+      digest (state session), balance session address, balance session recipient) in
+    let prior = check false false in
+    let active = check true true in
+    need "archive unlock results differ" (active = prior);
+    Printf.printf "event = archive_unlock vm_paths = 2 transferred_raw = 1000000 repeated = refused\n%!"
+
+  let archive_interval ?market ~opening path pin trace trace_pin source =
+    let report, input = archive_input path pin in
+    let budget = Option.map (fun (digest, requested) ->
+      let module R = Octra_node_runtime.Opening_release in
+      let archive = ok (R.archive ()) in
+      need "bridge price packet differs" (archive.sha256 = digest);
+      let rules = Option.get (ok (Lazy.force R.assigned)).rules in
+      let book = Option.get (ok (C.Fee_opening.read rules)) in
+      let terms = Option.get book.work in
+      ignore (ok (C.Tx_envelope.program_destination rules ~epoch:book.plan.activation_epoch C.Transaction.LegacyCall input.address));
+      let limit = Option.value requested ~default:terms.limit in
+      need "bridge work exceeds packet" (limit > 0 && limit <= terms.limit);
+      limit) market in
+    let base = ["contracts"; input.address] in
+    let prior_record, extra = Bridge_interval.initial source base report in
+    let bytes = In_channel.with_open_bin trace In_channel.input_all in
+    need "historical interval digest differs" (sha bytes = trace_pin);
+    let receipt = Yojson.Safe.from_string bytes in
+    let calls = J.to_list (field "calls" receipt) and views = field "views" receipt in
+    let closing = field "closing" receipt in
+    need "historical interval count differs" (List.length calls = 28);
+    let arguments tx = J.to_list (field "args" tx) |> List.map J.to_string in
+    let closed dir result =
+      let checked = Bridge_interval.reopened input.address closing dir result in
+      checked, if opening then Some (Bridge_interval.payment input.address dir) else None in
+    let check active async_exec =
+      let limit = if active then budget else None in
+      with_closed_session ?limit ~closed "signed_interval" input active async_exec (fun session ->
+      List.iter (fun (name, bytes) -> run (S.write session.store (base @ [name]) bytes)) extra;
+      need "initial Program record differs" (run (S.get_tree_hash_at_path session.store base) = Some prior_record);
+      let funded = List.fold_left (fun all tx ->
+        let add who value all = Fields.update who (fun old -> Some Z.(value + Option.value ~default:zero old)) all in
+        let all = add (string "caller" tx) (Z.of_string (string "value" tx)) all in
+        match arguments tx with [dest; _; _] -> add dest Z.zero all | _ -> all) Fields.empty calls in
+      Fields.iter (fun who principal ->
+        need "invalid participant" (C.Crypto.is_octra_address who && who <> input.address);
+        ok (C.Ledger.credit session.ledger who principal)) funded;
+      let nonce = ref (amount input.storage "lock_nonce") in
+      List.iter (fun tx ->
+        let caller = string "caller" tx and name = string "method" tx and args = arguments tx in
+        let value = Z.of_string (string "value" tx) and epoch = integer "epoch" tx in
+        let session = {session with input = {input with epoch}} in
+        let src, dst, cash, event, values = match name, args with
+          | "lock_to_eth", [eth] when Z.sign value > 0 ->
+            nonce := Z.succ !nonce;
+            caller, input.address, value, "Locked", [caller; Z.to_string value; eth; Z.to_string !nonce]
+          | "unlock_trusted", [dest; raw; id] when value = Z.zero && caller = stored input.storage "unlock_operator" ->
+            input.address, dest, Z.of_string raw, "Unlocked", [dest; raw; id]
+          | _ -> failwith "historical bridge request differs" in
+        let debit = balance session src and credit = balance session dst in
+        with_call ?limit session ~caller ~value ~transfer:true name (List.map text args) (fun effect result moves ->
+          need ("historical VM refused " ^ name ^ " at " ^ string_of_int epoch ^ ": " ^ Option.value result.error ~default:"")
+            result.success;
+          session.max_effort := max !(session.max_effort) result.effort_used;
+          check_event session result event values;
+          need "historical value transfer differs" (Z.sign cash > 0 && moves = [src, dst, cash]);
+          E.commit_exn effect);
+        if name = "unlock_trusted" then
+          with_call ?limit session ~caller ~value ~transfer:true name (List.map text args) (fun effect result moves ->
+            need "repeated historical unlock paid" (not result.success && moves = [] && result.error = Some "execution reverted");
+            check_event session result "Require" ["already processed"];
+            E.discard effect);
+        need "historical account deltas differ" (balance session src = Z.sub debit cash && balance session dst = Z.add credit cash)) calls;
+      let cells = state session in
+      List.iter (fun (key, get) -> need ("historical bridge view differs: " ^ key)
+        (List.assoc key cells = string get views))
+        ["total_locked", "get_total_locked"; "total_unlocked", "get_total_unlocked";
+         "lock_nonce", "get_lock_nonce"; "unlock_count", "get_unlock_count"];
+      List.iter (fun (id, v) -> need "historical payout receipt differs"
+        (v = text "1" && List.assoc ("processed_unlocks:" ^ id) cells = "1")) (J.to_assoc (field "processed" views));
+      let accounts = (input.address :: List.map fst (Fields.bindings funded))
+        |> List.map (fun who -> who, balance session who) in
+      run (C.Ledger.flush_dirty_lwt session.ledger);
+      run (S.commit_epoch_batch session.store "historical bridge interval");
+      need "bridge effort differs" (!(session.max_effort) > 0 && Option.fold ~none:true ~some:(fun n -> !(session.max_effort) <= n) limit);
+      Printf.printf "event = bridge_work active = %b calls = %d budget = %s max_used = %d\n%!" active
+        (List.length calls) (Option.fold ~none:"default" ~some:string_of_int limit) !(session.max_effort);
+      run (S.state_hash session.store), digest cells, accounts) in
+    let prior = check false false in
+    let current = check true true in
+    need "historical executions differ" (prior = current);
+    let (_, cells, accounts), payment = current in
+    Option.iter (fun root -> Printf.printf "event = bridge_payment epoch = 2483504 root = %s reopened = true\n%!" root) payment;
+    Printf.printf "event = bridge_interval calls = %d repeat_refusals_per_path = %d paths = 2 participants = %d cells_hash = %s archive_storage = %s archive_record = %s vault_raw = %s reopened = true\n%!"
+      (List.length calls) (List.length (List.filter (fun tx -> string "method" tx = "unlock_trusted") calls))
+      (List.length accounts - 1) cells (string "storage_root" closing) (string "record_root" closing) (string "balance_raw" closing)
+
   let run_all mode codefolder dumpfolder =
     List.iter (fun pin ->
       let input = load_input codefolder dumpfolder pin in
       match mode with
+      | Read -> compare_contexts (fun input active async_exec ->
+          with_session "views" input active async_exec (fun session ->
+            initial_views session;
+            List.rev !(session.trace))) input
       | Safety -> compare_contexts check input
       | Compat -> compare_contexts compat input)
       ["mainnet", "oct5MrNfjiXFNRDLwsodn8Zm9hDKNGAYt3eQDCQ52bSpCHq",
@@ -682,6 +824,7 @@ module Deployed = struct
        "devnet", "octBpYDyxxdmc8EqjTbcW2gds9Y3K6yakP6noyjWcWqjYNH",
         "2e7ec4136cc7031b95f8ae82ada933f788c3c309f81983569f13444f40e68ebd"];
     match mode with
+    | Read -> print_endline "event = saved_program_views status = passed combinations = 8 root_verified = false"
     | Safety ->
       print_endline "event = bridge_deployed status = passed root_verified = false total_compatibility = false"
     | Compat -> print_endline
@@ -698,6 +841,20 @@ let source_main () =
 
 let () =
   match if Array.length Sys.argv > 1 then Sys.argv.(1) else "" with
+  | "--market-interval" ->
+    let n = Array.length Sys.argv in
+    need "expected archive inputs, packet digest and optional work budget" (n = 8 || n = 9);
+    let budget = if n = 9 then Some (int_of_string Sys.argv.(8)) else None in
+    Deployed.archive_interval ~market:(Sys.argv.(7), budget) ~opening:false Sys.argv.(2) Sys.argv.(3) Sys.argv.(4) Sys.argv.(5) Sys.argv.(6)
+  | "--archive-interval" | "--opening-lock" as mode ->
+    need "expected archive image, signed interval, both digests and prior store" (Array.length Sys.argv = 7);
+    Deployed.archive_interval ~opening:(mode = "--opening-lock") Sys.argv.(2) Sys.argv.(3) Sys.argv.(4) Sys.argv.(5) Sys.argv.(6)
+  | "--archive-unlock" ->
+    need "expected archive image and digest" (Array.length Sys.argv = 4);
+    Deployed.archive_unlock Sys.argv.(2) Sys.argv.(3)
+  | "--views" ->
+    need "usage: --views codefolder dumpfolder" (Array.length Sys.argv = 4);
+    Deployed.run_all Deployed.Read Sys.argv.(2) Sys.argv.(3)
   | "--deployed" ->
     need "usage: --deployed codefolder dumpfolder" (Array.length Sys.argv = 4);
     Deployed.run_all Deployed.Safety Sys.argv.(2) Sys.argv.(3)

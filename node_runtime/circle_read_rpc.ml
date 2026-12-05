@@ -7,11 +7,17 @@ let view_capacity = Circle_view_capacity.create ~limit:2
 let descriptor_capacity = Circle_view_capacity.create ~limit:1
 
 type rpc_result = (Yojson.Safe.t, Rpc.rpc_error) result
+type read_profile = Octra_vm.Program_rpc.view_profile * Octra_core.Circle_origin.reader option
+
+let circle_profile rules ~epoch =
+  Result.bind (Octra_vm.Program_rpc.view_profile rules ~epoch) (fun program ->
+    Result.map (fun images -> program, images) (Octra_core.Circle_origin.at rules ~epoch))
+  |> Result.map_error (fun fault -> Rpc.err (-32005) (Octra_core.Rule_graph.fault_message fault) None)
 
 type 'handler dispatch_adapters = {
   store_read : (Octra_core.Store_irmin.t -> Yojson.Safe.t -> rpc_result Lwt.t) -> 'handler;
   program_read :
-    (profile:(epoch:int -> (Octra_vm.Contract_rpc.view_profile, Rpc.rpc_error) result) ->
+    (profile:(epoch:int -> (read_profile, Rpc.rpc_error) result) ->
      Octra_core.Store_irmin.t -> Yojson.Safe.t -> rpc_result Lwt.t) -> 'handler;
   epoch_read :
     (Octra_core.Store_irmin.t ->
@@ -67,13 +73,14 @@ let with_epoch_snapshot store read =
     else
       read snapshot (Int64.to_int snapshot.epoch_id + 1))
 
-let program_descriptor ?snapshot ?(float_mode = Octra_core.Rule_graph.Prior) ~table_mode store ~circle_id =
+let program_descriptor ?origin ?snapshot ?(float_mode = Octra_core.Rule_graph.Prior) ~table_mode store ~circle_id =
   let open Lwt.Syntax in
   Circle_view_capacity.with_slot descriptor_capacity
     ~busy:(fun () -> Lwt.return (Error (Rpc.err 107 "circle program reader is busy; retry" None)))
     (fun () ->
       let* described =
         Octra_circle_runtime.Circle_program.describe
+          ?origin
           ?snapshot
           ~inspect_mode:Octra_core.Rule_graph.Active
           ~table_mode ~float_mode store circle_id in
@@ -234,7 +241,7 @@ let info_auth_params store params =
     (fun _circle_id info ->
       ok (Octra_core.Circles.yojson_of_circle_info info))
 
-let program_descriptor_auth_params ?snapshot ?(float_mode = Octra_core.Rule_graph.Prior) ~table_mode store params =
+let program_descriptor_auth_params ?origin ?snapshot ?(float_mode = Octra_core.Rule_graph.Prior) ~table_mode store params =
   with_snapshot ?snapshot store (fun snapshot ->
     with_scope_auth
       ~snapshot
@@ -243,7 +250,7 @@ let program_descriptor_auth_params ?snapshot ?(float_mode = Octra_core.Rule_grap
       ~gate:Circle_auth.Private_owner
       ~op:"octra_circle_program_info"
       (fun circle_id _info ->
-        program_descriptor ~snapshot ~float_mode ~table_mode store ~circle_id))
+        program_descriptor ?origin ~snapshot ~float_mode ~table_mode store ~circle_id))
 
 let with_owner_subject_auth ?snapshot store params ~field ~op f =
   match Rpc.require_string params 0 "circle_id", Rpc.require_string params 1 field with
@@ -364,7 +371,7 @@ let with_object_member_auth ?snapshot store params f =
         ~subject:(Circle_view.object_member_subject req)
         (fun _ -> f req.circle_id req.object_ref req.member_ref)
 
-let program_info_public ?snapshot ?(float_mode = Octra_core.Rule_graph.Prior) ~table_mode store ~circle_id =
+let program_info_public ?origin ?snapshot ?(float_mode = Octra_core.Rule_graph.Prior) ~table_mode store ~circle_id =
   let open Lwt.Syntax in
   let* info_opt = Octra_core.Store_irmin.get_circle_info ?snapshot store circle_id in
   match info_opt with
@@ -374,12 +381,12 @@ let program_info_public ?snapshot ?(float_mode = Octra_core.Rule_graph.Prior) ~t
     if Circle_auth.private_view_required info then
       Lwt.return (Error (Rpc.err (-32000) "authenticated circle program info required" None))
     else
-      program_descriptor ?snapshot ~float_mode ~table_mode store ~circle_id
+      program_descriptor ?origin ?snapshot ~float_mode ~table_mode store ~circle_id
 
-let program_info_public_params ?snapshot ?(float_mode = Octra_core.Rule_graph.Prior) ~table_mode store params =
+let program_info_public_params ?origin ?snapshot ?(float_mode = Octra_core.Rule_graph.Prior) ~table_mode store params =
   with_snapshot ?snapshot store (fun snapshot ->
     circle_id_param params (fun circle_id ->
-      program_info_public ~snapshot ~float_mode ~table_mode store ~circle_id))
+      program_info_public ?origin ~snapshot ~float_mode ~table_mode store ~circle_id))
 
 let program_value ?snapshot store (info : Octra_core.Circles.circle_info) =
   let open Lwt.Syntax in
@@ -427,17 +434,18 @@ let program_rpc ~authenticated ~describe ~profile store params =
     else
       match profile ~epoch:(Int64.to_int snapshot.epoch_id + 1) with
       | Error error -> err_lwt error
-      | Ok profile ->
+      | Ok (profile, origin) ->
         if describe then
           let read = if authenticated then program_descriptor_auth_params
             else program_info_public_params in
-          read ~snapshot ~float_mode:profile.Octra_vm.Contract_rpc.wasm_float
-            ~table_mode:profile.Octra_vm.Contract_rpc.proof_key store params
+          read ?origin ~snapshot ~float_mode:profile.Octra_vm.Program_rpc.wasm_float
+            ~table_mode:profile.Octra_vm.Program_rpc.proof_key store params
         else
           let read = if authenticated then program_auth_params else program_params in
           read ~snapshot store params)
 
 let view_call
+    ?origin
     ?snapshot
     ?(trusted=[])
     store
@@ -450,9 +458,9 @@ let view_call
     ~caller_addr
     ~include_storage =
   let open Lwt.Syntax in
-  let* response = Octra_vm.Contract_rpc.run_view ~stop (fun () ->
+  let* response = Octra_vm.Program_rpc.run_view ~stop (fun () ->
   Circle_view_capacity.with_slot
-    ~timeout:(Octra_vm.Contract_rpc.view_seconds, fun () ->
+    ~timeout:(Octra_vm.Program_rpc.view_seconds, fun () ->
       Lwt.return (Error (Rpc.err (-32005) "circle view time limit exceeded" None)))
     ~stop
     view_capacity
@@ -463,12 +471,13 @@ let view_call
       let open Lwt.Syntax in
       let* result =
         Octra_circle_runtime.Circle_exec.execute_view_call
+          ?origin
           ?snapshot
           ~inspect_mode:Octra_core.Rule_graph.Active
           ~running
           ~trusted
           ~ctx:view_ctx
-          ~limit:Octra_vm.Contract_rpc.view_circle_effort_limit
+          ~limit:Octra_vm.Program_rpc.view_circle_effort_limit
           store
           circle_id
           method_name
@@ -495,6 +504,7 @@ let view_call
   | Error error -> Lwt.return_error error
 
 let view_call_public
+    ?origin
     ?snapshot
     ?(trusted=[])
     store
@@ -515,6 +525,7 @@ let view_call_public
       Lwt.return (Error (Rpc.err (-32000) "authenticated circle view required" None))
     else
       view_call
+        ?origin
         ?snapshot
         ~running ~stop
         ~trusted
@@ -526,12 +537,13 @@ let view_call_public
         ~caller_addr
         ~include_storage:false
 
-let view_call_public_params ?snapshot ?(trusted=[]) store params ~view_ctx ~running ~stop =
+let view_call_public_params ?origin ?snapshot ?(trusted=[]) store params ~view_ctx ~running ~stop =
   match Circle_view.view_call_params params with
   | Error e ->
     err_lwt e
   | Ok call ->
     view_call_public
+      ?origin
       ?snapshot
       ~running ~stop
       ~trusted
@@ -542,7 +554,7 @@ let view_call_public_params ?snapshot ?(trusted=[]) store params ~view_ctx ~runn
       ~call_params:call.call_params
       ~caller_addr:"oct00000000000000000000000000000000000000000000"
 
-let view_call_auth ?snapshot ?(trusted=[]) store params ~view_ctx ~running ~stop =
+let view_call_auth ?origin ?snapshot ?(trusted=[]) store params ~view_ctx ~running ~stop =
   match Circle_view.view_call_params params with
   | Error e ->
     err_lwt e
@@ -571,6 +583,7 @@ let view_call_auth ?snapshot ?(trusted=[]) store params ~view_ctx ~running ~stop
           ~include_storage)
         (fun caller_addr ->
           view_call
+            ?origin
             ?snapshot
             ~running ~stop
             ~trusted
@@ -593,12 +606,12 @@ let view_rpc ~authenticated ~trusted ~profile ~store ~ledger params =
     else
       match profile ~epoch:(Int64.to_int snapshot.epoch_id + 1) with
       | Error error -> err_lwt error
-      | Ok profile ->
-        let running, stop = Octra_vm.Contract_rpc.view_clock () in
-        let view_ctx = Octra_vm.Contract_rpc.make_view_ctx ~snapshot ~running
+      | Ok (profile, origin) ->
+        let running, stop = Octra_vm.Program_rpc.view_clock () in
+        let view_ctx = Octra_vm.Program_rpc.make_view_ctx ~snapshot ~running
           ~trusted ~profile ~store ~ledger ~get_fhe_pubkey:(fun _ -> None) () in
         let read = if authenticated then view_call_auth else view_call_public_params in
-        read ~snapshot ~trusted store params ~view_ctx ~running ~stop
+        read ?origin ~snapshot ~trusted store params ~view_ctx ~running ~stop
 
 let object_read ?snapshot store ~circle_id ~object_ref ~load ~view =
   let open Lwt.Syntax in
@@ -1685,10 +1698,10 @@ let ingress_packet_auth store params =
       (fun store ~circle_id intent_id ->
         ingress_packet ~snapshot store ~circle_id ~intent_id))
 
-let dispatch
+let dispatch ?info
     (adapters : (Yojson.Safe.t -> 'ctx -> rpc_result Lwt.t) dispatch_adapters) =
   Rpc_dispatch.circle_routes Rpc_dispatch.{
-    circle_info = adapters.store_read info_public_params;
+    circle_info = Option.value info ~default:(adapters.store_read info_public_params);
     circle_info_auth = adapters.store_read info_auth_params;
     circle_program_info = adapters.program_read
       (program_rpc ~authenticated:false ~describe:true);

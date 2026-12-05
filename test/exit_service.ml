@@ -51,7 +51,7 @@ let actor (node : t) = Actor.create Actor.{
       ~address:owner.address ~pubkey:node.identity.pubkey
       (Ok Status.{
         head_epoch = node.head; state_root = node.view.root; chain_id; config_hash = "";
-        head_proposal_id = None;
+        head_proposal_id = None; recent = [];
         entry = bond_entry node.view; duty = None; sets = (None, None);
       });
   });
@@ -147,11 +147,11 @@ let enrollment node =
   let pubkey = Base64.encode_exn owner.public in
   let snapshot = Status.{
     head_epoch = node.head; state_root = node.view.root; chain_id; config_hash = "";
-    head_proposal_id = None;
+    head_proposal_id = None; recent = [];
     duty = Some Octra_core.Set_fold.{ marked = []; pulse = None };
     entry = bond_entry node.view; sets = Some (set_value node.head), None;
   } in
-  let* result = Status.validator_enrollment ~snapshot:(Ok snapshot)
+  let* result = Status.validator_enrollment ~rules:(Some rules) ~snapshot:(Ok snapshot)
     ~validator_address:owner.address ~validator_pubkey:pubkey in
   match result with
   | Ok (`Assoc fields) ->
@@ -204,14 +204,14 @@ let saved node tx =
 
 let admit node =
   let runtime = Rest.{
-    proof_mode = (fun () -> Octra_core.Rule_graph.Prior);
-    compute_mode = (fun () -> Octra_core.Rule_graph.Prior);
-    settle_mode = (fun () -> Octra_core.Rule_graph.Prior);
-    marks_mode = (fun () -> Octra_core.Rule_graph.Prior);
+    proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
+    pin_duty = Test_workspace.no_duty_read;
+    check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
     signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
     swarm_ref = ref None;
-    duty_head = (fun () -> Some (Int64.of_int node.head,
-      Octra_core.Rule_graph.ready_exec_at ~chain_id ~epoch:(node.head + 1)));
+    reward_state = (fun () -> Ok None);
+    duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (Int64.of_int node.head,
+      Octra_core.Rule_graph.ready_exec_at ~chain_id ~epoch:(node.head + 1)); marks = false});
     preverify_admit = (fun tx ->
       expect "exit path needs no heavy preverification"
         (tx.T.op_type = T.ValidatorBond || tx.op_type = T.ValidatorExit || tx.op_type = T.ValidatorWithdraw);
@@ -238,6 +238,8 @@ let submit node params =
   Lwt.return result
 
 let routes = [
+  "octra_runtimeVersion", (fun _ node -> Lwt.return_ok (`Assoc ["chain_id", `String chain_id;
+    "profile_epoch", `Int node.head; "tx_signing", `Assoc ["mode", `String "historical"; "domain", `String ""]]));
   "octra_validatorEnrollment", (fun _ node -> enrollment node);
   "node_status", (fun _ node -> Lwt.return_ok (`Assoc [
     "head_epoch", `Int node.head; "state_root", `String node.view.root;

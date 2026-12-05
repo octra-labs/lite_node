@@ -1,0 +1,3 @@
+(test
+ (name archival_read)
+ (libraries octra_node_runtime octra_core pvac_ffi cohttp-lwt-unix uri yojson base64 digestif lwt.unix bos fpath))

@@ -1,8 +1,8 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-module Contract = Octra_vm.Contract
-module ContractVM = Octra_vm.Contract_vm
+module Program = Octra_vm.Program
+module ProgramVM = Octra_vm.Program_vm
 module Call_plan = Octra_vm.Call_plan
 module Bytecode = Octra_vm.Bytecode
 module Receipt_view = Octra_vm.Receipt_view
@@ -17,9 +17,9 @@ let expect label cond =
   if not cond then fail label
 
 let receipt ?(success = true) ?error () =
-  Contract.{
+  Program.{
     success;
-    return_value = Some (ContractVM.VString "ok");
+    return_value = Some (ProgramVM.VString "ok");
     effort_used = 7;
     events = [];
     error;
@@ -55,7 +55,7 @@ let deps ~state ~pending ~call ~deploy =
   }
 
 let default_deploy ~ctx:_ ~depth:_ ~limit:_ ~params:_ ~deployer:_ ~bytecode_raw:_ ~nonce:_ =
-  Ok { ContractVM.spawned_addr = "octSpawn"; effort_used = 1; events = [] }
+  Ok { ProgramVM.spawned_addr = "octSpawn"; effort_used = 1; events = [] }
 
 let default_call ~ctx:_ ~depth:_ ~limit:_ ~target:_ ~method_name:_ ~params:_ ~caller:_ ~amount:_ =
   receipt ()
@@ -68,8 +68,8 @@ let test_call_success_keeps_effects () =
     incr pending;
     receipt ()
   in
-  let ctx = Shell.make_contract_ctx (deps ~state ~pending ~call ~deploy:default_deploy) in
-  let result = ctx.call_contract "caller" "target" "method" [] {depth = 1; limit = None; memory = ctx.fhe_memory; bytes = None} in
+  let ctx = Shell.make_program_ctx (deps ~state ~pending ~call ~deploy:default_deploy) in
+  let result = ctx.call_contract "caller" "target" "method" [] {site = None; depth = 1; limit = None; memory = ctx.fhe_memory; bytes = None} in
   expect "call success" (Result.is_ok result);
   expect "state kept" (!state = 1);
   expect "pending kept" (!pending = 1)
@@ -82,8 +82,8 @@ let test_call_restore () =
     incr pending;
     receipt ~success:false ~error:"boom" ()
   in
-  let ctx = Shell.make_contract_ctx (deps ~state ~pending ~call ~deploy:default_deploy) in
-  let result = ctx.call_contract "caller" "target" "method" [] {depth = 1; limit = None; memory = ctx.fhe_memory; bytes = None} in
+  let ctx = Shell.make_program_ctx (deps ~state ~pending ~call ~deploy:default_deploy) in
+  let result = ctx.call_contract "caller" "target" "method" [] {site = None; depth = 1; limit = None; memory = ctx.fhe_memory; bytes = None} in
   expect "call failure" (Result.is_error result);
   expect "state restored" (!state = 0);
   expect "pending restored" (!pending = 0)
@@ -96,8 +96,8 @@ let test_deploy_restore () =
     incr pending;
     Error "bad deploy"
   in
-  let ctx = Shell.make_contract_ctx (deps ~state ~pending ~call:default_call ~deploy) in
-  let result = ctx.deploy_contract "deployer" "bytecode" 1 {depth = 1; limit = None; memory = ctx.fhe_memory; bytes = None} [] in
+  let ctx = Shell.make_program_ctx (deps ~state ~pending ~call:default_call ~deploy) in
+  let result = ctx.deploy_contract "deployer" "bytecode" 1 {site = None; depth = 1; limit = None; memory = ctx.fhe_memory; bytes = None} [] in
   expect "deploy failure" (Result.is_error result);
   expect "state restored" (!state = 0);
   expect "pending restored" (!pending = 0)
@@ -105,7 +105,7 @@ let test_deploy_restore () =
 let test_shared_memory () =
   let module Memory = Octra_vm.Fhe_memory in
   let owner = Memory.create () in
-  let spend (ctx : ContractVM.exec_ctx) =
+  let spend (ctx : ProgramVM.exec_ctx) =
     expect "nested proof policy lost" (ctx.proof_exec = Octra_core.Rule_graph.Active);
     match ctx.fhe_memory with
     | None -> fail "nested operation lost memory budget"
@@ -124,10 +124,10 @@ let test_shared_memory () =
     incr state;
     incr pending;
     Error "refused" in
-  let ctx = Shell.make_contract_ctx
+  let ctx = Shell.make_program_ctx
     {(deps ~state ~pending ~call ~deploy) with fhe_work = Octra_core.Rule_graph.Active;
       proof_exec = Octra_core.Rule_graph.Active} in
-  let scope = ContractVM.{depth = 1; limit = Some 1000; memory = Some owner; bytes = None} in
+  let scope = ProgramVM.{site = None; depth = 1; limit = Some 1000; memory = Some owner; bytes = None} in
   expect "nested call unexpectedly succeeded"
     (Result.is_error (ctx.call_contract "caller" "target" "method" [] scope));
   expect "failed call refunded reservation" (Z.equal (Memory.used owner) Z.one);
@@ -141,7 +141,7 @@ let test_shared_bytes () =
   let rules = Option.get (Bytes.limits ~key_bytes:16 ~value_bytes:32
     ~copy_bytes:64 ~write_bytes:64 ~alloc_bytes:1024 ~unit_bytes:32) in
   let owner = Bytes.create rules in
-  let spend (ctx : ContractVM.exec_ctx) =
+  let spend (ctx : ProgramVM.exec_ctx) =
     match ctx.byte_work with
     | None -> fail "nested byte budget missing"
     | Some budget ->
@@ -161,8 +161,8 @@ let test_shared_bytes () =
     incr state;
     incr pending;
     Error "refused" in
-  let ctx = Shell.make_contract_ctx (deps ~state ~pending ~call ~deploy) in
-  let scope = ContractVM.{depth = 1; limit = Some 1000; memory = None; bytes = Some owner} in
+  let ctx = Shell.make_program_ctx (deps ~state ~pending ~call ~deploy) in
+  let scope = ProgramVM.{site = None; depth = 1; limit = Some 1000; memory = None; bytes = Some owner} in
   expect "nested call accepted"
     (Result.is_error (ctx.call_contract "caller" "target" "method" [] scope));
   expect "call refunded bytes" (Bytes.remaining owner = 62);
@@ -177,7 +177,7 @@ let test_transfer_and_context_fields () =
   let state = ref 0 in
   let pending = ref 0 in
   let ctx =
-    Shell.make_contract_ctx
+    Shell.make_program_ctx
       (deps ~state ~pending ~call:default_call ~deploy:default_deploy)
   in
   expect "balance" (ctx.get_balance "addr" = Z.zero);
@@ -199,7 +199,7 @@ let direct_tx ?(method_name = Some "predict") ?(params = Some "[]") ?(amount = Z
     signature = "";
     encrypted_data = method_name;
     message = params;
-    op_type = Transaction.ContractCall;
+    op_type = Transaction.LegacyCall;
   }
 
 let test_direct_exec_success () =
@@ -345,7 +345,7 @@ let run_direct_call_case ?(method_name = Some "predict") events =
     (Shell.run_direct_call
        {
          with_debited_fee = (fun _ f -> push "debit"; f ());
-         make_ctx = (fun _ -> ContractVM.default_ctx);
+         make_ctx = (fun _ -> ProgramVM.default_ctx);
          balance = (fun _ -> Z.of_int 10);
          apply_value_effect = (fun _ -> push "apply");
          log_failed = (fun _ _ _ _ -> push "failed");
@@ -422,7 +422,7 @@ let call_runtime events =
       push ("reject:" ^ r.Call_plan.deploy_error_type);
       Lwt.return_unit);
     with_debited_fee = (fun _ f -> push "debit"; f ());
-    make_ctx = (fun _ -> ContractVM.default_ctx);
+    make_ctx = (fun _ -> ProgramVM.default_ctx);
     balance = (fun _ -> Z.of_int 100);
     apply_value_effect = (fun _ -> push "apply");
     log_failed = (fun _ _ method_name error ->
@@ -464,7 +464,7 @@ let run_circle_call_case ?(commit = Ok ()) ?(method_name = Some "inc") events =
                  "ok:%s:%s:%d"
                  meta.Receipt_view.scope
                  call.Call_plan.method_name
-                 result.Circle_exec.receipt.Contract.effort_used)))
+                 result.Circle_exec.receipt.Program.effort_used)))
        tx)
 
 let test_circle_call_success () =
@@ -517,7 +517,7 @@ let run_program_call_case ?(method_name = Some "predict") events =
                  "ok:%s:%s:%d"
                  meta.Receipt_view.scope
                  call.Call_plan.method_name
-                 result.Contract.effort_used)))
+                 result.Program.effort_used)))
        tx)
 
 let test_program_call_success () =
@@ -548,8 +548,8 @@ let test_program_call_reject () =
 let run_deploy_case ?balance ?(bytecode = true) ?(success = true) events =
   let deployer = "octA" in
   let nonce = 7 in
-  let raw = Bytecode.encode [|ContractVM.STOP|] in
-  let target = Contract.addr_from_code raw deployer nonce in
+  let raw = Bytecode.encode [|ProgramVM.STOP|] in
+  let target = Program.addr_from_code raw deployer nonce in
   let bytecode_b64_opt =
     if bytecode then Some (Base64.encode_string raw) else None
   in
@@ -581,12 +581,12 @@ let run_deploy_case ?balance ?(bytecode = true) ?(success = true) events =
               (List.length params)
               (Array.length bytecode));
          Lwt.return {
-           Shell.contract_addr = Contract.addr_from_code bytecode_raw deployer nonce;
+           Shell.program_addr = Program.addr_from_code bytecode_raw deployer nonce;
            receipt = receipt ~success ?error:(if success then None else Some "ctor") ();
          })
        ~ensure_account:(fun addr -> push ("ensure:" ^ addr)))
 
-let test_contract_deploy_fee_reject () =
+let test_legacy_deploy_fee_reject () =
   let events = ref [] in
   run_deploy_case events;
   expect "deploy fee reject" (List.rev !events = ["reject:sender_not_found"])
@@ -598,7 +598,7 @@ let test_deploy_bytecode () =
     "deploy missing bytecode"
     (List.rev !events = ["debit"; "reject:missing_bytecode"])
 
-let test_contract_deploy_success () =
+let test_legacy_deploy_success () =
   let events = ref [] in
   run_deploy_case ~balance:(Z.of_int 9) events;
   match List.rev !events with
@@ -637,12 +637,12 @@ let multi_deps ?(success = true) ?(throw = false) events =
   in
   Shell.make_multi_exec_deps
     (call_runtime events)
-    ~execute_call:(fun ~ctx:_ ~limit:_ ~target:_ ~method_name ~params:_
-        ~caller:_ ~amount:_ ->
+    ~route:(fun ~ctx:_ _ -> Ok (fun ~limit:_ ~method_name ~params:_ ~caller:_ ~amount:_ ->
       push ("exec:" ^ method_name);
       if throw then failwith "boom";
       let error = if success then None else Some "boom" in
-      Lwt.return (receipt ~success ?error ()))
+      Lwt.return (receipt ~success ?error ())))
+    ~limit:(fun _ -> 1_000_000)
     ~save_receipt_raw:(fun ~tx_hash:_ ~json:_ -> push "save")
     ~log_success:(fun ~calls ~effort ->
       push (Printf.sprintf "ok:%d:%d" calls effort))
@@ -716,9 +716,9 @@ let test_multi_resource () =
   List.iter (fun error ->
     let events = ref [] in
     let deps = multi_deps events in
-    let deps = { deps with Shell.execute_call =
-      (fun ~ctx:_ ~limit:_ ~target:_ ~method_name:_ ~params:_ ~caller:_ ~amount:_ ->
-        raise error) } in
+    let deps = { deps with Shell.route =
+      (fun ~ctx:_ _ -> Ok (fun ~limit:_ ~method_name:_ ~params:_ ~caller:_ ~amount:_ ->
+        raise error)) } in
     let raised = try
       Lwt_main.run (Shell.run_multi_exec deps ~max_calls:4 ~epoch:9
         ~tx_hash:"tx" ~from_addr:"sender" ~message:(Some (multi_message ()))
@@ -734,6 +734,48 @@ let test_multi_resource () =
     [Stack_overflow; Out_of_memory; Lwt.Canceled; Octra_core.Exec_resource.Unavailable Host;
      Circle_exec.Execution_unavailable "host unavailable"]
 
+let tree_hash = Octra_core.Store_irmin.Store.Contents.hash "store"
+
+let local_faults = [Octra_vm.Tx_effects.Commit_failed "journal"; Octra_node_runtime.Consensus_vm_transition.Policy_unavailable "rules";
+  Unix.Unix_error (Unix.EIO, "pread", "store"); Sys_error "disk"; Irmin.Closed; Irmin_pack.RO_not_allowed;
+  Irmin_pack_unix.Errors.Pack_error `Decoding_error; Irmin_pack_unix.Pack_store.Invalid_read "pack";
+  Irmin_pack_unix.Pack_store.Dangling_hash; Octra_core.Store_irmin.Irmin_write_failed "write";
+  Octra_core.Store_irmin.Irmin_remove_failed "remove"; Octra_core.Store_irmin.Store.Tree.Dangling_hash {context = "tree"; hash = tree_hash};
+  Octra_core.Store_irmin.Store.Tree.Pruned_hash {context = "tree"; hash = tree_hash}]
+
+let test_local_faults () =
+  let module Fault = Octra_node_runtime.Local_fault in
+  let resource = [Stack_overflow; Out_of_memory; Lwt.Canceled; Octra_core.Exec_resource.Unavailable Host;
+    Circle_exec.Execution_unavailable "host"] in
+  let refused = [Failure "boom"; Invalid_argument "arg"; Not_found; Yojson.Json_error "json"; Octra_vm.Direct_exec.Receipt_mismatch "tx"] in
+  let listed = List.map (fun error -> error, true) (resource @ local_faults) @ List.map (fun error -> error, false) refused in
+  List.iter (fun (error, local) ->
+    expect ("local fault list differs error = " ^ Printexc.to_string error) (Fault.mem error = local)) listed;
+  List.iter (fun error ->
+    let name = Printexc.to_string error in
+    let tx = direct_tx () in
+    let spec = Shell.direct_exec_spec_of_tx ~domain:Receipt_view.Program_call ~reject_domain:Call_plan.Program_exec
+      ~balance:Z.zero tx in
+    let charged = ref false and saved = ref false in
+    let direct = match Lwt_main.run (Shell.run_direct_exec spec ~fee:tx.ou ~target:tx.to_
+        ~apply_value_effect:ignore ~log_failed:(fun _ _ _ _ -> ())
+        ~reject_after_fee:(fun _ _ _ -> charged := true; Lwt.return_unit)
+        ~reject:(fun _ -> charged := true; Lwt.return_unit)
+        ~exec:(fun _ -> Lwt.fail error) ~receipt:(fun value -> value)
+        ~save:(fun _ _ -> saved := true) ~ok:(fun _ _ _ -> Lwt.return_unit)) with
+      | () -> false
+      | exception actual -> actual = error in
+    expect ("local fault charged a direct call error = " ^ name) (direct && not !charged && not !saved);
+    let events = ref [] in
+    let deps = { (multi_deps events) with Shell.route =
+      (fun ~ctx:_ _ -> Ok (fun ~limit:_ ~method_name:_ ~params:_ ~caller:_ ~amount:_ -> raise error)) } in
+    let multi = match Lwt_main.run (Shell.run_multi_exec deps ~max_calls:4 ~epoch:9 ~tx_hash:"tx" ~from_addr:"sender"
+        ~message:(Some (multi_message ())) ~fee:(Z.of_int 10)) with
+      | () -> false
+      | exception actual -> actual = error in
+    expect ("local fault charged a multi call error = " ^ name) (multi && List.rev !events = ["debit"; "apply"]))
+    local_faults
+
 let test_multi_suspend () =
   List.iter (fun error ->
     let events = ref [] in
@@ -746,12 +788,11 @@ let test_multi_suspend () =
       balance = (fun _ ->
         if !resumed then raise error;
         Z.of_int 100);
-      execute_call = (fun ~ctx:_ ~limit:_ ~target:_ ~method_name:_ ~params:_
-          ~caller:_ ~amount:_ ->
+      route = (fun ~ctx:_ _ -> Ok (fun ~limit:_ ~method_name:_ ~params:_ ~caller:_ ~amount:_ ->
         incr pending;
         Lwt.bind (Lwt.pause ()) (fun () ->
           resumed := true;
-          Lwt.return (receipt ())));
+          Lwt.return (receipt ()))));
     } in
     let message = match Yojson.Safe.from_string (multi_message ()) with
       | `List [call] -> Yojson.Safe.to_string (`List [call; call])
@@ -786,14 +827,14 @@ let vm_tx_deps events =
     proof_mode = Octra_core.Rule_graph.Prior;
     math = false;
     deploy_balance = (fun _ -> Some (Z.of_int 9));
-    deploy_and_save = (fun _ ~admitted:_ ~params ~bytecode ~bytecode_raw ->
+    deploy_and_save = (fun _ ~spent:_ ~admitted:_ ~params ~bytecode ~bytecode_raw ->
       push
         (Printf.sprintf
            "deploy_dispatch:%d:%d:%d"
            (List.length params)
            (Array.length bytecode)
            (String.length bytecode_raw));
-      Lwt.return { contract_addr = "octDeploy"; receipt = receipt () });
+      Lwt.return { program_addr = "octDeploy"; receipt = receipt () });
     program_prepare = (fun _ -> Lwt.return_error "not expected");
     program_record = (fun _ _ -> Ok ());
     ensure_account = (fun addr -> push ("ensure:" ^ addr));
@@ -814,10 +855,10 @@ let vm_tx_deps events =
       push ("program_save:" ^ call.Call_plan.method_name));
     program_log_ok = (fun _ _ call _ ->
       push ("program_ok:" ^ call.Call_plan.method_name));
-    multi_execute_call = (fun ~ctx:_ ~limit:_ ~target:_ ~method_name
-        ~params:_ ~caller:_ ~amount:_ ->
+    multi_route = (fun ~ctx:_ _ -> Ok (fun ~limit:_ ~method_name ~params:_ ~caller:_ ~amount:_ ->
       push ("multi_exec:" ^ method_name);
-      Lwt.return (receipt ()));
+      Lwt.return (receipt ())));
+    rate = Octra_core.Resource_lanes.Declared;
     save_receipt_raw = (fun ~tx_hash:_ ~json:_ -> push "multi_save");
     reject_malformed = (fun reason ->
       push ("malformed:" ^ reason);
@@ -989,7 +1030,7 @@ let test_live_call_runtime_builder () =
                nonce);
           Ok ());
         tx;
-        make_ctx = (fun _ -> ContractVM.default_ctx);
+        make_ctx = (fun _ -> ProgramVM.default_ctx);
         balance = (fun _ -> Z.of_int 10);
         apply_value_effect = (fun _ -> push "apply");
         discard_effects = (fun () -> push "discard");
@@ -1032,11 +1073,11 @@ let test_live_call_runtime_builder () =
 let test_save_receipt () =
   let saved = ref None in
   let deps : Shell.receipt_deps = {
-    save = (fun ~tx_hash ~contract_addr ~method_name ~success ~effort_used
+    save = (fun ~tx_hash ~program_addr ~method_name ~success ~effort_used
         ~events_json ~error ~epoch_id ->
       saved :=
         Some
-          (tx_hash, contract_addr, method_name, success, effort_used,
+          (tx_hash, program_addr, method_name, success, effort_used,
            events_json, error, epoch_id));
     epoch = (fun () -> 77);
   } in
@@ -1044,7 +1085,7 @@ let test_save_receipt () =
     deps
     ~program:true
     ~tx_hash:"tx"
-    ~contract_addr:"octProgram"
+    ~program_addr:"octProgram"
     ~method_name:"run"
     (receipt ~success:false ~error:"bad" ());
   match !saved with
@@ -1054,7 +1095,7 @@ let test_save_receipt () =
 let test_call_types () =
   let module T = Octra_vm.Program_type_flow in
   let module V = Octra_vm.Receipt_view in
-  let module VM = ContractVM in
+  let module VM = ProgramVM in
   List.iter (fun (kind, value) ->
     expect "nested argument type changed"
       (Octra_vm.Program_input.parse [kind] [V.nested_call_arg_json ~typed:true value]
@@ -1114,15 +1155,16 @@ let () =
   test_circle_call_commit_failure ();
   test_program_call_success ();
   test_program_call_reject ();
-  test_contract_deploy_fee_reject ();
+  test_legacy_deploy_fee_reject ();
   test_deploy_bytecode ();
-  test_contract_deploy_success ();
+  test_legacy_deploy_success ();
   test_deploy_constructor ();
   test_multi_exec_missing_payload ();
   test_multi_exec_success ();
   test_multi_exec_failed_receipt ();
   test_multi_exec_exception ();
   test_multi_resource ();
+  test_local_faults ();
   test_run_vm_tx_program_exec ();
   test_run_vm_tx_invalid_op ();
   test_max_multi_exec_calls ();

@@ -1,7 +1,7 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-open Octra_vm.Contract_vm
+open Octra_vm.Program_vm
 
 module Policy = Octra_core.Circle_object_policy
 module Binding = Octra_core.Circle_object_binding

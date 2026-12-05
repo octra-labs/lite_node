@@ -32,11 +32,13 @@ let same_file left right =
 let unchanged owner =
   try same_file owner.stamp (Unix.stat owner.program) with _ -> false
 
+let matches owner ~memory = owner.memory = memory && unchanged owner
+
 let rec proof_request = function
   | P.Math request | P.Proof_key request -> proof_request request
   | P.Ping | P.Circle_cell {proof_kind = P.Circle_none; _} -> false
-  | P.Groth16 _ | P.Encrypt _ | P.Claim _ | P.Key_switch_claim _ | P.Stored_key_claim _
-  | P.Historical_migration_claim _ | P.Range _ | P.Zero _ | P.Range_bound _ | P.Circle_cell _ -> true
+  | P.Groth16 _ | P.Owner_switch _ | P.Encrypt _ | P.Claim _ | P.Key_switch_claim _ | P.Stored_key_claim _
+  | P.Historical_migration_claim _ | P.Range _ | P.Zero _ | P.Range_keyed _ | P.Circle_cell _ -> true
 
 let waiting_result ?(retiring = false) phase ~control ~now ~deadline = match phase with
   | W.Lent _ | W.Rechecking _ -> None
@@ -232,35 +234,60 @@ let recover owner ticket result = locked owner (fun () ->
     owner.recovered <- Some (ticket, result))
 
 let shared_lock = Mutex.create ()
-let shared_owner = ref None
+let shared_slots = ref []
 
-let current program =
+let registry action =
   Mutex.lock shared_lock;
-  Fun.protect ~finally:(fun () -> Mutex.unlock shared_lock) (fun () ->
-    match !shared_owner with Some owner when owner.program = program -> Some owner | _ -> None)
+  Fun.protect ~finally:(fun () -> Mutex.unlock shared_lock) action
 
-let footprint () =
-  Mutex.lock shared_lock;
-  Fun.protect ~finally:(fun () -> Mutex.unlock shared_lock) (fun () ->
-    match !shared_owner with
-    | Some owner when phase owner <> W.Closed -> reserve_mb
-    | _ -> 0)
+let members program = registry (fun () ->
+  List.filter_map (fun (owner, _) -> if owner.program = program then Some owner else None) !shared_slots)
 
-let processes () =
-  Mutex.lock shared_lock;
-  Fun.protect ~finally:(fun () -> Mutex.unlock shared_lock) (fun () ->
-    match !shared_owner with Some owner -> Option.to_list (stats owner).parent | None -> [])
+let current program = List.nth_opt (members program) 0
 
-let shared ~memory program =
-  Mutex.lock shared_lock;
-  Fun.protect ~finally:(fun () -> Mutex.unlock shared_lock) (fun () ->
-    match !shared_owner with
-    | Some owner when owner.program = program && owner.memory = memory -> Some owner
-    | Some _ -> None
-    | None ->
-      try
-        let owner = create ~memory program in
-        shared_owner := Some owner;
-        at_exit (fun () -> stop owner);
-        Some owner
-      with _ -> None)
+let slot_memory ~workers memory = memory - (workers - 1) * reserve_mb
+
+let with_slot ~memory program action =
+  let picked = registry (fun () ->
+    let slot_limit = slot_memory ~workers:(List.length !shared_slots) memory in
+    let usable (owner, held) =
+      owner.program = program && not (Atomic.get held) && matches owner ~memory:slot_limit in
+    let free = List.filter usable !shared_slots in
+    let first select = List.find_opt (fun (owner, _) -> select (phase owner)) free in
+    let choice = match first (function W.Ready _ -> true | _ -> false) with
+      | Some _ as ready -> ready
+      | None -> first (function W.Dormant _ -> true | _ -> false) in
+    Option.map (fun (owner, held) -> Atomic.set held true; owner, held, slot_limit) choice) in
+  match picked with
+  | None -> None
+  | Some (owner, held, limit) ->
+    Some (Fun.protect ~finally:(fun () -> Atomic.set held false) (fun () -> action owner limit))
+
+let footprint () = registry (fun () ->
+  List.fold_left (fun sum (owner, _) -> if phase owner = W.Closed then sum else sum + reserve_mb) 0 !shared_slots)
+
+let processes () = registry (fun () -> List.filter_map (fun (owner, _) -> (stats owner).parent) !shared_slots)
+
+let shared ?(workers = 1) ~memory program = registry (fun () ->
+  let limit = slot_memory ~workers memory in
+  if workers < 1 || workers > 8 || limit < min_memory_mb then None
+  else match !shared_slots with
+  | (owner, _) :: _ when List.length !shared_slots = workers && owner.program = program
+      && matches owner ~memory:limit -> Some owner
+  | _ :: _ -> None
+  | [] ->
+    let created = ref [] in
+    let stop_all () =
+      List.iter (fun (owner, _) -> request_stop owner) !created;
+      List.iter (fun (owner, _) -> stop owner) !created in
+    try
+      for _ = 1 to workers do
+        let held = Atomic.make false in
+        let owner = create ~memory:limit program in
+        created := (owner, held) :: !created
+      done;
+      let slots = List.rev !created in
+      at_exit stop_all;
+      shared_slots := slots;
+      Some (fst (List.hd slots))
+    with error -> stop_all (); match error with Out_of_memory -> raise error | _ -> None)

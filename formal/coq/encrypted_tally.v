@@ -93,3 +93,79 @@ Print Assumptions total_correct.
 Print Assumptions count_correct.
 Print Assumptions failure_unchanged.
 Print Assumptions resumes.
+
+Module FundedBatch.
+Record payment := Pay { principal : Z; fee : Z }.
+Record book := Book { public : Z; private : Z; remaining : Z }.
+
+Definition burnt row := (fee row + 4) / 5.
+
+Fixpoint apply rows slots s :=
+  match rows, slots with
+  | row :: more, S n =>
+    apply more n (Book (public s - principal row - fee row + (fee row - burnt row))
+      (private s + principal row) (remaining s + burnt row))
+  | _, _ => s
+  end.
+
+Definition sumf (f : payment -> Z) rows := fold_right (fun row n => f row + n) 0 rows.
+
+Theorem funded_prefix : forall rows slots s,
+  let t := apply rows slots s in
+  let paid := firstn slots rows in
+  public t + private t + remaining t = public s + private s + remaining s /\
+  private t = private s + sumf principal paid /\
+  remaining t = remaining s + sumf burnt paid /\
+  public t + private t = public s + private s - sumf burnt paid.
+Proof.
+  induction rows as [|row more ih]; intros [|n] s; cbn; try (repeat split; lia).
+  specialize (ih n (Book (public s - principal row - fee row + (fee row - burnt row))
+    (private s + principal row) (remaining s + burnt row))).
+  cbn in ih. unfold sumf in ih. destruct ih as [mass [hidden [room supply]]]. repeat split; lia.
+Qed.
+
+Example full_deposits :
+  apply (repeat (Pay 10 5001) 65) 64 (Book 8400000 600000 0) =
+    Book 8335296 600640 64064.
+Proof. vm_compute. reflexivity. Qed.
+
+Fixpoint pages {A : Type} (charge : A -> payment) (space : list nat) rows s :=
+  match space with
+  | [] => (s, rows)
+  | n :: rest => pages charge rest (skipn n rows) (apply (map charge rows) n s)
+  end.
+
+Example continued_deposits :
+  pages id [64%nat; 0%nat; 1%nat] (repeat (Pay 10 5001) 65) (Book 8400000 600000 0) =
+    (Book 8334285 600650 65065, []).
+Proof. vm_compute. reflexivity. Qed.
+
+Example pending_order :
+  let charge (_ : nat) := Pay 10 5001 in
+  pages charge [1%nat] [1%nat; 2%nat; 3%nat] (Book 30000 0 0) =
+    (Book 28989 10 1001, [2%nat; 3%nat]).
+Proof. vm_compute. reflexivity. Qed.
+
+Lemma join_payments : forall n rows m s,
+  apply (skipn n rows) m (apply rows n s) = apply rows (n + m) s.
+Proof.
+  induction n as [|n ih]; intros [|row rest] m s; cbn; try reflexivity.
+  apply ih.
+Qed.
+
+Definition room := fold_right Nat.add 0%nat.
+
+Theorem page_result : forall (A : Type) (charge : A -> payment) space rows s,
+  pages charge space rows s = (apply (map charge rows) (room space) s, skipn (room space) rows).
+Proof.
+  intros A charge.
+  induction space as [|n rest ih]; intros rows s.
+  - destruct rows; reflexivity.
+  - change (pages charge rest (skipn n rows) (apply (map charge rows) n s) =
+      (apply (map charge rows) (n + room rest) s, skipn (n + room rest) rows)).
+    rewrite ih, <- skipn_map, join_payments, skipn_skipn, (Nat.add_comm (room rest) n). reflexivity.
+Qed.
+
+End FundedBatch.
+Print Assumptions FundedBatch.funded_prefix.
+Print Assumptions FundedBatch.page_result.

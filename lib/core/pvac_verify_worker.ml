@@ -36,15 +36,10 @@ type stream = {
 
 let capacity_of_getenv getenv =
   match getenv "OCTRA_PVAC_VERIFY_WORKERS" with
-  | None -> 1
-  | Some raw ->
-    begin
-      try
-        let value = int_of_string raw in
-        if value < 1 || value > 2 then 1 else value
-      with _ ->
-        1
-    end
+  | Some raw -> (match int_of_string_opt raw with
+    | Some count when count >= 1 && count <= 8 -> count
+    | _ -> 4)
+  | None -> 4
 
 let capacity = capacity_of_getenv Sys.getenv_opt
 
@@ -501,38 +496,39 @@ let run_recovery owner ~control ~memory worker request (ticket : Proof_keeper.re
   | outcome -> finish outcome
   | exception error -> Proof_keeper.recover owner ticket Proof_warm.Cold_unfinished; raise error
 
-let run_unmanaged ?(control = Atomic.make Continue) ?(prepared = true) request =
+let run_prepared ?deadline ~control ~memory worker owner request =
+  let deadline = Option.value deadline ~default:(monotonic_seconds () +. timeout_seconds ()) in
+  match Proof_keeper.run owner ~control ~deadline request with
+  | Proof_keeper.Accepted response -> Completed response
+  | Proof_keeper.Cancelled -> Unavailable "worker_cancelled"
+  | Proof_keeper.Timed_out -> Timed_out
+  | Proof_keeper.Recovery ticket ->
+    run_recovery owner ~control ~memory:(memory - Proof_keeper.reserve_mb) worker request ticket
+  | Proof_keeper.Recheck token ->
+    let settle result = Option.iter (fun token -> Proof_keeper.settle owner token result) token in
+    match run_process ~control ~deadline
+      ~memory:(memory - Proof_keeper.reserve_mb) worker request with
+    | outcome ->
+      settle (match outcome with
+        | Completed response -> if response.accepted then Proof_warm.Disagreed else Proof_warm.Agreed
+        | Timed_out | Memory_exceeded | Busy | Unavailable _ | Failed _ -> Proof_warm.Unfinished);
+      outcome
+    | exception error -> settle Proof_warm.Unfinished; raise error
+
+let run_unmanaged ?(control = Atomic.make Continue) ?deadline request =
   match worker_path () with
   | None -> Unavailable "worker_missing"
   | Some worker ->
     let memory = max_rss_mb () in
-    let owner = if capacity = 1 && memory >= Proof_keeper.min_memory_mb && prepared then
-      Proof_keeper.current worker else None in
-    match owner with
-    | None -> run_process ~control ~memory:(max 64 (memory - Proof_keeper.footprint ())) worker request
-    | Some owner ->
-      let deadline = monotonic_seconds () +. timeout_seconds () in
-      match Proof_keeper.run owner ~control ~deadline request with
-      | Proof_keeper.Accepted response -> Completed response
-      | Proof_keeper.Cancelled -> Unavailable "worker_cancelled"
-      | Proof_keeper.Timed_out -> Timed_out
-      | Proof_keeper.Recovery ticket ->
-        run_recovery owner ~control ~memory:(memory - Proof_keeper.reserve_mb) worker request ticket
-      | Proof_keeper.Recheck token ->
-        let settle result = Option.iter (fun token -> Proof_keeper.settle owner token result) token in
-        match run_process ~control ~deadline
-          ~memory:(memory - Proof_keeper.reserve_mb) worker request with
-        | outcome ->
-          settle (match outcome with
-            | Completed response -> if response.accepted then Proof_warm.Disagreed else Proof_warm.Agreed
-            | Timed_out | Memory_exceeded | Busy | Unavailable _ | Failed _ -> Proof_warm.Unfinished);
-          outcome
-        | exception error -> settle Proof_warm.Unfinished; raise error
+    match Proof_keeper.with_slot ~memory worker (fun owner limit ->
+      run_prepared ?deadline ~control ~memory:limit worker owner request) with
+    | None -> run_process ~control ?deadline ~memory:(max 64 (memory - Proof_keeper.footprint ())) worker request
+    | Some result -> result
 
 let run_sync ?(priority = Required) request =
   match
     Channel.run_sync ~bytes:(P.input_bytes request) proof_channel priority
-      (fun () -> run_unmanaged ~prepared:(priority = Required) request)
+      (fun () -> run_unmanaged request)
   with
   | Some outcome -> outcome
   | None -> Busy
@@ -540,7 +536,7 @@ let run_sync ?(priority = Required) request =
 let try_run_sync ?(priority = Speculative) request =
   match
     Channel.try_run_sync ~bytes:(P.input_bytes request) proof_channel priority
-      (fun () -> run_unmanaged ~prepared:(priority = Required) request)
+      (fun () -> run_unmanaged request)
   with
   | Some outcome -> outcome
   | None -> Busy
@@ -548,7 +544,7 @@ let try_run_sync ?(priority = Speculative) request =
 let run ?(priority = Required) request =
   let control = Atomic.make Continue in
   let pending = Channel.run_threaded ~bytes:(P.input_bytes request) proof_channel priority
-    (run_unmanaged ~control ~prepared:(priority = Required)) request in
+    (fun request -> run_unmanaged ~control request) request in
   Lwt.on_cancel pending (fun () -> Atomic.set control Cancel);
   let open Lwt.Syntax in
   let* outcome = pending in
@@ -556,16 +552,16 @@ let run ?(priority = Required) request =
   | Some value -> Lwt.return value
   | None -> Lwt.return Busy
 
-let run_joined ?reservation ?(priority = Required) request =
+let checked_job ?reservation ?wait ~priority verify request =
   let control = Atomic.make Continue in
   let finished = ref Lwt.return_unit in
   let pending = Exec_resource.queued (fun resume ->
-    Channel.run_async ?reservation ~bytes:(P.input_bytes request) proof_channel priority
+    Channel.run_async ?reservation ?wait ~bytes:(P.input_bytes request) proof_channel priority
     (fun () ->
       resume ();
       let job, wake = Lwt.wait () in
       let execute () =
-        let result = try Ok (run_unmanaged ~control ~prepared:(priority = Required) request)
+        let result = try Ok (verify ~control request)
           with error -> Error error in
         Lwt_preemptive.run_in_main_dont_wait (fun () ->
           if Lwt.is_sleeping job then begin match result with
@@ -581,6 +577,80 @@ let run_joined ?reservation ?(priority = Required) request =
       Atomic.set control Cancel;
       Lwt.cancel pending;
       Lwt.no_cancel !finished)
+
+type proof_job = {owner : Proof_keeper.t; hash : string; work : outcome Lwt.t}
+type offer_step = Start | Follow of outcome Lwt.t | Occupied
+let offered : proof_job list ref = ref []
+
+let offer_step owner hash slots =
+  match List.find_opt (fun job -> job.owner == owner && job.hash = hash) !offered with
+  | Some job -> Follow job.work
+  | None when List.length !offered >= slots -> Occupied
+  | None -> Start
+
+let replies : (Proof_keeper.t * string * P.response) list ref = ref []
+
+let same_reply owner caller hash (slot, tx, (response : P.response)) =
+  slot == owner && tx = caller && response.request_hash = hash
+
+let find_reply owner caller hash =
+  List.find_opt (same_reply owner caller hash) !replies |> Option.map (fun (_, _, value) -> value)
+
+let keep_proof owner ~slots ~caller hash work expired =
+  let job = {owner; hash; work} in
+  let missed = ref false in
+  offered := job :: !offered;
+  Lwt.on_termination work (fun () -> offered := List.filter ((!=) job) !offered);
+  Lwt.on_success work (function
+    | Completed response when !missed && response.request_hash = hash ->
+      let other = List.filter (fun row -> not (same_reply owner caller hash row)) !replies in
+      replies := (owner, caller, response) :: List.filteri (fun i _ -> i < slots - 1) other
+    | _ -> ());
+  Lwt.finalize (fun () -> Lwt.protected work) (fun () ->
+    if expired () then (missed := true; Lwt.return_unit)
+    else if Lwt.is_sleeping work then begin
+      Lwt.cancel work;
+      Lwt.no_cancel (Lwt.catch (fun () -> Lwt.map ignore work) (fun _ -> Lwt.return_unit))
+    end else Lwt.return_unit)
+
+let rec circle_proof = function
+  | P.Math inner | P.Proof_key inner -> circle_proof inner
+  | P.Claim _ | P.Range_keyed _ | P.Zero _ -> true
+  | _ -> false
+
+let run_joined ?reservation ?(priority = Required) request =
+  let standard () = checked_job ?reservation ~priority (fun ~control request ->
+    run_unmanaged ~control request) request in
+  match Exec_resource.offer_expiry (), priority with
+  | Some (caller, expired), Required when circle_proof request ->
+    let memory = max_rss_mb () in
+    let worker = Option.map (fun path -> path, Proof_keeper.members path) (worker_path ()) in
+    begin match worker with
+    | Some (path, (owner :: _ as owners)) when Proof_keeper.matches owner
+        ~memory:(Proof_keeper.slot_memory ~workers:(List.length owners) memory) ->
+      let hash = P.request_hash request in
+      begin match find_reply owner caller hash with
+      | Some response -> Lwt.return (Completed response)
+      | None -> match offer_step owner hash (List.length owners) with
+      | Occupied -> Lwt.return Busy
+      | Follow work -> Lwt.protected work
+      | Start when not (List.exists (fun slot -> match Proof_keeper.phase slot with
+          | Proof_warm.Ready _ -> true | _ -> false) owners) -> standard ()
+      | Start ->
+        let verify ~control request = match run_unmanaged ~control request with
+          | Completed response when response.request_hash <> hash || worker_path () <> Some path
+              || not (Proof_keeper.matches owner ~memory:(Proof_keeper.slot_memory ~workers:(List.length owners) memory)) ->
+            Unavailable "proof result differs"
+          | result -> result in
+        let work = checked_job ~wait:false ~priority verify request in
+        begin match Lwt.state work with
+        | Lwt.Return Busy -> standard ()
+        | _ -> keep_proof owner ~slots:(List.length owners) ~caller hash work expired
+        end
+      end
+    | _ -> standard ()
+    end
+  | _ -> standard ()
 
 let channel_stats () =
   Channel.stats proof_channel
@@ -652,19 +722,21 @@ let session_ready () =
     with _ -> Error "worker_session_unavailable"
 
 let prepared_config ~workers ~memory =
-  if workers <> 1 then Error "worker_count"
-  else if memory < Proof_keeper.min_memory_mb then Error "memory_limit"
+  if workers < 1 || workers > 8 then Error "worker_count"
+  else if Proof_keeper.slot_memory ~workers memory < Proof_keeper.min_memory_mb then Error "memory_limit"
   else Ok ()
 
-let start_prepared () =
+let start_prepared ?(workers = capacity) () =
   let memory = max_rss_mb () in
-  match prepared_config ~workers:capacity ~memory with
+  match prepared_config ~workers ~memory with
   | Error reason ->
     Octra_log.warn "pre_verify" "event = prepared_disabled reason = %s workers = %d memory_mb = %d required_mb = %d"
-      reason capacity memory Proof_keeper.min_memory_mb
+      reason workers memory (Proof_keeper.min_memory_mb + (workers - 1) * Proof_keeper.reserve_mb)
   | Ok () ->
     match worker_path () with
-    | Some program -> ignore (Proof_keeper.shared ~memory program)
+    | Some program when Option.is_none (Proof_keeper.shared ~workers ~memory program) ->
+      Octra_log.warn "pre_verify" "event = prepared_disabled reason = start_failed workers = %d" workers
+    | Some _ -> ()
     | None -> Octra_log.warn "pre_verify" "event = prepared_disabled reason = worker_missing"
 
 let ready_sync () =
@@ -907,7 +979,7 @@ let verify_range_sync ~keyed ~math ~strict ~pubkey ~cipher ~proof =
   result_sync ~keyed ~math (P.Range { pubkey; cipher; proof; strict })
 
 let verify_range_bound_sync ~keyed ~math ~strict ~pubkey ~cipher ~proof ~commitment =
-  result_sync ~keyed ~math (P.Range_bound { pubkey; cipher; proof; commitment; strict })
+  result_sync ~keyed ~math (P.Range_keyed { pubkey; cipher; proof; commitment; strict })
 
 let verify_range_bound_sync_classified ~keyed ~math
     ~strict
@@ -916,7 +988,7 @@ let verify_range_bound_sync_classified ~keyed ~math
     ~proof
     ~commitment =
   classified_result_sync ~keyed ~math
-    (P.Range_bound { pubkey; cipher; proof; commitment; strict })
+    (P.Range_keyed { pubkey; cipher; proof; commitment; strict })
 
 let try_verify_range_bound_sync_classified ~keyed ~math
     ~strict
@@ -925,7 +997,7 @@ let try_verify_range_bound_sync_classified ~keyed ~math
     ~proof
     ~commitment =
   try_classified_result_sync ~keyed ~math
-    (P.Range_bound { pubkey; cipher; proof; commitment; strict })
+    (P.Range_keyed { pubkey; cipher; proof; commitment; strict })
 
 let try_verify_zero_sync ~keyed ~math ~pubkey ~cipher ~proof =
   try_result_sync ~keyed ~math (P.Zero { pubkey; cipher; proof })

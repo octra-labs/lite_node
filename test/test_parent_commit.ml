@@ -509,7 +509,7 @@ let test_import_source () =
         ~ledger_state_root:ledger ~epoch_index_root:index in
       let value = parent_for_header {header with proposed_state_root =
         Digestif.SHA256.(to_raw_string (of_hex state_root))} ["octA"; "octB"; "octC"] in
-      let floor = Floor.create ~chain_id:"parent-test" ~epoch:17 ~state_root
+      let floor = Floor.create ~rules:None ~chain_id:"parent-test" ~epoch:17 ~state_root
         ~ledger_state_root:ledger ~txid_hi:header.txid_hi ~config_hash:(String.make 64 'c')
         ~validator_set_hash:Digestif.SHA256.(to_hex (of_raw_string
           (C_config.validator_set_hash validator_set)))
@@ -538,10 +538,118 @@ let test_import_source () =
          {head with epoch_index_root = Some (String.make 64 '0')}];
       expect "imported source accepted another chain"
         (Result.is_error (Source.set_at_head (source "other-chain") ~epoch_id:17L head));
+      let local = source "parent-test" in
+      let inspect label verdict =
+        let before = Head.load_result base in
+        let proposed = Source.proposal local ~epoch_id:18L in
+        let verified = Source.verify local ~epoch_id:18L (Some value) in
+        expect ("proposal parent differs: " ^ label) (proposed = Result.map (fun () -> Some value) verdict);
+        expect ("verified parent differs: " ^ label) (verified = verdict);
+        expect "parent lookup changed HEAD" (Head.load_result base = before) in
+      inspect "missing HEAD" (Error "proposal floor HEAD is missing");
+      Out_channel.with_open_bin (Head.path base) (fun ch -> output_string ch "{}");
+      inspect "unreadable HEAD" (Error "proposal floor HEAD is invalid");
+      let mismatch = Error "proposal floor differs from durable head" in
+      List.iter (fun (label, changed) -> Head.atomic_write base changed; inspect label mismatch)
+        ["height", {head with epoch_id = 18}; "root", {head with state_root = String.make 64 '0'};
+         "transaction count", {head with txid_hi = Int64.succ head.txid_hi};
+         "ledger root", {head with ledger_state_root = Some (String.make 64 '0')};
+         "epoch hash", {head with epoch_index_hash = Some (String.make 64 '0')};
+         "epoch root", {head with epoch_index_root = Some (String.make 64 '0')};
+         "absent index", {head with epoch_index_root = None; epoch_index_hash = None}];
+      Head.atomic_write base {head with epoch_id = 19};
+      expect "historical parent now needs current HEAD" (Source.load local ~epoch_id:18L = Ok (Some value));
+      expect "historical head lookup changed" (Source.load_head local ~epoch_id:17L = Ok (Some value));
+      Head.atomic_write base head;
+      inspect "matching HEAD" (Ok ());
+      let extended = parent_for_header value.certificate.header ["octA"; "octB"; "octC"; "octD"] in
+      expect "imported node refused extended parent" (Source.verify local ~epoch_id:18L (Some extended) = Ok ());
+      expect "extended parent replaced journal" (Source.proposal local ~epoch_id:18L = Ok (Some value));
+      expect "opening certificate reused at next epoch" (Result.is_error (Source.proposal local ~epoch_id:19L));
       expect "source read created finality journal" (not (Sys.file_exists (Filename.concat base "finality")));
+      let module Log = Octra_consensus.Finality_log in
+      let prior = (parent_for_header {header with epoch_id = 16L} ["octA"; "octB"; "octC"]).certificate in
+      let entry = Log.of_finalize C_types.{chain_id = prior.chain_id; epoch_id = prior.epoch_id;
+        commit_round = prior.commit_round; header = prior.header; proposal_id = prior.proposal_id;
+        precommits = prior.precommits; parent_commit = None} in
+      Log.replace base [entry];
+      inspect "journal below floor" (Ok ());
+      Head.atomic_write base {head with ledger_state_root = None};
+      inspect "journal below another HEAD" mismatch;
+      expect "parent lookup changed finality log" (Log.last_entry_fast base = Some entry);
       expect "source read changed history floor" (Store.history_floor chaindata = Ok (Some floor))))
 
+module Votes = Octra_consensus.C_parent_votes
+
+let parent_choice held base =
+  let check p = match Parent.validate {(expected base) with epoch_id = base.certificate.epoch_id;
+    validator_set_hash = C_config.validator_set_hash base.validator_set} p with
+    | Parent.Valid -> Ok () | Parent.Invalid why -> Error why in
+  match Votes.choose held ~check base with Ok p -> p | Error why -> fail why
+
+let test_parent_choice () =
+  let base = parent ["octA"; "octB"; "octC"] in
+  let v = vote base.certificate.proposal_id "octD" in
+  let held = Votes.create base in
+  let resign (v : C_types.vote) = {v with signature = sign "octD" (C_hash.vote_sign_bytes v)} in
+  List.iter (fun v -> Votes.note held (resign v)) [
+    {v with round = 3}; {v with epoch_id = 16L}; {v with vote_type = Prevote};
+    {v with chain_id = "another"}; {v with proposal_id = String.make 32 'x'};
+    {v with validator = "octZ"}];
+  Votes.note held {v with signature = String.make 64 'x'};
+  expect "missing member held quorum" (parent_choice held base = base);
+  Votes.note held v;
+  expect "selected parent changed" (parent_choice held base = base);
+  let held = Votes.create base in
+  let c = base.certificate in
+  let notice : C_types.finalize = {chain_id = c.chain_id; header = c.header; epoch_id = c.epoch_id;
+    commit_round = c.commit_round; proposal_id = c.proposal_id; parent_commit = None; precommits = [v; v]} in
+  Votes.observe held {notice with commit_round = 3};
+  expect "different certificate filled the set" (parent_choice held base = base);
+  let held = Votes.create base in
+  Votes.observe held notice;
+  expect "different round reused votes" (parent_choice held {base with certificate = {c with commit_round = 3}}
+    = {base with certificate = {c with commit_round = 3}});
+  expect "refused certificate was selected" (Votes.choose held ~check:(fun _ -> Error "different policy") base = Error "different policy");
+  let chosen = parent_choice held base in
+  expect "duplicate participant" (Parent.participants chosen = ["octA"; "octB"; "octC"; "octD"]);
+  expect "extended certificate did not verify" (Parent.validate (expected base) chosen = Parent.Valid)
+
+let test_late_member ~journal =
+  let module Fold = Octra_core.Set_fold in
+  let cfg = Fold.participating and start = 18L in
+  let members = List.map (fun name -> key name 1) ["octA"; "octB"; "octC"; "octD"; "octE"; "octF"; "octG"] in
+  let group = C_types.make_weighted_validator_set (List.map (fun (v, _, w) -> v, w) members) |> Result.get_ok in
+  let signed h pid (v, key, _) =
+    let draft = C_types.{chain_id = "parent-test"; epoch_id = h; round = 2; vote_type = Precommit;
+      proposal_id = pid; validator = v.address; signature = ""} in
+    {draft with signature = Mirage_crypto_ec.Ed25519.sign ~key (C_hash.vote_sign_bytes draft)} in
+  let advance at parent state = match Fold.advance ~marks:true cfg ~chain_id:"parent-test"
+    ~start ~at ~parent:(Some parent) state with
+    | Ok (next, None, true) -> next
+    | Ok _ -> fail "participation not recorded"
+    | Error why -> fail why in
+  let rec heights n state =
+    if n = 1000 then () else
+    let height = Int64.of_int (17 + n) in
+    let at = Int64.succ height in
+    let row = {header with epoch_id = height} in
+    let pid = C_hash.proposal_id row in
+    let precommits = List.filteri (fun i _ -> i < 5) members |> List.map (signed height pid) in
+    let base = C_types.{validator_set = group; certificate = {chain_id = row.chain_id; epoch_id = height;
+      header = row; commit_round = 2; proposal_id = pid; precommits}} in
+    let held = Votes.create base in
+    Votes.note held (signed height pid (List.nth members 5));
+    let next = advance at (if journal then base else parent_choice held base) state in
+    let eligible address = Fold.allows cfg ~start ~source:at ~address next in
+    expect "late signer lost its seat" (eligible "octF");
+    if n = 999 then expect "silent signer retained its seat" (not (eligible "octG"));
+    heights (n + 1) next in
+  heights 0 Fold.empty
+
 let () =
+  test_parent_choice ();
+  test_late_member ~journal:(Array.mem "--journal-parent" Sys.argv);
   test_import_source ();
   test_roundtrip ();
   test_validation ();

@@ -1,0 +1,9 @@
+(library
+ (name stopped_opening)
+ (implements opening_input))
+
+(rule
+ (target opening_input.ml)
+ (action
+  (with-stdout-to %{target}
+   (run python3 -B %{dep:../../lib/opening_input/embed.py} %{dep:../stopped_opening.json} %{dep:../stopped_pins.json}))))

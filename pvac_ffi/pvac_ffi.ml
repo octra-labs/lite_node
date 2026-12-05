@@ -76,7 +76,8 @@ let ct_square_seeded ?(math = false) key cipher seed =
 external ct_recrypt_seeded : pubkey -> evalkey -> cipher -> bytes -> cipher = "caml_pvac_ct_recrypt_seeded"
 
 external commit_ct : pubkey -> cipher -> bytes = "caml_pvac_commit_ct"
-external cipher_has_key_bound_material : cipher -> bool = "caml_pvac_cipher_has_key_bound_material"
+external cipher_has_key_linked_material : cipher -> bool = "caml_pvac_cipher_has_key_bound_material"
+external historical_source_shape : cipher -> bool = "caml_pvac_historical_source_shape"
 external cipher_base_layers : cipher -> int = "caml_pvac_cipher_base_layers"
 external cipher_shape : cipher -> cipher_shape = "caml_pvac_cipher_shape"
 external cipher_matches_key : pubkey -> cipher -> bool = "caml_pvac_cipher_matches_key"
@@ -88,7 +89,14 @@ external cipher_mul_depth : cipher -> int = "caml_pvac_cipher_mul_depth"
 external cipher_is_wrapped_scalar : cipher -> bool = "caml_pvac_cipher_is_wrapped_scalar"
 external pubkey_is_key_bound_extension : pubkey -> pubkey -> bool = "caml_pvac_pubkey_is_key_bound_extension"
 external pubkey_powers_ok : pubkey -> bool = "caml_pvac_pubkey_powers_ok"
+external balance_key : pubkey -> bool = "caml_pvac_balance_key"
+external balance_key_size : unit -> int = "caml_pvac_balance_key_size"
+external wallet_key_wire : string -> bool = "caml_pvac_wallet_key_wire"
+external wallet_key_material : string -> bool = "caml_pvac_wallet_key_material"
+external read_wallet_key : string -> pubkey option = "caml_pvac_read_wallet_key"
+external wallet_key_terms : unit -> bytes = "caml_pvac_wallet_key_terms"
 external pubkey_supports_alias_rejection : pubkey -> bool = "caml_pvac_pubkey_supports_alias_rejection"
+external has_historical_commitment : pubkey -> bool = "caml_pvac_has_historical_commitment"
 external cipher_is_key_bound_extension : cipher -> cipher -> bool = "caml_pvac_cipher_is_key_bound_extension"
 
 external make_zero_proof_raw : bool * bool -> pubkey -> seckey -> cipher -> zero_proof
@@ -120,6 +128,12 @@ external verify_zero_amount_prior_raw : bool * bool -> pubkey -> cipher -> zero_
 
 let verify_zero_amount_prior ?(math = false) ~keyed key cipher proof commitment =
   verify_zero_amount_prior_raw (math, keyed) key cipher proof commitment
+
+external make_key_balance_raw : bool * bool -> pubkey -> seckey -> cipher -> int64 * bytes -> zero_proof
+  = "caml_pvac_make_key_balance"
+
+let make_key_balance ?(math = false) ~keyed key secret cipher amount blind =
+  make_key_balance_raw (math, keyed) key secret cipher (amount, blind)
 
 external verify_zero_bound_key_switch_raw : bool * bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
   = "caml_pvac_verify_zero_bound_key_switch_math"
@@ -196,6 +210,17 @@ external verify_range_bound_raw : bool * bool -> pubkey -> cipher -> bytes -> by
 
 let verify_range_bound ?(math = false) ~keyed key cipher proof commitment =
   verify_range_bound_raw (math, keyed) key cipher proof commitment
+
+external switch_matrix : string -> bool = "octra_switch_matrix"
+
+let verify_owner_switch ~signer ~stored ~public ~receipt key cipher range =
+  String.length signer = 32 && String.length public = 136 &&
+  String.starts_with ~prefix:"hfhe_v1|" stored && String.sub public 0 32 = signer &&
+  String.sub public 32 32 = Digestif.SHA256.(digest_string stored |> to_raw_string) &&
+  Zk_ffi.verify_owner_receipt ~public ~receipt &&
+  switch_matrix public && cipher_is_wrapped_scalar cipher &&
+  pubkey_supports_alias_rejection key && balance_key key && cipher_matches_key key cipher &&
+  verify_range_bound ~math:true ~keyed:true key cipher range (Bytes.of_string (String.sub public 64 32))
 
 external verify_range_amount_prior_raw : bool * bool -> pubkey -> cipher -> bytes -> bytes -> bool
   = "caml_pvac_verify_range_amount_prior_math"

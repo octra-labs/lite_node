@@ -146,7 +146,7 @@ let get_raw c n =
   c.pos <- c.pos + n;
   s
 
-let get_bytes_bounded ~max c =
+let get_bytes_limited ~max c =
   let len = get_u32_int c in
   if len < 0 || len > max then failwith "OCE1: bytes len out of range";
   check_len c len;
@@ -154,11 +154,11 @@ let get_bytes_bounded ~max c =
   c.pos <- c.pos + len;
   s
 
-let get_bytes c = get_bytes_bounded ~max:10_000_000 c
+let get_bytes c = get_bytes_limited ~max:10_000_000 c
 
 let get_string = get_bytes
 
-let get_string_bounded = get_bytes_bounded
+let get_string_limited = get_bytes_limited
 
 let get_hash32 c =
   check_len c 32;
@@ -180,12 +180,12 @@ let get_option get_inner c =
   | 1 -> Some (get_inner c)
   | _ -> failwith "OCE1: bad option tag"
 
-let get_list_bounded ~max get_inner c =
+let get_list_limited ~max get_inner c =
   let count = get_u32_int c in
   if count < 0 || count > max then failwith "OCE1: list count out of range";
   List.init count (fun _ -> get_inner c)
 
-let get_list get_inner c = get_list_bounded ~max:1_000_000 get_inner c
+let get_list get_inner c = get_list_limited ~max:1_000_000 get_inner c
 
 let encode f =
   let buf = Buffer.create 256 in

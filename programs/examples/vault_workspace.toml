@@ -1,0 +1,10 @@
+[workspace]
+members = ["rust_circle_sdk", "rust_circle_vault"]
+exclude = ["rust_circle_counter", "rust_circle_factory"]
+resolver = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+strip = true

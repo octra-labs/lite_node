@@ -13,11 +13,12 @@ type error =
   | Unsafe_error of string
 
 val of_code : ?point_ops:bool -> Contract_vm.instr array -> (t, error) result
-val of_program : ?point_ops:bool -> ?facts:Program_type_flow.facts -> Contract_vm.instr array -> (t, error) result
+val of_program : ?slots:bool -> ?point_ops:bool -> ?facts:Program_type_flow.facts -> Contract_vm.instr array -> (t, error) result
 val decode : ?view:bool -> ?point_ops:bool -> string -> (t, error) result
+val decode_archive : view:bool -> point_ops:bool -> string -> (t, error) result
 val decode_deploy : ?view:bool -> ?trusted:Program_attestation.key list -> ?point_ops:bool -> string -> (t, error) result
 val decode_program : ?view:bool -> ?trusted:Program_attestation.key list -> ?point_ops:bool -> string -> (t, error) result
-val decode_program_source : ?view:bool -> ?point_ops:bool -> string -> (t, error) result
+val decode_program_source : ?slots:bool -> ?view:bool -> ?point_ops:bool -> string -> (t, error) result
 val code : t -> Contract_vm.instr array
 val effects : t -> Program_effects.t
 val profile : t -> profile

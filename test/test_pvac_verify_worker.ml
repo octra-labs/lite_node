@@ -55,7 +55,7 @@ let circle_request =
     pubkey = "invalid";
     cipher = "hfhe_v1|AA==";
     ciphertext_commitment = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-    proof_kind = P.Circle_bound_zero;
+    proof_kind = P.Circle_keyed_zero;
     proof = "zkzp_v2|AA==";
     amount_commitment = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     strict = false;
@@ -204,20 +204,21 @@ let process_memory () =
 
 let worker_capacity_disjoint () =
   let getenv values name = List.assoc_opt name values in
-  check "pvac worker default changed"
-    (W.capacity_of_getenv (getenv []) = 1);
+  check "pvac worker default differs"
+    (W.capacity_of_getenv (getenv []) = 4);
   check "pvac worker capacity rejected"
     (W.capacity_of_getenv
        (getenv ["OCTRA_PVAC_VERIFY_WORKERS", "2"])
      = 2);
-  check "pvac worker invalid capacity accepted"
-    (W.capacity_of_getenv
-       (getenv ["OCTRA_PVAC_VERIFY_WORKERS", "8"])
-     = 1);
+  List.iter (fun n -> check "pvac worker slot count differs"
+    (W.capacity_of_getenv (getenv ["OCTRA_PVAC_VERIFY_WORKERS", string_of_int n]) = n))
+    [1; 3; 4; 5; 6; 7; 8];
+  List.iter (fun raw -> check "invalid pvac count changed default"
+    (W.capacity_of_getenv (getenv ["OCTRA_PVAC_VERIFY_WORKERS", raw]) = 4)) ["0"; "9"; "bad"];
   check "legacy capacity still controls pvac worker"
     (W.capacity_of_getenv
        (getenv ["OCTRA_VERIFY_WORKERS", "2"])
-     = 1);
+     = 4);
   check "proof pool default changed"
     (Octra_core.Proof_pool.capacity_of_getenv (getenv []) = 2);
   check "proof pool capacity rejected"
@@ -322,7 +323,7 @@ let valid_circle_request () =
       Pvac_ffi.commit_ct pubkey cipher
       |> Bytes.to_string
       |> Base64.encode_exn;
-    proof_kind = P.Circle_bound_zero;
+    proof_kind = P.Circle_keyed_zero;
     proof;
     amount_commitment;
     strict = true;

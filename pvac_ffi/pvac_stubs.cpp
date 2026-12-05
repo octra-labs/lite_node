@@ -12,8 +12,10 @@ extern "C" {
 }
 
 #include "pvac/pvac.hpp"
+#include "pvac/crypto/balance_key.hpp"
 #include "pvac/ops/recrypt_legacy.hpp"
 #include "pvac_serialize.hpp"
+#include "owner_statement.hpp"
 
 #include <cstring>
 #include <new>
@@ -438,6 +440,17 @@ static uint64_t nonnegative_u64(value v, const char* context) {
 
 #include "native_call.hpp"
 
+extern "C" CAMLprim value octra_switch_matrix(value statement) {
+    CAMLparam1(statement);
+    if (caml_string_length(statement) != 136) CAMLreturn(Val_false);
+    std::array<uint8_t, 40> matrix{};
+    std::memcpy(matrix.data(), String_val(statement) + 96, matrix.size());
+    CAMLreturn(native_check([&] {
+        Runtime_scope scope;
+        return owner_source::matrix_matches(matrix.data());
+    }));
+}
+
 extern "C" {
 
 CAMLprim value caml_pvac_default_params(value unit) {
@@ -824,6 +837,13 @@ CAMLprim value caml_pvac_cipher_has_key_bound_material(value v_ct) {
     CAMLreturn(Val_bool(has_base));
 }
 
+CAMLprim value caml_pvac_historical_source_shape(value v_ct) {
+    CAMLparam1(v_ct);
+    const auto& ct = *Handle_val(pvac::Cipher, v_ct);
+    const auto limit = pvac::key_bound_key_switch_base_layer_limit(pvac::CircuitPrfProfile::MIMC_X3_V6);
+    CAMLreturn(Val_bool(pvac::key_bound_verify_shape_ok_with_limit(ct, limit)));
+}
+
 CAMLprim value caml_pvac_cipher_base_layers(value v_ct) {
     CAMLparam1(v_ct);
     pvac::Cipher& ct = *Handle_val(pvac::Cipher, v_ct);
@@ -1043,11 +1063,37 @@ CAMLprim value caml_pvac_pubkey_powers_ok(value v_pk) {
     CAMLreturn(Val_bool(pvac::pubkey_powers_ok(pk)));
 }
 
+CAMLprim value caml_pvac_balance_key(value v_pk) {
+    CAMLparam1(v_pk);
+    const auto& pk = *Handle_val(pvac::PubKey, v_pk);
+    bool accepted = false;
+    bool exhausted = false;
+    bool failed = false;
+    try {
+        Runtime_scope scope;
+        accepted = pvac::balance_key(pk);
+    } catch (const std::bad_alloc&) {
+        exhausted = true;
+    } catch (...) {
+        failed = true;
+    }
+    if (exhausted) caml_raise_out_of_memory();
+    if (failed) caml_failwith("public key profile check did not finish");
+    CAMLreturn(Val_bool(accepted));
+}
+
 CAMLprim value caml_pvac_pubkey_supports_alias_rejection(value v_pk) {
     CAMLparam1(v_pk);
     pvac::PubKey& pk = *Handle_val(pvac::PubKey, v_pk);
-    CAMLreturn(Val_bool(
-        pk.circuit_prf_profile == pvac::CircuitPrfProfile::MIMC_X5_V7));
+    CAMLreturn(Val_bool(pvac::supports_alias_rejection(pk)));
+}
+
+CAMLprim value caml_pvac_has_historical_commitment(value v_pk) {
+    CAMLparam1(v_pk);
+    const auto& pk = *Handle_val(pvac::PubKey, v_pk);
+    pvac::ExtPoint point;
+    CAMLreturn(Val_bool(pk.circuit_prf_profile == pvac::CircuitPrfProfile::MIMC_X3_V6
+        && !bytes32_zero(pk.circuit_prf_key_commit) && pvac::rist_decode(point, pk.circuit_prf_key_commit)));
 }
 
 static bool legacy_layer_matches_bound_extension(
@@ -1216,6 +1262,76 @@ CAMLprim value caml_pvac_deserialize_pubkey_result(value v_bytes) {
     return parse_pubkey(v_bytes, true);
 }
 
+static value wallet_key_input(value v_bytes, bool wire, bool image) {
+    CAMLparam1(v_bytes);
+    CAMLlocal3(owner, payload, output);
+    pvac::PubKey* decoded = nullptr;
+    if (image) {
+        owner = caml_alloc_custom_mem(&pubkey_ops, sizeof(pvac::PubKey*), sizeof(pvac::PubKey));
+        Handle_val(pvac::PubKey, owner) = nullptr;
+    }
+    bool accepted = false;
+    bool exhausted = false;
+    bool failed = false;
+    try {
+        Native_bytes input(bytes_data(v_bytes), bytes_data(v_bytes) + bytes_len(v_bytes));
+        Runtime_scope scope;
+        pvac::PubKey key;
+        std::string why;
+        accepted = pvac_ser::deserialize_pubkey_checked(input.data(), input.size(), key, why, true)
+            && (!wire || pvac_ser::serialize_pubkey(key) == input);
+        if (accepted && image) decoded = new pvac::PubKey(std::move(key));
+    } catch (const std::bad_alloc&) {
+        exhausted = true;
+    } catch (...) {
+        failed = true;
+    }
+    if (exhausted) caml_raise_out_of_memory();
+    if (failed) caml_failwith("wallet public key check did not finish");
+    if (!image) CAMLreturn(Val_bool(accepted));
+    if (!accepted) CAMLreturn(Val_int(0));
+    Handle_val(pvac::PubKey, owner) = decoded;
+    payload = wrap(&pubkey_ops, decoded, pubkey_mem(*decoded));
+    Handle_val(pvac::PubKey, owner) = nullptr;
+    output = caml_alloc(1, 0);
+    Store_field(output, 0, payload);
+    CAMLreturn(output);
+}
+
+CAMLprim value caml_pvac_wallet_key_wire(value v_bytes) {
+    return wallet_key_input(v_bytes, true, false);
+}
+
+CAMLprim value caml_pvac_wallet_key_material(value v_bytes) {
+    return wallet_key_input(v_bytes, false, false);
+}
+
+CAMLprim value caml_pvac_read_wallet_key(value v_bytes) {
+    return wallet_key_input(v_bytes, false, true);
+}
+
+CAMLprim value caml_pvac_wallet_key_terms(value unit) {
+    CAMLparam1(unit);
+    CAMLreturn(native_bytes([] {
+        pvac_ser::Writer w;
+        pvac_ser::write_params(w, pvac::balance_terms);
+        w.u8(static_cast<uint8_t>(pvac::alias_checked_circuit));
+        return std::move(w.buf);
+    }));
+}
+
+CAMLprim value caml_pvac_balance_key_size(value unit) {
+    CAMLparam1(unit);
+    size_t bytes = 0;
+    try {
+        bytes = pvac_ser::balance_key_size();
+    } catch (const std::bad_alloc&) {
+        bytes = 0;
+    }
+    if (!bytes) caml_raise_out_of_memory();
+    CAMLreturn(Val_long(bytes));
+}
+
 CAMLprim value caml_pvac_serialize_seckey(value v_sk) {
     CAMLparam1(v_sk);
     CAMLlocal1(v_bytes);
@@ -1293,6 +1409,22 @@ CAMLprim value caml_pvac_make_zero_proof_bound_math(value v_math, value v_pk, va
 
 CAMLprim value caml_pvac_make_zero_proof_bound_bytecode(value* argv, int) {
     return caml_pvac_make_zero_proof_bound_math(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
+}
+
+CAMLprim value caml_pvac_make_key_balance(value modes, value key, value secret, value cipher, value opening) {
+    CAMLparam5(modes, key, secret, cipher, opening);
+    const auto rule = Bool_val(Field(modes, 0)) ? pvac::ScalarRule::Wide : pvac::ScalarRule::Prior;
+    const bool keyed = Bool_val(Field(modes, 1));
+    const auto amount = nonnegative_u64(Field(opening, 0), "negative key balance");
+    if (bytes_len(Field(opening, 1)) != 32)
+        caml_invalid_argument("key balance blinding length differs");
+    const auto blind = pvac::sc_reduce256(bytes_data(Field(opening, 1)));
+    auto& pk = *Handle_val(pvac::PubKey, key);
+    auto& sk = *Handle_val(pvac::SecKey, secret);
+    auto& ct = *Handle_val(pvac::Cipher, cipher);
+    CAMLreturn(native_handle<pvac::ZeroProof>(&zero_proof_ops, [&] {
+        return pvac::make_zero_proof_bound_key_switch(pk, sk, ct, amount, blind, rule, keyed);
+    }, zero_proof_mem));
 }
 
 CAMLprim value caml_pvac_verify_zero_bound_math(value v_math, value v_pk, value v_ct, value v_proof, value v_commitment) {

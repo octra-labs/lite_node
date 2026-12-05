@@ -80,6 +80,7 @@ module Owner = struct
     id : string;
     generation : int64;
     key : string;
+    working_bytes : int64;
   }
 
   type plan = {
@@ -99,6 +100,7 @@ module Owner = struct
     loading : plan option;
     next : int64;
     limit : int;
+    memory_bytes : int64;
     closed : bool;
     seen : string list;
   }
@@ -115,12 +117,13 @@ module Owner = struct
     | Release : token * bool -> unit message
     | Close : unit message
 
-  let create limit = {
+  let create ~memory_bytes limit = {
     models = [];
     leases = [];
     loading = None;
     next = 0L;
     limit;
+    memory_bytes;
     closed = false;
     seen = [];
   }
@@ -186,7 +189,7 @@ module Owner = struct
       else
         let id = Rpc.prepare_to_json request |> Yojson.Safe.to_string
           |> fun raw -> Digestif.SHA256.(to_hex (digest_string raw)) in
-        let token = { id; generation = state.next; key } in
+        let token = { id; generation = state.next; key; working_bytes = 0L } in
         let plan = { token; request; victim; shared } in
         { state with loading = Some plan; next = Int64.succ state.next }, Ok (Build plan)
 
@@ -201,14 +204,20 @@ module Owner = struct
         Int64.to_string request.model_epoch;
         request.model_state_root;
       ] |> fun raw -> Digestif.SHA256.(to_hex (digest_string raw)) in
-      if List.mem id state.seen then
+      let working_bytes = Int64.of_int request.memory_bytes in
+      let available = List.fold_left (fun bytes token ->
+        Int64.sub bytes token.working_bytes) state.memory_bytes state.leases in
+      if working_bytes <= 0L || working_bytes > state.memory_bytes then
+        state, Error "resource compute memory refused"
+      else if List.mem id state.seen then
         state, Error "resource compute execution repeated"
       else if retiring state model.cache_key
         || List.length state.leases >= state.limit
+        || working_bytes > available
         || List.exists (fun token -> token.id = id) state.leases then
         state, Error "resource compute provider busy"
       else
-        let token = { id; generation = state.next; key = model.cache_key } in
+        let token = { id; generation = state.next; key = model.cache_key; working_bytes } in
         let state = touch state model.cache_key in
         { state with leases = token :: state.leases; next = Int64.succ state.next },
         Ok (token, model)

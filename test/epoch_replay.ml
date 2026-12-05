@@ -16,6 +16,7 @@ type applied = {
 }
 
 type deps = {
+  calls : Octra_core.Rule_graph.mode;
   head : unit -> string Lwt.t;
   preverify : T.t list -> W.batch Lwt.t;
   preview : G.t -> T.t list -> (X.exec_result, string) result Lwt.t;
@@ -28,6 +29,8 @@ type trace = {
   index_root : string;
   state_root : string;
   confirmed : string list;
+  confirmed_checks : (Octra_core.Resource_lanes.lane * int) list;
+  charged_checks : (Octra_core.Resource_lanes.lane * int) list;
   rejections : string list;
   fees : Z.t;
   entry_root : string;
@@ -154,11 +157,12 @@ let run deps ~cursor ~(prepared : J.prepared) =
   require "replay preverify omitted an input transaction"
     (batch.W.skipped = [] && hashes (W.txs batch) = hashes inputs);
   let confirmed_hashes = hashes prepared.txs in
-  let actual_receipts = W.receipt_json_for_hashes batch.ready confirmed_hashes in
-  require "replay preverify receipts differ" (actual_receipts = outcomes.preverify);
-  let input_gate = G.create (W.receipts_for_hashes batch.ready (hashes inputs)) in
   let executed, _ = execution prepared in
-  let execution_gate = G.create (W.receipts_for_hashes batch.ready (hashes executed)) in
+  let receipts = W.receipts_for_hashes batch.ready (hashes executed) in
+  let actual_receipts = W.json_of_receipts receipts in
+  require "replay preverify receipts differ" (actual_receipts = outcomes.preverify);
+  let input_gate = G.create ~calls:deps.calls (W.receipts_for_hashes batch.ready (hashes inputs)) in
+  let execution_gate = G.create ~calls:deps.calls receipts in
   get (G.check input_gate inputs);
   get (G.check execution_gate executed);
   let* () = stable deps initial in
@@ -202,12 +206,21 @@ let run deps ~cursor ~(prepared : J.prepared) =
     (actual_head = applied.result.post_state_root);
   let state_root = fold actual_head in
   require "replay finalized root differs" (state_root = record.state_root);
+  let module Hashes = Octra_consensus.C_types.String_set in
+  let included = Hashes.of_list confirmed_hashes in
+  let confirmed, charged = List.partition (fun (row : Octra_core.Preverify_receipt.t) ->
+    Hashes.mem row.tx_hash included) receipts in
+  let counts rows = List.map (fun lane ->
+    lane, List.fold_left (fun n (row : Octra_core.Preverify_receipt.t) ->
+      if row.lane = lane then n + 1 else n) 0 rows) Octra_core.Resource_lanes.preverify_lanes in
   Lwt.return {
     epoch = record.epoch_id;
     ledger_root = actual_head;
     index_root;
     state_root;
     confirmed = confirmed_hashes;
+    confirmed_checks = counts confirmed;
+    charged_checks = counts charged;
     rejections;
     fees = applied.result.artifacts.confirmed_fees;
     entry_root = checked.post_state_root;
@@ -220,6 +233,8 @@ let equal left right =
   && left.index_root = right.index_root
   && left.state_root = right.state_root
   && left.confirmed = right.confirmed
+  && left.confirmed_checks = right.confirmed_checks
+  && left.charged_checks = right.charged_checks
   && left.rejections = right.rejections
   && Z.equal left.fees right.fees
   && left.entry_root = right.entry_root

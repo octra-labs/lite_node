@@ -65,6 +65,7 @@ type range_plan = {
 type query_deps = {
   sleep : float -> unit Lwt.t;
   query_range :
+    page_probe:bool ->
     from_epoch:int64 ->
     max_epochs:int ->
     timeout_seconds:float ->
@@ -79,7 +80,10 @@ type query_deps = {
     Octra_consensus.C_driver.catchup_range_response_record option Lwt.t;
 }
 
+type continuity = records:Octra_consensus.C_codec.catchup_epoch_record list -> from_epoch:int64 -> prev_root:string -> (unit, string) result
+
 type chunk_query_deps = {
+  continuity : continuity;
   env_timeout : unit -> string option;
   read_query_root : unit -> string Lwt.t;
   range_query : query_deps;
@@ -119,6 +123,8 @@ type record_apply_action =
   | Record_retry_moved_head of string
 
 type validated_record = {
+  rules : Octra_core.Rule_graph.t option;
+  policy : Octra_consensus.C_quorum_policy.t option;
   record : Octra_consensus.C_codec.catchup_epoch_record;
   parsed_txs : Octra_core.Transaction.t list;
   parsed_tx_hashes : string list;
@@ -143,6 +149,7 @@ type apply_point_source = {
 }
 
 type record_apply_deps = {
+  rules : Octra_core.Rule_graph.t option;
   chain_id : string;
   expected_validator_set_hash : int64 -> (string, string) result;
   head_before_record : unit -> int;
@@ -164,6 +171,7 @@ type record_apply_deps = {
 }
 
 type chunk_apply_deps = {
+  continuity : continuity;
   read_local_root : unit -> string Lwt.t;
   base_eic : unit -> string;
   next_txid : unit -> int64;
@@ -341,6 +349,7 @@ val response_payload_valid :
   bool
 
 val check_qcs :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   expected_validator_set_hash:(int64 -> (string, string) result) ->
   start_txid:int64 ->
@@ -348,6 +357,7 @@ val check_qcs :
   (Octra_consensus.C_codec.catchup_epoch_record list, string) result
 
 val query_range :
+  ?page_probe:bool ->
   query_deps ->
   attempts:int ->
   retry_delay:float ->
@@ -365,6 +375,7 @@ val query_progress :
   query_progress
 
 val query_chunk :
+  ?page_probe:bool ->
   chunk_query_deps ->
   target_epoch:int64 ->
   from_epoch:int64 ->
@@ -390,6 +401,7 @@ val base_gate :
   gate_action
 
 val continuity_gate :
+  continuity ->
   records:Octra_consensus.C_codec.catchup_epoch_record list ->
   from_epoch:int64 ->
   prev_root:string ->
@@ -406,6 +418,7 @@ val final_apply_gate :
   (Octra_consensus.C_driver.catchup_range_response_record, string) result
 
 val validate_record :
+  ?rules:Octra_core.Rule_graph.t ->
   chain_id:string ->
   expected_validator_set_hash:string ->
   prev_eic:string ->
@@ -455,6 +468,7 @@ val apply_chunk_gate :
 
 val run_target :
   ?now:(unit -> float) ->
+  ?queue_page:(target_epoch:int64 -> reason:string -> unit) ->
   target_deps ->
   target_epoch:int64 ->
   reason:string ->
@@ -464,9 +478,12 @@ val run_target :
 
 val next_window : extended:bool -> target:int64 -> next:int64 -> count:int -> bool * bool
 
+val queue_proven_page : ?singleton:bool -> chunk_query_deps -> head:int64 -> current_head:(unit -> int64) ->
+  queue:(target_epoch:int64 -> reason:string -> unit) -> unit Lwt.t
+
 val next_target :
-  now:float -> reason:string -> initial:int64 -> target:int64 ->
-  epoch:int64 -> epoch_ts:float -> int64
+  now:float -> reason:string -> start:int64 -> initial:int64 -> target:int64 ->
+  epoch:int64 -> epoch_ts:float -> cursor:int64 option -> int64
 
 val probe_target :
   now:float -> head:int64 -> current:int64 -> allowed:bool ->
@@ -486,7 +503,12 @@ val run_with_target :
   reason:string ->
   unit Lwt.t
 
+val range_continuity :
+  ?rules:Octra_core.Rule_graph.t -> (unit -> Octra_core.Head_manifest.t option) -> continuity
+
 val target_of_wiring :
+  ?rules:Octra_core.Rule_graph.t ->
+  ?head:(unit -> Octra_core.Head_manifest.t option) ->
   target_wiring ->
   target_deps
 
@@ -511,6 +533,8 @@ val driver_runner_wiring_of_node :
   driver_runner_wiring
 
 val node_driver_runner :
+  ?rules:Octra_core.Rule_graph.t ->
+  head:(unit -> Octra_core.Head_manifest.t option) ->
   driver_runner_node_wiring ->
   Octra_consensus.C_driver.t ->
   target_epoch:int64 ->
@@ -518,6 +542,8 @@ val node_driver_runner :
   unit Lwt.t
 
 val run_driver_wired :
+  ?rules:Octra_core.Rule_graph.t ->
+  ?head:(unit -> Octra_core.Head_manifest.t option) ->
   driver_runner_wiring ->
   driver_io ->
   target_epoch:int64 ->

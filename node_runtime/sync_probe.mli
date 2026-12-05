@@ -38,4 +38,4 @@ val snapshot : 'a t -> 'a snapshot
 val start : 'a t -> unit
 val close : 'a t -> bool Lwt.t
 val child : int -> (unit -> string) -> 'a
-val read_child : mode:string -> string list -> string Lwt.t
+val read_child : ?on_loss:(unit -> unit) -> mode:string -> string list -> string Lwt.t

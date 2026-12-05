@@ -16,4 +16,4 @@ type request = {
   max_records : int;
 }
 
-val read : request -> (Octra_core.Pvac_migration_check.t, string) result
+val read : rules:Octra_core.Rule_graph.t option -> request -> (Octra_core.Pvac_migration_check.t, string) result

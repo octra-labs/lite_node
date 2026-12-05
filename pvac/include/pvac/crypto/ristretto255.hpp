@@ -54,6 +54,19 @@ inline Fe25519 fe_neg(const Fe25519& f) {
     return fe_sub(fe_zero(), f);
 }
 
+inline Fe25519 fe_carry(u128 (&t)[5]) {
+    Fe25519 h;
+    uint64_t c;
+    h.v[0] = (uint64_t)t[0] & FE_MASK51; c = (uint64_t)(t[0] >> 51);
+    t[1] += c; h.v[1] = (uint64_t)t[1] & FE_MASK51; c = (uint64_t)(t[1] >> 51);
+    t[2] += c; h.v[2] = (uint64_t)t[2] & FE_MASK51; c = (uint64_t)(t[2] >> 51);
+    t[3] += c; h.v[3] = (uint64_t)t[3] & FE_MASK51; c = (uint64_t)(t[3] >> 51);
+    t[4] += c; h.v[4] = (uint64_t)t[4] & FE_MASK51; c = (uint64_t)(t[4] >> 51);
+    h.v[0] += c * 19;
+    c = h.v[0] >> 51; h.v[1] += c; h.v[0] &= FE_MASK51;
+    return h;
+}
+
 inline Fe25519 fe_mul(const Fe25519& f, const Fe25519& g) {
     u128 t[5];
 
@@ -73,20 +86,21 @@ inline Fe25519 fe_mul(const Fe25519& f, const Fe25519& g) {
     t[4] = (u128)f.v[0]*g.v[4] + (u128)f.v[1]*g.v[3] + (u128)f.v[2]*g.v[2] +
             (u128)f.v[3]*g.v[1] + (u128)f.v[4]*g.v[0];
 
-    Fe25519 h;
-    uint64_t c;
-    h.v[0] = (uint64_t)t[0] & FE_MASK51; c = (uint64_t)(t[0] >> 51);
-    t[1] += c; h.v[1] = (uint64_t)t[1] & FE_MASK51; c = (uint64_t)(t[1] >> 51);
-    t[2] += c; h.v[2] = (uint64_t)t[2] & FE_MASK51; c = (uint64_t)(t[2] >> 51);
-    t[3] += c; h.v[3] = (uint64_t)t[3] & FE_MASK51; c = (uint64_t)(t[3] >> 51);
-    t[4] += c; h.v[4] = (uint64_t)t[4] & FE_MASK51; c = (uint64_t)(t[4] >> 51);
-    h.v[0] += c * 19;
-    c = h.v[0] >> 51; h.v[1] += c; h.v[0] &= FE_MASK51;
-    return h;
+    return fe_carry(t);
 }
 
 inline Fe25519 fe_sq(const Fe25519& f) {
-    return fe_mul(f, f);
+    const uint64_t a = f.v[0], b = f.v[1], c = f.v[2], d = f.v[3], e = f.v[4];
+    const uint64_t aa = 2 * a, bb = 2 * b, cc = 2 * c, dd = 2 * d;
+    const uint64_t d19 = 19 * d, e19 = 19 * e;
+    u128 t[5] = {
+        (u128)a * a + (u128)bb * e19 + (u128)cc * d19,
+        (u128)aa * b + (u128)cc * e19 + (u128)d * d19,
+        (u128)aa * c + (u128)b * b + (u128)dd * e19,
+        (u128)aa * d + (u128)bb * c + (u128)e * e19,
+        (u128)aa * e + (u128)bb * d + (u128)c * c
+    };
+    return fe_carry(t);
 }
 
 inline Fe25519 fe_pow2523(const Fe25519& z) {

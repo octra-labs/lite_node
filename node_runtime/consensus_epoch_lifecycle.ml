@@ -18,7 +18,7 @@ type ctx = {
 }
 
 let should_cleanup_old_tags epoch =
-  epoch > 0 && epoch mod 100 = 0
+  Option.is_some Store_irmin.gc_keep_epochs && epoch > 0 && epoch mod 100 = 0
 
 let should_collect_pack epoch =
   should_cleanup_old_tags epoch

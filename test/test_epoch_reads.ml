@@ -46,9 +46,42 @@ let test_cancel () =
   expect "read cancellation lost" (Lwt.state pending = Lwt.Fail Lwt.Canceled);
   expect "read cancellation changed writer" (not (V.is_applying state))
 
+let term writing =
+  let state = V.create () in
+  V.with_term state (fun wait ->
+    let open Lwt.Syntax in
+    Lwt_main.run (Lwt_unix.with_timeout 3. (fun () ->
+      let closed = wait () in
+      let pending, finish = Lwt.wait () in
+      let apply = if writing then V.try_apply state (fun () -> pending)
+        else Lwt.return (V.Applied ()) in
+      let send signum =
+        let sent, wake = Lwt.wait () in
+        let id = Lwt_unix.on_signal signum (fun _ -> Lwt.wakeup_later wake ()) in
+        Lwt.finalize (fun () -> Unix.kill (Unix.getpid ()) signum;
+          let* () = sent in Lwt.pause ())
+          (fun () -> Lwt_unix.disable_signal_handler id; Lwt.return_unit) in
+      let* () = send Sys.sigterm in
+      let* visible = V.read state (fun () -> Lwt.return_unit) in
+      expect "signal reopened operator reads" (visible = None);
+      let* () = if writing then begin
+        expect "signal cancelled an active writer" (Lwt.is_sleeping apply);
+        expect "signal left before writer finished" (Lwt.is_sleeping closed);
+        let+ () = send Sys.sigint in Lwt.wakeup finish ()
+      end else Lwt.return_unit in
+      let* result = apply in
+      expect "writer failed while stopping" (result = V.Applied ());
+      let* () = closed in
+      expect "writer reopened after stop" (V.stopped state && Result.is_error (V.begin_apply state));
+      let* another = V.try_apply state (fun () -> Lwt.fail_with "new writer ran after stop") in
+      expect "new writer entered after stop" (another = V.Busy);
+      Lwt.return_unit)))
+
 let () =
   test_busy ();
   test_overlap ();
   test_generation ();
   test_cancel ();
+  term false;
+  term true;
   print_endline "event = epoch_reads status = passed"

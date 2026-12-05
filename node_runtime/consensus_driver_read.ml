@@ -3,6 +3,7 @@
 
 type deps = {
   chain_id : string;
+  root_at : int -> string option;
   get_epoch_json : int -> string option;
   epoch_time : int -> float option;
   get_tx_by_txid : int64 -> (string * string) option;
@@ -119,9 +120,8 @@ let cached_root ~root_to_raw32 = function
     }
 
 let epoch_root (deps : deps) epoch_id =
-  epoch_root_from_json
-    ~root_to_raw32:deps.root_to_raw32
-    (deps.get_epoch_json (Int64.to_int epoch_id))
+  if epoch_id < 0L || epoch_id > Int64.of_int max_int then None
+  else deps.root_at (Int64.to_int epoch_id)
 
 let epoch_time (deps : deps) epoch_id =
   deps.epoch_time (Int64.to_int epoch_id)
@@ -134,7 +134,7 @@ let local_head_epoch (deps : deps) =
 let bundle (deps : deps) proposal_id =
   deps.lookup_bundle proposal_id
 
-let catchup_range (deps : deps) ~from_epoch ~max_epochs =
+let catchup_range ?rules (deps : deps) ~from_epoch ~max_epochs =
   let read_deps = Consensus_catchup_read.{
     chain_id = deps.chain_id;
     get_epoch_json = deps.get_epoch_json;
@@ -145,11 +145,12 @@ let catchup_range (deps : deps) ~from_epoch ~max_epochs =
     reward_source = deps.reward_source;
     read_finality = deps.read_finality;
   } in
-  Consensus_catchup_read.range read_deps ~from_epoch ~max_epochs
+  Consensus_catchup_read.range ?rules read_deps ~from_epoch ~max_epochs
 
 let node_deps (readers : node_readers) =
   {
     chain_id = readers.chain_id;
+    root_at = (fun epoch -> epoch_root_from_json ~root_to_raw32:readers.root_to_raw32 (readers.get_epoch_json epoch));
     get_epoch_json = readers.get_epoch_json;
     epoch_time = (fun epoch_id ->
       match readers.get_epoch_json epoch_id with
@@ -178,7 +179,17 @@ let node_deps (readers : node_readers) =
     lookup_bundle = readers.lookup_bundle;
   }
 
-let node_store_deps ~chain_id ~chaindata ~data_dir ~root_to_raw32 ~reward_source
+let stored_time ~chain_id ~data_dir ~chaindata ~cached_head ~epoch ~recorded =
+  match Octra_core.Store_chaindata.stored_header chaindata epoch with
+  | Error _ -> None
+  | Ok (Some header) -> recorded header
+  | Ok None ->
+    match cached_head () with
+    | Some head when head.Octra_core.Head_manifest.epoch_id = epoch ->
+      Consensus_parent_commit.parent_clock ~chain_id ~data_dir ~chaindata head
+    | _ -> None
+
+let node_store_deps ~rules ~chain_id ~chaindata ~data_dir ~root_to_raw32 ~reward_source
     ~cached_head ~lookup_bundle =
   let finality_index = Octra_consensus.Finality_log.index data_dir in
   let deps =
@@ -196,7 +207,7 @@ let node_store_deps ~chain_id ~chaindata ~data_dir ~root_to_raw32 ~reward_source
         reward_source;
         read_finality = (fun epoch ->
           match
-            Consensus_finality_journal.read_committed_epoch
+            Consensus_finality_journal.read_committed_epoch ~rules
               ~chain_id
               ~epoch:(Int64.of_int epoch)
               data_dir
@@ -218,27 +229,17 @@ let node_store_deps ~chain_id ~chaindata ~data_dir ~root_to_raw32 ~reward_source
         lookup_bundle;
       }
   in
-  {
-    deps with
-    epoch_time = (fun epoch_id ->
-      match Octra_core.Store_chaindata.get_bound_epoch_header chaindata epoch_id with
-      | Ok header ->
-        begin
-          match Octra_consensus.Finality_log.find finality_index epoch_id with
-          | Some entry
-            when entry.state_root = header.Octra_core.Epochlog.state_root
-              && entry.creator_addr = header.proposer.creator_addr
-              && entry.round = header.proposer.commit_round ->
-            Some entry.ts
-          | Some _ ->
-            None
-          | None ->
-            Some header.finalized_at
-        end
-      | Error _ -> None);
-  }
+  let recorded epoch (header : Octra_core.Epochlog.epoch_header) =
+    match Octra_consensus.Finality_log.find finality_index epoch with
+    | Some entry when entry.state_root = header.state_root
+      && entry.creator_addr = header.proposer.creator_addr
+      && entry.round = header.proposer.commit_round -> Some entry.ts
+    | Some _ -> None
+    | None -> Some header.finalized_at in
+  {deps with epoch_time = (fun epoch ->
+    stored_time ~chain_id ~data_dir ~chaindata ~cached_head ~epoch ~recorded:(recorded epoch))}
 
-let node_root_deps readers =
+let node_root_deps ?received readers =
   let read_local_ledger_root_raw () =
     let open Lwt.Syntax in
     let* opt = readers.read_head_hash () in
@@ -264,18 +265,21 @@ let node_root_deps readers =
         ~current_epoch:(readers.current_epoch ())
         (readers.cached_head ()));
     committed_epoch_root_raw = (fun epoch_id ->
-      epoch_root_from_json
-        ~root_to_raw32:readers.root_to_raw32
-        (readers.get_epoch_json epoch_id));
+      let json = readers.get_epoch_json epoch_id in
+      match received with
+      | Some head when head.Octra_core.Head_manifest.epoch_id = epoch_id ->
+        if json = None && readers.cached_head () = Some head
+        then root_to_raw32_opt ~root_to_raw32:readers.root_to_raw32 head.state_root else None
+      | _ -> epoch_root_from_json ~root_to_raw32:readers.root_to_raw32 json);
     cached_root = (fun () ->
       cached_root
         ~root_to_raw32:readers.root_to_raw32
         (readers.cached_head ()));
   }
 
-let node_store_root_deps ~chaindata ~store ~current_epoch ~root_to_raw32
+let node_store_root_deps ~received ~chaindata ~store ~current_epoch ~root_to_raw32
     ~cached_head =
-  node_root_deps
+  node_root_deps ?received
     {
       current_epoch;
       root_to_raw32;

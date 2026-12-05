@@ -40,6 +40,7 @@ val run_async :
   ?bytes:int ->
   ?reservation:reservation ->
   ?running_memory:Compute_memory.t ->
+  ?wait:bool ->
   t ->
   priority ->
   (unit -> 'a Lwt.t) ->

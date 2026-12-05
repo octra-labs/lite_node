@@ -418,6 +418,17 @@ let evict_validator_set ~offenders vs =
 
 type set_choice = Active_set of validator_set | Pending_set of validator_set
 
+let within_bond_step prior next =
+  let old = List.fold_left (fun known (v, weight) -> String_map.add v.address (v.pubkey, weight) known)
+    String_map.empty (weights_of_set prior) in
+  let gained = List.fold_left (fun sum (v, weight) ->
+    let was = match String_map.find_opt v.address old with
+      | Some (key, was) when key = v.pubkey -> was
+      | _ -> Z.zero in
+    Z.(sum + max zero (weight * prior.total_weight - was * next.total_weight)))
+    Z.zero (weights_of_set next) in
+  Z.(lt (of_int 3 * gained) (prior.total_weight * next.total_weight))
+
 let pending_set_for_epoch ?policy ~chain_id ~epoch_id ~active pending =
   let policy = Option.value policy ~default:(C_quorum_policy.for_chain chain_id) in
   let ( let* ) = Result.bind in
@@ -429,6 +440,10 @@ let pending_set_for_epoch ?policy ~chain_id ~epoch_id ~active pending =
         structural_validator_set_for_epoch ~policy ~chain_id ~epoch_id active
         |> Result.map Option.some in
   match validate_validator_set_for_epoch ~policy ~chain_id ~epoch_id pending with
+  | Ok set when C_quorum_policy.bond_step policy epoch_id ->
+    (match active with
+     | None -> Error (Set_shape "bond step requires the active validator set")
+     | Some prior -> Ok (if within_bond_step prior set then Pending_set set else Active_set prior))
   | Ok set -> Ok (Pending_set set)
   | Error (Set_shape reason) -> Error (Set_shape reason)
   | Error Seat_cap ->

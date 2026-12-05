@@ -32,6 +32,7 @@ depends: [
   "mirage-crypto-rng"
   "mtime"
   "pbrt"
+  "psq"
   "tls-lwt"
   "uri"
   "yojson" {= "3.0.0"}
@@ -40,6 +41,7 @@ depends: [
   "alcotest-lwt" {with-test}
   "coq" {with-test}
   "conf-npm" {with-test}
+  "conf-libssl" {with-test}
 ]
 build: [
   ["mkdir" "-p" "mcl/obj" "mcl/lib"]

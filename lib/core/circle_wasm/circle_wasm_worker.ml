@@ -42,7 +42,8 @@ let with_slot ~optional ~bytes action =
     let cancel = ref (fun () -> ()) in
     let rec acquire step delay =
       let open Lwt.Syntax in
-      let* result = Compute_pool.run_async ~bytes pool
+      let wait = optional || not (Exec_resource.can_defer ()) in
+      let* result = Compute_pool.run_async ~wait ~bytes pool
         ?running_memory:(if optional then None else Some memory)
         (if optional then Compute_pool.Speculative else Required) (fun () ->
           resume ();
@@ -60,7 +61,7 @@ let with_slot ~optional ~bytes action =
           pending) in
       match result with
       | Some value -> Lwt.return value
-      | None when optional -> Lwt.fail (Exec_resource.Unavailable Exec_resource.Host)
+      | None when optional || not wait -> Lwt.fail (Exec_resource.Unavailable Exec_resource.Host)
       | None when step = 6 -> Lwt.fail (Exec_resource.Unavailable Exec_resource.Memory)
       | None ->
         let* () = Lwt_unix.sleep delay in
@@ -84,24 +85,29 @@ let serve () =
     | "0" -> Ok ()
     | "1" -> Error (Worker.Proof_rejected "proof rejected")
     | _ -> Error (Worker.Worker_unavailable "proof response differs") in
-  Callback.register "octra_circle_wasm_host_hfhe_call_json"
-    (Circle_wasm_hfhe_backend.call_json_using ~verify);
+  let start fuel =
+    Fhe_calc.write_frame ("5" ^ string_of_int fuel);
+    Yojson.Safe.from_string (read ()) in
   let raw = read () in
+  let key = match raw.[0] with 'M' | 'S' -> Some (ref None) | _ -> None in
+  Callback.register "octra_circle_wasm_host_hfhe_call_json"
+    (Circle_wasm_hfhe_backend.call_json_using ?key ~start ~verify);
   let body = String.sub raw 1 (String.length raw - 1) in
   let result = match raw.[0] with
     | 'P' -> Ok protocol
-    | 'C' -> Lwt_main.run (Native.run_call (fun request ->
+    | 'C' | 'S' -> Lwt_main.run (Native.run_call (fun request ->
         Fhe_calc.write_frame ("3" ^ request);
         Lwt.return (read ())) body)
-    | 'J' -> Native.run_json_classified body
+    | 'J' | 'M' -> Native.run_json_classified body
     | 'V' -> Native.run_json_classified ~optional:true body
     | _ -> failwith "circle frame mode" in
+  Option.iter (fun slot -> slot := None) key;
   Fhe_calc.write_frame (match result with
     | Ok output -> "0" ^ output
     | Error (Native.Rejected reason) -> "1" ^ reason
     | Error (Native.Unavailable reason) -> "2" ^ reason)
 
-let execute ?call ?(optional = false) ?(probe = false) body =
+let execute ?check ?call ?(optional = false) ?(probe = false) body =
   let open Lwt.Syntax in
   let optional = Option.fold ~none:optional ~some:(fun context -> context.optional) (Lwt.get active) in
   if Option.is_none call && String.length body > Native.max_input_bytes then
@@ -168,7 +174,7 @@ let execute ?call ?(optional = false) ?(probe = false) body =
                 let kind = Bytes.create 1 in
                 let* () = transfer read kind 0 false in
                 let kind = Bytes.get kind 0 and size = Int64.to_int size - 1 in
-                if kind = '4' && size > Worker.P.max_request_bytes then
+                if (kind = '4' && size > Worker.P.max_request_bytes) || (kind = '5' && size > 16) then
                   Lwt.fail (Exec_resource.Unavailable Exec_resource.Host)
                 else
                 let* body = if kind = '4' then
@@ -192,6 +198,17 @@ let execute ?call ?(optional = false) ?(probe = false) body =
             | '3', Some call ->
               let* response = call body in
               exchange response
+            | '5', _ ->
+              begin match check, int_of_string_opt body with
+              | Some start, Some fuel when fuel >= 0 ->
+                let module Backend = Circle_wasm_hfhe_backend in
+                let reply = match start fuel with
+                  | Ok cut when cut >= 0 && cut <= fuel -> Backend.value_json (`Int cut)
+                  | Error reason -> Backend.error_json reason
+                  | Ok _ -> raise (Exec_resource.Unavailable Host) in
+                exchange (Yojson.Safe.to_string reply)
+              | _ -> Lwt.fail (Exec_resource.Unavailable Host)
+              end
             | '4', _ ->
               begin match Worker.P.request_of_string body with
               | Error _ -> Lwt.fail (Exec_resource.Unavailable Exec_resource.Host)
@@ -209,12 +226,16 @@ let execute ?call ?(optional = false) ?(probe = false) body =
               end
             | _ -> Lwt.fail (Exec_resource.Unavailable Exec_resource.Host)
             end in
-        let mode = if probe then "P" else match call with Some _ -> "C" | None -> if optional then "V" else "J" in
+        let mode = if probe then "P" else match check, call with
+          | Some _, Some _ -> "S" | Some _, None -> "M"
+          | None, Some _ -> "C" | None, None -> if optional then "V" else "J" in
         exchange ~tag:mode body)) cleanup) (function
         | End_of_file | Unix.Unix_error _ -> Lwt.fail (Exec_resource.Unavailable Exec_resource.Host)
         | error -> Lwt.fail error)))
 
-let run ?call ?optional body = execute ?call ?optional body
+let run_checked ~check ?call ?optional body = execute ?check ?call ?optional body
+
+let run = run_checked ~check:None
 
 let check () =
   Lwt.catch (fun () -> Lwt_unix.with_timeout 5. (fun () ->

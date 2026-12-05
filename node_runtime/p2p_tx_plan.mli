@@ -8,10 +8,15 @@ type action =
       hash : string;
       tx_json : string;
     }
+  | Refuse of {
+      hash : string;
+      reason : string;
+    }
   | Legacy
 
 type tx_check =
   | Decoded of Octra_core.Transaction.t
+  | Order of Octra_core.Transaction.fee_order
   | Decode_error of string
   | Hash_mismatch of {
       advertised : string;
@@ -37,6 +42,7 @@ val plan :
   action
 
 val check_tx :
+  metered:bool ->
   hash:string ->
   tx_json:string ->
   tx_check

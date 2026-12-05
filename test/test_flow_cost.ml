@@ -1,7 +1,7 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-module V = Octra_vm.Contract_vm
+module V = Octra_vm.Program_vm
 module F = Octra_vm.Program_type_flow
 
 let need reason value = if not value then failwith reason

@@ -33,6 +33,7 @@ mod native_bytes;
 mod parse_memory;
 mod reply;
 mod call_step;
+mod priced_check;
 mod compute_replay;
 use native_bytes::write_owned_bytes;
 
@@ -344,6 +345,7 @@ struct Payload<'a> {
     table_limit: Option<bool>,
     stable_errors: Option<bool>,
     code_limit: Option<bool>,
+    check_work: Option<u64>,
 }
 
 impl<'a> std::ops::Deref for Payload<'a> {
@@ -367,6 +369,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for Payload<'a> {
             TableLimit,
             StableErrors,
             CodeLimit,
+            CheckWork,
         }
 
         struct Name<'s, S>(&'s mut Option<S>, &'s mut Option<LocalField>);
@@ -402,6 +405,10 @@ impl<'de: 'a, 'a> Deserialize<'de> for Payload<'a> {
                         *self.1 = Some(LocalField::StableErrors);
                         Ok(None)
                     }
+                    "check_work" => {
+                        *self.1 = Some(LocalField::CheckWork);
+                        Ok(None)
+                    }
                     "code_limit" => {
                         *self.1 = Some(LocalField::CodeLimit);
                         Ok(None)
@@ -418,6 +425,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for Payload<'a> {
             table: &'m mut Option<Option<bool>>,
             errors: &'m mut Option<Option<bool>>,
             code: &'m mut Option<Option<bool>>,
+            work: &'m mut Option<u64>,
         }
 
         impl<'de, M: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for Fields<'_, M> {
@@ -451,6 +459,12 @@ impl<'de: 'a, 'a> Deserialize<'de> for Payload<'a> {
                                 return Err(Self::Error::duplicate_field("stable_errors"));
                             }
                             *self.errors = Some(self.map.next_value()?);
+                        }
+                        Some(LocalField::CheckWork) => {
+                            if self.work.is_some() {
+                                return Err(Self::Error::duplicate_field("check_work"));
+                            }
+                            *self.work = Some(self.map.next_value()?);
                         }
                         Some(LocalField::CodeLimit) => {
                             if self.code.is_some() {
@@ -486,17 +500,18 @@ impl<'de: 'a, 'a> Deserialize<'de> for Payload<'a> {
                 let mut table = None;
                 let mut errors = None;
                 let mut code = None;
+                let mut work = None;
                 let wire = WirePayload::deserialize(serde::de::value::MapAccessDeserializer::new(
-                    Fields { map, proof: &mut proof, table: &mut table, errors: &mut errors, code: &mut code },
+                    Fields { map, proof: &mut proof, table: &mut table, errors: &mut errors, code: &mut code, work: &mut work },
                 ))?;
                 Ok(Payload { wire, proof_key: proof.flatten(), table_limit: table.flatten(),
-                    stable_errors: errors.flatten(), code_limit: code.flatten() })
+                    stable_errors: errors.flatten(), code_limit: code.flatten(), check_work: work })
             }
 
             fn visit_seq<S: serde::de::SeqAccess<'de>>(self, seq: S)
                 -> Result<Self::Value, S::Error> {
                 let wire = WirePayload::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
-                Ok(Payload { wire, proof_key: None, table_limit: None, stable_errors: None, code_limit: None })
+                Ok(Payload { wire, proof_key: None, table_limit: None, stable_errors: None, code_limit: None, check_work: None })
             }
         }
 
@@ -629,6 +644,10 @@ struct HostState {
     hfhe_receipt_expected: Vec<HfheReceiptEntryJson>,
     hfhe_receipt_entries: Vec<HfheReceiptEntryJson>,
     hfhe_receipt_index: usize,
+    check_work: Option<u64>,
+    check_cut: u64,
+    check_count: usize,
+    check_mismatch: bool,
     public_reads: BTreeMap<String, PublicRead>,
     public_read_bytes: usize,
     caller_bytes: Vec<u8>,
@@ -1648,7 +1667,9 @@ struct RequestFrame {
 
 #[derive(Debug)]
 enum HostFailure {
+    ReceiptMismatch,
     Rejected(String),
+    Refused(String, Vec<HfheReceiptEntryJson>),
     Unavailable(String),
 }
 
@@ -1667,7 +1688,8 @@ impl From<&'static str> for HostFailure {
 impl std::fmt::Display for HostFailure {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Rejected(reason) | Self::Unavailable(reason) => output.write_str(reason),
+            Self::ReceiptMismatch => output.write_str("circle check receipt mismatch"),
+            Self::Rejected(reason) | Self::Refused(reason, _) | Self::Unavailable(reason) => output.write_str(reason),
         }
     }
 }
@@ -1678,7 +1700,11 @@ fn rejected<T>(result: Result<T, String>) -> Result<T, HostFailure> {
 
 fn host_failure(caller: &mut Caller<'_, HostState>, failure: HostFailure) -> WasmiError {
     match failure {
-        HostFailure::Rejected(reason) => WasmiError::new(reason),
+        HostFailure::ReceiptMismatch => {
+            caller.data_mut().check_mismatch = true;
+            WasmiError::new("circle check receipt mismatch")
+        }
+        HostFailure::Rejected(reason) | HostFailure::Refused(reason, _) => WasmiError::new(reason),
         HostFailure::Unavailable(reason) => {
             caller.data_mut().unavailable = Some(reason);
             WasmiError::new("host unavailable")
@@ -1768,7 +1794,8 @@ pub extern "C" fn octra_circle_wasm_host_run_json(
         },
         Ok(Err(error)) => unsafe {
             let status = match &error {
-                HostFailure::Rejected(_) => 1,
+                HostFailure::Rejected(_) | HostFailure::Refused(_, _) => 1,
+                HostFailure::ReceiptMismatch => 2,
                 HostFailure::Unavailable(_) => 2,
             };
             write_owned_bytes(error.to_string().into_bytes(), err_ptr, err_len);
@@ -2237,8 +2264,15 @@ fn prepare_owned_execution<'a>(payload: &'a Payload, owner: Option<Arc<SessionOw
 }
 
 fn run_execute(payload: &Payload) -> Result<JsonValue, HostFailure> {
-    let (mut runtime, request, export) = prepare_execution(payload)?;
-    finish_execute(&mut runtime, export, &request).map_err(HostFailure::Rejected)
+    let result = prepare_execution(payload).and_then(|(mut runtime, request, export)| {
+        finish_execute(&mut runtime, export, &request)
+            .map_err(|error| priced_check::early(runtime.store.data(), error.into()))
+    });
+    match result {
+        Err(HostFailure::ReceiptMismatch) => Ok(priced_check::mismatch_reply()),
+        Err(HostFailure::Refused(reason, entries)) => Ok(priced_check::refusal(reason, entries)),
+        result => result,
+    }
 }
 
 fn execute_output(
@@ -2250,6 +2284,10 @@ fn execute_output(
     error: Option<String>,
 ) -> JsonValue {
     let state = runtime.store.data();
+    if priced_check::mismatch(state) { return priced_check::mismatch_reply(); }
+    let Some(effort_used) = effort_used.checked_sub(state.check_cut) else {
+        return json!({"unavailable": "circle check effort differs"});
+    };
     let compute_trace_root = state
         .compute_trace
         .as_ref()
@@ -2360,7 +2398,7 @@ fn finish_call(
     if !success || !receipt_complete {
         clear_compute_session_scope(runtime.store.data())?;
     }
-    if !receipt_complete {
+    if !receipt_complete && runtime.store.data().check_work.is_none() {
         return Err("hfhe receipt was not fully consumed".to_owned());
     }
     Ok(CallResult { code, bytes: response_bytes, effort: effort_used, error })
@@ -2522,7 +2560,7 @@ impl Runtime {
                     clear_compute_session_prefix("", Some(&local_session_prefix(store.data())))
                         .map_err(HostFailure::Unavailable)?;
                 }
-                return Err(error);
+                return Err(priced_check::early(store.data(), error));
             }
         };
         let code_retained = keep_module(modules, cache_key, (*entry).clone());
@@ -2747,6 +2785,10 @@ impl HostState {
             hfhe_receipt_expected,
             hfhe_receipt_entries: Vec::new(),
             hfhe_receipt_index: 0,
+            check_work: payload.check_work,
+            check_cut: 0,
+            check_count: 0,
+            check_mismatch: false,
             public_reads: build_public_reads(payload)?,
             public_read_bytes: 0,
             caller_bytes: payload.caller.clone().unwrap_or_default().into_bytes(),
@@ -3240,7 +3282,7 @@ fn define_imports(
                  req_len: i32|
                  -> Result<i32, WasmiError> {
                     let request_bytes = read_guest_bytes(&mut caller, req_ptr, req_len)?;
-                    charge_host_fuel(&mut caller, HFHE_INVOKE_FUEL)?;
+                    priced_check::work(&mut caller, &request_bytes)?;
                     let response_bytes = match execute_hfhe_invoke(&mut caller, &request_bytes) {
                         Ok(response) => response,
                         Err(failure) => return Err(host_failure(&mut caller, failure)),
@@ -3272,7 +3314,7 @@ fn define_imports(
                     let response_bytes = match &cached {
                         Some(value) => value.as_slice(),
                         None => {
-                            charge_host_fuel(&mut caller, HFHE_INVOKE_FUEL)?;
+                            priced_check::work(&mut caller, &request_bytes)?;
                             response = match execute_hfhe_invoke(&mut caller, &request_bytes) {
                                 Ok(response) => response,
                                 Err(failure) => return Err(host_failure(&mut caller, failure)),
@@ -7917,7 +7959,7 @@ fn execute_hfhe_invoke(
     let keyed = caller.data().proof_key;
     let is_verify = is_hfhe_verify_method(&method);
     let pair = caller.data().hfhe_pairs && matches!(method.as_str(), "fhe_add" | "fhe_sub");
-    if (mode == "capture" || (mode == "consume" && pair))
+    if (mode == "capture" || (mode == "consume" && (pair || caller.data().check_work.is_some())))
         && caller.data().hfhe_receipt_entries.len() >= MAX_HFHE_RECEIPT_ENTRIES
     {
         return Err(HostFailure::Rejected(
@@ -7938,6 +7980,18 @@ fn execute_hfhe_invoke(
             "hfhe verifier entry limit exceeded".to_owned(),
         ));
     }
+    let mut prepared = None;
+    if is_verify && caller.data().check_work.is_some() {
+        let (action, inputs) = priced_check::action(&method)?;
+        let mut payload = priced_check::payload(caller.data(), inputs, &request.params)?;
+        call_hfhe_backend_ref(&payload)?;
+        priced_check::start(caller)?;
+        if mode == "consume" {
+            return priced_check::consume(caller, &method, req_bytes);
+        }
+        payload["action"] = json!(action);
+        prepared = Some(payload);
+    }
     if mode == "consume" {
         let expected = rejected(expected_hfhe_receipt_entry(caller))?;
         let request_hash = hfhe_receipt_hash(hfhe_request_domain(strict, keyed), req_bytes);
@@ -7957,13 +8011,16 @@ fn execute_hfhe_invoke(
             rejected(consume_hfhe_receipt_entry(caller, entry))?;
             return Ok(response);
         }
-    } else if !caller.data().is_view && is_verify && mode != "capture" {
+    } else if !caller.data().is_view && is_verify && mode != "capture" && caller.data().check_work.is_none() {
         return Err(HostFailure::Rejected(format!(
             "hfhe proof verification requires a preverified receipt: {}",
             method
         )));
     }
-    let result = execute_hfhe_direct(caller, req_bytes);
+    let result = match prepared {
+        Some(payload) => call_hfhe_backend(payload).and_then(expect_backend_bool).map(frame_bool),
+        None => execute_hfhe_direct(caller, req_bytes),
+    };
     let refusal;
     let response = match &result {
         Ok(response) => response.as_slice(),
@@ -8186,56 +8243,10 @@ fn execute_hfhe_direct(
             }))?;
             Ok(frame_string(expect_backend_string(value)?))
         }
-        "fhe_verify_zero" => {
-            let pubkey_b64 = rejected(parse_string_param(&params, 0, "pubkey_b64"))?;
-            let ciphertext = rejected(parse_string_param(&params, 1, "ciphertext"))?;
-            let proof = rejected(parse_string_param(&params, 2, "proof"))?;
-            let value = call_hfhe_backend(json!({
-                "action": "verify_zero",
-                "proof_key": caller.data().proof_key,
-                "pubkey_b64": pubkey_b64,
-                "ciphertext": ciphertext,
-                "proof": proof,
-                "cap": cap,
-                "math": math,
-            }))?;
-            Ok(frame_bool(expect_backend_bool(value)?))
-        }
-        "fhe_verify_range" => {
-            let pubkey_b64 = rejected(parse_string_param(&params, 0, "pubkey_b64"))?;
-            let ciphertext = rejected(parse_string_param(&params, 1, "ciphertext"))?;
-            let proof = rejected(parse_string_param(&params, 2, "proof"))?;
-            let amount_commitment = rejected(parse_string_param(&params, 3, "amount_commitment"))?;
-            let value = call_hfhe_backend(json!({
-                "action": "verify_range",
-                "proof_key": caller.data().proof_key,
-                "pubkey_b64": pubkey_b64,
-                "ciphertext": ciphertext,
-                "proof": proof,
-                "amount_commitment": amount_commitment,
-                "strict": strict,
-                "cap": cap,
-                "math": math,
-            }))?;
-            Ok(frame_bool(expect_backend_bool(value)?))
-        }
-        "fhe_verify_bound" => {
-            let pubkey_b64 = rejected(parse_string_param(&params, 0, "pubkey_b64"))?;
-            let ciphertext = rejected(parse_string_param(&params, 1, "ciphertext"))?;
-            let proof = rejected(parse_string_param(&params, 2, "proof"))?;
-            let amount_commitment = rejected(parse_string_param(&params, 3, "amount_commitment"))?;
-            let value = call_hfhe_backend(json!({
-                "action": "verify_bound",
-                "proof_key": caller.data().proof_key,
-                "pubkey_b64": pubkey_b64,
-                "ciphertext": ciphertext,
-                "proof": proof,
-                "amount_commitment": amount_commitment,
-                "strict": strict,
-                "cap": cap,
-                "math": math,
-            }))?;
-            Ok(frame_bool(expect_backend_bool(value)?))
+        method if is_hfhe_verify_method(method) => {
+            let (action, _) = priced_check::action(method)?;
+            let payload = priced_check::payload(caller.data(), action, &params)?;
+            Ok(frame_bool(expect_backend_bool(call_hfhe_backend(payload)?)?))
         }
         _ => Err(HostFailure::Rejected(format!(
             "unsupported hfhe host method: {}",
@@ -8252,7 +8263,11 @@ fn call_hfhe_pair(pairs: bool, mut payload: JsonValue) -> Result<JsonValue, Host
 }
 
 fn call_hfhe_backend(payload: JsonValue) -> Result<JsonValue, HostFailure> {
-    let input = serde_json::to_string(&payload)
+    call_hfhe_backend_ref(&payload)
+}
+
+fn call_hfhe_backend_ref(payload: &JsonValue) -> Result<JsonValue, HostFailure> {
+    let input = serde_json::to_string(payload)
         .map_err(|e| HostFailure::Unavailable(format!("hfhe payload encode failed: {e}")))?;
     let mut out_ptr: *mut u8 = std::ptr::null_mut();
     let mut out_len: usize = 0;
@@ -12903,6 +12918,24 @@ mod tests {
             "is_view": is_view, "update_policy": policy, "hfhe_strict": false,
             "fuel_limit": 20_000_000,
         })).unwrap()
+    }
+
+    #[test]
+    fn execute_refusal() {
+        let _guard = cache_test();
+        let mut input = read_module("standard", false, true, true);
+        input.export_name = Some("octra_query".into());
+        input.request_b64 = Some(TextRef(Cow::Borrowed("")));
+        input.check_work = Some(1);
+        for mode in ["capture", "consume"] {
+            input.hfhe_receipt_mode = Some(mode.into());
+            assert!(matches!(run_execute(&input), Err(HostFailure::Rejected(reason))
+                if reason == "wasm_v1 nonpersistent host imports are disabled for updates"));
+        }
+        let unused = hfhe_receipt_entry(false, false, "fhe_verify_zero", b"unused", &frame_bool(true)).unwrap();
+        input.hfhe_receipt_entries = Some(vec![unused]);
+        drop(prepare_execution(&input).unwrap());
+        assert_eq!(run_execute(&input).unwrap(), json!({"check_receipt_mismatch": true}));
     }
 
     #[test]

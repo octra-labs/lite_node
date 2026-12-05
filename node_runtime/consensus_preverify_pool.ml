@@ -6,7 +6,7 @@ module Scheduler = Octra_core.Compute_pool
 module Transaction = Octra_core.Transaction
 
 type 'prepared binding =
-  | Bound of 'prepared
+  | Prepared of 'prepared
   | Source_changed
   | Source_invalid of string
 
@@ -49,6 +49,13 @@ type 'artifact completion =
 type 'artifact completed = {
   completion : 'artifact completion;
   completed_at : float;
+  bytes : int option;
+}
+
+type 'artifact reserve = {
+  slots : int;
+  bytes : int;
+  size : 'artifact -> int option;
 }
 
 type 'artifact entry =
@@ -62,6 +69,7 @@ type ('artifact, 'prepared) t = {
   max_running : int;
   max_queued : int;
   max_complete : int;
+  reserve : 'artifact reserve option;
   mutable next_order : int;
   entries : (string, 'artifact entry) Hashtbl.t;
 }
@@ -84,16 +92,18 @@ let create
     ?(max_complete =
       Octra_core.Resource_lanes.preverify_queue_limit
         Octra_core.Resource_lanes.Fhe)
-    deps =
+    ?reserve deps =
   if max_running < 1 then invalid_arg "preverify max_running must be positive";
   if max_queued < 1 then invalid_arg "preverify max_queued must be positive";
   if max_complete < 1 then invalid_arg "preverify max_complete must be positive";
+  Option.iter (fun r -> if r.slots < 0 || r.bytes < 0 then invalid_arg "invalid result reserve") reserve;
   {
     deps;
     now;
     max_running;
     max_queued;
     max_complete;
+    reserve;
     next_order = 0;
     entries = Hashtbl.create 32;
   }
@@ -183,41 +193,40 @@ let complete_entries t =
   Hashtbl.fold
     (fun hash entry entries ->
        match entry with
-       | Complete completed -> (hash, completed.completed_at) :: entries
+       | Complete completed -> (hash, completed) :: entries
        | Queued _
        | Running _ -> entries)
     t.entries
     []
-  |> List.sort (fun (left_hash, left_time) (right_hash, right_time) ->
-       let time_order = compare left_time right_time in
+  |> List.sort (fun (left_hash, left) (right_hash, right) ->
+       let time_order = compare right.completed_at left.completed_at in
        if time_order <> 0 then time_order
-       else String.compare left_hash right_hash)
+       else String.compare right_hash left_hash)
 
 let trim_complete t =
-  let entries = complete_entries t in
-  let excess = List.length entries - t.max_complete in
-  if excess > 0 then
-    entries
-    |> List.filteri (fun index _ -> index < excess)
-    |> List.map fst
-    |> remove t
+  let slots, bytes = match t.reserve with None -> 0, 0 | Some r -> r.slots, r.bytes in
+  let rec trim fresh slots bytes = function
+    | [] -> ()
+    | _ :: rest when fresh > 0 -> trim (fresh - 1) slots bytes rest
+    | (_, {completion = _; bytes = Some cost; _}) :: rest when slots > 0 && cost >= 0 && cost <= bytes ->
+      trim 0 (slots - 1) (bytes - cost) rest
+    | (hash, _) :: rest -> Hashtbl.remove t.entries hash; trim 0 slots bytes rest in
+  trim t.max_complete slots bytes (complete_entries t)
+
+let save_complete t hash completion =
+  let bytes = match t.reserve, completion with
+    | Some r, Verified artifact -> r.size artifact
+    | None, _ | Some _, Rejected _ -> None in
+  Hashtbl.replace t.entries hash (Complete {completion; completed_at = t.now (); bytes})
 
 let apply_result t tx result =
   let tx_hash = Transaction.hash tx in
   begin
     match result with
     | Ok (Verification_ready artifact) ->
-      Hashtbl.replace t.entries tx_hash
-        (Complete {
-           completion = Verified artifact;
-           completed_at = t.now ();
-         })
+      save_complete t tx_hash (Verified artifact)
     | Ok (Verification_rejected (artifact, reason)) ->
-      Hashtbl.replace t.entries tx_hash
-        (Complete {
-           completion = Rejected (artifact, reason);
-           completed_at = t.now ();
-         })
+      save_complete t tx_hash (Rejected (artifact, reason))
     | Ok Verification_stale
     | Error _ -> remove t [tx_hash]
   end;
@@ -401,25 +410,21 @@ let bind_complete t tx completion =
   let open Lwt.Syntax in
   let* binding = t.deps.bind tx artifact in
   match binding with
-  | Bound prepared ->
+  | Prepared prepared ->
     log_lookup tx "ready";
-    Lwt.return (Bound prepared)
+    Lwt.return (Prepared prepared)
   | Source_changed ->
     log_lookup tx "stale";
     Lwt.return Source_changed
   | Source_invalid reason ->
     log_lookup tx "invalid";
-    Hashtbl.replace t.entries tx_hash
-      (Complete {
-         completion = Rejected (artifact, reason);
-         completed_at = t.now ();
-       });
+    save_complete t tx_hash (Rejected (artifact, reason));
     trim_complete t;
     Lwt.return (Source_invalid reason)
 
 let observe_binding t tx binding =
   match binding with
-  | Bound prepared -> Lwt.return (Availability.Ready prepared)
+  | Prepared prepared -> Lwt.return (Availability.Ready prepared)
   | Source_changed ->
     restart t Speculative tx;
     Lwt.return Availability.Pending
@@ -500,7 +505,7 @@ let rec await_with_restarts t tx source_restarts =
            Lwt.return Availability.Unmanaged)
 
 and await_binding t tx source_restarts = function
-  | Bound prepared -> Lwt.return (Availability.Ready prepared)
+  | Prepared prepared -> Lwt.return (Availability.Ready prepared)
   | Source_invalid reason -> Lwt.return (Availability.Invalid reason)
   | Source_changed when source_restarts < max_source_restarts ->
     restart t Required tx;

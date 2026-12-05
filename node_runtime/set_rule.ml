@@ -30,6 +30,9 @@ type policy = {
   fhe_work : Octra_core.Rule_graph.mode;
   proof_exec : Octra_core.Rule_graph.mode;
   proof_key : Octra_core.Rule_graph.mode;
+  registered : bool;
+  slots : bool;
+  scalar_work : bool;
   vm_bytes : Octra_core.Rule_graph.mode;
   program_records : Octra_core.Rule_graph.mode;
   duty_marks : Octra_core.Rule_graph.mode;
@@ -38,9 +41,22 @@ type policy = {
   cap_mode : Octra_core.Set_fold.cap_mode;
 }
 
+let registered rules epoch =
+  Octra_core.Rule_graph.program_inputs rules ~epoch
+  |> Result.map (fun mode -> mode = Octra_core.Rule_graph.Active)
+  |> Result.map_error Octra_core.Rule_graph.fault_message
+
+let key_fold rules epoch =
+  let ( let* ) = Result.bind in
+  let* registered = registered rules epoch in
+  let* ctx = Octra_core.Epoch_exec.prior_fold epoch in
+  Ok {ctx with registered}
+
 let policy rules epoch =
   let ( let* ) = Result.bind in
-  let* _ = Octra_core.Rule_graph.scalar_work rules ~epoch
+  let* slots = Octra_core.Rule_graph.program_slots rules ~epoch ~stamp:Octra_vm.Source_stamp.id
+    |> Result.map_error Octra_core.Rule_graph.fault_message in
+  let* scalar_work = Octra_core.Rule_graph.scalar_work rules ~epoch
     |> Result.map_error Octra_core.Rule_graph.fault_message in
   let* _ = Octra_core.Rule_graph.source_create rules ~epoch
     |> Result.map_error Octra_core.Rule_graph.fault_message in
@@ -62,6 +78,7 @@ let policy rules epoch =
     |> Result.map_error Octra_core.Rule_graph.fault_message in
   let* proof_key = Octra_core.Rule_graph.proof_key rules ~epoch
     |> Result.map_error Octra_core.Rule_graph.fault_message in
+  let* registered = registered rules epoch in
   let* vm_bytes = Octra_core.Rule_graph.vm_bytes rules ~epoch
     |> Result.map_error Octra_core.Rule_graph.fault_message in
   let* program_records = Octra_core.Rule_graph.program_records rules ~epoch
@@ -117,6 +134,9 @@ let policy rules epoch =
       fhe_work;
       proof_exec;
       proof_key;
+      registered;
+      slots = slots = Octra_core.Rule_graph.Active;
+      scalar_work = scalar_work = Octra_core.Rule_graph.Active;
       vm_bytes;
       program_records;
       duty_marks;
@@ -125,13 +145,17 @@ let policy rules epoch =
       cap_mode;
     }
 
-let resolve rules ~chain_id ~parent epoch =
-  match Octra_core.Rule_graph.set_fold rules ~epoch, policy rules epoch with
+let shaped rules ~chain_id ~parent ~members epoch =
+  if chain_id <> Octra_core.Rule_graph.chain_id rules then Error "set rule network differs"
+  else match Octra_core.Rule_graph.set_fold rules ~epoch, policy rules epoch with
   | _, Error error -> Error error
   | Error fault, _ -> Error (Octra_core.Rule_graph.fault_message fault)
-  | Ok Octra_core.Rule_graph.Prior, Ok policy ->
+  | Ok mode, Ok policy ->
+    let ( let* ) = Result.bind in
+    let* members = members mode in
+    let* terms = Octra_core.Set_terms.at rules ~epoch in
     Ok Octra_core.Epoch_exec.{
-      mode = Octra_core.Rule_graph.Prior;
+      mode;
       ready_mode = policy.ready_mode;
       ready_ref_mode = policy.ready_ref_mode;
       live_mode = policy.live_mode;
@@ -147,6 +171,9 @@ let resolve rules ~chain_id ~parent epoch =
       fhe_work = policy.fhe_work;
       proof_exec = policy.proof_exec;
       proof_key = policy.proof_key;
+      registered = policy.registered;
+      slots = policy.slots;
+      scalar_work = Some policy.scalar_work;
       vm_bytes = policy.vm_bytes;
       program_records = policy.program_records;
       duty_marks = policy.duty_marks;
@@ -157,51 +184,28 @@ let resolve rules ~chain_id ~parent epoch =
       start = start rules;
       profile_start = profile_start rules;
       parent;
-      members = [];
+      members;
+      terms;
     }
-  | Ok Octra_core.Rule_graph.Active, Ok policy ->
-    begin
-      match parent with
-      | None -> Error "validator set fold parent commit missing"
-      | Some commit ->
-        begin
-          match Octra_core.Set_fold.read_parent ~chain_id commit with
-          | Error _ as error -> error
-          | Ok (_, _, members) ->
-            Ok Octra_core.Epoch_exec.{
-              mode = Octra_core.Rule_graph.Active;
-              ready_mode = policy.ready_mode;
-              ready_ref_mode = policy.ready_ref_mode;
-              live_mode = policy.live_mode;
-              seat_mode = policy.seat_mode;
-              open_mode = policy.open_mode;
-              account_mode = policy.account_mode;
-              standard_mode = policy.standard_mode;
-              plan_mode = policy.plan_mode;
-              exit_mode = policy.exit_mode;
-              ready_exec_mode = policy.ready_exec_mode;
-              program_mode = policy.program_mode;
-              program_overlap = policy.program_overlap;
-              fhe_work = policy.fhe_work;
-              proof_exec = policy.proof_exec;
-              proof_key = policy.proof_key;
-              vm_bytes = policy.vm_bytes;
-              program_records = policy.program_records;
-              duty_marks = policy.duty_marks;
-              wasm_float = policy.wasm_float;
-              math = policy.math;
-              cap_mode = policy.cap_mode;
-              ready_config_hash = Octra_core.Rule_graph.ready_config_hash rules;
-              start = start rules;
-              profile_start = profile_start rules;
-              parent;
-              members;
-            }
-        end
-    end
 
-let bind rules ~chain_id ~parent ~epoch =
-  resolve rules ~chain_id ~parent epoch
-  |> Result.map (fun ctx target ->
+let resolve rules ~chain_id ~parent epoch =
+  let ( let* ) = Result.bind in
+  shaped rules ~chain_id ~parent epoch ~members:(function
+    | Octra_core.Rule_graph.Prior -> Ok []
+    | Active ->
+      let* source = Octra_core.Opening_successor.duty (Some rules) ~at:(Int64.of_int epoch) parent in
+      match source with
+      | Opening s -> Ok (Octra_core.Opening_successor.members s)
+      | Missing -> Error "validator set fold parent commit missing"
+      | Signed commit -> Result.map (fun (_, _, members) -> members) (Octra_core.Set_fold.read_parent ~rules ~chain_id commit))
+
+let pinned epoch =
+  Result.map (fun ctx target ->
     if target = epoch then Ok ctx
     else Error "validator set fold epoch mismatch")
+
+let bind rules ~chain_id ~parent ~epoch =
+  pinned epoch (resolve rules ~chain_id ~parent epoch)
+
+let execution rules ~chain_id ~epoch =
+  pinned epoch (shaped rules ~chain_id ~parent:None epoch ~members:(fun _ -> Ok []))

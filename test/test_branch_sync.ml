@@ -44,7 +44,7 @@ let commit dir head = child (fun () ->
       total_reward = Z.zero; proposer_total = Z.zero; each_validator = Z.zero;
       reward_burned = Z.zero; excluded = [];
       remainder = Z.zero; new_emission_remaining = Z.zero;
-      new_total_supply = Z.zero; new_supply_retired = Z.zero;
+      new_total_supply = Some Z.zero; new_supply_retired = Z.zero;
       supply_tracking_active = false;
     } in
     let deps = Commit.{
@@ -67,6 +67,7 @@ let commit dir head = child (fun () ->
         reward_members = [{reward_address = "octFROM"; reward_public_key = None;
           reward_weight = Z.one}]};
       epoch_receipts_json = []; commit_id = "commit-sync"; prev_generation = 0;
+      prior_epoch = 0;
       planned_txid_hi = head.txid_hi; epoch_index_hash; epoch_index_root;
       progress = Commit.commit_progress ();
     });

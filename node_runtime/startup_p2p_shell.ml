@@ -170,8 +170,8 @@ let node_stack_deps (deps : deps) (network : network) (wallet : wallet) =
     best_root_fn = (fun () -> best_root deps);
   }
 
-let build ?eviction_source (deps : deps) (network : network) (wallet : wallet) =
-  P2p_config.node_stack ?eviction_source (node_stack_deps deps network wallet)
+let build ?opening ?profile ?policy ?local ?eviction_source (deps : deps) (network : network) (wallet : wallet) =
+  P2p_config.node_stack ?opening ?profile ?policy ?local ?eviction_source (node_stack_deps deps network wallet)
 
 let deps_of_request (request : node_request) =
   {
@@ -214,9 +214,9 @@ let stack_view (stack : P2p_config.node_stack) =
     swarm = swarm_start.swarm;
   }
 
-let build_node_view ?eviction_source (request : node_request) =
+let build_node_view ?opening ?profile ?policy ?local ?eviction_source (request : node_request) =
   match
-    build
+    build ?opening ?profile ?policy ?local
       ?eviction_source
       (deps_of_request request)
       (network_of_request request)
@@ -245,9 +245,10 @@ let request_of_runtime runtime =
     pub_b64 = runtime.pub_b64;
   }
 
-let admit_validator_startup (deps : check_deps) ~address ~voting
+let admit_validator_startup ?enrollment (deps : check_deps) ~address ~voting
     ~role_label validator =
   Validator_config.node_startup_check
+    ?enrollment
     ~getenv:deps.getenv
     ~activation_epoch:deps.activation_epoch
     ~address
@@ -311,36 +312,34 @@ let same_scheduled
   | None, Some _
   | Some _, None -> false
 
-let runtime_profile_hash runtime =
+let runtime_profile_hash ?profile ?policy runtime =
   let head = runtime.current_height () in
   let epoch =
     if Int64.compare head (Int64.of_int (max_int - 1)) >= 0 then max_int
     else Int64.to_int (Int64.succ head)
   in
-  Consensus_profile.hash
-    ~chain_id:runtime.chain_id
-    ~epoch
-    runtime.getenv
+  Consensus_profile.peer_hash ?profile ?policy ~chain_id:runtime.chain_id ~epoch runtime.getenv
 
-let runtime_config_hash runtime view active scheduled =
+let runtime_config_hash ?profile ?policy runtime view active scheduled =
   if runtime.consensus_mode then
     Octra_consensus.C_config.hash
       ~chain_id:runtime.chain_id
       ~validator_set:active
       ?scheduled
       ?program_trust_hash:view.validator_config.program_trust_hash
-      ~runtime_profile_hash:(runtime_profile_hash runtime)
+      ~runtime_profile_hash:(runtime_profile_hash ?profile ?policy runtime)
       ()
   else
     raw32_zero
 
-let install_set runtime view active scheduled =
-  let config_hash = runtime_config_hash runtime view active scheduled in
-  match
-    Octra_net.P2p_swarm.set_validator_pubkeys
-      view.swarm
-      (validator_pubkeys active)
-  with
+let set_transport view active (scheduled : Octra_consensus.C_config.scheduled option) =
+  let planned = Option.fold ~none:[] ~some:(fun (s : Octra_consensus.C_config.scheduled) ->
+    validator_pubkeys s.validator_set) scheduled in
+  Octra_net.P2p_swarm.set_validator_pubkeys ~planned view.swarm (validator_pubkeys active)
+
+let install_set ?profile ?policy runtime view active scheduled =
+  let config_hash = runtime_config_hash ?profile ?policy runtime view active scheduled in
+  match set_transport view active scheduled with
   | Error _ as error -> error
   | Ok () ->
     runtime.install.set_consensus_validator_set active;
@@ -348,27 +347,41 @@ let install_set runtime view active scheduled =
     runtime.install.set_consensus_config_hash config_hash;
     Ok ()
 
-let install_runtime_validator_config runtime view active scheduled =
-  match install_set runtime view active scheduled with
+let install_runtime_validator_config ?profile ?policy runtime view active scheduled =
+  match install_set ?profile ?policy runtime view active scheduled with
   | Ok () -> Lwt.return_unit
   | Error reason -> Lwt.fail_with reason
 
-let start_node ?eviction_source runtime =
-  match build_node_view ?eviction_source (request_of_runtime runtime) with
+let start_node ?opening ?profile ?policy ?local ?eviction_source runtime =
+  let policy = Consensus_profile.peer_policy profile policy in
+  match build_node_view ?opening ?profile ?policy ?local ?eviction_source (request_of_runtime runtime) with
   | Error e ->
     runtime.fatal e;
     failwith e
   | Ok view ->
+    if Option.is_some opening && runtime.voting then begin
+      let cfg = view.validator_config in
+      let different (v : Octra_consensus.C_types.validator_info) =
+        v.address = runtime.address && Base64.encode_exn v.pubkey <> runtime.pub_b64 in
+      if List.exists different (cfg.active_validator_list @ cfg.next_validator_list) then
+        failwith "validator wallet key differs from committed set"
+    end;
     if runtime.consensus_mode then
-      admit_validator_startup
+      admit_validator_startup ?enrollment:(Consensus_profile.peer_enrollment profile)
         (check_deps_of_runtime runtime)
         ~address:runtime.address
         ~voting:runtime.voting
         ~role_label:runtime.role_label
         view.validator_config;
+    let quorum = Option.value policy ~default:(Octra_consensus.C_quorum_policy.for_chain runtime.chain_id) in
+    let weighted () = Octra_consensus.C_quorum_policy.select quorum (runtime.current_height ()) = Octra_consensus.C_quorum_policy.Stake in
     let active = ref view.active_vs in
     let stake = ref view.stake_vs in
     let scheduled = ref view.scheduled_validator_set_config in
+    if runtime.consensus_mode && !active.validators <> [] then
+      (match set_transport view !active (Validator_config.light_scheduled_of_driver
+         ~policy:quorum ~chain_id:runtime.chain_id !scheduled) with
+       | Ok () -> () | Error reason -> failwith reason);
     let check_plan config =
       let module Driver = Octra_consensus.C_driver in
       let module Types = Octra_consensus.C_types in
@@ -379,16 +392,15 @@ let start_node ?eviction_source runtime =
           if eviction.epoch <> head then Error "validator eviction source differs from durable head"
           else
             let* source = resolve eviction.epoch in
-            let* source = Types.structural_validator_set_for_epoch ~chain_id:runtime.chain_id
+            let* source = Types.structural_validator_set_for_epoch ~policy:quorum ~chain_id:runtime.chain_id
               ~epoch_id:eviction.epoch source |> Result.map_error Types.set_error_message in
             Ok (eviction.epoch, source, None)
-        | None, Some resolve when Octra_consensus.C_quorum_policy.seatless
-            (Octra_consensus.C_quorum_policy.for_chain runtime.chain_id) head ->
-          (match Types.validate_validator_set_for_epoch ~chain_id:runtime.chain_id
+        | None, Some resolve when Octra_consensus.C_quorum_policy.seatless quorum head ->
+          (match Types.validate_validator_set_for_epoch ~policy:quorum ~chain_id:runtime.chain_id
             ~epoch_id:config.activate_epoch config.validator_set with
            | Error Types.Seat_cap ->
              let* source = resolve head in
-             let* source = Types.structural_validator_set_for_epoch ~chain_id:runtime.chain_id
+             let* source = Types.structural_validator_set_for_epoch ~policy:quorum ~chain_id:runtime.chain_id
                ~epoch_id:head source |> Result.map_error Types.set_error_message in
              Ok (head, source, None)
            | _ -> Ok (head, !active, None))
@@ -398,7 +410,7 @@ let start_node ?eviction_source runtime =
               (match Octra_core.Validator_set_update.of_string raw with
                | Ok update when update.activate_epoch <= eviction.epoch
                    && eviction.epoch <= head ->
-                 (match Validator_config.checked_update_set ~chain_id:runtime.chain_id
+                 (match Validator_config.checked_update_set ~policy:quorum ~chain_id:runtime.chain_id
                    ~epoch:eviction.epoch update with
                   | Ok set -> Some (eviction.epoch, set)
                   | Error _ -> None)
@@ -406,7 +418,7 @@ let start_node ?eviction_source runtime =
             | _ -> None in
           Ok (head, !active, persisted)
       in
-      let* () = Driver.check_validator_plan ~chain_id:runtime.chain_id ~head
+      let* () = Driver.check_validator_plan ~policy:quorum ~chain_id:runtime.chain_id ~head
         ~current_epoch ~current ~finalized:persisted config in
       let prior = Option.map (fun plan -> plan.Driver.activate_epoch, plan.fingerprint) !scheduled in
       let* () = Driver.check_plan_order ~prior config in
@@ -425,20 +437,19 @@ let start_node ?eviction_source runtime =
       let next, next_stake =
         match !scheduled with
         | Some config when
-            ((Octra_consensus.C_quorum_policy.linear_weight
-                ~chain_id:runtime.chain_id ~epoch_id:(runtime.current_height ())
+            ((weighted ()
               && same_validator_set validator_set config.validator_set)
              || same_validator_set validator_set
-              (Octra_consensus.C_types.validator_set_for_epoch
+              (Octra_consensus.C_types.validator_set_for_epoch ~policy:quorum
                  ~chain_id:runtime.chain_id ~epoch_id:config.activate_epoch
                  config.validator_set))
             && String.equal fingerprint config.fingerprint ->
               None, config.validator_set
         | current -> current, !stake
       in
-      let light = Validator_config.light_scheduled_of_driver
+      let light = Validator_config.light_scheduled_of_driver ~policy:quorum
         ~chain_id:runtime.chain_id next in
-      match install_set runtime view validator_set light with
+      match install_set ?profile ?policy runtime view validator_set light with
       | Error _ as error -> error
       | Ok () ->
         active := validator_set;
@@ -448,13 +459,13 @@ let start_node ?eviction_source runtime =
     in
     let install scheduled_driver =
       let light =
-        Validator_config.light_scheduled_of_driver
+        Validator_config.light_scheduled_of_driver ~policy:quorum
           ~chain_id:runtime.chain_id
           scheduled_driver
       in
       let open Lwt.Syntax in
       let* () =
-        install_runtime_validator_config
+        install_runtime_validator_config ?profile ?policy
           runtime
           view
           !active
@@ -477,10 +488,9 @@ let start_node ?eviction_source runtime =
         | None -> Lwt.return_none
         | Some config ->
           let current, projected =
-            if Octra_consensus.C_quorum_policy.linear_weight
-              ~chain_id:runtime.chain_id ~epoch_id:(runtime.current_height ())
+            if weighted ()
             then !stake, config.validator_set
-            else !active, Octra_consensus.C_types.validator_set_for_epoch
+            else !active, Octra_consensus.C_types.validator_set_for_epoch ~policy:quorum
               ~chain_id:runtime.chain_id ~epoch_id:(runtime.current_height ()) config.validator_set in
           let next =
             if same_validator_set current projected

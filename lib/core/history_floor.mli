@@ -4,6 +4,7 @@
 type t
 
 val create :
+  rules:Rule_graph.t option ->
   chain_id:string ->
   epoch:int ->
   state_root:string ->
@@ -32,4 +33,4 @@ val parent_commit :
   Octra_consensus.C_types.parent_commit
 
 val to_string : t -> string
-val of_string : string -> (t, string) result
+val of_string : ?rules:Rule_graph.t -> string -> (t, string) result

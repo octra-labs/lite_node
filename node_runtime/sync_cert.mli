@@ -2,6 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 type trust = {
+  rules : Octra_core.Rule_graph.t option;
   validators : Octra_consensus.C_types.validator_set;
   exporters : Octra_consensus.C_types.validator_set;
   chain : string;

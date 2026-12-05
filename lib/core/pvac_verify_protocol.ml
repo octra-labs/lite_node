@@ -4,7 +4,7 @@
 type circle_proof =
   | Circle_none
   | Circle_zero
-  | Circle_bound_zero
+  | Circle_keyed_zero
   | Circle_range
 
 type circle_cell = {
@@ -21,6 +21,15 @@ type request =
   | Math of request
   | Proof_key of request
   | Ping
+  | Owner_switch of {
+      signer : string;
+      stored : string;
+      public : string;
+      receipt : string;
+      pubkey : string;
+      cipher : string;
+      range : string;
+    }
   | Groth16 of {
       key : string;
       proof : string;
@@ -74,7 +83,7 @@ type request =
       cipher : string;
       proof : string;
     }
-  | Range_bound of {
+  | Range_keyed of {
       pubkey : string;
       cipher : string;
       proof : string;
@@ -102,6 +111,8 @@ let max_value_bytes = 16 * 1024 * 1024
 let rec input_bytes = function
   | Math request | Proof_key request -> input_bytes request
   | Ping -> 0
+  | Owner_switch r -> Compute_memory.strings
+      [r.signer; r.stored; r.public; r.receipt; r.pubkey; r.cipher; r.range]
   | Groth16 r -> Compute_memory.strings [r.key; r.proof; r.inputs]
   | Encrypt r -> Compute_memory.add
       (Compute_memory.strings [r.pubkey; r.cipher; r.proof; r.commitment; r.blinding])
@@ -112,7 +123,7 @@ let rec input_bytes = function
   | Historical_migration_claim r -> Compute_memory.strings [r.pubkey; r.cipher; r.proof; r.commitment]
   | Range r -> Compute_memory.strings [r.pubkey; r.cipher; r.proof]
   | Zero r -> Compute_memory.strings [r.pubkey; r.cipher; r.proof]
-  | Range_bound r -> Compute_memory.strings [r.pubkey; r.cipher; r.proof; r.commitment]
+  | Range_keyed r -> Compute_memory.strings [r.pubkey; r.cipher; r.proof; r.commitment]
   | Circle_cell r -> Compute_memory.strings
       [r.pubkey; r.cipher; r.ciphertext_commitment; r.proof; r.amount_commitment]
 
@@ -171,13 +182,13 @@ let decode_pubkey encoded =
 let circle_proof_name = function
   | Circle_none -> "none"
   | Circle_zero -> "zero"
-  | Circle_bound_zero -> "bound_zero"
+  | Circle_keyed_zero -> "bound_zero"
   | Circle_range -> "range"
 
 let circle_proof_of_name = function
   | "none" -> Ok Circle_none
   | "zero" -> Ok Circle_zero
-  | "bound_zero" -> Ok Circle_bound_zero
+  | "bound_zero" -> Ok Circle_keyed_zero
   | "range" -> Ok Circle_range
   | _ -> Error "proof_kind_invalid"
 
@@ -199,6 +210,15 @@ let rec request_fields request =
   | Math value -> request_fields value @ ["math", `Bool true]
   | Proof_key (Proof_key _) -> invalid_arg "nested proof key request"
   | Proof_key value -> request_fields value @ ["proof_key", `Bool true]
+  | Owner_switch r ->
+    common "owner_switch" r.pubkey @ [
+      "signer", `String (Base64.encode_exn r.signer);
+      "stored", `String r.stored;
+      "public", `String (Base64.encode_exn r.public);
+      "receipt", `String (Base64.encode_exn r.receipt);
+      "cipher", `String r.cipher;
+      "range", `String r.range;
+    ]
   | Groth16 value ->
     [
       "schema", `String schema;
@@ -254,7 +274,7 @@ let rec request_fields request =
       "cipher", `String value.cipher;
       "proof", `String value.proof;
     ]
-  | Range_bound value ->
+  | Range_keyed value ->
     common "range_bound" value.pubkey @ [
       "cipher", `String value.cipher;
       "proof", `String value.proof;
@@ -302,6 +322,30 @@ let parse_bytes name limit fields =
       | Error _ -> Error (name ^ "_invalid")
       | Ok raw -> sized name limit raw))
 
+let read_owner fields =
+  let ( let* ) = Result.bind in
+  let names = ["schema"; "op"; "signer"; "stored"; "public"; "receipt"; "pubkey";
+    "cipher"; "range"; "math"; "proof_key"] in
+  let keys = List.map fst fields in
+  let fixed name size =
+    let* encoded = string_field name fields in
+    if String.length encoded <> ((size + 2) / 3) * 4 then Error (name ^ "_size")
+    else match Base64.decode encoded with
+      | Ok raw when String.length raw = size && Base64.encode_exn raw = encoded -> Ok raw
+      | _ -> Error (name ^ "_invalid") in
+  if List.length (List.sort_uniq String.compare keys) <> List.length keys ||
+     not (List.for_all (fun key -> List.mem key names) keys) then Error "owner_switch_fields"
+  else
+    let* signer = fixed "signer" 32 in
+    let* public = fixed "public" 136 in
+    let* receipt = fixed "receipt" 356 in
+    let* stored = parse_value "stored" fields in
+    let* cipher = parse_value "cipher" fields in
+    let* range = parse_value "range" fields in
+    let* encoded = string_field "pubkey" fields in
+    let* pubkey = decode_pubkey encoded in
+    Ok (Owner_switch {signer; stored; public; receipt; pubkey; cipher; range})
+
 let call_of_json = function
   | `Assoc fields ->
     bind (string_field "schema" fields) (fun parsed_schema ->
@@ -309,6 +353,7 @@ let call_of_json = function
     else
       bind (string_field "op" fields) (fun op ->
         match op with
+        | "owner_switch" -> read_owner fields
         | "ping" ->
           Ok Ping
         | "groth16_bn254" ->
@@ -409,7 +454,7 @@ let call_of_json = function
           bind (parse_value "commitment" fields) (fun commitment ->
           bind (strict_field fields) (fun strict ->
             Ok
-              (Range_bound { pubkey; cipher; proof; commitment; strict })))))))
+              (Range_keyed { pubkey; cipher; proof; commitment; strict })))))))
         | "circle_cell" ->
           bind (string_field "pubkey" fields) (fun encoded_pubkey ->
           bind (decode_pubkey encoded_pubkey) (fun pubkey ->

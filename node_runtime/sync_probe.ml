@@ -228,7 +228,7 @@ let child parent run =
     Unix._exit 0
   with _ -> Unix._exit 2
 
-let read_child ~mode args =
+let read_child ?(on_loss = fun () -> ()) ~mode args =
   let module F = Octra_core.Proof_frame in
   let module Owner = Irmin_pack_unix.Async.Unix in
   if Lwt_mutex.is_locked read_lock then Lwt.fail_with "sync read is already active" else
@@ -275,4 +275,5 @@ let read_child ~mode args =
       (fun () -> Lwt.no_cancel (Lwt.finalize (fun () ->
         poll ();
         if !status = None then F.signal pid;
-        let+ _ = wait () in ()) (fun () -> Lwt_unix.close reader)))))
+        let+ status = wait () in
+        if status <> Unix.WEXITED 0 then on_loss ()) (fun () -> Lwt_unix.close reader)))))

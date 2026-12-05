@@ -49,25 +49,30 @@ let circle_id_of_source source (payload : Circles.deploy_payload) =
       ~owner_mode
       ~payload_json
 
-let decode_payload_json ?(resource_errors = false) payload_json =
+let decode_payload_json ?check ?(resource_errors = false) payload_json =
+  let strict = resource_errors || Option.is_some check in
   try
     Chaos.fail_at_phase "circle_payload";
-    let json = if resource_errors then Json_tree.read_plain payload_json
+    let json = if strict then Json_tree.read_plain payload_json
       else Yojson.Safe.from_string payload_json in
+    let ( let* ) = Result.bind in
+    let* () = match check with
+      | None -> Ok ()
+      | Some inspect -> Result.map_error (fun reason -> "unsupported_operation", reason) (inspect json) in
     match Circles.deploy_payload_of_yojson json with
     | Ok payload -> Ok payload
     | Error e -> Error ("malformed_transaction", e)
   with
   | (Out_of_memory | Stack_overflow | Lwt.Canceled | Exec_resource.Unavailable _) as error
-      when resource_errors -> raise error
+      when strict -> raise error
   | _ ->
     Error ("malformed_transaction", "circle deploy payload is invalid")
 
-let decode_spawn_payload_json ?(resource_errors = false) payload_json =
+let decode_spawn_payload_json ?check ?(resource_errors = false) payload_json =
   if String.length payload_json > spawn_payload_json_cap then
     Error ("malformed_transaction", "circle spawn payload exceeds max size")
   else
-    decode_payload_json ~resource_errors payload_json
+    decode_payload_json ?check ~resource_errors payload_json
 
 let prepare ?(resource_errors = false) source (payload : Circles.deploy_payload) =
   try
@@ -126,7 +131,7 @@ let validate_runtime
   match payload.Circles.runtime with
   | Circles.Octb ->
     Lwt.return (Ok ())
-  | Circles.Wasm_v1 ->
+  | Circles.Wasm ->
     begin
       match payload.code_b64 with
       | None ->

@@ -116,6 +116,7 @@ val receipt_save :
 
 val direct_receipt_json :
   ?program:bool ->
+  ?checks:int ->
   epoch:int ->
   now:float ->
   target:string ->
@@ -164,6 +165,7 @@ val multi_exec_step_error :
   string option
 
 val multi_exec_receipt_json :
+  checks:int option ->
   epoch:int ->
   now:float ->
   effort:int ->

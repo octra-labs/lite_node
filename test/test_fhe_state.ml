@@ -1,7 +1,7 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-module VM = Octra_vm.Contract_vm
+module VM = Octra_vm.Program_vm
 module R = Octra_core.Rule_graph
 module Image = Octra_core.Fhe_image
 

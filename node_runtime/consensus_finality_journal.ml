@@ -12,7 +12,7 @@ module Bundle_validation = Consensus_bundle_validation
 
 type bundle = {
   tx_hashes : string list;
-  txs : Transaction.t list;
+  txs : Transaction.request list;
   receipts_json : string list;
 }
 
@@ -157,7 +157,7 @@ let decode_finalize encoded =
 let bundle_to_json bundle =
   `Assoc [
     "tx_hashes", `List (List.map (fun value -> `String (Text.hash32_hex value)) bundle.tx_hashes);
-    "txs", `List (List.map Transaction.to_yojson bundle.txs);
+    "txs", `List (List.map Transaction.request_wire bundle.txs);
     "receipts_json",
       `List (List.map (fun value -> `String value) bundle.receipts_json);
   ]
@@ -178,7 +178,14 @@ let record_to_json record =
   ]
 
 let parse_transaction json =
-  match Octra_core.Tx_payload.decode_final json with
+  let module P = Octra_core.Tx_payload in
+  let decoded = match json with
+    | `Assoc fields when List.mem_assoc "max_fee" fields || List.mem_assoc "vm_budget" fields ->
+      P.read_request ~exact:P.decode_final json
+    | _ -> Result.map (fun tx -> Transaction.Exact tx) (P.decode_final json) in
+  match decoded with
+  | Ok (Transaction.Budgeted _ as tx) when Transaction.request_wire tx <> json ->
+    failwith "finality journal transaction: entries out of order"
   | Ok tx -> tx
   | Error error -> failwith ("finality journal transaction: " ^ error)
 
@@ -257,8 +264,8 @@ let same_block left right =
 
 let same_bundle left right =
   List.map Text.hash32_hex left.tx_hashes = List.map Text.hash32_hex right.tx_hashes
-  && List.map Transaction.to_yojson left.txs
-     = List.map Transaction.to_yojson right.txs
+  && List.map Transaction.request_wire left.txs
+     = List.map Transaction.request_wire right.txs
   && left.receipts_json = right.receipts_json
 
 let same_record left right =
@@ -317,7 +324,8 @@ let write_encoded target encoded =
 
 let write_record base record =
   ensure_dir base;
-  write_encoded (path base) (bytes record)
+  write_encoded (path base) (bytes record);
+  if Option.is_some record.bundle then Ready_publication.publish base record.finalize.epoch_id
 
 let retain_conflict base reason finalize =
   let epoch = finalize.C_types.epoch_id in
@@ -416,22 +424,12 @@ let persist_certificate base ~validator_set finalize =
   | Some _ ->
     refuse base "conflicting finality journal certificate" finalize
 
-let validate_bundle finalize bundle =
-  let response : Octra_consensus.C_driver.bundle_response_record = {
-    responder_addr = "finality_journal";
-    tx_hashes = bundle.tx_hashes;
-    txs_json =
-      List.map
-        (fun tx -> Yojson.Safe.to_string (Transaction.to_yojson tx))
-        bundle.txs;
-    receipts_json = bundle.receipts_json;
-  } in
-  match Bundle_validation.finalized ~header:finalize.C_types.header response with
-  | Ok _ -> Ok ()
-  | Error reason -> Error reason
+let validate_bundle ?rules finalize bundle =
+  let raw = List.map Text.hash32_hex bundle.tx_hashes, List.map Transaction.request_bytes bundle.txs, bundle.receipts_json in
+  Result.map ignore (Bundle_validation.certified ?rules ~header:finalize.C_types.header raw)
 
-let persist_bundle base finalize bundle =
-  begin match validate_bundle finalize bundle with
+let persist_bundle ?rules base finalize bundle =
+  begin match validate_bundle ?rules finalize bundle with
   | Ok () -> ()
   | Error reason -> failwith reason
   end;
@@ -448,14 +446,24 @@ let persist_bundle base finalize bundle =
   | Some prior ->
     write_record base { prior with bundle = Some bundle }
 
-let validate_qc ~chain_id ~validator_set finalize =
+let quorum ?rules ?policy ~chain_id epoch =
+  let ( let* ) = Result.bind in
+  let* assigned = Octra_core.Tx_envelope.quorum_at ?rules ~chain_id epoch in
+  match assigned, policy with
+  | Some a, Some b when a <> b -> Error "finality quorum assignment differs"
+  | Some a, _ -> Ok (Some a)
+  | None, prior -> Ok prior
+
+let validate_qc ?rules ?policy ~chain_id ~validator_set finalize =
+  let ( let* ) = Result.bind in
+  let* policy = quorum ?rules ?policy ~chain_id finalize.C_types.epoch_id in
   let verify_vote (vote : C_types.vote) =
     match C_types.pubkey_of_addr validator_set vote.C_types.validator with
     | Some pubkey -> C_hash.verify_vote ~pubkey_raw:pubkey vote
     | None -> false
   in
   let verdict =
-    C_qc.validate_persisted_finalize
+    C_qc.validate_persisted_finalize ?policy
       ~chain_id
       ~validator_set
       ~verify_vote
@@ -465,20 +473,20 @@ let validate_qc ~chain_id ~validator_set finalize =
   | C_qc.Valid -> Ok ()
   | C_qc.Invalid reason -> Error ("finality qc " ^ reason)
 
-let validate_record ~chain_id record =
-  match validate_qc ~chain_id ~validator_set:record.validator_set record.finalize with
+let validate_record ?rules ?policy ~chain_id record =
+  match validate_qc ?rules ?policy ~chain_id ~validator_set:record.validator_set record.finalize with
   | Error _ as error -> error
   | Ok () ->
     match record.bundle with
     | None -> Ok ()
-    | Some bundle -> validate_bundle record.finalize bundle
+    | Some bundle -> validate_bundle ?rules record.finalize bundle
 
-let history_valid ~chain_id ~validator_set record =
-  match validate_record ~chain_id record with
+let history_valid ?rules ~chain_id ~validator_set record =
+  match validate_record ?rules ~chain_id record with
   | Ok () -> Ok ()
-  | Error _ -> validate_record ~chain_id { record with validator_set }
+  | Error _ -> validate_record ?rules ~chain_id { record with validator_set }
 
-let history_copy record = function
+let history_copy ?rules record = function
   | Some prior when not (same_block prior.finalize record.finalize) ->
     Error "conflicting finality history"
   | Some prior when C_config.validator_set_hash prior.validator_set
@@ -486,58 +494,78 @@ let history_copy record = function
     Ok None
   | Some prior ->
     let chain_id = record.finalize.C_types.chain_id in
-    Result.bind (validate_record ~chain_id record) (fun () ->
+    Result.bind (validate_record ?rules ~chain_id record) (fun () ->
       Result.map (fun () -> Some { record with bundle = None })
-        (history_valid ~chain_id ~validator_set:record.validator_set prior))
+        (history_valid ?rules ~chain_id ~validator_set:record.validator_set prior))
   | None -> Ok (Some { record with bundle = None })
 
-let check_history base record =
+let check_history ?rules base record =
   guard base record.finalize (fun () ->
-    match history_copy record (read_record (history_path base record.finalize.epoch_id)) with
+    match history_copy ?rules record (read_record (history_path base record.finalize.epoch_id)) with
     | Ok next -> next
     | Error reason -> failwith reason)
 
-let archive_record base record =
+let keep_parent ?rules ~chain_id base expired old =
+  match Option.bind rules Octra_core.Rule_graph.stopped_parent with
+  | Some origin when expired > Int64.succ (Int64.of_int origin.head.epoch_id) ->
+    (try
+       let row = match read_record old with Some row -> row | None -> failwith "retired child missing" in
+       if row.finalize.epoch_id <> expired then failwith "retired child height differs";
+       (match validate_record ?rules ~chain_id row with Ok () -> () | Error why -> failwith why);
+       (match row.finalize.parent_commit with
+        | None -> failwith "retired child lacks a parent"
+        | Some parent -> Parent_rows.keep ~finality_dir:(dir base) ~sync_dir:fsync_directory ~child:expired parent);
+       true
+     with exn ->
+       Octra_log.warn "finality" "event = retired_child_kept epoch = %Ld reason = %S" expired (Printexc.to_string exn);
+       false)
+  | _ -> true
+
+let archive_record ?rules base record =
   ensure_history_dir base;
   let epoch = record.finalize.C_types.epoch_id in
-  Option.iter (fun next -> write_encoded (history_path base epoch) (bytes next))
-    (check_history base record);
+  Option.iter (fun next ->
+    write_encoded (history_path base epoch) (bytes next);
+    Ready_publication.publish base epoch)
+    (check_history ?rules base record);
   let expired = Int64.sub epoch history_limit in
-  if Int64.compare expired 0L >= 0 then begin
+  if Int64.compare expired 0L >= 0
+     && Option.is_none (Octra_core.Rule_graph.first_parent rules ~epoch:expired) then begin
     let old = history_path base expired in
-    if Sys.file_exists old then begin
+    if Sys.file_exists old && keep_parent ?rules ~chain_id:record.finalize.chain_id base expired old
+       && Option.is_some Octra_core.Store_irmin.gc_keep_epochs then begin
       Unix.unlink old;
       fsync_directory (history_dir base)
     end
   end
 
-let validate ~chain_id ~validator_set record =
+let validate ?rules ~chain_id ~validator_set record =
   if
     C_config.validator_set_hash validator_set
     <> C_config.validator_set_hash record.validator_set
   then
     Error "finality journal validator set mismatch"
   else
-    validate_record ~chain_id record
+    validate_record ?rules ~chain_id record
 
-let read_validated_path ~chain_id ~validator_set target =
+let read_validated_path ?rules ~chain_id ~validator_set target =
   try
     match read_record target with
     | None -> Missing
     | Some record ->
-      match validate ~chain_id ~validator_set record with
+      match validate ?rules ~chain_id ~validator_set record with
       | Ok () -> Valid record
       | Error reason -> Invalid reason
   with exn ->
     Invalid (Printexc.to_string exn)
 
-let read_validated ~chain_id ~validator_set base =
-  read_validated_path
+let read_validated ?rules ~chain_id ~validator_set base =
+  read_validated_path ?rules
     ~chain_id
     ~validator_set
     (path base)
 
-let read_checked ?repair ~chain_id ~check_set base =
+let read_checked ?rules ?repair ~chain_id ~check_set base =
   let saved =
     try Ok (Option.map (fun encoded ->
       let json = Yojson.Safe.from_string encoded in
@@ -553,7 +581,7 @@ let read_checked ?repair ~chain_id ~check_set base =
       with exn -> Error (Printexc.to_string exn)
     in
     Result.bind (Result.map_error (fun reason -> Read_set reason) trusted) (fun () ->
-        match validate_qc ~chain_id ~validator_set:record.validator_set record.finalize with
+        match validate_qc ?rules ~chain_id ~validator_set:record.validator_set record.finalize with
         | Error reason -> Ok (Invalid reason)
         | Ok () ->
           let bundle = try
@@ -566,7 +594,7 @@ let read_checked ?repair ~chain_id ~check_set base =
             match bundle with
             | None -> Ok (Valid record)
             | Some bundle ->
-              Result.map (fun () -> Valid record) (validate_bundle record.finalize bundle)) in
+              Result.map (fun () -> Valid record) (validate_bundle ?rules record.finalize bundle)) in
           match checked, repair with
           | Error _, Some (head, root)
             when head >= 0 && head < max_int
@@ -578,8 +606,8 @@ let read_checked ?repair ~chain_id ~check_set base =
              with exn -> Error (Read_record (Printexc.to_string exn)))
           | _ -> Result.map_error (fun reason -> Read_bundle reason) checked)
 
-let read_selected ?repair ~chain_id ~expected_set base =
-  read_checked ?repair ~chain_id ~check_set:(fun record ->
+let read_selected ?rules ?repair ~chain_id ~expected_set base =
+  read_checked ?rules ?repair ~chain_id ~check_set:(fun record ->
     Result.bind (expected_set record.finalize.C_types.epoch_id) (fun validator_set ->
       if C_config.validator_set_hash validator_set
          = C_config.validator_set_hash record.validator_set then Ok ()
@@ -594,11 +622,11 @@ let read_pending_epoch base =
   with exn ->
     Error (Printexc.to_string exn)
 
-let check_seed ~chain_id ~validator_set ~finalize label = function
+let check_seed ?rules ~chain_id ~validator_set ~finalize label = function
   | None -> Ok false
   | Some record ->
     begin
-      match validate ~chain_id ~validator_set record with
+      match validate ?rules ~chain_id ~validator_set record with
       | Error reason -> Error (Seed_invalid (label ^ " is invalid: " ^ reason))
       | Ok () when not (Int64.equal record.finalize.epoch_id finalize.C_types.epoch_id) ->
         Error (Seed_invalid (label ^ " has another height"))
@@ -607,27 +635,27 @@ let check_seed ~chain_id ~validator_set ~finalize label = function
       | Ok () -> Ok true
     end
 
-let check_seed_history record prior =
+let check_seed_history ?rules record prior =
   let checked = match prior with
     | None -> Ok ()
     | Some prior ->
-      match history_valid ~chain_id:record.finalize.chain_id
+      match history_valid ?rules ~chain_id:record.finalize.chain_id
         ~validator_set:record.validator_set prior with
       | Ok () -> Ok ()
       | Error reason -> Error (Seed_invalid reason)
   in
   Result.bind checked (fun () ->
-    match history_copy record prior with
+    match history_copy ?rules record prior with
     | Ok None -> Ok true
     | Ok (Some _) -> Ok false
     | Error "conflicting finality history" ->
       Error (Seed_conflict "committed finality history conflicts with checkpoint")
     | Error reason -> Error (Seed_invalid reason))
 
-let seed ~chain_id ~validator_set ~finalize base =
+let seed ?rules ~chain_id ~validator_set ~finalize base =
   try
     let record = { finalize; validator_set; bundle = None } in
-    match validate ~chain_id ~validator_set record with
+    match validate ?rules ~chain_id ~validator_set record with
     | Error reason -> Error (Seed_invalid reason)
     | Ok () ->
       begin
@@ -639,13 +667,13 @@ let seed ~chain_id ~validator_set ~finalize base =
           let history = read_record (history_path base epoch) in
           begin
             match
-              check_seed
+              check_seed ?rules
                 ~chain_id
                 ~validator_set
                 ~finalize
                 "committed finality journal"
                 current,
-              check_seed_history record history
+              check_seed_history ?rules record history
             with
             | Error (Seed_conflict reason), _
             | _, Error (Seed_conflict reason) ->
@@ -654,9 +682,11 @@ let seed ~chain_id ~validator_set ~finalize base =
             | Error reason, _
             | _, Error reason -> Error reason
             | Ok has_current, Ok has_history ->
-              archive_record base record;
-              if not has_current then
+              archive_record ?rules base record;
+              if not has_current then begin
                 write_encoded (committed_path base) (bytes record);
+                Ready_publication.publish base epoch
+              end;
               if has_current && has_history then Ok Seed_current
               else Ok Seeded
           end
@@ -682,7 +712,7 @@ let committed_record_path base epoch =
   | None ->
     if Sys.file_exists historical then Some historical else None
 
-let read_committed_epoch ~chain_id ~epoch base =
+let read_committed_epoch ?rules ~chain_id ~epoch base =
   try
     match committed_record_path base epoch with
     | None -> Missing
@@ -695,7 +725,7 @@ let read_committed_epoch ~chain_id ~epoch base =
           Invalid "committed finality journal height mismatch"
         | Some record ->
           begin
-            match validate_record ~chain_id record with
+            match validate_record ?rules ~chain_id record with
             | Error reason -> Invalid reason
             | Ok () -> Valid record
           end
@@ -703,9 +733,9 @@ let read_committed_epoch ~chain_id ~epoch base =
   with exn ->
     Invalid (Printexc.to_string exn)
 
-let read_at_head ~chain_id ~epoch ~state_root ~txid_hi base =
+let read_at_head ?rules ?policy ?on_prepared ~chain_id ~epoch ~state_root ~txid_hi base =
   let ( let* ) = Result.bind in
-  let read pending target =
+  let read selected pending target =
     match Option.map Yojson.Safe.from_string (read_bytes target) with
     | None -> Ok None
     | Some json ->
@@ -713,20 +743,21 @@ let read_at_head ~chain_id ~epoch ~state_root ~txid_hi base =
       if record.finalize.C_types.epoch_id <> epoch then Ok None
       else
       let record = record_of_json json in
-      let* () = validate_record ~chain_id record in
-      if pending && Option.is_none record.bundle then
-        Error "durable head pending journal has no bundle"
-      else if Text.hash32_hex record.finalize.header.proposed_state_root <> state_root
-           || record.finalize.header.txid_hi <> txid_hi then
-        Error "finality journal differs from durable head"
+      let* () = Result.map_error (fun why -> `Invalid why) (validate_record ?rules ?policy ~chain_id record) in
+      let header = record.finalize.header in
+      let matches = Text.hash32_hex header.proposed_state_root = state_root && header.txid_hi = txid_hi in
+      if pending && Option.is_none record.bundle && matches && Option.is_none selected then
+        Error (`Prepared record.finalize.proposal_id)
+      else if pending && Option.is_none record.bundle then Error (`Invalid "durable head pending journal has no bundle")
+      else if not matches then Error (`Invalid "finality journal differs from durable head")
       else Ok (Some record)
   in
   let merge selected (pending, target) =
     let* selected = selected in
-    let* record = read pending target in
+    let* record = read selected pending target in
     match selected, record with
     | Some prior, Some record when not (same_record prior record) ->
-      Error "conflicting finality journals at durable head"
+      Error (`Invalid "conflicting finality journals at durable head")
     | Some prior, Some record when prior.bundle = None -> Ok (Some record)
     | None, record -> Ok record
     | selected, _ -> Ok selected
@@ -736,23 +767,26 @@ let read_at_head ~chain_id ~epoch ~state_root ~txid_hi base =
     try
       match List.fold_left merge (Ok None)
         [false, committed_path base; false, history_path base epoch; true, path base] with
-      | Error reason -> Invalid reason
+      | Error (`Prepared id) ->
+        Option.iter (fun note -> note id) on_prepared;
+        Invalid "durable head pending journal has no bundle"
+      | Error (`Invalid reason) -> Invalid reason
       | Ok None -> Missing
       | Ok (Some record) -> Valid record
     with exn -> Invalid (Printexc.to_string exn)
 
-let read_committed_epoch_validated ~chain_id ~validator_set ~epoch base =
-  match read_committed_epoch ~chain_id ~epoch base with
+let read_committed_epoch_validated ?rules ~chain_id ~validator_set ~epoch base =
+  match read_committed_epoch ?rules ~chain_id ~epoch base with
   | Missing -> Missing
   | Invalid _ as invalid -> invalid
   | Valid record ->
     begin
-      match validate ~chain_id ~validator_set record with
+      match validate ?rules ~chain_id ~validator_set record with
       | Ok () -> Valid record
       | Error reason -> Invalid reason
     end
 
-let rebind_committed ~chain_id ~validator_set ~entry base =
+let rebind_committed ?rules ~chain_id ~validator_set ~entry base =
   try
     match committed_record_path base (Int64.of_int entry.Finality_log.height) with
     | None ->
@@ -773,7 +807,7 @@ let rebind_committed ~chain_id ~validator_set ~entry base =
           then
             Error "committed finality journal certificate mismatch"
           else
-            match validate_record ~chain_id { record with validator_set } with
+            match validate_record ?rules ~chain_id { record with validator_set } with
             | Error reason -> Error reason
             | Ok () ->
               if
@@ -781,21 +815,21 @@ let rebind_committed ~chain_id ~validator_set ~entry base =
                 = C_config.validator_set_hash validator_set
               then
                 begin
-                  archive_record base record;
+                  archive_record ?rules base record;
                   Ok Unchanged
                 end
               else begin
                 let replacement = { record with validator_set } in
-                ignore (check_history base replacement);
+                ignore (check_history ?rules base replacement);
                 write_encoded target (bytes replacement);
-                archive_record base replacement;
+                archive_record ?rules base replacement;
                 Ok Rewritten
               end
       end
   with exn ->
     Error (Printexc.to_string exn)
 
-let proof_needed ~chain_id ~validator_set ~entry base =
+let proof_needed ?rules ~chain_id ~validator_set ~entry base =
   try
     match committed_record_path base (Int64.of_int entry.Finality_log.height) with
     | None -> false
@@ -806,7 +840,7 @@ let proof_needed ~chain_id ~validator_set ~entry base =
         | Some record when not (committed_matches entry record) -> false
         | Some record ->
           begin
-            match validate_record ~chain_id record with
+            match validate_record ?rules ~chain_id record with
             | Error _ -> false
             | Ok () ->
               C_config.validator_set_hash record.validator_set
@@ -816,7 +850,7 @@ let proof_needed ~chain_id ~validator_set ~entry base =
   with _ ->
     false
 
-let check_proof ~chain_id ~validator_set ~entry ~finalize base =
+let check_proof ?rules ~chain_id ~validator_set ~entry ~finalize base =
   try
     if finalize.C_types.commit_round <> entry.Finality_log.round then
       Error "finality proof round mismatch"
@@ -835,12 +869,12 @@ let check_proof ~chain_id ~validator_set ~entry ~finalize base =
           Error "finality proof block mismatch"
         | Some record ->
           begin
-            match validate_record ~chain_id record with
+            match validate_record ?rules ~chain_id record with
             | Error reason -> Error reason
             | Ok () ->
               let replacement = { record with finalize; validator_set } in
               begin
-                match validate_record ~chain_id replacement with
+                match validate_record ?rules ~chain_id replacement with
                 | Error reason -> Error reason
                 | Ok () ->
                   if
@@ -857,7 +891,7 @@ let check_proof ~chain_id ~validator_set ~entry ~finalize base =
   with exn ->
     Error (Printexc.to_string exn)
 
-let repair_committed ~chain_id ~validator_set ~entry ~finalize base =
+let repair_committed ?rules ~chain_id ~validator_set ~entry ~finalize base =
   try
     if finalize.C_types.commit_round <> entry.Finality_log.round then
       Error "finality proof round mismatch"
@@ -876,12 +910,12 @@ let repair_committed ~chain_id ~validator_set ~entry ~finalize base =
           Error "finality proof block mismatch"
         | Some record ->
           begin
-            match validate_record ~chain_id record with
+            match validate_record ?rules ~chain_id record with
             | Error reason -> Error reason
             | Ok () ->
               let replacement = { record with finalize; validator_set } in
               begin
-                match validate_record ~chain_id replacement with
+                match validate_record ?rules ~chain_id replacement with
                 | Error reason -> Error reason
                 | Ok () ->
                   if
@@ -890,16 +924,16 @@ let repair_committed ~chain_id ~validator_set ~entry ~finalize base =
                   then
                     if same_block record.finalize finalize then
                       begin
-                        archive_record base record;
+                        archive_record ?rules base record;
                         Ok Proof_current
                       end
                     else
                       Error "finality proof validator set already current"
                   else begin
-                    ignore (check_history base replacement);
+                    ignore (check_history ?rules base replacement);
                     archive_proof base record;
                     write_encoded target (bytes replacement);
-                    archive_record base replacement;
+                    archive_record ?rules base replacement;
                     Ok Proof_repaired
                   end
               end
@@ -917,12 +951,12 @@ let proof_file ~validator_set_hash proof =
     then Ok record
     else Error "finality proof validator set mismatch"
 
-let check_file ~chain_id ~validator_set_hash ~entry ~proof base =
+let check_file ?rules ~chain_id ~validator_set_hash ~entry ~proof base =
   try
     match proof_file ~validator_set_hash proof with
     | Error _ as error -> error
     | Ok record ->
-      check_proof
+      check_proof ?rules
         ~chain_id
         ~validator_set:record.validator_set
         ~entry
@@ -931,12 +965,12 @@ let check_file ~chain_id ~validator_set_hash ~entry ~proof base =
   with exn ->
     Error (Printexc.to_string exn)
 
-let repair_file ~chain_id ~validator_set_hash ~entry ~proof base =
+let repair_file ?rules ~chain_id ~validator_set_hash ~entry ~proof base =
   try
     match proof_file ~validator_set_hash proof with
     | Error _ as error -> error
     | Ok record ->
-      repair_committed
+      repair_committed ?rules
         ~chain_id
         ~validator_set:record.validator_set
         ~entry
@@ -945,8 +979,8 @@ let repair_file ~chain_id ~validator_set_hash ~entry ~proof base =
   with exn ->
     Error (Printexc.to_string exn)
 
-let read_history_epoch_validated ~chain_id ~validator_set ~epoch base =
-  read_validated_path
+let read_history_epoch_validated ?rules ~chain_id ~validator_set ~epoch base =
+  read_validated_path ?rules
     ~chain_id
     ~validator_set
     (history_path base epoch)
@@ -1001,7 +1035,7 @@ let committed_epochs base =
   in
   List.sort_uniq Int64.compare (historical @ current)
 
-let read_replay_backlog ~chain_id ~expected_set ~head_epoch ~head_root base =
+let read_replay_backlog ?rules ~chain_id ~expected_set ~head_epoch ~head_root base =
   try
     let epochs =
       committed_epochs base
@@ -1014,7 +1048,7 @@ let read_replay_backlog ~chain_id ~expected_set ~head_epoch ~head_root base =
       | epoch :: rest ->
         Result.bind (expected_set epoch) (fun validator_set ->
           match
-            read_committed_epoch_validated
+            read_committed_epoch_validated ?rules
               ~chain_id
               ~validator_set
               ~epoch
@@ -1042,9 +1076,9 @@ let read_replay_backlog ~chain_id ~expected_set ~head_epoch ~head_root base =
   with exn ->
     Error (Printexc.to_string exn)
 
-let read_committed_validated ~chain_id ~entry base =
+let read_committed_validated ?rules ~chain_id ~entry base =
   match
-    read_committed_epoch
+    read_committed_epoch ?rules
       ~chain_id
       ~epoch:(Int64.of_int entry.Finality_log.height)
       base
@@ -1054,12 +1088,12 @@ let read_committed_validated ~chain_id ~entry base =
   | Valid record when committed_matches entry record -> Valid record
   | Valid _ -> Invalid "committed finality journal commitment mismatch"
 
-let attested_root ~chain_id ~validator_set ~head ~root ~entry base =
+let attested_root ?rules ~chain_id ~validator_set ~head ~root ~entry base =
   if entry.Finality_log.height <> head then
     Error "finality entry height does not match committed head"
   else
     match
-      read_committed_epoch_validated
+      read_committed_epoch_validated ?rules
         ~chain_id
         ~validator_set
         ~epoch:(Int64.of_int head)
@@ -1085,7 +1119,7 @@ let remove base =
     fsync_dir base
   end
 
-let drop_invalid_unapplied base ~head =
+let drop_invalid_unapplied ?rules base ~head =
   try
     match read_record (path base) with
     | None -> Error "pending finality journal is missing"
@@ -1093,7 +1127,7 @@ let drop_invalid_unapplied base ~head =
       let expected = Finality_log.of_finalize record.finalize in
       if expected.Finality_log.height <> head + 1 then
         Error "pending finality journal is not next after durable head"
-      else if Result.is_ok (validate_qc
+      else if Result.is_ok (validate_qc ?rules
           ~chain_id:record.finalize.chain_id
           ~validator_set:record.validator_set record.finalize) then
         Error "pending finality certificate verifies"
@@ -1116,14 +1150,14 @@ let drop_invalid_unapplied base ~head =
 let pending base =
   Sys.file_exists (path base)
 
-let committed_for ~chain_id ~entry base =
-  match read_committed_validated ~chain_id ~entry base with
+let committed_for ?rules ~chain_id ~entry base =
+  match read_committed_validated ?rules ~chain_id ~entry base with
   | Valid _ -> Ok ()
   | Missing -> Error "committed finality journal is missing"
   | Invalid reason -> Error reason
 
-let rewind_committed ~chain_id ~entry base =
-  match read_committed_validated ~chain_id ~entry base with
+let rewind_committed ?rules ~chain_id ~entry base =
+  match read_committed_validated ?rules ~chain_id ~entry base with
   | Missing -> Error "committed finality journal is missing"
   | Invalid reason -> Error reason
   | Valid _ ->
@@ -1147,14 +1181,15 @@ let rewind_committed ~chain_id ~entry base =
               | None -> failwith "finality rewind source is missing"
             in
             write_encoded target encoded;
+            Ready_publication.publish base (Int64.of_int entry.height);
             Ok ()
           with exn ->
             Error (Printexc.to_string exn)
     end
 
-let restore_committed_from_history ~chain_id ~validator_set ~epoch base =
+let restore_committed_from_history ?rules ~chain_id ~validator_set ~epoch base =
   match
-    read_history_epoch_validated
+    read_history_epoch_validated ?rules
       ~chain_id
       ~validator_set
       ~epoch
@@ -1170,11 +1205,18 @@ let restore_committed_from_history ~chain_id ~validator_set ~epoch base =
     else
       try
         write_encoded (committed_path base) (bytes record);
+        Ready_publication.publish base epoch;
         Ok record
       with exn ->
         Error (Printexc.to_string exn)
 
-let promote_record base ~allow_gap pending_record =
+let promote_record ?rules base ~allow_gap pending_record =
+  let checked = match rules, pending_record.bundle with
+    | Some graph, _ when Octra_core.Rule_graph.has_table graph ->
+      validate_record ~rules:graph ~chain_id:pending_record.finalize.chain_id pending_record
+    | _, Some body -> validate_bundle ?rules pending_record.finalize body
+    | _, None -> Error "finality journal promotion requires verified bundle" in
+  (match checked with Ok () -> () | Error why -> failwith why);
   let target = committed_path base in
   begin
     match read_record target with
@@ -1199,11 +1241,12 @@ let promote_record base ~allow_gap pending_record =
                       (Int64.add committed_epoch 1L)) then
         failwith "finality journal promotion height gap"
       else
-        archive_record base committed_record
+        archive_record ?rules base committed_record
   end;
   Unix.rename (path base) target;
   fsync_dir base;
-  archive_record base pending_record
+  archive_record ?rules base pending_record;
+  Ready_publication.publish base pending_record.finalize.epoch_id
 
 let pending_with_bundle base =
   let pending_path = path base in
@@ -1215,24 +1258,24 @@ let pending_with_bundle base =
   | Some pending_record ->
     pending_record
 
-let promote base =
-  promote_record base ~allow_gap:false (pending_with_bundle base)
+let promote ?rules base =
+  promote_record ?rules base ~allow_gap:false (pending_with_bundle base)
 
-let promote_applied base ~epoch ~state_root =
+let promote_applied ?rules base ~epoch ~state_root =
   let pending_record = pending_with_bundle base in
   let header = pending_record.finalize.C_types.header in
   if not (Int64.equal pending_record.finalize.C_types.epoch_id epoch) then
     failwith "finality journal applied epoch mismatch";
   if header.C_types.proposed_state_root = zero_root then
-    promote_record base ~allow_gap:false pending_record
+    promote_record ?rules base ~allow_gap:false pending_record
   else begin
     if header.C_types.proposed_state_root <> state_root then
       failwith "finality journal applied root mismatch";
-    promote_record base ~allow_gap:true pending_record
+    promote_record ?rules base ~allow_gap:true pending_record
   end
 
-let resume_join ~chain_id ~set_hash ~head ~root ~txid base =
-  let checked = read_checked ~repair:(head, root) ~chain_id
+let resume_join ?rules ~chain_id ~set_hash ~head ~root ~txid base =
+  let checked = read_checked ?rules ~repair:(head, root) ~chain_id
     ~check_set:(fun record ->
       Result.bind (set_hash record.finalize.C_types.epoch_id) (fun expected ->
         if C_config.validator_set_hash record.validator_set = expected then Ok ()
@@ -1250,26 +1293,29 @@ let resume_join ~chain_id ~set_hash ~head ~root ~txid base =
         failwith "finality journal applied txid mismatch";
       begin match replayable record with
       | Error reason -> failwith reason
-      | Ok { bundle = Some bundle; _ } -> persist_bundle base record.finalize bundle
+      | Ok { bundle = Some bundle; _ } -> persist_bundle ?rules base record.finalize bundle
       | Ok { bundle = None; _ } -> failwith "finality journal bundle is missing"
       end;
       guard base record.finalize (fun () ->
         Finality_log.write base (Finality_log.of_finalize record.finalize));
-      promote_applied base ~epoch ~state_root:root
+      promote_applied ?rules base ~epoch ~state_root:root
     end
     else if Int64.equal epoch (Int64.succ (Int64.of_int head)) then begin
-      if record.finalize.header.prev_state_root <> root then
-        failwith "finality journal previous root mismatch"
+      match Octra_core.Opening_successor.range_base rules ~epoch
+        ~head:(fun () -> Octra_core.Head_manifest.load base)
+        ~physical:Text.hex_to_raw32_lossy ~wire:Fun.id root with
+      | Ok before when record.finalize.header.prev_state_root = before -> ()
+      | _ -> failwith "finality journal previous root mismatch"
     end else
       failwith "finality journal requires local recovery"
 
-let prepare base ~chain_id ~validator_set finalize =
-  begin match validate_qc ~chain_id ~validator_set finalize with
+let prepare ?rules base ~chain_id ~validator_set finalize =
+  begin match validate_qc ?rules ~chain_id ~validator_set finalize with
   | Ok () -> ()
   | Error reason -> failwith reason
   end;
   let committed =
-    match read_committed_epoch_validated ~chain_id ~validator_set
+    match read_committed_epoch_validated ?rules ~chain_id ~validator_set
       ~epoch:finalize.C_types.epoch_id base with
     | Valid record when same_block record.finalize finalize -> Some record.finalize
     | Valid _ -> refuse base "conflicting committed finality journal" finalize
@@ -1283,7 +1329,7 @@ let prepare base ~chain_id ~validator_set finalize =
     | Some record when record.finalize.epoch_id <> finalize.epoch_id ->
       failwith "finality journal has another pending height"
     | Some record ->
-      begin match validate ~chain_id ~validator_set record with
+      begin match validate ?rules ~chain_id ~validator_set record with
       | Error reason -> failwith reason
       | Ok () when not (same_block record.finalize finalize) ->
         refuse base "conflicting finality journal certificate" finalize
@@ -1299,13 +1345,13 @@ let prepare base ~chain_id ~validator_set finalize =
   end;
   selected.finalize
 
-let stage base ~chain_id ~validator_set ~bundle finalize =
-  begin match validate_bundle finalize bundle with
+let stage ?rules base ~chain_id ~validator_set ~bundle finalize =
+  begin match validate_bundle ?rules finalize bundle with
   | Ok () -> ()
   | Error reason -> failwith reason
   end;
-  let selected = prepare base ~chain_id ~validator_set finalize in
-  persist_bundle base selected bundle;
+  let selected = prepare ?rules base ~chain_id ~validator_set finalize in
+  persist_bundle ?rules base selected bundle;
   selected
 
 let committed base =

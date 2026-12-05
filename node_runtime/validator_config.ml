@@ -515,9 +515,9 @@ let startup_check ?(permissionless = false) ~address ~voting ~role_label
       in
       self_events @ scheduled_events @ quorum_events
 
-let node_startup_check ~getenv ~activation_epoch ~address ~voting
+let node_startup_check ?enrollment ~getenv ~activation_epoch ~address ~voting
     ~role_label cfg =
-  match Octra_core.Validator_policy.of_env getenv with
+  match Octra_core.Validator_policy.configured enrollment getenv with
   | Error error -> [Startup_refuse [error]]
   | Ok policy ->
     let next_activation_epoch =
@@ -542,7 +542,7 @@ let emit_startup_events deps =
       | Startup_warn message -> deps.warn message
       | Startup_refuse messages -> deps.refuse messages)
 
-let build_full ~chain_id ~consensus_mode ~current_height ~current_entries
+let build_inputs ~opening ~policy ~chain_id ~consensus_mode ~current_height ~current_entries
     ~next_entries ~chain_pending_entries ~next_activation_epoch
     ~program_trust_hash ~runtime_profile_hash =
   let identity_errors =
@@ -581,16 +581,16 @@ let build_full ~chain_id ~consensus_mode ~current_height ~current_entries
       }
   in
   let stake_vs =
-    Octra_consensus.C_engine.make_validator_set active_validator_list
+    match opening with
+    | Some set -> set
+    | None -> Octra_consensus.C_engine.make_validator_set active_validator_list
   in
   let active_vs =
     stake_vs
-    |> Octra_consensus.C_types.validator_set_for_epoch
-         ~chain_id
-         ~epoch_id:current_height
+    |> Octra_consensus.C_types.validator_set_for_epoch ?policy ~chain_id ~epoch_id:current_height
   in
   let light_scheduled_validator_set =
-    light_scheduled_of_driver ~chain_id scheduled_driver_config
+    light_scheduled_of_driver ?policy ~chain_id scheduled_driver_config
   in
   let consensus_config_hash =
     if consensus_mode && active_validator_list <> [] then
@@ -620,10 +620,18 @@ let build_full ~chain_id ~consensus_mode ~current_height ~current_entries
     transition;
   }
 
+let build_full = build_inputs ~opening:None
+
+let from_opening ?program_trust_hash ?runtime_profile_hash ~policy ~chain_id ~current_height ~chain_pending_entries set =
+  let entry (v : Octra_consensus.C_types.validator_info) = v.address ^ ":" ^ Base64.encode_exn v.pubkey in
+  build_inputs ~opening:(Some set) ~policy ~chain_id ~consensus_mode:true ~current_height
+    ~current_entries:(List.map entry set.validators) ~next_entries:[] ~chain_pending_entries
+    ~next_activation_epoch:None ~program_trust_hash ~runtime_profile_hash
+
 let build ~chain_id ~consensus_mode ~current_height ~current_entries
     ~next_entries ~chain_pending_entries ~next_activation_epoch
     ~program_trust_hash =
-  build_full
+  build_full ~policy:None
     ~chain_id
     ~consensus_mode
     ~current_height

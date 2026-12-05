@@ -57,9 +57,7 @@ inline RistrettoPoint multi_scalar_mul(
     for (size_t i = 0; i < n; i++)
         sc_tobytes(sbytes[i].data(), scalars[i]);
 
-    size_t w = 1;
-    { size_t count = n; while (count >>= 1) w++; }
-    if (w > 16) w = 16;
+    const size_t w = msm_window(n);
 
     size_t num_buckets = (1ULL << w) - 1;
 
@@ -242,15 +240,11 @@ inline std::vector<Scalar> ipp_verification_scalars(
     for (size_t k = 0; k < lg; k++)
         s[0] = ops.mul(s[0], u_inv[k]);
 
-    for (size_t i = 1; i < n; i++) {
-
-        size_t k = 0;
-        size_t tmp = i;
-        while (tmp >>= 1) k++;
-
-        size_t challenge_idx = lg - 1 - k;
-        Scalar u_sq = ops.mul(challenges[challenge_idx], challenges[challenge_idx]);
-        s[i] = ops.mul(s[i ^ (1ULL << k)], u_sq);
+    for (size_t k = 0; k < lg; ++k) {
+        const size_t base = size_t{1} << k;
+        const auto& u = challenges[lg - 1 - k];
+        const Scalar square = ops.mul(u, u);
+        for (size_t i = 0; i < base; ++i) s[base + i] = ops.mul(s[i], square);
     }
 
     return s;

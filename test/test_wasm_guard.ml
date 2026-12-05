@@ -63,7 +63,7 @@ let commit_guard balance before_tbl changed_tbl =
     export_policy = None;
     limits = Octra_core.Circles.default_limits;
   } in
-  let receipt : Octra_vm.Contract.exec_result = {
+  let receipt : Octra_vm.Program.exec_result = {
     success = true;
     return_value = None;
     effort_used = 0;
@@ -103,7 +103,7 @@ let commit_guard balance before_tbl changed_tbl =
       begin
         match
           Lwt_main.run
-            (Exec.commit_call_result
+            (Exec.commit_call_result ~at:None
                ~table_mode:Octra_core.Rule_graph.Prior
                ~proof_mode:Octra_core.Rule_graph.Active
                store circle_id (result changed_tbl))
@@ -128,7 +128,7 @@ let commit_guard balance before_tbl changed_tbl =
           "circle commit guard changed storage")
 
 let test_response_cost () =
-  let module VM = Octra_vm.Contract_vm in
+  let module VM = Octra_vm.Program_vm in
   let module Work = Octra_vm.Scalar_work in
   let read active used limit text =
     Exec.vm_response_value ~active ~used ~limit (Some (Wire.Resp_int text)) in
@@ -180,7 +180,7 @@ let test_response_cost () =
     (VM.VInt (Z.shift_left Z.one 65_536)) = None) "wide output accepted"
 
 let test_child_number () =
-  let module VM = Octra_vm.Contract_vm in
+  let module VM = Octra_vm.Program_vm in
   List.iter (fun active -> List.iter (fun async_exec -> List.iter (fun bits ->
     let number = Z.shift_left Z.one (bits - 1) in
     let child = Ok VM.{return_value = VInt number; effort_used = 7; events = []} in
@@ -228,7 +228,7 @@ let () =
       match List.find_opt (fun (p : R.activation) -> p.anchor_epoch = at) plans with
       | Some p -> R.Root p.anchor_state_root
       | None -> R.Missing) in
-    let view = Result.get_ok (Octra_vm.Contract_rpc.view_profile view_graph ~epoch) in
+    let view = Result.get_ok (Octra_vm.Program_rpc.view_profile view_graph ~epoch) in
     need (view.wasm_float = expected) "WASM view mode differs";
     List.iter (fun root ->
       let graph = R.create ~chain_id ~root_at:(fun _ -> root) in
@@ -273,7 +273,7 @@ let () =
   end;
   begin
     match Exec.vm_response_value ~active:false ~used:0 ~limit:100 (Some (Wire.Resp_int "42")) with
-    | Ok (Some (Octra_vm.Contract_vm.VInt value)), 0 ->
+    | Ok (Some (Octra_vm.Program_vm.VInt value)), 0 ->
       need (Z.equal value (Z.of_int 42)) "wasm integer changed"
     | Ok _, _ -> failwith "wasm integer type changed"
     | Error reason, _ -> failwith reason

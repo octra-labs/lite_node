@@ -10,8 +10,8 @@ let parent = "oct" ^ String.make 44 '1'
 let child = "oct" ^ String.make 44 '2'
 let absent = "oct" ^ String.make 44 '3'
 
-let profile ~epoch = Ok V.Contract_rpc.{
-  epoch; point_ops = true; math = false; object_cost = false;
+let profile ~epoch = Ok V.Program_rpc.{
+  epoch; slots = false; archived_image = None; program_bytes = false; program_xcalls = false; wallet_keys = false; point_ops = true; math = false; object_cost = false;
   int_work = V.Int_work.Active; fhe_work = Octra_core.Rule_graph.Prior;
   proof_exec = Octra_core.Rule_graph.Prior;
   proof_key = Octra_core.Rule_graph.Prior; wasm_float = Octra_core.Rule_graph.Prior;
@@ -24,7 +24,7 @@ let compile source =
   | Some error -> failwith error
 
 let deploy store address code =
-  S.deploy_contract store ~address ~owner:parent ~ctype:"CUSTOM" ~version:"1"
+  S.deploy_program store ~address ~owner:parent ~ctype:"CUSTOM" ~version:"1"
     ~check:"binary" ~code_hash:Digestif.SHA256.(digest_string code |> to_hex)
     ~bytecode_b64:(Base64.encode_exn code)
 
@@ -66,7 +66,7 @@ program Value {
     let snapshot = Lwt_main.run (S.capture_read_snapshot store) |> Result.get_ok in
     let ledger = L.create store in
     L.add_account ledger child (Z.of_int 777) |> Result.get_ok;
-    let query profile args = V.Contract_rpc.call ~trusted:[] ~profile ~store ~ledger
+    let query profile args = V.Program_rpc.call ~trusted:[] ~profile ~store ~ledger
       ~get_fhe_pubkey:(fun _ -> failwith "live key loader reached")
       ~storage_json:(fun values -> `Assoc (List.map (fun (key, value) -> key, `String value) values))
       ~addr:parent ~method_name:"read" ~call_params:args ~caller_addr:parent ~include_storage:true in
@@ -81,9 +81,9 @@ program Value {
     let pending = main_code 777 in
     let change ~epoch =
       expect "view profile used live epoch" (epoch = 51);
-      V.Contract.run_s (put store mode 70 1000 100 "key-after" next (code 70));
-      V.Contract.run_s (S.commit_epoch_batch store "next");
-      V.Contract.run_s (put store mode 90 9999 999 "key-pending" pending (code 700));
+      V.Program.run_s (put store mode 70 1000 100 "key-after" next (code 70));
+      V.Program.run_s (S.commit_epoch_batch store "next");
+      V.Program.run_s (put store mode 90 9999 999 "key-pending" pending (code 700));
       profile ~epoch in
     let answer = Lwt_main.run (query change [`String child]) in
     expect "view mixed committed roots" (field "result" answer = `String "168");
@@ -100,13 +100,13 @@ program Value {
     expect "view changed committed state" (Lwt_main.run (S.get_commit_hash store) = current);
     expect "view changed pending state"
       (Lwt_main.run (S.read store ["contracts"; parent; "storage"; "count"]) = Some "999");
-    let ctx = V.Contract_rpc.make_view_ctx ~snapshot ~trusted:[]
+    let ctx = V.Program_rpc.make_view_ctx ~snapshot ~trusted:[]
       ~profile:(Result.get_ok (profile ~epoch:51)) ~store ~ledger
       ~get_fhe_pubkey:(fun _ -> failwith "live key loader reached") () in
     expect "view context lost root" (ctx.tree_hash = snapshot.state_root);
     expect "view balance used live ledger" (ctx.get_balance child = Z.of_int 100);
     expect "view key used live registry"
-      (ctx.get_fhe_pubkey child = Some (V.Contract_vm.Key_bytes "key-before"));
+      (ctx.get_fhe_pubkey child = Some (V.Program_vm.Key_bytes "key-before"));
     expect "missing snapshot key changed" (ctx.get_fhe_pubkey absent = None);
     S.ensure_pvac_dir store;
     let file = S.pvac_legacy_path store absent in
@@ -121,7 +121,7 @@ program Value {
     let denied = query (fun ~epoch:_ -> Error (Octra_core.Rpc.err (-32005) "profile unavailable" None)) [`String child]
       |> Lwt_main.run in
     expect "view ignored profile refusal" (Result.is_error denied);
-    expect "view retained slot" (not !(V.Contract_rpc.view_active));
+    expect "view retained slot" (not !(V.Program_rpc.view_active));
     S.abort_epoch_batch store)
 
 let fhe_view path =
@@ -161,7 +161,7 @@ program Predict {
         let value = Result.get_ok (profile ~epoch) in
         Ok {value with fhe_work = Octra_core.Rule_graph.Active;
           proof_exec = if epoch >= 1_663_000 then Active else Prior} in
-      let query method_name = Lwt_main.run (V.Contract_rpc.call ~trusted:[] ~profile:select ~store
+      let query method_name = Lwt_main.run (V.Program_rpc.call ~trusted:[] ~profile:select ~store
         ~ledger:(L.create store) ~get_fhe_pubkey:(fun _ -> failwith "live key read")
         ~storage_json:(fun _ -> `Null) ~addr:parent ~method_name
         ~call_params:[`String child; `String first; `String second]
@@ -177,7 +177,7 @@ program Predict {
       expect "nested prediction differs" (field "result" (query "nested") = field "result" answer);
       expect "nested call reset effort" (Result.is_error (query "twice"));
       expect "private view changed state" (Lwt_main.run (S.get_commit_hash store) = root);
-      expect "private view retained slot" (not !(V.Contract_rpc.view_active)))
+      expect "private view retained slot" (not !(V.Program_rpc.view_active)))
       [1_662_998; 1_662_999])
 
 let storage_root path =
@@ -251,29 +251,29 @@ let storage_root path =
       end else
         expect "storage key read pending root" (field "value" answer = `String value) in
     List.iter (fun (route, page) ->
-      V.Contract.run_s (put 50 first 193 "10");
-      V.Contract.run_s (S.commit_epoch_batch store "storage seed");
-      let root = V.Contract.run_s (S.get_commit_hash store) in
-      V.Contract.run_s (put 80 first 257 "999");
+      V.Program.run_s (put 50 first 193 "10");
+      V.Program.run_s (S.commit_epoch_batch store "storage seed");
+      let root = V.Program.run_s (S.get_commit_hash store) in
+      V.Program.run_s (put 80 first 257 "999");
       check (query first route page) page 193 "10";
-      expect "storage RPC changed head" (V.Contract.run_s (S.get_commit_hash store) = root);
+      expect "storage RPC changed head" (V.Program.run_s (S.get_commit_hash store) = root);
       expect "storage RPC changed pending key"
-        (V.Contract.run_s (S.read_circle_stable_inline_value store parent "count") = Some "999");
+        (V.Program.run_s (S.read_circle_stable_inline_value store parent "count") = Some "999");
       S.abort_epoch_batch store;
-      V.Contract.run_s (put 80 second 257 "1000");
+      V.Program.run_s (put 80 second 257 "1000");
       check (query first route page) page 193 "10";
       expect "storage RPC accepted pending owner" (Result.is_error (query second route page));
-      V.Contract.run_s (S.commit_epoch_batch store "storage next");
-      V.Contract.run_s (put 90 first 193 "777");
+      V.Program.run_s (S.commit_epoch_batch store "storage next");
+      V.Program.run_s (put 90 first 193 "777");
       expect "storage RPC reused old owner" (Result.is_error (query first route page));
       check (query second route page) page 257 "1000";
       S.abort_epoch_batch store;
       expect "storage RPC accepted malformed auth"
         (Result.is_error (Lwt_main.run ((List.assoc route routes) (`List [`String parent]) store)))) cases;
     List.iter (fun page ->
-      V.Contract.run_s (put 80 second 257 "1000");
-      V.Contract.run_s (S.commit_epoch_batch store "storage saved");
-      let snapshot = V.Contract.run_s (S.capture_read_snapshot store) |> Result.get_ok in
+      V.Program.run_s (put 80 second 257 "1000");
+      V.Program.run_s (S.commit_epoch_batch store "storage saved");
+      let snapshot = V.Program.run_s (S.capture_read_snapshot store) |> Result.get_ok in
       let change () =
         let open Lwt.Syntax in
         let* () = put 100 first 193 "777" in
@@ -291,13 +291,13 @@ let storage_root path =
               Lwt.bind (change ()) (fun () -> Read.storage ~snapshot store ~circle_id ~key)) in
       check (Lwt_main.run answer) page 257 "1000";
       expect "storage overlap lost pending value"
-        (V.Contract.run_s (S.read_circle_stable_inline_value store parent "count") = Some "9999");
+        (V.Program.run_s (S.read_circle_stable_inline_value store parent "count") = Some "9999");
       S.abort_epoch_batch store;
       let route = if page then "circle_storage_dump_auth" else "circle_storage_auth" in
       expect "storage overlap reused owner" (Result.is_error (query second route page));
       check (query first route page) page 193 "777") [false; true];
-    V.Contract.run_s (put 80 second 257 "1000");
-    V.Contract.run_s (S.commit_epoch_batch store "storage restored");
+    V.Program.run_s (put 80 second 257 "1000");
+    V.Program.run_s (S.commit_epoch_batch store "storage restored");
     let query_key key = Lwt_main.run (Read.storage_auth store
       (signed second "octra_circle_storage" (Some key))) in
     expect "storage missing key changed" (field "value" (query_key "absent") = `Null);
@@ -309,14 +309,14 @@ let storage_root path =
       | _ -> assert false in
     expect "storage RPC accepted another key"
       (Result.is_error (Lwt_main.run (Read.storage_auth store other_key)));
-    V.Contract.run_s (put 100 second 0 "empty");
-    V.Contract.run_s (S.commit_epoch_batch store "storage empty");
+    V.Program.run_s (put 100 second 0 "empty");
+    V.Program.run_s (S.commit_epoch_batch store "storage empty");
     check (query second "circle_storage_dump_auth" true) true 0 "empty";
     expect "empty storage key changed" (field "value" (query_key "count") = `Null);
-    V.Contract.run_s (put 110 second 0 "empty");
-    V.Contract.run_s (S.save_circle_stable_entry store parent
+    V.Program.run_s (put 110 second 0 "empty");
+    V.Program.run_s (S.save_circle_stable_entry store parent
       (C.make_stable_entry "blob" (C.Blob_ref {blob_hash = C.zero_hash_hex; value_size = 1L})));
-    V.Contract.run_s (S.commit_epoch_batch store "storage blob");
+    V.Program.run_s (S.commit_epoch_batch store "storage blob");
     expect "storage dump accepted non-inline value"
       (Result.is_error (query second "circle_storage_dump_auth" true));
     expect "storage blob became inline" (field "value" (query_key "blob") = `Null);
@@ -325,7 +325,7 @@ let storage_root path =
         (Result.is_error (Lwt_main.run ((List.assoc route routes)
           (`List [`String parent; `String "count"]) store))))
       ["circle_storage"; "octra_circleStorage"; "circle_storage_dump"; "octra_circleStorageDump"];
-    V.Contract.run_s (S.remove_path store ["meta"; "last_epoch"]);
+    V.Program.run_s (S.remove_path store ["meta"; "last_epoch"]);
     List.iter (fun (route, page) ->
       expect "storage RPC accepted missing epoch" (Result.is_error (query second route page))) cases)
 
@@ -457,8 +457,8 @@ let object_root path =
       expect "object test lacks changed data" (expected name 50 <> expected name 80);
       List.iter (fun route ->
         let params identity = signed identity name (args name) in
-        V.Contract.run_s (put 50 first);
-        V.Contract.run_s (S.commit_epoch_batch store "object seed");
+        V.Program.run_s (put 50 first);
+        V.Program.run_s (S.commit_epoch_batch store "object seed");
         expect "object RPC changed saved reply" (query route (params first) = Ok (expected name 50));
         let normalized = match params first with
           | `List fields -> `List (List.mapi (fun at field ->
@@ -468,16 +468,16 @@ let object_root path =
               | _ -> field) fields)
           | _ -> assert false in
         expect "object RPC changed normalized subject" (query route normalized = Ok (expected name 50));
-        let root = V.Contract.run_s (S.get_commit_hash store) in
-        V.Contract.run_s (put 80 first);
+        let root = V.Program.run_s (S.get_commit_hash store) in
+        V.Program.run_s (put 80 first);
         expect "object RPC read pending root" (query route (params first) = Ok (expected name 50));
-        expect "object RPC changed head" (V.Contract.run_s (S.get_commit_hash store) = root);
+        expect "object RPC changed head" (V.Program.run_s (S.get_commit_hash store) = root);
         S.abort_epoch_batch store;
-        V.Contract.run_s (put 80 second);
+        V.Program.run_s (put 80 second);
         expect "object RPC refused saved owner" (query route (params first) = Ok (expected name 50));
         expect "object RPC accepted pending owner" (Result.is_error (query route (params second)));
-        V.Contract.run_s (S.commit_epoch_batch store "object next");
-        V.Contract.run_s (put 90 first);
+        V.Program.run_s (S.commit_epoch_batch store "object next");
+        V.Program.run_s (put 90 first);
         expect "object RPC reused old owner" (Result.is_error (query route (params first)));
         expect "object RPC reused old data" (query route (params second) = Ok (expected name 80));
         S.abort_epoch_batch store;
@@ -497,9 +497,9 @@ let object_root path =
         expect "object public route disclosed data"
           (Result.is_error (query route (`List (`String parent :: List.map (fun key -> `String key) (args name))))))
         ["circle_object_" ^ name; "octra_circleObject" ^ camel];
-      V.Contract.run_s (put 80 second);
-      V.Contract.run_s (S.commit_epoch_batch store "object saved");
-      let snapshot = V.Contract.run_s (S.capture_read_snapshot store) |> Result.get_ok in
+      V.Program.run_s (put 80 second);
+      V.Program.run_s (S.commit_epoch_batch store "object saved");
+      let snapshot = V.Program.run_s (S.capture_read_snapshot store) |> Result.get_ok in
       let after circle_id object_ref member_ref =
         let open Lwt.Syntax in
         let* () = put 100 first in
@@ -541,9 +541,9 @@ let object_root path =
       expect "object RPC accepted malformed member"
         (Result.is_error (query "circle_object_member_auth"
           (signed first "member" [object_ref; member_ref])))) [""; "first:second"];
-    V.Contract.run_s (put 120 second);
-    let _ = V.Contract.run_s (S.save_circle_stable_storage store parent (Hashtbl.create 0)) in
-    V.Contract.run_s (S.commit_epoch_batch store "object empty");
+    V.Program.run_s (put 120 second);
+    let _ = V.Program.run_s (S.save_circle_stable_storage store parent (Hashtbl.create 0)) in
+    V.Program.run_s (S.commit_epoch_batch store "object empty");
     expect "empty object list changed"
       (field "object_count" (query "circle_object_list_auth" (signed second "list" [])) = `Int 0);
     expect "empty object refs changed"
@@ -554,7 +554,7 @@ let object_root path =
     expect "missing object member changed"
       (field "materialized" (query "circle_object_member_auth"
         (signed second "member" [object_ref; "first"])) = `Bool false);
-    V.Contract.run_s (S.remove_path store ["meta"; "last_epoch"]);
+    V.Program.run_s (S.remove_path store ["meta"; "last_epoch"]);
     List.iter (fun (name, _) ->
       expect "object RPC accepted missing epoch"
         (Result.is_error (query ("circle_object_" ^ name ^ "_auth")
@@ -669,31 +669,31 @@ let policy_root path =
         | "state_policy" -> Read.state_locator_policy ?snapshot store ~circle_id:parent ~locator:state ~current_epoch
         | "state_descriptor" -> Read.state_descriptor ?snapshot store ~circle_id:parent ~locator:state
         | _ -> assert false in
-      V.Contract.run_s result in
+      V.Program.run_s result in
     let query identity name route =
       Lwt_main.run ((List.assoc route routes) (signed identity name (args name)) store) in
     List.iter (fun (name, alias) ->
       List.iter (fun route ->
-        V.Contract.run_s (put 50 first);
-        V.Contract.run_s (S.commit_epoch_batch store "policy seed");
+        V.Program.run_s (put 50 first);
+        V.Program.run_s (S.commit_epoch_batch store "policy seed");
         let saved = read name 50 in
         expect "policy saved read failed" (Result.is_ok saved);
         expect "policy saved RPC failed" (query first name route = saved);
-        let root = V.Contract.run_s (S.get_commit_hash store) in
-        V.Contract.run_s (put 80 first);
+        let root = V.Program.run_s (S.get_commit_hash store) in
+        V.Program.run_s (put 80 first);
         expect "policy control did not change live data" (read name 80 <> saved);
         expect "policy RPC read pending root" (query first name route = saved);
-        expect "policy RPC changed head" (V.Contract.run_s (S.get_commit_hash store) = root);
+        expect "policy RPC changed head" (V.Program.run_s (S.get_commit_hash store) = root);
         expect "policy RPC changed pending data"
-          (V.Contract.run_s (S.read_circle_stable_inline_value store parent
+          (V.Program.run_s (S.read_circle_stable_inline_value store parent
             Octra_core.Circle_transport_policy.max_response_bytes_key) = Some "80");
         S.abort_epoch_batch store;
-        V.Contract.run_s (put 80 second);
+        V.Program.run_s (put 80 second);
         expect "policy RPC refused saved owner" (query first name route = saved);
         expect "policy RPC accepted pending owner" (Result.is_error (query second name route));
-        V.Contract.run_s (S.commit_epoch_batch store "policy next");
+        V.Program.run_s (S.commit_epoch_batch store "policy next");
         let next = read name 80 in
-        V.Contract.run_s (put 90 first);
+        V.Program.run_s (put 90 first);
         expect "policy RPC reused old owner" (Result.is_error (query first name route));
         expect "policy RPC missed committed data" (query second name route = next);
         S.abort_epoch_batch store;
@@ -713,14 +713,14 @@ let policy_root path =
           ["circle_" ^ name; "octra_circle" ^ alias])
         ["circle_" ^ name ^ "_auth"; "octra_circle" ^ alias ^ "Auth"]) cases;
     List.iter (fun (name, _) ->
-      V.Contract.run_s (put 50 first);
-      V.Contract.run_s (S.commit_epoch_batch store "policy saved");
-      let snapshot = V.Contract.run_s (S.capture_read_snapshot store) |> Result.get_ok in
+      V.Program.run_s (put 50 first);
+      V.Program.run_s (S.commit_epoch_batch store "policy saved");
+      let snapshot = V.Program.run_s (S.capture_read_snapshot store) |> Result.get_ok in
       let saved = read ~snapshot name 50 in
       let change () =
-        V.Contract.run_s (put 80 second);
-        V.Contract.run_s (S.commit_epoch_batch store "policy moved");
-        V.Contract.run_s (put 90 first);
+        V.Program.run_s (put 80 second);
+        V.Program.run_s (S.commit_epoch_batch store "policy moved");
+        V.Program.run_s (put 90 first);
         Lwt.return (read ~snapshot name 50) in
       let op = "octra_circle_" ^ name in
       let params = signed first name (args name) in
@@ -735,14 +735,14 @@ let policy_root path =
           Read.with_owner_locator_auth ~snapshot store params ~field ~op ~parse_locator (fun _ _ -> change ()) in
       expect "policy overlap mixed roots" (Lwt_main.run result = saved);
       expect "policy overlap changed pending data"
-        (V.Contract.run_s (S.read_circle_stable_inline_value store parent
+        (V.Program.run_s (S.read_circle_stable_inline_value store parent
           Octra_core.Circle_transport_policy.max_response_bytes_key) = Some "90");
       S.abort_epoch_batch store;
       let route = "circle_" ^ name ^ "_auth" in
       expect "policy overlap reused owner" (Result.is_error (query first name route));
       expect "policy overlap missed new root" (query second name route = read name 80)) cases;
-    V.Contract.run_s (put 50 first);
-    V.Contract.run_s (S.commit_epoch_batch store "policy clock seed");
+    V.Program.run_s (put 50 first);
+    V.Program.run_s (S.commit_epoch_batch store "policy clock seed");
     expect "slot policy changed mailbox priority"
       (field "activate_after_epoch" (query first "slot_policy" "circle_slot_policy_auth") = `String "50");
     List.iter (fun (name, _) ->
@@ -763,16 +763,16 @@ let policy_root path =
         ["key_policy"; "slot_policy"; "state_policy"] in
     check_key "scheduled" 51;
     expect "policy direct read ignored supplied epoch"
-      (field "state" (V.Contract.run_s (Read.key_policy store ~circle_id:parent ~key_id ~current_epoch:1000)) = `String "expired");
+      (field "state" (V.Program.run_s (Read.key_policy store ~circle_id:parent ~key_id ~current_epoch:1000)) = `String "expired");
     List.iter (fun (epoch, status) ->
-      V.Contract.run_s (S.begin_epoch_batch store);
-      V.Contract.run_s (S.set_meta store "last_epoch" (string_of_int epoch));
-      V.Contract.run_s (S.commit_epoch_batch store "policy clock");
+      V.Program.run_s (S.begin_epoch_batch store);
+      V.Program.run_s (S.set_meta store "last_epoch" (string_of_int epoch));
+      V.Program.run_s (S.commit_epoch_batch store "policy clock");
       check_key status (epoch + 1)) [51, "live"; 69, "expired"];
     List.iter (fun (key, status) ->
-      V.Contract.run_s (S.begin_epoch_batch store);
-      V.Contract.run_s (S.save_circle_stable_entry store parent (C.make_stable_entry key (C.Inline "true")));
-      V.Contract.run_s (S.commit_epoch_batch store "policy status");
+      V.Program.run_s (S.begin_epoch_batch store);
+      V.Program.run_s (S.save_circle_stable_entry store parent (C.make_stable_entry key (C.Inline "true")));
+      V.Program.run_s (S.commit_epoch_batch store "policy status");
       check_key status 70) [Key.revoked_key key_id, "revoked"; Key.erased_key key_id, "erased"];
     List.iter (fun name ->
       let key = List.hd (args name) in
@@ -788,9 +788,9 @@ let policy_root path =
       expect "policy RPC accepted invalid locator"
         (Result.is_error (invoke (signed first name ["invalid"]))))
       ["slot_policy"; "state_policy"; "state_descriptor"];
-    V.Contract.run_s (S.begin_epoch_batch store);
-    let _ = V.Contract.run_s (S.save_circle_stable_storage store parent (Hashtbl.create 0)) in
-    V.Contract.run_s (S.commit_epoch_batch store "policy empty");
+    V.Program.run_s (S.begin_epoch_batch store);
+    let _ = V.Program.run_s (S.save_circle_stable_storage store parent (Hashtbl.create 0)) in
+    V.Program.run_s (S.commit_epoch_batch store "policy empty");
     List.iter (fun (name, _) ->
       expect "policy default RPC changed" (query first name ("circle_" ^ name ^ "_auth") = read name 69)) cases;
     expect "policy default key is not live"
@@ -805,17 +805,17 @@ let policy_root path =
     expect "policy hfhe default changed"
       (query first "hfhe_policy" "circle_hfhe_policy_auth" =
         Ok (View.hfhe_policy ~circle_id:parent Octra_core.Circle_hfhe_policy.default));
-    V.Contract.run_s (S.set_meta store "last_epoch" (string_of_int (max_int - 1)));
+    V.Program.run_s (S.set_meta store "last_epoch" (string_of_int (max_int - 1)));
     List.iter (fun name ->
       expect "policy RPC refused final valid epoch"
         (query first name ("circle_" ^ name ^ "_auth") = read name (max_int - 1)))
       ["key_policy"; "slot_policy"; "state_policy"];
-    V.Contract.run_s (S.set_meta store "last_epoch" (string_of_int max_int));
+    V.Program.run_s (S.set_meta store "last_epoch" (string_of_int max_int));
     List.iter (fun name ->
       expect "policy RPC accepted epoch overflow"
         (Result.is_error (query first name ("circle_" ^ name ^ "_auth"))))
       ["key_policy"; "slot_policy"; "state_policy"];
-    V.Contract.run_s (S.remove_path store ["meta"; "last_epoch"]);
+    V.Program.run_s (S.remove_path store ["meta"; "last_epoch"]);
     List.iter (fun (name, _) ->
       expect "policy RPC accepted missing epoch"
         (Result.is_error (query first name ("circle_" ^ name ^ "_auth")))) cases)
@@ -949,13 +949,13 @@ let asset_root path =
             ~load_cell:Octra_core.Circle_register_cell_store.load_opt
             ~cell_json:Octra_core.Circle_register_cell.yojson_of_t
         | _ -> direct state in
-      V.Contract.run_s result in
+      V.Program.run_s result in
     let query route params = Lwt_main.run ((List.assoc route routes) params store) in
     List.iter (fun privacy_class ->
       List.iter (fun resource_mode ->
-        V.Contract.run_s (put 50 first);
-        V.Contract.run_s (S.deploy_circle store {info with privacy_class; resource_mode});
-        V.Contract.run_s (S.commit_epoch_batch store "asset resource mode");
+        V.Program.run_s (put 50 first);
+        V.Program.run_s (S.deploy_circle store {info with privacy_class; resource_mode});
+        V.Program.run_s (S.commit_epoch_batch store "asset resource mode");
         let params = `List [`String parent; `String page] in
         expect "asset resource mode changed with Circle class"
           (Result.is_ok (query "octra_circleAsset" params)
@@ -963,21 +963,21 @@ let asset_root path =
         C.[Public_resources; Sealed_read]) C.[Public; Scoped; Circle; Sealed];
     List.iter (fun (name, alias, key) ->
       List.iter (fun route ->
-        V.Contract.run_s (put 50 first);
-        V.Contract.run_s (S.commit_epoch_batch store "asset seed");
+        V.Program.run_s (put 50 first);
+        V.Program.run_s (S.commit_epoch_batch store "asset seed");
         let saved = read name 50 true in
         expect "asset saved read failed" (Result.is_ok saved);
         expect "asset saved RPC failed" (query route (signed first name key) = saved);
-        V.Contract.run_s (put 80 first);
+        V.Program.run_s (put 80 first);
         expect "asset control did not change live data" (read name 80 true <> saved);
         expect "asset RPC read pending root" (query route (signed first name key) = saved);
         S.abort_epoch_batch store;
-        V.Contract.run_s (put 80 second);
+        V.Program.run_s (put 80 second);
         expect "asset RPC refused saved owner" (query route (signed first name key) = saved);
         expect "asset RPC accepted pending owner" (Result.is_error (query route (signed second name key)));
-        V.Contract.run_s (S.commit_epoch_batch store "asset next");
+        V.Program.run_s (S.commit_epoch_batch store "asset next");
         let next = read name 80 true in
-        V.Contract.run_s (put 90 first);
+        V.Program.run_s (put 90 first);
         expect "asset RPC reused old owner" (Result.is_error (query route (signed first name key)));
         expect "asset RPC missed committed data" (query route (signed second name key) = next);
         S.abort_epoch_batch store;
@@ -996,8 +996,8 @@ let asset_root path =
         expect "asset RPC accepted changed signature" (Result.is_error (query route changed)))
         ["circle_" ^ name ^ "_auth"; "octra_circle" ^ alias ^ "Auth"];
       List.iter (fun route ->
-        V.Contract.run_s (put 50 first);
-        V.Contract.run_s (S.commit_epoch_batch store "public asset seed");
+        V.Program.run_s (put 50 first);
+        V.Program.run_s (S.commit_epoch_batch store "public asset seed");
         let params = `List [`String parent; `String key] in
         if name = "balance_cell" || name = "register_cell" then
           expect "public cell RPC disclosed data" (Result.is_error (query route params))
@@ -1008,31 +1008,31 @@ let asset_root path =
             (field key saved = `Null))
             ["path_key"; "canonical_path"; "plaintext_hash"; "key_id";
              "delivery_key_id"; "state_descriptor"];
-          V.Contract.run_s (put 80 second);
+          V.Program.run_s (put 80 second);
           expect "public asset RPC read pending root" (query route params = saved);
           S.abort_epoch_batch store
         end) ["circle_" ^ name; "octra_circle" ^ alias]) cases;
     List.iter (fun route ->
-      V.Contract.run_s (put 50 first);
-      V.Contract.run_s (S.commit_epoch_batch store "plain asset seed");
+      V.Program.run_s (put 50 first);
+      V.Program.run_s (S.commit_epoch_batch store "plain asset seed");
       let params = `List [`String parent; `String page] in
       let saved = query route params in
       expect "plain asset saved RPC failed" (Result.is_ok saved);
-      V.Contract.run_s (put 80 second);
+      V.Program.run_s (put 80 second);
       expect "plain asset RPC read pending root" (query route params = saved);
       expect "plain asset live control failed"
-        (V.Contract.run_s (Read.asset_plaintext store ~circle_id:parent
+        (V.Program.run_s (Read.asset_plaintext store ~circle_id:parent
           ~path_key:page_key ~canonical_path:page) <> saved);
       S.abort_epoch_batch store) ["circle_asset"; "octra_circleAsset"];
     List.iter (fun (name, _, key) ->
-      V.Contract.run_s (put 50 first);
-      V.Contract.run_s (S.commit_epoch_batch store "asset saved");
-      let snapshot = V.Contract.run_s (S.capture_read_snapshot store) |> Result.get_ok in
+      V.Program.run_s (put 50 first);
+      V.Program.run_s (S.commit_epoch_batch store "asset saved");
+      let snapshot = V.Program.run_s (S.capture_read_snapshot store) |> Result.get_ok in
       let saved = read ~snapshot name 50 true in
       let change () =
-        V.Contract.run_s (put 80 second);
-        V.Contract.run_s (S.commit_epoch_batch store "asset moved");
-        V.Contract.run_s (put 90 first);
+        V.Program.run_s (put 80 second);
+        V.Program.run_s (S.commit_epoch_batch store "asset moved");
+        V.Program.run_s (put 90 first);
         Lwt.return (read ~snapshot name 50 true) in
       let params = signed first name key in
       let op = "octra_circle_" ^ name in
@@ -1044,7 +1044,7 @@ let asset_root path =
             ~subject:(subject name key) change in
       expect "asset overlap mixed roots" (Lwt_main.run result = saved);
       expect "asset overlap changed pending body"
-        (V.Contract.run_s (S.get_circle_asset_ciphertext_b64 store parent state.path_key) =
+        (V.Program.run_s (S.get_circle_asset_ciphertext_b64 store parent state.path_key) =
           Some (Base64.encode_exn ("cipher90" ^ state.value)));
       expect "asset direct reader lost live data" (read name 90 true <> saved);
       S.abort_epoch_batch store;
@@ -1052,14 +1052,14 @@ let asset_root path =
         (Result.is_error (query ("circle_" ^ name ^ "_auth") params));
       expect "asset overlap missed new data"
         (query ("circle_" ^ name ^ "_auth") (signed second name key) = read name 80 true)) cases;
-    V.Contract.run_s (put 50 first);
-    V.Contract.run_s (S.commit_epoch_batch store "asset visibility seed");
-    let write key value = V.Contract.run_s (S.save_circle_stable_entry store parent
+    V.Program.run_s (put 50 first);
+    V.Program.run_s (S.commit_epoch_batch store "asset visibility seed");
+    let write key value = V.Program.run_s (S.save_circle_stable_entry store parent
       (C.make_stable_entry key (C.Inline value))) in
     let changed_epoch epoch =
-      V.Contract.run_s (S.begin_epoch_batch store);
-      V.Contract.run_s (S.set_meta store "last_epoch" (string_of_int epoch)) in
-    let commit () = V.Contract.run_s (S.commit_epoch_batch store "asset visibility") in
+      V.Program.run_s (S.begin_epoch_batch store);
+      V.Program.run_s (S.set_meta store "last_epoch" (string_of_int epoch)) in
+    let commit () = V.Program.run_s (S.commit_epoch_batch store "asset visibility") in
     let check_visible expected =
       List.iter (fun (name, alias, key) ->
         List.iter (fun route ->
@@ -1097,8 +1097,8 @@ let asset_root path =
     write (Octra_core.Circle_key_policy.erased_key key_id) "true";
     commit ();
     check_visible false;
-    V.Contract.run_s (put 50 first);
-    V.Contract.run_s (S.commit_epoch_batch store "asset policy seed");
+    V.Program.run_s (put 50 first);
+    V.Program.run_s (S.commit_epoch_batch store "asset policy seed");
     changed_epoch 50;
     List.iter (fun (activate, expire) ->
       write activate "52";
@@ -1123,17 +1123,17 @@ let asset_root path =
     ];
     commit ();
     check_visible false;
-    V.Contract.run_s (put 50 first);
-    V.Contract.run_s (S.commit_epoch_batch store "asset plain guard seed");
+    V.Program.run_s (put 50 first);
+    V.Program.run_s (S.commit_epoch_batch store "asset plain guard seed");
     let sealed = `List [`String parent; `String raw.canonical_path] in
     expect "plain asset returned sealed body" (Result.is_error (query "circle_asset" sealed));
     changed_epoch 80;
-    V.Contract.run_s (S.save_circle_asset_meta store parent
+    V.Program.run_s (S.save_circle_asset_meta store parent
       {(meta 80 C.Path_locator raw.path_key raw.canonical_path) with body_mode = C.Public_resources});
-    V.Contract.run_s (S.save_circle_asset_body_b64 store parent raw.path_key "pending plaintext");
+    V.Program.run_s (S.save_circle_asset_body_b64 store parent raw.path_key "pending plaintext");
     expect "plain asset guard used pending policy" (Result.is_error (query "circle_asset" sealed));
     expect "plain asset direct live guard failed"
-      (Result.is_ok (V.Contract.run_s (Read.asset_plaintext store ~circle_id:parent
+      (Result.is_ok (V.Program.run_s (Read.asset_plaintext store ~circle_id:parent
         ~path_key:raw.path_key ~canonical_path:raw.canonical_path)));
     S.abort_epoch_batch store;
     List.iter (fun name ->
@@ -1156,7 +1156,7 @@ let asset_root path =
     List.iter (fun metadata_mode ->
       changed_epoch 50;
       List.iter (fun (mode, (locator : View.locator)) ->
-        V.Contract.run_s (S.save_circle_asset_meta store parent
+        V.Program.run_s (S.save_circle_asset_meta store parent
           {(meta 50 mode locator.path_key locator.canonical_path) with
             metadata_mode; slot_ref = Some slot_ref;
             activate_after_epoch = Some 1L; expire_after_epoch = Some 70L}))
@@ -1194,20 +1194,20 @@ let asset_root path =
         end) cases)
       [C.Metadata_reveal; C.Metadata_opaque];
     changed_epoch 80;
-    V.Contract.run_s (S.deploy_circle store {info with resource_mode = C.Sealed_read});
+    V.Program.run_s (S.deploy_circle store {info with resource_mode = C.Sealed_read});
     expect "plain asset guard used pending Circle mode"
       (Result.is_ok (query "circle_asset" (`List [`String parent; `String page])));
     S.abort_epoch_batch store;
     changed_epoch 50;
-    V.Contract.run_s (S.deploy_circle store {info with resource_mode = C.Sealed_read});
+    V.Program.run_s (S.deploy_circle store {info with resource_mode = C.Sealed_read});
     commit ();
     changed_epoch 80;
-    V.Contract.run_s (S.deploy_circle store info);
+    V.Program.run_s (S.deploy_circle store info);
     expect "plain asset returned sealed Circle body"
       (Result.is_error (query "circle_asset" (`List [`String parent; `String page])));
     S.abort_epoch_batch store;
-    V.Contract.run_s (put 50 first);
-    V.Contract.run_s (S.commit_epoch_batch store "asset missing seed");
+    V.Program.run_s (put 50 first);
+    V.Program.run_s (S.commit_epoch_batch store "asset missing seed");
     List.iter (fun (name, _, _) ->
       expect "asset RPC accepted missing resource"
         (Result.is_error (query ("circle_" ^ name ^ "_auth")
@@ -1219,7 +1219,7 @@ let asset_root path =
       expect "asset RPC accepted missing Circle"
         (Result.is_error (query ("circle_" ^ name ^ "_auth") params))) cases;
     changed_epoch 50;
-    V.Contract.run_s (S.remove_path store
+    V.Program.run_s (S.remove_path store
       ["circles"; parent; "assets"; "resource_keys"; "record"]);
     commit ();
     expect "asset RPC invented missing resource index"
@@ -1228,11 +1228,11 @@ let asset_root path =
     expect "asset RPC lost direct state without index" (Result.is_ok
       (query "circle_asset_ciphertext_by_state_ref_auth"
         (signed first "asset_ciphertext_by_state_ref" state_ref)));
-    V.Contract.run_s (put 50 first);
-    V.Contract.run_s (S.commit_epoch_batch store "asset metadata clock seed");
+    V.Program.run_s (put 50 first);
+    V.Program.run_s (S.commit_epoch_batch store "asset metadata clock seed");
     changed_epoch 50;
     List.iter (fun (mode, (locator : View.locator)) ->
-      V.Contract.run_s (S.save_circle_asset_meta store parent
+      V.Program.run_s (S.save_circle_asset_meta store parent
         {(meta 50 mode locator.path_key locator.canonical_path) with
           activate_after_epoch = Some 52L; expire_after_epoch = Some 70L}))
       [C.Path_locator, raw; C.State_locator, state; C.Slot_locator, slot];
@@ -1252,28 +1252,28 @@ let asset_root path =
     ];
     let other_key = String.make 64 'e' in
     write (Octra_core.Circle_key_policy.revoked_key other_key) "true";
-    V.Contract.run_s (S.save_circle_asset_meta store parent
+    V.Program.run_s (S.save_circle_asset_meta store parent
       {(meta 50 C.State_locator state.path_key state.canonical_path) with key_id = Some other_key});
     commit ();
     check_visible true;
     expect "asset delivery key priority changed"
       (field "delivery_key_id" (query "circle_asset_ciphertext_by_state_ref_auth"
         (signed first "asset_ciphertext_by_state_ref" state_ref)) = `String key_id);
-    V.Contract.run_s (put 50 first);
-    V.Contract.run_s (S.commit_epoch_batch store "asset default seed");
+    V.Program.run_s (put 50 first);
+    V.Program.run_s (S.commit_epoch_batch store "asset default seed");
     changed_epoch 50;
-    let _ = V.Contract.run_s (S.save_circle_stable_storage store parent (Hashtbl.create 0)) in
+    let _ = V.Program.run_s (S.save_circle_stable_storage store parent (Hashtbl.create 0)) in
     commit ();
     List.iter (fun name ->
       let answer = query ("circle_" ^ name ^ "_auth") (signed first name state_ref) in
       expect "asset absent cell changed" (field (name ^ "_materialized") answer = `Bool false);
       expect "asset absent descriptor changed" (field "descriptor_materialized" answer = `Bool false))
       ["balance_cell"; "register_cell"];
-    V.Contract.run_s (S.set_meta store "last_epoch" (string_of_int (max_int - 1)));
+    V.Program.run_s (S.set_meta store "last_epoch" (string_of_int (max_int - 1)));
     check_visible true;
-    V.Contract.run_s (S.set_meta store "last_epoch" (string_of_int max_int));
+    V.Program.run_s (S.set_meta store "last_epoch" (string_of_int max_int));
     check_visible false;
-    V.Contract.run_s (S.remove_path store ["meta"; "last_epoch"]);
+    V.Program.run_s (S.remove_path store ["meta"; "last_epoch"]);
     check_visible false;
     expect "plain asset RPC accepted missing epoch"
       (Result.is_error (query "circle_asset" (`List [`String parent; `String page]))))
@@ -1338,11 +1338,11 @@ program Value {
       Hashtbl.add values "count" (string_of_int count);
       let* _ = S.save_circle_stable_storage store parent values in
       Lwt.return_unit in
-    V.Contract.run_s (put 50 10 100);
-    V.Contract.run_s (S.commit_epoch_batch store "circle seed");
-    let snapshot = V.Contract.run_s (S.capture_read_snapshot store) |> Result.get_ok in
+    V.Program.run_s (put 50 10 100);
+    V.Program.run_s (S.commit_epoch_batch store "circle seed");
+    let snapshot = V.Program.run_s (S.capture_read_snapshot store) |> Result.get_ok in
     let ledger = L.create store in
-    V.Contract.run_s (put 80 1000 10000);
+    V.Program.run_s (put 80 1000 10000);
     let code_params = `List [`String parent] in
     let answer = Lwt_main.run (Read.program_params store code_params) in
     expect "circle source used pending root"
@@ -1370,7 +1370,8 @@ program Value {
     ] in
     let routes select = Read.dispatch Read.{
       store_read = (fun action params store -> action store params);
-      program_read = (fun action params store -> action ~profile:select store params);
+      program_read = (fun action params store -> action ~profile:(fun ~epoch ->
+        Result.map (fun profile -> profile, None) (select ~epoch)) store params);
       epoch_read = (fun action params store -> action store params ~current_epoch:0);
       public_asset_read = (fun action params store ->
         action store params ~current_epoch:0 ~reveal_sensitive_fields:false);
@@ -1378,18 +1379,18 @@ program Value {
       circle_view_auth = (fun _ _ -> failwith "source test invoked signed view route");
     } in
     List.iter (fun (route, params, described) ->
-      V.Contract.run_s (put 50 10 100);
-      V.Contract.run_s (S.commit_epoch_batch store "source seed");
-      V.Contract.run_s (put 90 999 9999);
+      V.Program.run_s (put 50 10 100);
+      V.Program.run_s (S.commit_epoch_batch store "source seed");
+      V.Program.run_s (put 90 999 9999);
       let selected = ref false in
       let change ~epoch =
         expect "source RPC used another epoch" (epoch = 51);
         expect "source RPC selected twice" (not !selected);
         selected := true;
         S.abort_epoch_batch store;
-        V.Contract.run_s (put 80 1000 10000);
-        V.Contract.run_s (S.commit_epoch_batch store "source next");
-        V.Contract.run_s (put 100 9999 99999);
+        V.Program.run_s (put 80 1000 10000);
+        V.Program.run_s (S.commit_epoch_batch store "source next");
+        V.Program.run_s (put 100 9999 99999);
         profile ~epoch in
       let answer = Lwt_main.run ((List.assoc route (routes change)) params store) in
       expect "source RPC bypassed root profile" !selected;
@@ -1411,20 +1412,20 @@ program Value {
       let refused = Lwt_main.run (Read.program_rpc ~authenticated:false ~describe:described
         ~profile:unavailable store code_params) in
       expect "source RPC ignored profile refusal" (Result.is_error refused)) [false; true];
-    V.Contract.run_s (put 50 10 100);
-    V.Contract.run_s (S.commit_epoch_batch store "view seed");
+    V.Program.run_s (put 50 10 100);
+    V.Program.run_s (S.commit_epoch_batch store "view seed");
     let selected ~epoch = profile ~epoch |> Result.map (fun profile ->
-      {profile with V.Contract_rpc.proof_exec = Octra_core.Rule_graph.Active}) in
-    let view_ctx = V.Contract_rpc.make_view_ctx ~snapshot ~trusted:[]
+      {profile with V.Program_rpc.proof_exec = Octra_core.Rule_graph.Active}) in
+    let view_ctx = V.Program_rpc.make_view_ctx ~snapshot ~trusted:[]
       ~profile:(Result.get_ok (selected ~epoch:51)) ~store ~ledger
       ~get_fhe_pubkey:(fun _ -> failwith "live circle key loader reached") () in
     let changed = ref false in
     let running () =
       if not !changed then begin
         changed := true;
-        V.Contract.run_s (put 70 100 1000);
-        V.Contract.run_s (S.commit_epoch_batch store "circle next");
-        V.Contract.run_s (put 90 999 9999)
+        V.Program.run_s (put 70 100 1000);
+        V.Program.run_s (S.commit_epoch_batch store "circle next");
+        V.Program.run_s (put 90 999 9999)
       end;
       true in
     let call_params = [`String child] in
@@ -1442,26 +1443,26 @@ program Value {
     expect "circle view response used another root"
       (field "storage" answer = `Assoc ["count", `String "10"]);
     expect "circle view changed pending state"
-      (V.Contract.run_s (S.read_circle_stable_inline_value store parent "count") = Some "999");
+      (V.Program.run_s (S.read_circle_stable_inline_value store parent "count") = Some "999");
     S.abort_epoch_batch store;
-    let before = V.Contract.run_s (S.get_commit_hash store) in
+    let before = V.Program.run_s (S.get_commit_hash store) in
     let change ~epoch =
       expect "circle RPC used pending epoch" (epoch = 71);
-      V.Contract.run_s (put 80 1000 10000);
-      V.Contract.run_s (S.commit_epoch_batch store "circle RPC next");
-      V.Contract.run_s (put 100 9999 99999);
-      selected ~epoch in
+      V.Program.run_s (put 80 1000 10000);
+      V.Program.run_s (S.commit_epoch_batch store "circle RPC next");
+      V.Program.run_s (put 100 9999 99999);
+      Result.map (fun value -> value, None) (selected ~epoch) in
     let answer = Lwt_main.run (Read.view_rpc ~authenticated:true ~trusted:[]
       ~profile:change ~store ~ledger params) in
     expect "circle RPC mixed roots" (field "result" answer = `String "1870");
     expect "circle RPC response lost root"
       (field "storage" answer = `Assoc ["count", `String "100"]);
     expect "circle RPC did not overlap root change"
-      (V.Contract.run_s (S.get_commit_hash store) <> before);
+      (V.Program.run_s (S.get_commit_hash store) <> before);
     S.abort_epoch_batch store;
     let fresh ~epoch =
       expect "circle RPC did not see new committed epoch" (epoch = 81);
-      selected ~epoch in
+      Result.map (fun value -> value, None) (selected ~epoch) in
     let refused = Lwt_main.run (Read.view_rpc ~authenticated:true ~trusted:[]
       ~profile:fresh ~store ~ledger params) in
     expect "circle RPC reused old owner" (Result.is_error refused);
@@ -1473,7 +1474,7 @@ program Value {
       ~profile:(fun ~epoch:_ -> Error (Octra_core.Rpc.err (-32005) "profile unavailable" None))
       ~store ~ledger params) in
     expect "circle RPC ignored profile refusal" (Result.is_error refused);
-    V.Contract.run_s (S.remove_path store ["meta"; "last_epoch"]);
+    V.Program.run_s (S.remove_path store ["meta"; "last_epoch"]);
     let unused ~epoch:_ = failwith "circle RPC selected profile without a root" in
     let refused = Lwt_main.run (Read.view_rpc ~authenticated:true ~trusted:[]
       ~profile:unused ~store ~ledger params) in
@@ -1481,7 +1482,7 @@ program Value {
     let refused = Lwt_main.run (Read.program_rpc ~authenticated:false ~describe:true
       ~profile:unused store code_params) in
     expect "source RPC accepted missing epoch" (Result.is_error refused);
-    V.Contract.run_s (S.set_meta store "last_epoch" (string_of_int max_int));
+    V.Program.run_s (S.set_meta store "last_epoch" (string_of_int max_int));
     let refused = Lwt_main.run (Read.view_rpc ~authenticated:true ~trusted:[]
       ~profile:unused ~store ~ledger params) in
     expect "circle RPC accepted epoch overflow" (Result.is_error refused);
@@ -1530,11 +1531,11 @@ program WorkRead {
       limits = default_limits;
     } in
     let ledger = L.create store in
-    V.Contract.run_s (S.set_meta store "last_epoch" "0");
-    V.Contract.run_s (S.deploy_circle store info);
-    V.Contract.run_s (S.save_circle_program_code_b64 store parent (Base64.encode_exn raw));
+    V.Program.run_s (S.set_meta store "last_epoch" "0");
+    V.Program.run_s (S.deploy_circle store info);
+    V.Program.run_s (S.save_circle_program_code_b64 store parent (Base64.encode_exn raw));
     let selected ~epoch = profile ~epoch |> Result.map (fun value ->
-      {value with V.Contract_rpc.int_work = V.Int_work.Prior}) in
+      {value with V.Program_rpc.int_work = V.Int_work.Prior}, None) in
     let routes = Read.dispatch Read.{
       store_read = (fun action params store -> action store params);
       program_read = (fun _ _ _ -> failwith "work view invoked source route");
@@ -1554,7 +1555,7 @@ program WorkRead {
           `String owner; `String public_key; `String signature; `Bool false]
       else `List [`String parent; `String method_name; `List call_params] in
     List.iter (fun (route, auth) ->
-      V.Contract.run_s (S.deploy_circle store
+      V.Program.run_s (S.deploy_circle store
         {info with C.privacy_class = if auth then C.Scoped else C.Public});
       let read method_name args = Lwt_main.run ((List.assoc route routes)
         (params auth method_name args) store) in

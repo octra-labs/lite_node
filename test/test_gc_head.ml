@@ -21,10 +21,11 @@ let gc_keep_case () =
     if name = "OCTRA_GC_KEEP_EPOCHS" then value else None
   in
   expect "GC keep default differs"
-    (S.gc_keep_epochs_of (read None) = Ok 8192);
+    (S.gc_keep_epochs_of (read None) = Ok (Some 8192));
+  expect "archive retention rejected" (S.gc_keep_epochs_of (read (Some "all")) = Ok None);
   expect "GC keep proof window rejected"
     (S.gc_keep_epochs_of (read (Some (string_of_int proof_window)))
-     = Ok proof_window);
+     = Ok (Some proof_window));
   expect "GC keep below proof window accepted"
     (Result.is_error
        (S.gc_keep_epochs_of

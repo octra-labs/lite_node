@@ -23,6 +23,7 @@ type t = {
   mutable peer_class : peer_class;
   control : bucket;
   consensus : bucket;
+  consensus_counts : int array;
   artifact : bucket;
   tx : bucket;
   data : bucket;
@@ -92,6 +93,7 @@ let create ~now ~peer_class = {
   peer_class;
   control = bucket now;
   consensus = bucket now;
+  consensus_counts = Array.make 256 0;
   artifact = bucket now;
   tx = bucket now;
   data = bucket now;
@@ -181,10 +183,19 @@ let rejection_action_name = function
   | Close -> "close"
   | Discard -> "discard"
 
+let consensus_mix t =
+  P2p_frame.known_msg_types |> List.filter_map (fun code ->
+    let count = t.consensus_counts.(code) in
+    if count = 0 then None else Some (Printf.sprintf "%02x:%d" code count))
+  |> String.concat ","
+
 let admit t ~now ~msg_type ~bytes =
   let lane = lane msg_type in
   let bucket, limit = select t lane in
-  if now -. bucket.start >= limit.window_s then reset bucket now;
+  if now -. bucket.start >= limit.window_s then begin
+    reset bucket now;
+    if lane = Consensus then Array.fill t.consensus_counts 0 (Array.length t.consensus_counts) 0
+  end;
   if bytes < 0 || bytes > limit.max_bytes then
     reject t lane bucket limit ~reason:"frame_byte_budget" ~frame_bytes:bytes
   else if bucket.frames >= limit.max_frames then
@@ -194,5 +205,6 @@ let admit t ~now ~msg_type ~bytes =
   else begin
     bucket.frames <- bucket.frames + 1;
     bucket.bytes <- bucket.bytes + bytes;
+    if lane = Consensus then t.consensus_counts.(msg_type) <- t.consensus_counts.(msg_type) + 1;
     Accept
   end

@@ -17,7 +17,7 @@ let ready tx = W.{tx; receipt = None}
 
 let run ?(ordered = true) inputs batch =
   let seen = ref [] in
-  let result = Lwt_main.run (P.precheck ~ordered ~run_many:(fun items ->
+  let result = Lwt_main.run (P.precheck ~rate:Octra_core.Resource_lanes.Declared ~ordered ~run_many:(fun items ->
     seen := items;
     Lwt.return batch) inputs) in
   need "precheck worker inputs differ"
@@ -58,12 +58,12 @@ let cases () =
   let second = run [a] W.{ready = []; skipped = []} in
   need "precheck retained old verdict" (second.ready = []);
   let delayed, wake = Lwt.wait () in
-  let work = P.precheck ~ordered:true ~run_many:(fun _ -> delayed) [a] in
+  let work = P.precheck ~rate:Octra_core.Resource_lanes.Declared ~ordered:true ~run_many:(fun _ -> delayed) [a] in
   need "precheck did not wait" (Lwt.is_sleeping work);
   Lwt.wakeup wake W.{ready = [first]; skipped = []};
   need "precheck delayed result differs" ((Lwt_main.run work).ready = [first]);
   let delayed, _ = Lwt.task () in
-  let work = P.precheck ~ordered:true ~run_many:(fun _ -> delayed) [a] in
+  let work = P.precheck ~rate:Octra_core.Resource_lanes.Declared ~ordered:true ~run_many:(fun _ -> delayed) [a] in
   Lwt.cancel work;
   need "precheck cancellation differs" (match Lwt.state work with Lwt.Fail Lwt.Canceled -> true | _ -> false)
 

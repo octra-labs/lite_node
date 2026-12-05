@@ -1,3 +1,954 @@
+(include shared_restart/build.inc)
+
+(test
+ (name test_duty_rpc)
+ (modules test_duty_rpc)
+ (libraries octra_node_runtime cohttp-lwt-unix conduit-lwt uri lwt.unix))
+
+(test
+ (name test_unbonded_archive)
+ (modules test_unbonded_archive)
+ (deps roster_opening.json ../bin/octra_node.exe ../bin/check_store.exe)
+ (action (setenv OCTRA_CHAIN_ID octra-mainnet
+  (run %{test} %{dep:roster_opening.json} %{dep:../bin/octra_node.exe} %{dep:../bin/check_store.exe})))
+ (libraries opening_cases octra_test_workspace))
+
+(test
+ (name test_opening_registry)
+ (modules test_opening_registry waiting_payment founder_deposits founder_ready founder_window bond_retirement price_switch ready_case terms_case)
+ (deps roster_opening.json)
+ (action (run %{test} %{dep:roster_opening.json}))
+ (libraries opening_cases))
+
+(test
+ (name test_stopped_roots)
+ (modules test_stopped_roots)
+ (deps roster_opening.json)
+ (action (run %{test} %{dep:roster_opening.json}))
+ (libraries opening_cases octra_test_workspace))
+
+(executable
+ (name issue_opening)
+ (modules issue_opening)
+ (libraries octra_core opening_issue zarith))
+
+(rule
+ (alias issue_image)
+ (action (progn
+   (run python3 -B %{dep:issue_image.py} %{exe:../bin/octra_node.exe})
+   (run %{exe:issue_opening.exe}))))
+
+(alias
+ (name runtest)
+ (deps (alias issue_image)))
+
+(library
+ (name circle_proposal)
+ (modules circle_proposal)
+ (libraries octra_node_runtime octra_test_workspace))
+
+(library
+ (name compute_table_case)
+ (modules compute_table_case)
+ (libraries octra_core octra_net))
+
+(library
+ (name cipher_payment)
+ (modules cipher_payment)
+ (libraries octra_core pvac_ffi base64 zarith mirage-crypto-ec))
+
+(library
+ (name wallet_opening)
+ (modules wallet_opening)
+ (libraries cipher_payment octra_core mirage-crypto))
+
+(library
+ (name payment_body)
+ (modules payment_body)
+ (libraries octra_node_runtime))
+
+(library
+ (name source_case)
+ (modules source_case)
+ (flags (:standard -open Octra_node_runtime))
+ (libraries octra_node_runtime octra_test_workspace))
+
+(library
+ (name opening_cases)
+ (wrapped false)
+ (modules test_reserve_payout operator_bond_lab operator_pool paid_copy pulse_parent_lab epoch_archive_case supply_case opening_chain opening_output output_block output_spend first_wallet opening_pair opening_payment result_payment wallet_block opening_cipher opening_batch debit_book opening_debit opening_ingress opening_pending opening_reply proof_offer proof_record proof_request program_page circle_page circle_right ready_delivery reward_journal snapshot_votes cipher_page roster_page roster_money roster_link mark_root_case first_window window_send
+  opening_witness opening_archive archive_signers mark_wallet bridge_parent price_author price_bridge price_cadence price_delay price_import price_lock price_method price_vote price_wire price_opening price_payment price_parent price_queue price_samples price_selection payment_archive factory_page factory_vote program_birth stored_pair wallet_room table_cover table_block table_program table_checks table_batch batch_archive table_link table_fees fee_index fee_quote pool_turn apply_batch apply_reuse work_case rule_reads fault_hold
+  circle_check_guest circle_check_prices circle_check_slots circle_paid_refusal)
+ (libraries source_case fee_samples payment_body compute_table_case cipher_payment wallet_opening circle_proposal octra_core octra_consensus octra_node_runtime octra_recovery_case octra_test_workspace snapshot_transfer lwt.unix zarith mirage-crypto-ec base64))
+
+(test
+ (name test_opening_root)
+ (modules test_opening_root)
+ (deps vectors/wallet_opening.json)
+ (action (run %{test} %{dep:vectors/wallet_opening.json}))
+ (libraries opening_cases opening_issue))
+
+(test
+ (name test_bond_opening)
+ (modules test_bond_opening bond_return)
+ (deps vectors/wallet_opening.json)
+ (action (run %{test} %{dep:vectors/wallet_opening.json}))
+ (libraries opening_cases opening_issue octra_test_workspace))
+
+(rule
+ (alias bond_terms)
+ (action (run %{exe:test_bond_opening.exe} %{dep:vectors/wallet_opening.json} --terms)))
+
+(test
+ (name test_first_votes)
+ (modules test_first_votes first_signers opening_publish)
+ (deps vectors/wallet_opening.json)
+ (action (run %{test} %{exe:../bin/check_store.exe} %{dep:vectors/wallet_opening.json} %{exe:test_proposal.exe} %{exe:test_driver_boot.exe}))
+ (libraries opening_cases octra_test_workspace))
+
+(alias
+ (name stopped_archive)
+ (deps (alias opening_received_cut)))
+
+(rule
+ (alias opening_received_cut)
+ (deps (source_tree archive_pin) snapshot_observer.py roster_start.py observer_link.py (source_tree ../controls/lib))
+ (action (run python3 -B %{dep:archive_pin/stopped.py} --received %{exe:stopped_node.exe} %{exe:stopped_writer.exe}
+  %{exe:../bin/octra_pvac_worker.exe} %{exe:test_first_votes.exe} %{dep:stopped_opening.json} %{dep:stopped_pins.json}
+  %{dep:stopped_stores.tar.gz})))
+
+(test
+ (name test_time_ready)
+ (modules test_time_ready)
+ (libraries opening_cases network_opening))
+
+(test
+ (name test_workspace_path)
+ (modules test_workspace_path)
+ (deps ../dune-project)
+ (libraries unix octra_test_workspace))
+
+(library
+ (name snapshot_transfer)
+ (modules snapshot_transfer)
+ (libraries octra_consensus octra_node_runtime octra_bootstrap lwt.unix cohttp-lwt-unix))
+
+(rule
+ (alias snapshot_quorum)
+ (deps ../dune-project)
+ (action (run %{exe:test_time_ready.exe} --snapshot-votes)))
+
+(rule
+ (alias snapshot_prices)
+ (deps ../dune-project)
+ (action (run %{exe:test_time_ready.exe} --snapshot-prices)))
+
+(alias
+ (name runtest)
+ (deps (alias snapshot_prices)))
+
+(rule
+ (target payment_opening.json)
+ (action (run %{exe:test_time_ready.exe} --payment-package %{target} true)))
+
+(executable
+ (name wallet_peers)
+ (modules wallet_peers)
+ (libraries opening_cases octra_core octra_node_runtime octra_net octra_consensus octra_test_workspace mirage-crypto-ec lwt.unix base64))
+
+(rule
+ (alias wallet_peers)
+ (action (run %{exe:wallet_peers.exe} %{dep:vectors/wallet_opening.json})))
+
+(alias
+ (name runtest)
+ (deps (alias wallet_peers)))
+
+(rule
+ (target priced_opening.json)
+ (action (run %{exe:test_time_ready.exe} --store-prices %{dep:payment_opening.json} %{target})))
+
+(rule
+ (alias store_money)
+ (deps opening_bins.py payment_opening.json)
+ (action (run python3 -B %{dep:store_money.py} %{exe:../bin/check_store.exe}
+   %{exe:restart_store.exe} %{dep:payment_opening.json} %{dep:priced_opening.json})))
+
+(alias
+ (name runtest)
+ (deps (alias store_money)))
+
+(rule
+ (alias paid_copy)
+ (deps store_money.py opening_bins.py)
+ (action (run python3 -B %{dep:paid_copy.py} %{exe:test_time_ready.exe} %{exe:../bin/check_store.exe})))
+
+(alias
+ (name runtest)
+ (deps (alias paid_copy)))
+
+(rule
+ (target result_opening.json)
+ (action (run %{exe:test_time_ready.exe} --result-package %{target})))
+
+(rule
+ (alias result_history)
+ (deps opening_bins.py payment_opening.json result_opening.json)
+ (action (run python3 -B %{dep:result_review.py} %{exe:../bin/check_store.exe}
+   %{dep:payment_opening.json} %{dep:result_opening.json} %{exe:test_time_ready.exe})))
+
+(alias
+ (name runtest)
+ (deps (alias result_history)))
+
+(rule
+ (alias result_pages)
+ (deps payment_profile.py)
+ (action (run %{exe:test_time_ready.exe} --result-pages %{dep:record_check.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe})))
+
+(rule
+ (alias result_link)
+ (deps (source_tree ../controls/lib) snapshot_observer.py payment_profile.py ../bin/octra_pvac_worker.exe)
+ (action (run %{exe:test_time_ready.exe} --result-link %{dep:observer_link.py} %{exe:../bin/octra_node.exe} ../controls/lib)))
+
+(rule
+ (target program_opening.json)
+ (action (run %{exe:test_time_ready.exe} --program-package %{target})))
+
+(rule
+ (target circle_code_opening.json)
+ (action (run %{exe:test_time_ready.exe} --circle-code-package %{target} %{dep:vault.wasm})))
+
+(rule
+ (target factory_opening.json)
+ (action (run %{exe:test_time_ready.exe} --factory-package %{target} %{dep:factory.wasm})))
+
+(rule
+ (target shared_opening.json)
+ (action (run %{exe:test_time_ready.exe} --shared-package %{target} %{dep:factory.wasm})))
+
+(rule
+ (alias shared_pages)
+ (action (run %{exe:test_time_ready.exe} --shared-pages %{dep:record_check.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json} %{dep:factory.wasm})))
+
+(rule
+ (alias factory_pages)
+ (action (run %{exe:test_time_ready.exe} --factory-pages %{dep:record_check.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json} %{dep:factory.wasm})))
+
+(rule
+ (alias circle_pages)
+ (action (run %{exe:test_time_ready.exe} --circle-code-pages %{dep:record_check.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json} %{dep:vault.wasm})))
+
+(rule
+ (alias program_pages)
+ (action
+  (run %{exe:test_time_ready.exe} --program-pages %{dep:record_check.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json})))
+
+(rule
+ (target restricted_opening.json)
+ (action (run %{exe:test_time_ready.exe} --payment-package %{target} false)))
+
+(rule
+ (target snapshot_package.ml)
+ (action (run %{exe:test_time_ready.exe} --snapshot-package %{target})))
+
+(executable
+ (name snapshot_reader)
+ (modules snapshot_reader snapshot_package)
+ (libraries octra_node_runtime octra_bootstrap))
+
+(rule
+ (alias replay_inputs)
+ (action
+  (run %{exe:test_time_ready.exe} --replay-inputs %{dep:replay_inputs.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json} %{exe:test_state_sync_client.exe})))
+
+(rule
+ (alias payment_pages)
+ (deps payment_profile.py)
+ (action
+  (run %{exe:test_time_ready.exe} --payment-pages %{dep:record_check.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json} true)))
+
+(rule
+ (alias restricted_pages)
+ (action
+  (run %{exe:test_time_ready.exe} --payment-pages %{dep:record_check.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json} false)))
+
+(rule
+ (alias observer_payment)
+ (deps (source_tree ../controls/lib) snapshot_observer.py payment_profile.py ../bin/octra_pvac_worker.exe)
+ (action
+  (run %{exe:test_time_ready.exe} --observer-payment %{dep:observer_link.py}
+   %{exe:../bin/octra_node.exe} ../controls/lib %{dep:../node_runtime/opening.json})))
+
+(rule
+ (target circle_opening.json)
+ (action
+  (run %{exe:test_time_ready.exe} --circle-package %{target} %{dep:cases/hfhe_range.bin})))
+
+(rule
+ (alias observer_circle)
+ (deps (source_tree ../controls/lib) snapshot_observer.py ../bin/octra_pvac_worker.exe)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_time_ready.exe} --circle-link %{dep:observer_link.py}
+    %{exe:../bin/octra_node.exe} ../controls/lib %{dep:cases/hfhe_range.bin}))))
+
+(executable
+ (name range_input)
+ (modules range_input)
+ (libraries octra_core pvac_ffi base64))
+
+(rule
+ (target second_range.request)
+ (action (run %{exe:range_input.exe} %{target})))
+
+(rule
+ (target distinct_opening.json)
+ (action (run %{exe:test_time_ready.exe} --payout-package %{target} %{dep:cases/hfhe_range.bin} %{dep:second_range.request})))
+
+(rule
+ (alias wallet_range)
+ (deps (source_tree ../controls/lib) snapshot_observer.py observer_link.py roster_cash.py)
+ (action
+  (setenv OCTRA_TEST_ROSTER distinct
+   (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+    (run %{exe:test_time_ready.exe} --payout-link %{dep:roster_start.py}
+     %{exe:../bin/octra_node.exe} ../controls/lib %{dep:cases/hfhe_range.bin} %{dep:second_range.request})))))
+
+(rule
+ (target payout_opening.json)
+ (action (run %{exe:test_time_ready.exe} --payout-package %{target} %{dep:cases/hfhe_range.bin})))
+
+(rule
+ (alias wallet_payout)
+ (deps (source_tree ../controls/lib) snapshot_observer.py observer_link.py roster_cash.py)
+ (action
+  (setenv OCTRA_TEST_ROSTER payout
+   (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+    (run %{exe:test_time_ready.exe} --payout-link %{dep:roster_start.py}
+     %{exe:../bin/octra_node.exe} ../controls/lib %{dep:cases/hfhe_range.bin})))))
+
+(rule
+ (alias wallet_call)
+ (deps (source_tree ../controls/lib) snapshot_observer.py observer_link.py roster_cash.py)
+ (action
+  (setenv OCTRA_TEST_ROSTER funded
+   (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+    (run %{exe:test_time_ready.exe} --payout-link %{dep:roster_start.py}
+     %{exe:../bin/octra_node.exe} ../controls/lib %{dep:cases/hfhe_range.bin})))))
+
+(rule
+ (target wallet_opening.json)
+ (action (run %{exe:test_time_ready.exe} --wallet-package %{target})))
+
+(rule
+ (alias wallet_roster)
+ (deps (source_tree ../controls/lib) snapshot_observer.py observer_link.py ../bin/octra_pvac_worker.exe)
+ (action
+  (setenv OCTRA_TEST_ROSTER window
+   (run %{exe:test_time_ready.exe} --wallet-link %{dep:roster_start.py}
+    %{exe:../bin/octra_node.exe} ../controls/lib))))
+
+(rule
+ (alias roster_fees)
+ (deps (source_tree ../controls/lib) snapshot_observer.py observer_link.py ../bin/octra_pvac_worker.exe)
+ (action
+  (setenv OCTRA_TEST_ROSTER fees
+   (run %{exe:test_time_ready.exe} --observer-link %{dep:roster_start.py}
+    %{exe:../bin/octra_node.exe} ../controls/lib %{dep:../node_runtime/opening.json}))))
+
+(rule
+ (alias head_reopen)
+ (deps (source_tree ../controls/lib) snapshot_observer.py observer_link.py roster_reopen.py ../bin/octra_pvac_worker.exe)
+ (action
+  (setenv OCTRA_TEST_ROSTER reopen
+   (run %{exe:test_time_ready.exe} --wallet-link %{dep:roster_start.py}
+    %{exe:../bin/octra_node.exe} ../controls/lib))))
+
+(rule
+ (alias roster_pace)
+ (deps (source_tree ../controls/lib) snapshot_observer.py observer_link.py ../bin/octra_pvac_worker.exe)
+ (action
+  (setenv OCTRA_TEST_ROSTER pace
+   (run %{exe:test_time_ready.exe} --observer-link %{dep:roster_start.py}
+    %{exe:../bin/octra_node.exe} ../controls/lib %{dep:../node_runtime/opening.json}))))
+
+(rule
+ (alias roster_pair)
+ (deps (source_tree ../controls/lib) snapshot_observer.py observer_link.py ../bin/octra_pvac_worker.exe)
+ (action
+  (setenv OCTRA_TEST_ROSTER pair
+   (run %{exe:test_time_ready.exe} --observer-link %{dep:roster_start.py}
+    %{exe:../bin/octra_node.exe} ../controls/lib %{dep:../node_runtime/opening.json}))))
+
+(rule
+ (alias roster_start)
+ (deps (source_tree ../controls/lib) snapshot_observer.py observer_link.py ../bin/octra_pvac_worker.exe)
+ (action
+  (progn
+   (setenv OCTRA_TEST_ROSTER member
+    (run %{exe:test_time_ready.exe} --observer-link %{dep:roster_start.py}
+     %{exe:../bin/octra_node.exe} ../controls/lib %{dep:../node_runtime/opening.json}))
+   (setenv OCTRA_TEST_ROSTER former
+    (run %{exe:test_time_ready.exe} --observer-link %{dep:roster_start.py}
+     %{exe:../bin/octra_node.exe} ../controls/lib %{dep:../node_runtime/opening.json}))
+   (setenv OCTRA_TEST_ROSTER settings
+    (run %{exe:test_time_ready.exe} --observer-link %{dep:roster_start.py}
+     %{exe:../bin/octra_node.exe} ../controls/lib %{dep:../node_runtime/opening.json})))))
+
+(rule
+ (alias observer_link)
+ (deps (source_tree ../controls/lib) snapshot_observer.py ../bin/octra_pvac_worker.exe)
+ (action
+  (run %{exe:test_time_ready.exe} --observer-link %{dep:observer_link.py}
+   %{exe:../bin/octra_node.exe} ../controls/lib %{dep:../node_runtime/opening.json})))
+
+(rule
+ (alias mark_roots)
+ (action (run %{exe:test_time_ready.exe} --mark-roots)))
+
+(alias
+ (name runtest)
+ (deps (alias mark_roots)))
+
+(rule
+ (alias mark_pages)
+ (action (run %{exe:test_time_ready.exe} --mark-pages %{dep:record_check.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json})))
+
+(rule
+ (alias roster_pages)
+ (action
+  (run %{exe:test_time_ready.exe} --roster-pages %{dep:record_check.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json})))
+
+(rule
+ (alias replay_records)
+ (action
+  (run %{exe:test_time_ready.exe} --replay-records %{dep:record_check.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json})))
+
+(rule
+ (alias reward_snapshot)
+ (deps (alias snapshot_quorum) (source_tree ../controls/lib))
+ (action
+  (progn
+   (run python3 -B %{dep:snapshot_flags.py} %{exe:../bin/octra_state_sync_client.exe} %{exe:snapshot_reader.exe}
+    %{dep:../node_runtime/opening.json})
+   (run %{exe:test_time_ready.exe} --snapshot-close)
+   (run %{exe:test_time_ready.exe} --snapshot-close %{dep:snapshot_install.py}
+    %{exe:snapshot_reader.exe} %{exe:../bin/octra_node.exe} ../controls/lib))))
+
+(rule
+ (target observer_opening.json)
+ (action (with-stdout-to %{target} (run %{exe:snapshot_reader.exe} --print-opening))))
+
+(rule
+ (target history_opening.json)
+ (action (run %{exe:test_time_ready.exe} --history-package %{target})))
+
+(rule
+ (target first_window.json)
+ (action (run %{exe:test_time_ready.exe} --first-package %{target})))
+
+(rule
+ (alias window_money)
+ (action
+  (run %{exe:test_time_ready.exe} --first-pages %{dep:window_money.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json})))
+
+(rule
+ (alias window_proof)
+ (action
+  (run python3 -B %{dep:window_load.py} %{exe:test_time_ready.exe} %{dep:window_money.py} %{exe:replay.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json} %{exe:test_hfhe_cancel.exe} %{dep:cases/hfhe_range.bin})))
+
+(rule
+ (alias history_restart)
+ (deps (source_tree ../controls/lib) ../bin/octra_pvac_worker.exe)
+ (action
+  (run %{exe:test_time_ready.exe} --history-close %{dep:snapshot_observer.py}
+   %{exe:../bin/octra_state_sync_client.exe} %{exe:../bin/octra_node.exe} ../controls/lib)))
+
+(rule
+ (alias observer_restart)
+ (deps (source_tree ../controls/lib) ../bin/octra_pvac_worker.exe)
+ (action
+  (run %{exe:test_time_ready.exe} --observer-close %{dep:snapshot_observer.py}
+   %{exe:../bin/octra_state_sync_client.exe} %{exe:../bin/octra_node.exe} ../controls/lib)))
+
+(rule
+ (alias circle_right)
+ (deps opening_bins.py (alias circle_image))
+ (action
+  (run python3 -B %{dep:circle_right.py} %{exe:test_time_ready.exe} %{dep:restricted_opening.json}
+   %{dep:cases/hfhe_range.bin} %{exe:../bin/octra_pvac_worker.exe})))
+
+(alias
+ (name runtest)
+ (deps (alias circle_right)))
+
+(rule
+ (alias proof_request)
+ (deps cases/hfhe_range.bin)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --proof-request %{dep:cases/hfhe_range.bin}))))
+
+(alias
+ (name runtest)
+ (deps (alias proof_request)))
+
+(rule
+ (alias proof_payment)
+ (deps cases/hfhe_range.bin)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --proof-payment %{dep:cases/hfhe_range.bin}))))
+
+(alias
+ (name runtest)
+ (deps (alias proof_payment)))
+
+(rule
+ (alias proof_queue)
+ (deps cases/hfhe_range.bin ../bin/proof_points.img)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --proof-queue %{dep:cases/hfhe_range.bin}))))
+
+(alias
+ (name runtest)
+ (deps (alias proof_queue)))
+
+(rule
+ (alias point_image)
+ (action (run python3 -B %{dep:point_image.py} %{exe:../bin/octra_pvac_worker.exe} %{dep:../bin/proof_points.img})))
+
+(alias
+ (name runtest)
+ (deps (alias point_image)))
+
+(executable
+ (name test_proof_round)
+ (modules test_proof_round)
+ (libraries circle_proposal octra_core lwt.unix base64))
+
+(rule
+ (alias proof_round)
+ (deps ../bin/proof_points.img)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run ./test_proof_round.exe %{dep:cases/hfhe_range.bin}))))
+
+(alias
+ (name runtest)
+ (deps (alias proof_round)))
+
+(rule
+ (alias result_payment)
+ (action
+  (progn
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --result-payment)
+   (run env OCTRA_BFT_RELEASE_PROFILE=devnet_full_v1 OCTRA_BFT_ADMIT_OPS=program_exec ./%{exe:test_time_ready.exe} --order-routes))))
+
+(alias
+ (name runtest)
+ (deps (alias result_payment)))
+
+(rule
+ (alias program_birth)
+ (action (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --program-birth)))
+
+(alias
+ (name runtest)
+ (deps (alias program_birth)))
+
+(rule
+ (alias wallet_block)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe}
+    --wallet-block %{dep:wallet_image.packed} %{dep:wallet_terms.pub}))))
+
+(alias
+ (name runtest)
+ (deps (alias wallet_block)))
+
+(rule
+ (alias table_payment)
+ (action (run env -u OCTRA_BFT_RELEASE_PROFILE ./%{exe:test_time_ready.exe} --table-payment)))
+
+(rule
+ (alias funded_payment)
+ (target lab_opening.json)
+ (action (run env -u OCTRA_BFT_RELEASE_PROFILE ./%{exe:test_time_ready.exe} --funded-payment %{exe:../bin/store_copy.exe} %{target})))
+
+(rule
+ (alias opening_cipher)
+ (deps (alias wallet_debits))
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_CRYPTO_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --opening-cipher))))
+
+(rule
+ (alias wallet_debits)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_CONSENSUS_MODE bft
+    (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_CRYPTO_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --wallet-debits)))))
+
+(rule
+ (alias output_origin)
+ (action (run %{exe:test_time_ready.exe} --output-origin %{exe:../bin/store_copy.exe})))
+
+(alias
+ (name runtest)
+ (deps (alias output_origin) (alias output_spend) (alias first_wallet) (alias wallet_room)))
+
+(rule
+ (alias wallet_room)
+ (action (run %{exe:test_time_ready.exe} --wallet-room)))
+
+(rule
+ (targets wallet_terms.pub wallet_terms.sec)
+ (action (run ./key_series.exe --wallet-terms %{targets})))
+
+(rule
+ (targets wallet_image.packed wallet_image.raw)
+ (action (run ./key_series.exe --wallet-images %{targets})))
+
+(executable
+ (name wallet_images)
+ (modules wallet_images)
+ (libraries octra_core pvac_ffi unix))
+
+(rule
+ (alias wallet_images)
+ (action (run %{exe:wallet_images.exe} %{exe:../bin/octra_pvac_worker.exe} %{dep:wallet_image.packed}
+  %{dep:wallet_image.raw} %{dep:wallet_terms.pub})))
+
+(alias
+ (name runtest)
+ (deps (alias wallet_images)))
+
+(executable
+ (name wallet_opcodes)
+ (modules wallet_opcodes)
+ (libraries octra_core octra_vm octra_circle_runtime pvac_ffi lwt.unix zarith base64))
+
+(executable
+ (name program_key_read)
+ (modules program_key_read)
+ (libraries octra_core octra_vm octra_test_workspace lwt.unix zarith base64 digestif))
+
+(rule
+ (alias wallet_opcodes)
+ (action (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+  (run %{exe:program_key_read.exe} %{dep:wallet_terms.pub}))))
+
+(rule
+ (alias wallet_opcodes)
+ (action (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+  (run %{exe:wallet_opcodes.exe} %{dep:wallet_image.packed} %{dep:wallet_image.raw} %{dep:wallet_terms.pub}))))
+
+(alias
+ (name runtest)
+ (deps (alias wallet_opcodes)))
+
+(executable
+ (name wallet_view)
+ (modules wallet_view)
+ (libraries octra_core octra_vm octra_node_runtime octra_test_workspace lwt.unix digestif yojson base64))
+
+(rule
+ (alias wallet_view)
+ (action (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+  (run %{exe:wallet_view.exe} %{dep:vectors/wallet_opening.json} %{dep:wallet_image.packed} %{dep:wallet_terms.pub}))))
+
+(alias
+ (name runtest)
+ (deps (alias wallet_view)))
+
+(rule
+ (alias first_wallet)
+ (deps (alias wallet_room))
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_CONSENSUS_MODE bft
+    (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_CRYPTO_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --first-wallet %{exe:../bin/store_copy.exe} %{dep:wallet_terms.pub} %{dep:wallet_terms.sec})))))
+
+(rule
+ (alias output_spend)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_CONSENSUS_MODE bft
+    (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_CRYPTO_PROFILE -u OCTRA_BFT_ADMIT_OPS OCTRA_STEALTH_MIN_OU=41 ./%{exe:test_time_ready.exe} --output-spend %{exe:../bin/store_copy.exe} %{dep:wallet_terms.pub})))))
+
+(rule
+ (alias public_debit)
+ (action (run %{exe:test_time_ready.exe} --public-debit)))
+
+(executable
+ (name batch_inputs)
+ (modules batch_inputs)
+ (libraries cipher_payment octra_core))
+
+(rule
+ (target batch_deposits.json)
+ (action (run %{exe:batch_inputs.exe} %{target})))
+
+(rule
+ (alias opening_batch)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_CONSENSUS_MODE bft
+    (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_CRYPTO_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --opening-batch %{dep:batch_deposits.json})))))
+
+(rule
+ (alias opening_ingress)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_CONSENSUS_MODE bft
+    (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_CRYPTO_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --opening-ingress)))))
+
+(executable
+ (name worker_reply)
+ (modules worker_reply)
+ (libraries octra_core unix mtime.clock.os))
+
+(rule
+ (alias opening_pending)
+ (deps ../dune-project)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_CONSENSUS_MODE bft
+    (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_CRYPTO_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --opening-pending %{exe:worker_reply.exe} %{dep:wallet_terms.pub} %{dep:wallet_terms.sec})))))
+
+(alias
+ (name runtest)
+ (deps (alias opening_cipher) (alias opening_ingress) (alias opening_pending) (alias opening_batch)))
+
+(rule
+ (alias apply_batch)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_CONSENSUS_MODE bft
+    (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_CRYPTO_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --apply-batch)))))
+
+(rule
+ (alias apply_reuse)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_CONSENSUS_MODE bft
+    (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_CRYPTO_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --apply-reuse %{exe:../bin/store_copy.exe} %{dep:wallet_terms.pub} %{dep:wallet_terms.sec})))))
+
+(rule
+ (alias key_memo)
+ (action (run %{exe:test_time_ready.exe} --key-memo)))
+
+(rule
+ (alias work_case)
+ (action (run %{exe:test_time_ready.exe} --work-case)))
+
+(rule
+ (alias entry_terms)
+ (deps (env_var OCTRA_LINE_OPENING))
+ (action (run %{exe:test_time_ready.exe} --entry-terms %{env:OCTRA_LINE_OPENING=})))
+
+(alias
+ (name runtest)
+ (deps (alias apply_batch) (alias apply_reuse) (alias key_memo) (alias work_case) (alias rule_reads) (alias fault_hold)))
+
+(rule
+ (alias first_open)
+ (deps (alias table_payment) (alias funded_payment) (alias window_inputs))
+ (action
+  (progn
+   (run env -u OCTRA_BFT_RELEASE_PROFILE ./%{exe:test_time_ready.exe}
+    --first-open %{exe:../bin/store_copy.exe} %{dep:cases/historical_cipher.bin})
+   (setenv OCTRA_BFT_RELEASE_PROFILE devnet_full_v1
+    (run %{exe:test_time_ready.exe} --opening-fee))
+   (run %{exe:test_duty_wire.exe} relay_parent))))
+
+(alias
+ (name runtest)
+ (deps (alias first_open) (alias price_import) (alias price_bridge)))
+
+(rule
+ (alias operator_entry)
+ (action (run %{exe:test_time_ready.exe} --operator-payment ./%{exe:prior_control.exe})))
+
+(rule
+ (alias operator_enroll)
+ (deps ../dune-project ../controls/enroll.sh ../controls/lib/validator_common.py ../controls/lib/validator_enroll.py
+  ../controls/lib/validator_exit.py ../controls/lib/validator_rpc.py operator_enroll.py)
+ (action
+  (progn
+   (run python3 -B %{dep:operator_enroll.py} ../controls/enroll.sh %{exe:prior_control.exe} %{exe:test_time_ready.exe} --negative)
+   (run python3 -B %{dep:operator_enroll.py} ../controls/enroll.sh %{exe:prior_control.exe} %{exe:test_time_ready.exe}))))
+
+(rule
+ (alias window_inputs)
+ (action (run %{exe:test_time_ready.exe} --window-inputs %{exe:../bin/check_store.exe} %{dep:lab_opening.json})))
+
+(rule
+ (alias window_turn)
+ (action
+  (progn
+   (run %{exe:test_time_ready.exe} --closing-duty)
+   (run %{exe:test_time_ready.exe} --window-pages %{dep:record_check.py} %{exe:replay.exe}
+    %{exe:../bin/octra_pvac_worker.exe} %{dep:../node_runtime/opening.json}))))
+
+(rule
+ (alias reward_dispatch)
+ (deps (alias operator_entry) (alias first_open) (alias reward_snapshot))
+ (action
+  (progn
+   (run %{exe:test_clock_close.exe})
+   (run %{exe:test_time_ready.exe})
+   (run %{exe:test_ready_actor.exe})
+   (run %{exe:test_reward_share.exe})
+   (run %{exe:test_reward_time.exe}))))
+
+(test
+ (name test_clock_close)
+ (modules test_clock_close)
+ (libraries octra_core octra_consensus zarith mirage-crypto-ec base64 yojson))
+
+(test
+ (name test_ready_actor)
+ (modules test_ready_actor)
+ (libraries octra_node_runtime octra_core octra_test_workspace lwt.unix zarith yojson))
+
+(rule
+ (alias time_ready)
+ (action
+  (progn
+   (run %{exe:test_time_ready.exe})
+   (run %{exe:test_reward_time.exe})
+   (run %{exe:test_duty_wire.exe}))))
+
+(test
+ (name test_reward_share)
+ (modules test_reward_share)
+ (libraries octra_core octra_consensus octra_test_workspace lwt.unix zarith mirage-crypto-ec digestif))
+
+(rule
+ (alias reward_share)
+ (action
+  (progn
+   (run %{exe:test_reward_share.exe})
+   (run %{exe:test_time_ready.exe})
+   (run %{exe:test_reward_time.exe}))))
+
+(test
+ (name test_reward_time)
+ (modules test_reward_time)
+ (libraries octra_core octra_consensus octra_test_workspace lwt.unix zarith mirage-crypto-ec))
+
+(rule
+ (alias reward_time)
+ (action
+  (progn
+   (run %{exe:test_reward_time.exe})
+   (run %{exe:test_reward_cycle.exe})
+   (run %{exe:test_cycle_footer.exe}))))
+
+(test
+ (name test_cycle_footer)
+ (modules test_cycle_footer)
+ (libraries octra_core lwt.unix zarith octra_test_workspace))
+
+(rule
+ (alias cycle_footer)
+ (action
+  (progn
+   (run %{exe:test_cycle_footer.exe})
+   (run %{exe:test_epoch_exec_reward_atomic.exe}))))
+
+(test
+ (name test_ready_time)
+ (modules test_ready_time)
+ (libraries octra_consensus))
+
+(rule
+ (alias duty_link)
+ (action (run %{exe:test_proposal.exe} --duty-link)))
+
+(alias
+ (name runtest)
+ (deps (alias duty_link)))
+
+(rule
+ (alias ready_offer)
+ (action (run %{exe:test_proposal.exe} --ready-offer)))
+
+(rule
+ (alias ready_time)
+ (action
+  (progn
+   (run %{exe:test_ready_time.exe})
+   (run %{exe:test_proposal.exe} --clock)
+   (run %{exe:test_driver_boot.exe} --clock)
+   (run %{exe:test_bft_ready_replay.exe} --clock)
+   (run %{exe:test_root_query.exe} --clock)
+   (run %{exe:test_epoch_time.exe})
+   (run %{exe:test_catchup_shell.exe})
+   (run %{exe:test_preverify_pool.exe})
+   (run %{exe:test_preverify_cache.exe}))))
+
+(test
+ (name test_reward_cycle)
+ (modules test_reward_cycle)
+ (libraries octra_core octra_test_workspace lwt.unix zarith yojson))
+
+(rule
+ (alias reward_cycle)
+ (action (run %{exe:test_reward_cycle.exe})))
+
+(test
+ (name test_private_crypto)
+ (modules test_private_crypto)
+ (libraries octra_core octra_crypto_guard mirage-crypto-ec mirage-crypto-rng.unix base64 zarith))
+
+(rule
+ (alias private_crypto)
+ (action (run %{exe:test_private_crypto.exe})))
+
+(test
+ (name test_mainnet_plan)
+ (modules test_mainnet_plan)
+ (libraries octra_core octra_consensus octra_node_runtime zarith))
+
+(rule
+ (alias mainnet_plan)
+ (deps ready_rows.py (source_tree ../controls/lib))
+ (action (pipe-stdout
+  (run %{exe:test_mainnet_plan.exe} --ready-rows)
+  (run python3 -B %{dep:ready_rows.py} ../controls/lib))))
+
+(alias
+ (name runtest)
+ (deps (alias mainnet_plan)))
+
+(test
+ (name test_mainnet_state)
+ (modules test_mainnet_state)
+ (libraries octra_core octra_test_workspace lwt.unix))
+
+(rule
+ (alias mainnet_state)
+ (action (run %{exe:test_mainnet_state.exe})))
+
 (test
  (name test_queue_memory)
  (modules test_queue_memory)
@@ -32,8 +983,8 @@
 (test
  (name test_genesis_start)
  (modules test_genesis_start)
- (libraries octra_core octra_node_runtime octra_test_workspace
-  base64 lwt.unix unix mirage-crypto-ec))
+ (libraries octra_core octra_node_runtime octra_test_workspace octra_recovery_case
+  base64 lwt.unix unix mirage-crypto-ec lmdb str))
 
 (rule
  (alias genesis_checks)
@@ -91,7 +1042,7 @@
 
 (alias
  (name runtest)
- (deps (alias migration_apply)))
+ (deps (alias migration_apply) (alias record_source)))
 
 (test
  (name test_proof_wait)
@@ -115,7 +1066,7 @@
 (test
  (name test_bundle_cache)
  (modules test_bundle_cache)
- (libraries octra_node_runtime octra_core octra_consensus octra_net zarith yojson lwt.unix))
+ (libraries octra_node_runtime octra_core octra_consensus octra_net octra_test_workspace zarith yojson lwt.unix))
 
 (test
  (name test_receipt_index)
@@ -139,6 +1090,43 @@
  (alias tx_network_checks)
  (action (run %{exe:test_tx_network.exe})))
 
+(executable
+ (name control_schedule)
+ (modules control_schedule)
+ (libraries control_command octra_core))
+
+(rule
+ (target prior_control.ml)
+ (action (copy %{dep:../bin/bft_control_tx.ml} %{target})))
+
+(executable
+ (name prior_control)
+ (modules prior_control)
+ (libraries prior_opening octra_core octra_node_runtime control_command))
+
+(rule
+ (alias tx_network_checks)
+ (action
+  (run python3 -B %{dep:test_control_network.py} %{exe:../bin/bft_control_tx.exe}
+   %{exe:control_schedule.exe} %{exe:test_tx_network.exe}
+   %{dep:../node_runtime/opening.json} %{dep:../node_runtime/opening_pins.json} %{exe:prior_control.exe})))
+
+(alias
+ (name tx_network_checks)
+ (deps (alias operator_outbox)))
+
+(rule
+ (alias operator_outbox)
+ (deps ../controls/lib/validator_common.py ../controls/lib/validator_exit.py ../controls/lib/validator_rpc.py)
+ (action
+  (run python3 -B %{dep:operator_outbox.py} ../controls/lib %{exe:../bin/bft_control_tx.exe}
+   %{exe:prior_control.exe} %{exe:test_tx_network.exe} %{dep:../node_runtime/opening.json}
+   %{dep:../node_runtime/opening_pins.json})))
+
+(alias
+ (name runtest)
+ (deps (alias tx_network_checks)))
+
 (test
  (name test_bft_validator_transition)
  (modules test_bft_validator_transition)
@@ -148,6 +1136,11 @@
 (test
  (name test_tx_staging_selection)
  (modules test_tx_staging_selection)
+ (libraries octra_core zarith unix))
+
+(test
+ (name test_pool_turn)
+ (modules test_pool_turn)
  (libraries octra_core zarith unix))
 
 (test
@@ -169,6 +1162,10 @@
  (modules test_staging_bytes)
  (libraries octra_core zarith unix))
 
+(rule
+ (alias staging_prices)
+ (action (run %{exe:test_staging_bytes.exe})))
+
 (test
  (name test_bft_finalize_hold)
  (modules test_bft_finalize_hold)
@@ -176,12 +1173,31 @@
 
 (test
  (name test_bft_ready_replay)
- (modules test_bft_ready_replay)
- (libraries octra_consensus octra_net octra_node_runtime lwt lwt.unix mirage-crypto-ec mirage-crypto-rng.unix))
+ (modules test_bft_ready_replay opening_delivery)
+ (libraries octra_test_workspace octra_consensus octra_net octra_node_runtime lwt lwt.unix mirage-crypto-ec mirage-crypto-rng.unix))
+
+(rule
+ (alias opening_delivery)
+ (action (run %{exe:test_bft_ready_replay.exe} --opening)))
+
+(rule
+ (alias parent_request)
+ (action (progn
+   (run %{exe:test_catchup_shell.exe} --singleton)
+   (run %{exe:test_bft_ready_replay.exe} --parent-request))))
+
+(alias
+ (name runtest)
+ (deps (alias parent_request)))
+
+(rule
+ (alias join_clock)
+ (action (run %{exe:test_bft_ready_replay.exe} --join-clock)))
 
 (rule
  (alias round_checks)
  (action (progn
+   (run %{exe:test_set_post.exe})
    (run %{exe:test_bft_ready_replay.exe})
    (run %{exe:test_driver_boot.exe})
    (run %{exe:test_set_actor.exe})
@@ -243,22 +1259,60 @@
  (alias rule_start)
  (deps test_rule_start.py)
  (action (run python3 %{dep:test_rule_start.py} %{exe:../bin/octra_node.exe}
-  %{exe:../bin/octra_pvac_worker.exe} %{exe:test_startup_eic.exe})))
+  %{exe:../bin/octra_pvac_worker.exe} %{exe:test_startup_eic.exe}
+  %{dep:../node_runtime/opening.json} %{dep:../node_runtime/opening_pins.json})))
 
 (alias
  (name runtest)
  (deps (alias rule_start)))
+
+(rule
+ (alias node_stop)
+ (deps test_rule_start.py)
+ (action (run python3 %{dep:test_rule_start.py} %{exe:../bin/octra_node.exe}
+  %{exe:../bin/octra_pvac_worker.exe} %{exe:test_startup_eic.exe} --stop)))
+
+(alias
+ (name runtest)
+ (deps (alias node_stop)))
+
+(rule
+ (alias mainnet_start)
+ (deps test_mainnet_start.py test_rule_start.py ../controls/start.sh ../controls/lib/mainnet_start.py ../controls/lib/validator_common.py)
+ (action (run python3 -B %{dep:test_mainnet_start.py} %{dep:../controls/start.sh}
+  %{exe:../bin/octra_node.exe} %{exe:../bin/check_store.exe} %{exe:../bin/octra_pvac_worker.exe}
+  %{exe:test_startup_eic.exe} %{exe:test_start_child.exe}
+  %{dep:../node_runtime/opening.json} %{dep:../node_runtime/opening_pins.json})))
+
+(executable
+ (name test_start_child)
+ (modules test_start_child)
+ (libraries unix))
+
+(alias
+ (name runtest)
+ (deps (alias mainnet_start)))
+
+(executable
+ (name restart_store)
+ (modules restart_store)
+ (libraries octra_core octra_node_runtime octra_recovery_case lwt.unix unix mirage-crypto-rng.unix))
 
 (test
  (name test_account_pack)
  (modules test_account_pack)
  (libraries octra_core base64 zarith lwt.unix unix))
 
+(library
+ (name history_images)
+ (modules history_images)
+ (libraries octra_core base64 unix))
+
 (test
  (name test_fhe_audit)
  (modules test_fhe_audit)
- (libraries octra_core lwt.unix unix zarith yojson digestif octra_test_workspace)
- (action (run %{test} %{exe:../bin/fhe_audit.exe})))
+ (libraries history_images octra_core lwt.unix unix zarith yojson digestif octra_test_workspace)
+ (action (run %{test} %{exe:../bin/fhe_audit.exe} %{exe:cipher_slots.exe})))
 
 (test
  (name test_cipher_load)
@@ -306,6 +1360,20 @@
    (run %{test}))))
 
 (test
+ (name test_wallet_output)
+ (modules test_wallet_output)
+ (libraries wallet_opening cipher_payment octra_core octra_node_runtime pvac_ffi mirage-crypto octra_test_workspace yojson lwt.unix)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{test}))))
+
+(rule
+ (alias wallet_output)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_wallet_output.exe}))))
+
+(test
  (name test_claim_limits)
  (modules test_claim_limits)
  (libraries octra_core lwt.unix zarith yojson octra_test_workspace))
@@ -313,8 +1381,14 @@
 (executable
  (name test_migration_apply)
  (modules test_migration_apply)
- (libraries octra_core pvac_ffi base64 zarith yojson digestif lwt.unix
+ (libraries history_images octra_core pvac_ffi base64 zarith yojson digestif lwt.unix
   mirage-crypto-ec mirage-crypto-rng.unix octra_test_workspace))
+
+(rule
+ (alias record_source)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_migration_apply.exe} --record-source))))
 
 (rule
  (alias migration_apply)
@@ -322,31 +1396,48 @@
   (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
    (run %{exe:test_migration_apply.exe} ./%{exe:cipher_slots.exe}))))
 
+(rule
+ (alias history_layers)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_migration_apply.exe} ./%{exe:cipher_slots.exe} --history-depth))))
+
 (test
  (name test_cipher_migration)
- (modules test_cipher_migration)
- (libraries octra_core octra_node_runtime pvac_ffi base64 lwt.unix mirage-crypto-ec
+ (modules test_cipher_migration owner_migration opening_only_switch)
+ (libraries cipher_payment octra_core octra_node_runtime pvac_ffi base64 lwt.unix mirage-crypto-ec
   mirage-crypto-rng.unix zarith octra_test_workspace)
  (action
   (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
    (run %{test}))))
 
+(rule
+ (alias owner_ledger)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_cipher_migration.exe} --opening-ledger))))
+
+(test
+ (name test_snapshot_bond)
+ (modules test_snapshot_bond)
+ (libraries octra_core octra_consensus zarith base64 mirage-crypto-ec))
+
 (test
  (name test_validator_lifecycle)
  (modules test_validator_lifecycle)
- (libraries octra_core octra_node_runtime zarith base64 yojson lwt.unix unix
+ (libraries archive_terms octra_core octra_node_runtime zarith base64 yojson lwt.unix unix
   mirage-crypto-ec mirage-crypto-rng.unix))
 
 (test
  (name test_exit_replay)
  (modules test_exit_replay exit_case exit_service exit_snapshot exit_operator)
- (deps ../bin/bft_control_tx.exe exit_client.py python_check.py
+ (deps prior_control.exe exit_client.py python_check.py
   ../controls/enroll.sh (source_tree ../controls/lib))
  (action (progn
   (run python3 %{dep:python_check.py})
   (run %{test})))
- (libraries octra_core octra_consensus octra_node_runtime octra_net octra_bootstrap
-  octra_test_workspace zarith base64 yojson lwt.unix unix mirage-crypto-ec
+ (libraries archive_terms octra_core octra_consensus octra_node_runtime octra_net octra_bootstrap
+  octra_test_workspace snapshot_transfer zarith base64 yojson lwt.unix unix mirage-crypto-ec
   cohttp-lwt-unix digestif))
 
 (test
@@ -362,17 +1453,190 @@
 (test
  (name test_epoch_exec_reward_atomic)
  (modules test_epoch_exec_reward_atomic)
- (libraries octra_core octra_consensus octra_net octra_node_runtime
+ (libraries archive_terms octra_core octra_consensus octra_net octra_node_runtime
   base64 yojson zarith lwt.unix))
+
+(library
+ (name fee_samples)
+ (wrapped false)
+ (modules fee_input fee_store_case fee_pay_case)
+ (libraries octra_core octra_test_workspace lwt.unix zarith base64 mirage-crypto-ec))
+
+(test
+ (name test_circle_budget_retry)
+ (modules test_circle_budget_retry)
+ (libraries fee_samples octra_test_workspace octra_core octra_vm octra_circle_runtime lwt.unix zarith))
 
 (test
  (name test_fee_market)
- (modules test_fee_market)
- (libraries octra_core zarith))
+ (modules test_fee_market tariff_case)
+ (libraries fee_samples octra_core octra_test_workspace lwt.unix zarith base64 mirage-crypto-ec))
 
 (rule
  (alias fee_market)
+ (deps (alias price_payment) (alias price_debit) (alias price_delay) (alias price_cadence) (alias price_import) (alias price_bridge) (alias price_terms) (alias table_cover) (alias table_block) (alias table_program) (alias table_batch) (alias table_link))
  (action (run %{exe:test_fee_market.exe})))
+
+(rule
+ (alias lane_windows)
+ (action (run %{exe:test_fee_market.exe} lane-windows)))
+
+(rule
+ (alias price_terms)
+ (action (run %{exe:test_time_ready.exe} --opening-prices %{dep:payment_opening.json})))
+
+(rule
+ (alias table_cover)
+ (action (run %{exe:test_time_ready.exe} --table-cover %{dep:payment_opening.json})))
+
+(rule
+ (alias table_block)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_time_ready.exe} --table-block))))
+
+(rule
+ (alias table_program)
+ (deps proof_key.bin)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --table-program))))
+
+(executable
+ (name test_circle_checks)
+ (modules test_circle_checks)
+ (libraries circle_proposal octra_core octra_vm octra_circle_runtime pvac_ffi
+  base64 zarith lwt.unix threads.posix yojson unix))
+
+(rule
+ (alias circle_check_worker)
+ (deps ../bin/proof_points.img)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_circle_checks.exe} %{dep:proof_key.bin}))))
+
+(rule
+ (alias circle_paid_refusal)
+ (deps proof_key.bin ../bin/proof_points.img)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --circle-paid-refusal))))
+
+(rule
+ (alias circle_check_blocks)
+ (deps proof_key.bin ../bin/proof_points.img)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --circle-check-blocks))))
+
+(alias
+ (name circle_checks)
+ (deps (alias circle_check_worker) (alias circle_check_blocks) (alias circle_paid_refusal) (alias runtest-test_circle_budget_retry)))
+
+(rule
+ (alias circle_checks)
+ (deps (source_tree ../lib/core/circle_wasm_native))
+ (action
+  (bash "set -euo pipefail; for name in call_step::tests::refusal_after_setup tests::execute_refusal; do cargo test --locked --offline --lib --manifest-path ../lib/core/circle_wasm_native/Cargo.toml --target-dir '%{workspace_root}/_cargo_target/circle_receipt' \"$name\" -- --exact | grep -Fx \"test $name ... ok\"; done")))
+
+(rule
+ (alias table_batch)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --table-batch))))
+
+(rule
+ (alias batch_archive)
+ (deps (env_var OCTRA_BATCH_ARCHIVE))
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --batch-archive
+    %{env:OCTRA_BATCH_ARCHIVE=}))))
+
+(rule
+ (alias table_link)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --table-link))))
+
+(rule
+ (alias rule_reads)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_time_ready.exe} --rule-reads))))
+
+(rule
+ (alias fault_hold)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS -u OCTRA_CHAOS_FAIL_AT -u OCTRA_CHAOS_FAIL_KIND ./%{exe:test_time_ready.exe} --fault-hold))))
+
+(rule
+ (alias table_line)
+ (deps (env_var OCTRA_LINE_OPENING))
+ (action (run %{exe:test_time_ready.exe} --table-rehearsal %{env:OCTRA_LINE_OPENING=})))
+
+(rule
+ (alias circle_room)
+ (action (run %{exe:test_time_ready.exe} --circle-room %{exe:../bin/check_store.exe} %{dep:payment_opening.json})))
+
+(alias
+ (name runtest)
+ (deps (alias circle_room) (alias fee_market)))
+
+(executable
+ (name table_pin)
+ (modules table_pin)
+ (libraries octra_core octra_node_runtime yojson))
+
+(executable
+ (name price_inputs)
+ (modules price_inputs)
+ (libraries cipher_payment octra_core pvac_ffi yojson))
+
+(rule
+ (target price_inputs.json)
+ (action (run %{exe:price_inputs.exe} %{target})))
+
+(rule
+ (alias price_samples)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_PVAC_VERIFY_WORKERS 2 (run %{exe:test_time_ready.exe} --price-samples %{dep:price_inputs.json})))))
+
+(rule
+ (alias price_bridge)
+ (action (progn
+  (run %{exe:test_time_ready.exe} --price-bridge %{exe:../bin/store_copy.exe})
+  (run %{exe:test_time_ready.exe} --price-bridge-change %{exe:../bin/store_copy.exe})
+  (run %{exe:test_time_ready.exe} --price-bridge-fee %{exe:../bin/store_copy.exe})
+  (run %{exe:test_time_ready.exe} --price-bridge-archive %{exe:../bin/store_copy.exe} %{exe:../bin/octra_node.exe}))))
+
+(rule
+ (alias price_import)
+ (action (run %{exe:test_time_ready.exe} --price-import %{exe:../bin/store_copy.exe})))
+
+(rule
+ (alias price_cadence)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_time_ready.exe} --price-cadence))))
+
+(rule
+ (alias price_delay)
+ (action (run %{exe:test_time_ready.exe} --price-delay)))
+
+(rule
+ (alias price_payment)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_time_ready.exe} --price-payment))))
+
+(rule
+ (alias price_debit)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_time_ready.exe} --price-debit))))
 
 (test
  (name test_private_ledger)
@@ -397,10 +1661,14 @@
  (modules test_preverify_cache)
  (libraries octra_node_runtime lwt lwt.unix))
 
+(rule
+ (alias pubkey_decode)
+ (action (run %{exe:test_private_transition_receipt.exe} pubkey_error)))
+
 (test
  (name test_consensus_profile_golden)
  (modules test_consensus_profile_golden)
- (libraries octra_core octra_consensus octra_net octra_vm octra_circle_runtime octra_node_runtime octra_test_workspace lwt.unix unix))
+ (libraries epoch_issue_archive octra_core octra_consensus octra_net octra_vm octra_circle_runtime octra_node_runtime octra_test_workspace lwt.unix unix))
 
 (test
  (name test_join_rpc)
@@ -414,12 +1682,16 @@
 
 (test
  (name test_proposal)
- (modules test_proposal circle_proposal circle_store circle_host)
+ (modules test_proposal circle_store circle_host ready_offer duty_link duty_station duty_publication first_proposal)
  (deps ../bin/octra_pvac_worker.exe)
- (libraries octra_node_runtime octra_core zarith octra_test_workspace octra_recovery_case)
+ (libraries epoch_issue_archive circle_proposal octra_node_runtime octra_core zarith octra_test_workspace octra_recovery_case)
  (action
   (setenv OCTRA_PVAC_VERIFY_WORKER %{dep:../bin/octra_pvac_worker.exe}
    (run %{test}))))
+
+(rule
+ (alias ready_publication)
+ (action (run %{exe:test_proposal.exe} --ready-publication)))
 
 (test
  (name test_precheck)
@@ -441,6 +1713,13 @@
  (action
   (setenv OCTRA_PVAC_VERIFY_WORKER %{dep:../bin/octra_pvac_worker.exe}
    (run %{exe:test_private_transition_receipt.exe} preview_shell))))
+
+(rule
+ (alias host_route)
+ (deps ../bin/octra_pvac_worker.exe)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{dep:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_proposal.exe} --host-route))))
 
 (rule
  (alias host_budget)
@@ -488,6 +1767,13 @@
  (name test_store_heap)
  (modules test_store_heap)
  (libraries octra_core octra_test_workspace irmin-pack lwt.unix))
+
+(test
+ (name test_message_store)
+ (modules test_message_store price_archive price_relay price_wake)
+ (deps payment_opening.json)
+ (action (run %{test} %{dep:payment_opening.json}))
+ (libraries opening_cases fee_samples octra_core octra_vm octra_node_runtime octra_test_workspace mirage-crypto lwt.unix yojson base64 zarith))
 
 (test
  (name test_program_compile)
@@ -636,6 +1922,11 @@
  (libraries octra_core yojson unix))
 
 (test
+ (name test_json_depth)
+ (modules test_json_depth)
+ (libraries octra_net octra_core octra_node_runtime octra_bootstrap octra_consensus yojson zarith base64 digestif pbrt cohttp-lwt-unix lwt.unix threads.posix unix))
+
+(test
  (name test_rpc_size)
  (modules test_rpc_size)
  (libraries octra_core octra_node_runtime yojson))
@@ -676,10 +1967,100 @@
  (libraries octra_node_runtime octra_core octra_vm zarith base64 yojson lwt.unix unix))
 
 (executables
- (names test_source_entry test_source_cycle test_program_result test_program_commit test_buffer_result test_bridge_path)
- (modules test_source_entry test_source_cycle test_program_result test_program_commit test_buffer_result test_bridge_path source_case source_proposal)
+ (names test_source_entry test_source_cycle test_program_result test_program_commit test_buffer_result test_bridge_path test_message_route test_mail_circle test_program_target test_program_link test_deploy_work test_flow_slots)
+ (modules test_source_entry test_source_cycle test_program_result test_program_commit test_buffer_result test_bridge_path test_message_route test_mail_circle test_program_target test_program_link test_deploy_work test_flow_slots source_proposal circle_price circle_children factory_call call_bundle program_sites stored_site program_value_call program_nested_call)
  (flags (:standard -open Octra_node_runtime))
- (libraries octra_node_runtime octra_core octra_vm octra_test_workspace zarith base64 digestif digestif.c yojson lwt.unix unix))
+ (libraries source_case compute_table_case epoch_issue_archive octra_node_runtime octra_core octra_vm octra_test_workspace zarith base64 digestif digestif.c yojson lwt.unix unix))
+
+(rule
+ (alias deploy_work)
+ (action
+  (setenv OCTRA_CONSENSUS_MODE bft
+   (setenv OCTRA_BFT_RELEASE_PROFILE devnet_full_v1
+    (run %{exe:test_deploy_work.exe} %{dep:../controls/lib/deploy_work.py})))))
+
+(alias
+ (name runtest)
+ (deps (alias deploy_work)))
+
+(rule
+ (alias flow_slots)
+ (action
+  (setenv OCTRA_CONSENSUS_MODE bft
+   (setenv OCTRA_BFT_RELEASE_PROFILE devnet_full_v1
+    (run %{exe:test_flow_slots.exe})))))
+
+(alias
+ (name runtest)
+ (deps (alias flow_slots)))
+
+(rule
+ (alias circle_price)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_CONSENSUS_MODE bft
+    (progn
+     (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_flow_slots.exe} circle-price %{dep:vault.wasm})
+     (setenv OCTRA_BFT_RELEASE_PROFILE devnet_full_v1
+      (run %{exe:test_flow_slots.exe} circle-price %{dep:vault.wasm})))))))
+
+(alias
+ (name runtest)
+ (deps (alias circle_price)))
+
+(rule
+ (alias factory_call)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_CONSENSUS_MODE bft
+    (run %{exe:test_flow_slots.exe} child-calls %{dep:factory.wasm} %{dep:vault.wasm})))))
+
+(alias
+ (name runtest)
+ (deps (alias factory_call)))
+
+(rule
+ (alias circle_target)
+ (action
+  (run %{exe:test_proposal.exe} --circle-target %{dep:circle_code_opening.json})))
+
+(alias
+ (name runtest)
+ (deps (alias circle_target)))
+
+(rule
+ (alias program_link)
+ (action (setenv OCTRA_CONSENSUS_MODE bft (run %{exe:test_program_link.exe}))))
+
+(alias
+ (name runtest)
+ (deps (alias program_link)))
+
+(rule
+ (alias program_target)
+ (deps ../bin/octra_pvac_worker.exe)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{dep:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_CONSENSUS_MODE bft
+    (setenv OCTRA_BFT_RELEASE_PROFILE devnet_full_v1
+     (run %{exe:test_program_target.exe} %{exe:../bin/check_program_call.exe}))))))
+
+(alias
+ (name runtest)
+ (deps (alias program_target)))
+
+(rule
+ (alias message_route)
+ (deps ../bin/octra_pvac_worker.exe)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{dep:../bin/octra_pvac_worker.exe}
+   (setenv OCTRA_CONSENSUS_MODE bft
+    (setenv OCTRA_BFT_RELEASE_PROFILE devnet_full_v1
+     (run %{exe:test_message_route.exe}))))))
+
+(alias
+ (name runtest)
+ (deps (alias message_route)))
 
 (rule
  (alias circle_result)
@@ -708,14 +2089,31 @@
  (deps (alias paid_commit)))
 
 (rule
+ (target factory.wasm)
+ (deps
+  ../contracts/examples/rust_circle_factory/Cargo.toml
+  ../contracts/examples/rust_circle_factory/Cargo.lock
+  ../contracts/examples/rust_circle_factory/src/lib.rs
+  ../contracts/examples/rust_circle_sdk/Cargo.toml
+  ../contracts/examples/rust_circle_sdk/src/lib.rs)
+ (action
+  (progn
+   (run cargo build --offline --locked --release --target wasm32-unknown-unknown
+    --manifest-path ../contracts/examples/rust_circle_factory/Cargo.toml
+    --target-dir ../_cargo_target/wasm_factory)
+   (run cp ../_cargo_target/wasm_factory/wasm32-unknown-unknown/release/rust_circle_factory.wasm factory.wasm))))
+
+(rule
  (target vault.wasm)
  (deps
-  (source_tree ../contracts/examples/rust_circle_vault)
-  (source_tree ../contracts/examples/rust_circle_sdk))
+  ../programs/examples/Cargo.toml
+  ../programs/examples/Cargo.lock
+  (source_tree ../programs/examples/rust_circle_vault)
+  (source_tree ../programs/examples/rust_circle_sdk))
  (action
   (progn
    (run cargo build --offline --locked --release --features test_calls --target wasm32-unknown-unknown
-    --manifest-path ../contracts/examples/rust_circle_vault/Cargo.toml
+    --manifest-path ../programs/examples/rust_circle_vault/Cargo.toml
     --target-dir ../_cargo_target/wasm_calls)
    (run cp ../_cargo_target/wasm_calls/wasm32-unknown-unknown/release/rust_circle_vault.wasm vault.wasm))))
 
@@ -773,9 +2171,9 @@
 (test
  (name test_store_check)
  (modules test_store_check)
- (libraries octra_core octra_recovery_case octra_test_workspace lwt.unix unix)
- (deps ../bin/check_store.exe)
- (action (run %{test} %{dep:../bin/check_store.exe})))
+ (libraries octra_core octra_recovery_case octra_test_workspace lwt.unix unix lmdb digestif str base64)
+ (deps ../bin/check_store.exe cases/historical_cipher.bin)
+ (action (run %{test} %{dep:../bin/check_store.exe} %{dep:cases/historical_cipher.bin})))
 
 (test
  (name test_forward_phase)
@@ -925,10 +2323,10 @@
 (test
  (name test_node_phase)
  (modules test_node_phase)
- (deps ../bin/octra_node.exe ../bin/octra_pvac_worker.exe)
+ (deps ../nodes.config ../bin/octra_node.exe ../bin/octra_pvac_worker.exe)
  (libraries octra_core octra_consensus octra_net octra_node_runtime octra_recovery_case
   octra_test_workspace lwt.unix unix base64 digestif digestif.c mirage-crypto-ec)
- (action (run %{test} %{dep:../bin/octra_node.exe} %{dep:../bin/octra_pvac_worker.exe})))
+ (action (chdir .. (run %{test} %{dep:../bin/octra_node.exe} %{dep:../bin/octra_pvac_worker.exe}))))
 
 (test
  (name test_apply_fork)
@@ -951,6 +2349,24 @@
  (name test_store_open)
  (modules test_store_open)
  (libraries octra_core octra_recovery_case octra_test_workspace lwt.unix unix))
+
+(test
+ (name test_history_read)
+ (modules test_history_read)
+ (deps ../bin/history_read.exe)
+ (action (run %{test} %{dep:../bin/history_read.exe}))
+ (libraries octra_core octra_test_workspace lwt.unix unix yojson base64 digestif digestif.c))
+
+(test
+ (name test_store_copy)
+ (modules test_store_copy store_circle_pin)
+ (deps ../bin/store_copy.exe)
+ (action (run %{test} %{dep:../bin/store_copy.exe}))
+ (libraries octra_core octra_vm octra_test_workspace lwt.unix unix base64 yojson digestif digestif.c))
+
+(rule
+ (alias store_copy_checks)
+ (action (run %{exe:test_store_copy.exe} %{exe:../bin/store_copy.exe})))
 
 (test
  (name test_store_exec)
@@ -1013,7 +2429,7 @@
  (name test_snapshot_read)
  (modules test_snapshot_read)
  (libraries octra_core octra_node_runtime octra_consensus octra_net
-  mirage-crypto-ec mirage-crypto-rng.unix digestif octra_test_workspace))
+  mirage-crypto-ec mirage-crypto-rng.unix digestif octra_test_workspace octra_recovery_case))
 
 (test
  (name test_epoch_reads)
@@ -1032,8 +2448,8 @@
 
 (executable
  (name test_certify_cost)
- (modules test_certify_cost circle_proposal circle_store circle_host)
- (libraries octra_node_runtime octra_core octra_vm pvac_ffi base64 zarith lwt.unix mtime.clock.os yojson digestif octra_test_workspace octra_recovery_case))
+ (modules test_certify_cost circle_store circle_host)
+ (libraries epoch_issue_archive circle_proposal octra_node_runtime octra_core octra_vm pvac_ffi base64 zarith lwt.unix mtime.clock.os yojson digestif octra_test_workspace octra_recovery_case))
 
 (executable
  (name test_fhe_key_cache)
@@ -1068,7 +2484,7 @@
 (test
  (name test_state_sync_manifest)
  (modules test_state_sync_manifest)
- (libraries octra_bootstrap octra_core octra_consensus octra_node_runtime octra_test_workspace lwt.unix unix base64 digestif digestif.c mirage-crypto-ec))
+ (libraries octra_bootstrap octra_core octra_consensus octra_node_runtime octra_test_workspace pvac_ffi lwt.unix unix base64 digestif digestif.c mirage-crypto-ec))
 
 (test
  (name test_state_sync_client)
@@ -1083,8 +2499,13 @@
  (libraries octra_node_runtime octra_bootstrap octra_core octra_consensus
   octra_net octra_test_workspace lwt.unix base64 zarith digestif mirage-crypto-ec))
 
+(rule
+ (alias archive_history)
+ (action (setenv OCTRA_GC_KEEP_EPOCHS all (run %{exe:test_stake_sync.exe} --archive-history))))
+
 (test
  (name test_stake_sync)
+ (deps (alias archive_history))
  (modules test_stake_sync)
  (libraries octra_node_runtime octra_bootstrap octra_core octra_consensus
   octra_net octra_test_workspace lwt.unix base64 zarith digestif mirage-crypto-ec))
@@ -1098,6 +2519,7 @@
 
 (rule
  (alias relief_checks)
+ (deps (alias archive_history))
  (action (progn
    (run %{exe:test_relief_path.exe})
    (run %{exe:test_relief_path.exe} --seatless)
@@ -1109,7 +2531,7 @@
 
 (test
  (name test_polc_cache)
- (modules test_polc_cache)
+ (modules test_polc_cache polc_link)
  (libraries octra_consensus octra_core octra_net octra_node_runtime octra_test_workspace lwt.unix
   base64 zarith digestif mirage-crypto-ec))
 
@@ -1118,6 +2540,10 @@
  (modules test_polc_peer)
  (libraries octra_consensus octra_core octra_net base64 zarith digestif
   yojson mirage-crypto-ec))
+
+(rule
+ (alias polc_recovery)
+ (action (run %{exe:test_polc_cache.exe})))
 
 (test
  (name test_sync_range)
@@ -1145,11 +2571,17 @@
  (modules test_grpc_http2)
  (libraries octra_core octra_node_runtime lwt.unix yojson pbrt h2 h2-lwt-unix bigstringaf))
 
+(library
+ (name page_replay)
+ (wrapped false)
+ (modules epoch_replay epoch_store private_pair)
+ (libraries octra_test_workspace cipher_payment octra_core octra_consensus octra_net octra_node_runtime octra_bootstrap
+  octra_vm pvac_ffi lwt.unix yojson zarith digestif.c base64 mirage-crypto-ec))
+
 (executables
  (names test_epoch_replay test_epoch_store replay)
- (modules test_epoch_replay test_epoch_store replay epoch_replay epoch_store)
- (libraries octra_core octra_consensus octra_net octra_node_runtime octra_bootstrap
-  octra_vm pvac_ffi lwt.unix yojson zarith digestif.c base64 mirage-crypto-ec))
+ (modules test_epoch_replay test_epoch_store replay)
+ (libraries page_replay epoch_issue_archive network_opening))
 
 (rule
  (alias replay_checks)
@@ -1178,6 +2610,21 @@
  (alias cipher_cost)
  (action (run ./cipher_slots.exe --cost)))
 
+(rule
+ (target owner_source.exe)
+ (deps owner_source.cpp ../pvac_ffi/owner_source.hpp ../pvac_ffi/owner_statement.hpp ../pvac_ffi/pvac_serialize.hpp
+  (source_tree ../pvac/include))
+ (action
+  (bash "case $(uname -m) in x86_64) aes='-maes -msse2';; arm64|aarch64) aes='-march=armv8-a+crypto';; *) aes='' ;; esac; flags=$(pkg-config --cflags --libs libcrypto) && c++ -std=c++17 -O2 $aes -I../pvac/include -I../pvac_ffi %{dep:owner_source.cpp} $flags -o %{target}")))
+
+(rule
+ (alias owner_source)
+ (action (run ./owner_source.exe %{dep:cases/historical_cipher.bin})))
+
+(alias
+ (name runtest)
+ (deps (alias owner_source)))
+
 (alias
  (name runtest)
  (deps (alias cipher_cost)))
@@ -1194,6 +2641,24 @@
  (deps prover_sum.cpp (source_tree ../pvac/include))
  (action
   (run c++ -std=c++17 -O2 -pthread -I../pvac/include %{dep:prover_sum.cpp} -o %{target})))
+
+(rule
+ (target point_store.exe)
+ (deps point_store.cpp (source_tree ../pvac/include))
+ (action
+  (run c++ -std=c++17 -O2 -pthread -I../pvac/include %{dep:point_store.cpp} -o %{target})))
+
+(rule
+ (alias point_store)
+ (action (run ./point_store.exe)))
+
+(alias
+ (name runtest)
+ (deps (alias point_store)))
+
+(alias
+ (name proof_checks)
+ (deps (alias point_store)))
 
 (rule
  (target proof_equation.exe)
@@ -1277,6 +2742,10 @@
 (rule
  (alias runtest)
  (action (run ./native_math.exe)))
+
+(rule
+ (alias hash_vectors)
+ (action (run %{exe:native_math.exe} shake)))
 
 (rule
  (alias proof_memory_checks)
@@ -1373,6 +2842,29 @@
  (action (run %{test} %{dep:proof_key.bin}))
  (libraries octra_core octra_vm pvac_ffi base64 zarith lwt.unix))
 
+(executable
+ (name test_check_meter)
+ (modules test_check_meter)
+ (libraries octra_core octra_vm base64 zarith lwt.unix threads.posix unix))
+
+(rule
+ (alias check_meter)
+ (deps proof_key.bin ../bin/octra_pvac_worker.exe)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_check_meter.exe} %{dep:proof_key.bin}))))
+
+(rule
+ (alias check_clock)
+ (deps proof_key.bin ../bin/octra_pvac_worker.exe)
+ (action
+  (setenv OCTRA_PVAC_VERIFY_WORKER %{exe:../bin/octra_pvac_worker.exe}
+   (run %{exe:test_check_meter.exe} %{dep:proof_key.bin} --clock 21))))
+
+(alias
+ (name runtest)
+ (deps (alias check_meter)))
+
 (test
  (name test_fixed_q16)
  (modules test_fixed_q16)
@@ -1384,8 +2876,8 @@
  (libraries octra_core pvac_ffi))
 
 (test
- (name test_contract_rpc_guard)
- (modules test_contract_rpc_guard)
+ (name test_program_rpc_guard)
+ (modules test_program_rpc_guard)
  (libraries octra_vm unix lwt.unix base64 digestif))
 
 (test
@@ -1396,8 +2888,8 @@
 
 (executable
  (name test_bridge_compat)
- (modules test_bridge_compat)
- (libraries octra_vm octra_core octra_test_workspace unix lwt.unix base64 digestif zarith))
+ (modules test_bridge_compat bridge_interval)
+ (libraries octra_node_runtime octra_vm octra_core octra_test_workspace unix lwt.unix base64 digestif zarith))
 
 (test
  (name test_program_inputs)
@@ -1505,18 +2997,30 @@
  (action (run %{exe:test_source_scope.exe} reads)))
 
 (rule
- (alias runtest)
+ (alias source_pin)
  (deps test_source_pin.py (source_tree ../lib/vm))
- (action (run python3 %{dep:test_source_pin.py} %{dep:../lib/vm/dune})))
+ (action (run python3 %{dep:test_source_pin.py} %{dep:../dune-project})))
+
+(alias
+ (name runtest)
+ (deps (alias source_pin)))
 
 (test
  (name test_view_root)
  (modules test_view_root view_binding view_transport)
  (libraries octra_vm octra_core octra_node_runtime octra_test_workspace unix lwt.unix base64 digestif))
 
+(rule
+ (alias circle_update_auth)
+ (action (run %{exe:test_circle_program.exe} --code-auth)))
+
+(rule
+ (alias circle_image)
+ (action (run %{exe:test_circle_program.exe} --image-origin)))
+
 (test
  (name test_circle_program)
- (modules test_circle_program)
+ (modules test_circle_program circle_image_case)
  (deps ../bin/octra_pvac_worker.exe)
  (libraries octra_core octra_circle_runtime octra_vm octra_node_runtime unix lwt lwt.unix yojson base64 zarith))
 
@@ -1536,7 +3040,7 @@
  (name test_node_runtime_tx_view)
  (modules test_node_runtime_tx_view)
  (deps ../bin/octra_pvac_worker.exe)
- (libraries octra_node_runtime octra_core yojson zarith lwt.unix threads)
+ (libraries epoch_issue_archive octra_node_runtime octra_core yojson zarith lwt.unix threads)
  (action
   (setenv OCTRA_CONSENSUS_MODE bft
    (setenv OCTRA_BFT_CRYPTO_PROFILE ""
@@ -1584,7 +3088,9 @@
 
 (rule
  (alias query_checks)
- (action (run %{exe:test_node_runtime_p2p_tx_handler.exe})))
+ (action
+  (setenv OCTRA_BFT_CRYPTO_PROFILE private_v1
+   (run %{exe:test_node_runtime_p2p_tx_handler.exe}))))
 
 (rule
  (alias query_checks)
@@ -1648,6 +3154,11 @@
  (libraries octra_node_runtime octra_test_workspace lwt.unix mirage-crypto-ec mirage-crypto-rng.unix))
 
 (test
+ (name test_reader_exit)
+ (modules test_reader_exit)
+ (libraries octra_node_runtime octra_test_workspace lwt.unix lmdb))
+
+(test
  (name test_call_plan)
  (modules test_call_plan)
  (libraries octra_vm yojson zarith))
@@ -1700,8 +3211,8 @@
 
 (test
  (name test_compute_engine)
- (modules test_compute_engine)
- (libraries octra_core octra_node_runtime octra_test_workspace
+ (modules test_compute_engine compute_fee_case compute_window_case compute_tensor_case compute_provider_case compute_paid_block work_replay work_history work_money work_journal work_job work_opening)
+ (libraries opening_cases payment_body compute_table_case octra_core octra_node_runtime octra_test_workspace
   lwt.unix base64 digestif digestif.c))
 
 (test
@@ -1745,17 +3256,47 @@
   mirage-crypto-ec lwt.unix zarith octra_test_workspace))
 
 (rule
+ (alias work_table)
+ (action (run %{exe:test_compute_engine.exe} --work-table)))
+
+(alias
+ (name runtest)
+ (deps (alias work_table)))
+
+(rule
+ (alias work_history)
+ (action (run env -u OCTRA_BFT_RELEASE_PROFILE -u OCTRA_BFT_ADMIT_OPS ./%{exe:test_compute_engine.exe} --work-history)))
+
+(alias
+ (name runtest)
+ (deps (alias work_history)))
+
+(rule
+ (alias work_block)
+ (action (run env -u OCTRA_BFT_RELEASE_PROFILE ./%{exe:test_compute_engine.exe} --work-block)))
+
+(alias
+ (name runtest)
+ (deps (alias work_block)))
+
+(rule
  (alias compute_work)
  (action
   (progn
    (run %{exe:test_compute_history.exe})
    (run %{exe:test_compute_engine.exe})
+   (pipe-stdout
+    (run %{exe:test_compute_engine.exe} --tensor-provide separate)
+    (run %{exe:test_compute_engine.exe} --tensor-verify separate))
+   (pipe-stdout
+    (run %{exe:test_compute_engine.exe} --tensor-provide self)
+    (run %{exe:test_compute_engine.exe} --tensor-verify self))
    (run %{exe:test_resource_compute_service.exe}))))
 
 (test
  (name test_rest_admit)
  (modules test_rest_admit)
- (libraries octra_node_runtime octra_core zarith lwt.unix threads octra_test_workspace)
+ (libraries epoch_issue_archive octra_node_runtime octra_core zarith lwt.unix threads octra_test_workspace)
  (action
   (setenv OCTRA_BFT_CRYPTO_PROFILE ""
    (setenv OCTRA_BFT_ADMIT_OPS ""
@@ -1815,7 +3356,7 @@
 (test
  (name test_tx_queue)
  (modules test_tx_queue)
- (libraries octra_node_runtime octra_core octra_net zarith lwt.unix octra_test_workspace mirage-crypto-rng.unix))
+ (libraries epoch_issue_archive octra_node_runtime octra_core octra_net zarith lwt.unix octra_test_workspace mirage-crypto-rng.unix))
 
 (test
  (name test_journal_hash)
@@ -1903,6 +3444,22 @@
    (run %{test}))))
 
 (test
+ (name test_guest_receipt)
+ (modules test_guest_receipt)
+ (libraries zk_ffi pvac_ffi yojson digestif base64)
+ (action (run %{test} %{dep:cases/guest_receipt.json} %{dep:cases/historical_cipher.bin})))
+
+(rule
+ (alias owner_worker)
+ (action
+  (run python3 -B %{dep:owner_worker.py} %{exe:test_guest_receipt.exe}
+   %{exe:../bin/octra_pvac_worker.exe} %{dep:cases/guest_receipt.json} %{dep:cases/historical_cipher.bin})))
+
+(alias
+ (name runtest)
+ (deps (alias owner_worker)))
+
+(test
  (name test_zk_ffi)
  (modules test_zk_ffi)
  (libraries zk_ffi))
@@ -1911,8 +3468,8 @@
  (name test_print_style)
  (modules test_print_style)
  (libraries compiler-libs.common)
- (deps (glob_files *.ml) (glob_files support/*.ml) (glob_files recovery_case/*.ml))
- (action (run %{test} %{deps})))
+ (deps (source_tree .))
+ (action (run %{test} --sources %{deps})))
 
 (test
  (name test_zk_start)
@@ -1994,6 +3551,18 @@
  (libraries octra_quorum_pinned octra_bootstrap octra_consensus octra_core octra_net
   base64 zarith mirage-crypto-ec)
  (action (run %{test} %{dep:../lib/bootstrap/sync_anchor.ml} %{dep:../lib/consensus/c_qc.ml})))
+
+(rule
+ (alias pinned_archive)
+ (deps archive_pin/check.py snapshot_observer.py roster_start.py observer_link.py (source_tree ../controls/lib))
+ (action (run python3 -B %{dep:archive_pin/pinned.py} %{exe:roster_node.exe}
+  %{dep:roster_opening.json} %{dep:roster_pins.json} %{dep:roster_stores.tar.gz}
+  %{exe:stopped_node.exe} %{dep:stopped_opening.json} %{dep:stopped_pins.json} %{dep:stopped_stores.tar.gz}
+  %{exe:../bin/octra_node.exe})))
+
+(alias
+ (name runtest)
+ (deps (alias pinned_archive)))
 
 (test
  (name test_reply_rows)

@@ -44,7 +44,7 @@ let finalize header =
     parent_commit = None;
   }
 
-let driver ?(start_height = 1L) ?(can_vote = fun () -> false)
+let driver ?(peers = 1) ?(start_height = 1L) ?(can_vote = fun () -> false)
     ?(make_proposal = fun _ -> Lwt.return_none) on_finalized =
   let chain_id = "octra-test-finalize-hold" in
   let address = "octFinalizeHold" in
@@ -64,7 +64,7 @@ let driver ?(start_height = 1L) ?(can_vote = fun () -> false)
         profile_plan = [];
         allowed_pubkeys = [];
         bootstrap_peers = [];
-        max_peers = 1;
+        max_peers = peers;
         sign_fn = (fun _ -> String.make 64 '\x05');
         best_epoch_fn = (fun () -> 0L);
         best_root_fn = (fun () -> root '\x00');
@@ -380,6 +380,72 @@ let test_vote_match () =
     { vote with proposal_id = Octra_net.Hash_domain.nil_hash };
   ]
 
+let test_observer_writes () =
+  let module N = Octra_net.P2p_conn in
+  let module F = Octra_net.P2p_frame in
+  let module B = Octra_net.P2p_frame_budget in
+  let run = Lwt_main.run in
+  let node = driver ~peers:9 (fun ~validator_set:_ _ -> Lwt.return_unit) in
+  let edges = ref [] in
+  let link role name =
+    let reader, fd = Lwt_unix.pipe () in
+    let conn = N.create ~peer_class:role fd ~peer_id:name ~addr:name ~direction:N.Outbound in
+    Hashtbl.add node.swarm.peers name conn;
+    edges := (reader, conn) :: !edges;
+    reader, conn in
+  let finish () =
+    node.running <- false;
+    List.iter (fun (reader, conn) -> run (N.close conn); run (Lwt_unix.close reader)) !edges in
+  Fun.protect ~finally:finish (fun () ->
+    node.running <- true;
+    node.engine.state <- {node.engine.state with step = C_types.PrecommitStep};
+    let round = node.engine.state.round in
+    C_engine.schedule_step_timeout node.engine C_types.PrecommitStep;
+    run (C_driver.process_outputs node);
+    let started = Mtime_clock.elapsed_ns () in
+    let reader, active = link B.Validator "active" in
+    let writer = N.write_loop active in
+    let value height = finalize (header ~epoch_id:height node.config.chain_id node.config.my_addr) in
+    let packet f = F.{msg_type = msg_cons_finalize; payload = Octra_consensus.C_codec.encode_finalize f} in
+    let fill (conn : N.t) =
+      let rec add n =
+        if List.length conn.publications < N.publication_frames then begin
+          expect "observer queue has no capacity limit" (n < N.queue_frames + N.publication_frames);
+          let f = value (Int64.of_int (1000 + n)) in
+          let put = N.publish ~caller:"observer" ~height:f.epoch_id
+            ~route:Octra_net.P2p_outbox.Original conn (packet f) in
+          expect "observer queue setup failed" (Lwt.state put = Lwt.Return true);
+          add (n + 1)
+        end in
+      add 0 in
+    let send n =
+      let f = value (Int64.of_int n) in
+      C_engine.emit node.engine (C_engine.SendFinalize f);
+      let flush = C_driver.process_outputs node in
+      let frame = run (F.read_frame ~timeout_s:1. reader) in
+      expect "healthy peer received another finalize" (frame = packet f);
+      run (Lwt_list.iter_s (fun _ -> Lwt.pause ()) [(); (); ()]);
+      expect "observer write held the consensus output loop" (not (Lwt.is_sleeping flush));
+      run flush in
+    let observers = List.init 8 (fun i ->
+      let _, conn = link B.Observer ("observer-" ^ string_of_int i) in
+      fill conn;
+      send (i + 1);
+      conn) in
+    let elapsed = Int64.sub (Mtime_clock.elapsed_ns ()) started in
+    let alarm = C_engine.timeout_ms ~round ~step:C_types.PrecommitStep in
+    expect "output loop crossed the round timeout" (node.engine.state.round = round
+      && elapsed < Int64.mul (Int64.of_int alarm) 1_000_000L);
+    let last = List.hd (List.rev observers) in
+    expect "last observer was closed before its deadline" last.connected;
+    let wait = Octra_net.P2p_swarm.send_deadline +. 1. in
+    run (Lwt_unix.with_timeout wait (fun () -> Lwt.protected last.closed));
+    expect "expired observer stayed connected" (not last.connected);
+    send 9;
+    expect "healthy peer lost a finalize" (active.msg_count_out = 9 && active.connected);
+    run (N.close active);
+    run writer)
+
 let () =
   Mirage_crypto_rng_unix.use_default ();
   test_pace_plan ();
@@ -390,4 +456,5 @@ let () =
   test_pacer_drain ();
   test_pace_proposal ();
   test_pace_wake ();
+  test_observer_writes ();
   print_endline "status = pass test = bft_finalize_hold"

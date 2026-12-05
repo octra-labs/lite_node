@@ -24,18 +24,46 @@ let hold_after ?(mode = Grow) head previous =
       else Int64.add head delay in
     {head; count; after}
 
+type price = Fixed of Z.t | Reserved of {limits : Transaction.limits; held : Z.t; parent : string}
+
+let fixed (tx : Transaction.t) = {tx with ou = Fixed tx.ou}
+
+let member (tx : price Transaction.body) = match tx.ou with
+  | Fixed fee -> Transaction.Exact {tx with ou = fee}
+  | Reserved offer -> Transaction.Budgeted {tx with ou = offer.limits}
+
+let ordinary (tx : price Transaction.body) = match tx.ou with
+  | Fixed fee -> Some {tx with ou = fee}
+  | Reserved _ -> None
+
+let bid (tx : price Transaction.body) = match tx.ou with Fixed fee -> fee | Reserved offer -> offer.held
+
+let price_parent head = Digestif.SHA256.(to_raw_string (digest_string (Head_record.to_json head)))
+
+let quoted_at pin tx = match tx.Transaction.ou with
+  | Fixed _ -> true
+  | Reserved offer -> Lazy.force pin = Some offer.parent
+
 type entry = {
-  tx : Transaction.t;
+  tx : price Transaction.body;
   ou : Z.t;
   key : string;
   added_at : float;
   hash : string;
   bytes : int;
   usage : Staging_bytes.usage;
+  turn : int;
+  duty : bool;
   mutable preview : preview_hold option;
 }
 
+type market = Unread | Read of (Transaction.t -> bool)
+
+let future_limit = 16
+
 let staging : (string, entry) Hashtbl.t = Hashtbl.create 200
+let arrivals = ref 0
+let generation = ref 0
 let hash_index : (string, entry) Hashtbl.t = Hashtbl.create 200
 
 module Preview : sig
@@ -128,21 +156,25 @@ end = struct
         result)
 end
 
-let public_balance_cost (tx : Transaction.t) =
+let balance_cost fee (tx : _ Transaction.body) =
   match tx.op_type with
-  | DecryptOp | ClaimOp | StealthOp | PrivateOp -> tx.ou
-  | _ -> Z.add tx.amount tx.ou
+  | DecryptOp | ClaimOp | StealthOp | PrivateOp -> fee
+  | _ -> Z.add tx.amount fee
+
+let public_balance_cost (tx : Transaction.t) = balance_cost tx.ou tx
+let retained tx = balance_cost (bid tx) tx
 
 type queue_state =
   | Ready of { expires_at : float }
+  | Wait_price of { expires_at : float }
   | Wait_preview of { after : int64; attempts : int; expires_at : float }
   | Wait_nonce of { expected : int; expires_at : float }
   | Nonce_used of { confirmed : int; expires_at : float }
 
 let compare_entry_rate a b =
   Z.compare
-    (Z.mul b.tx.Transaction.ou a.ou)
-    (Z.mul a.tx.Transaction.ou b.ou)
+    (Z.mul (bid b.tx) a.ou)
+    (Z.mul (bid a.tx) b.ou)
 
 module Index_key = struct
   type t = string * int * string
@@ -162,6 +194,8 @@ module Selection_head = Set.Make(struct
   type t = string * entry
 
   let compare (sender_a, a) (sender_b, b) =
+    let turn = Int.compare a.turn b.turn in
+    if turn <> 0 then turn else
     let rate = compare_entry_rate a b in
     if rate <> 0 then rate
     else
@@ -180,14 +214,24 @@ module Evict_index = Set.Make(struct
       if hash <> 0 then hash else String.compare a.key b.key
 end)
 
-module Byte_index = Set.Make(struct
+module Byte_order = struct
   type t = entry
 
   let compare a b =
     let rate = Z.compare
-      (Z.mul a.tx.Transaction.ou (Z.of_int b.bytes))
-      (Z.mul b.tx.Transaction.ou (Z.of_int a.bytes)) in
+      (Z.mul (bid a.tx) (Z.of_int b.bytes))
+      (Z.mul (bid b.tx) (Z.of_int a.bytes)) in
     if rate <> 0 then rate else String.compare a.key b.key
+end
+
+module Byte_index = Set.Make(Byte_order)
+
+module Prices = Psq.Make(Byte_order)(struct
+  type t = Z.t * Z.t * bool
+
+  let compare (a, cost, stored) (b, other, item) =
+    let rate = Z.compare (Z.mul a other) (Z.mul b cost) in
+    if rate <> 0 then rate else Bool.compare stored item
 end)
 
 module Recent_index = Set.Make(struct
@@ -204,8 +248,9 @@ module Recent_index = Set.Make(struct
 end)
 
 let view_index = ref Index.empty
+let price_index = ref Index.empty
 let evict_index = ref Evict_index.empty
-let byte_index = ref Byte_index.empty
+let byte_index = ref Prices.empty
 let recent_index = ref Recent_index.empty
 let total_ou = ref Z.zero
 let byte_usage = ref Staging_bytes.zero
@@ -264,7 +309,7 @@ let record_drop hash tx reason detail =
   end;
   let record =
     { d_hash = hash; d_from = tx.Transaction.from; d_to = tx.to_;
-      d_nonce = tx.nonce; d_ou = tx.ou; d_op_type = tx.op_type;
+      d_nonce = tx.nonce; d_ou = bid tx; d_op_type = tx.op_type;
       d_reason = reason; d_detail = detail; d_ts = Unix.gettimeofday () }
   in
   Hashtbl.replace dropped_cache hash record;
@@ -289,7 +334,7 @@ let lookup_dropped hash =
   | None -> None
 
 let all () =
-  Hashtbl.fold (fun _ e acc -> e.tx :: acc) staging []
+  Hashtbl.fold (fun _ e acc -> match ordinary e.tx with None -> acc | Some tx -> tx :: acc) staging []
   |> Transaction.consensus_order
 
 let rec first limit seq acc =
@@ -301,6 +346,23 @@ let rec first limit seq acc =
 
 let index_key entry =
   entry.tx.Transaction.from, entry.tx.Transaction.nonce, entry.hash
+
+let final_regular index sender =
+  match Index.find_last_opt (fun (address, _, _) -> String.compare address sender <= 0) index with
+  | Some (_, e) when e.tx.from = sender && e.usage.regular > 0 -> Some e
+  | _ -> None
+
+let add_price e = Prices.add e (bid e.tx, e.ou, true)
+
+let set_sender_index sender next =
+  let before = final_regular !view_index sender and after = final_regular next sender in
+  (match before, after with
+  | None, None -> ()
+  | Some a, Some b when a == b -> ()
+  | _ ->
+    let kept = Option.fold ~none:!byte_index ~some:(fun e -> Prices.remove e !byte_index) before in
+    byte_index := Option.fold ~none:kept ~some:(fun e -> add_price e kept) after);
+  view_index := next
 
 let sender_entries sender =
   let rec collect sequence entries =
@@ -319,7 +381,7 @@ let sender_has_pending sender =
     String.equal entry_sender sender
   | Seq.Nil -> false
 
-let first_missing_nonce sender confirmed =
+let missing_after confirmed entries =
   let rec loop expected = function
     | [] -> expected
     | entry :: rest ->
@@ -328,7 +390,9 @@ let first_missing_nonce sender confirmed =
       else if nonce = expected then loop (expected + 1) rest
       else expected
   in
-  loop (confirmed + 1) (sender_entries sender)
+  loop (confirmed + 1) entries
+
+let first_missing_nonce sender confirmed = missing_after confirmed (sender_entries sender)
 
 let duty_nonce sender confirmed =
   if confirmed < 0 || confirmed = max_int then None
@@ -339,7 +403,10 @@ let duty_nonce sender confirmed =
     then None
     else Some nonce
 
-let duty_expired ?(marks = false) ?(mode = Rule_graph.Prior) ~head (tx : Transaction.t) =
+let duty_expired ?timed ?(marks = false) ?(mode = Rule_graph.Prior) ?(cfg = Set_fold.participating) ~head (tx : Transaction.t) =
+  match timed with
+  | Some check when tx.op_type = Transaction.ValidatorReady -> not (check tx)
+  | _ ->
   match head, tx.op_type with
   | Some head, ValidatorReady ->
     begin
@@ -350,17 +417,17 @@ let duty_expired ?(marks = false) ?(mode = Rule_graph.Prior) ~head (tx : Transac
         | Rule_graph.Active ->
           ready.head_proposal_id = None
           || Validator_ready_policy.expired ~head ~reference:ready.head_epoch
-          || (match Set_fold.evidence_of_message ~marks Set_fold.participating tx.message with
+          || (match Set_fold.evidence_of_message ~marks cfg tx.message with
             | Error _ -> true
             | Ok Set_fold.Pulse -> false
             | Ok (Set_fold.Commit proof) ->
               let epoch = proof.vote.epoch_id in
               epoch < 0L || epoch <= head
-                && Int64.sub head epoch >= Set_fold.participating.challenge
+                && Int64.sub head epoch >= cfg.Set_fold.challenge
             | Ok (Set_fold.Marks claims) ->
               List.exists (fun (claim : Set_fold.mark_claim) ->
                 claim.epoch < 0L || claim.epoch <= head
-                  && Int64.sub head claim.epoch >= Set_fold.participating.challenge) claims)
+                  && Int64.sub head claim.epoch >= cfg.Set_fold.challenge) claims)
         end
       | Error _ -> mode = Rule_graph.Active
     end
@@ -371,7 +438,7 @@ let preview_limit hash base =
   | Some {preview = Some held; _} -> min 90. (base *. float_of_int (1 lsl held.count))
   | _ -> base
 
-let queue_state ?head ~confirmed hash =
+let queue_state ?head ?fee_parent ?(fits = fun _ -> true) ~confirmed hash =
   match Hashtbl.find_opt hash_index hash with
   | None -> None
   | Some entry ->
@@ -379,13 +446,18 @@ let queue_state ?head ~confirmed hash =
     if entry.tx.Transaction.nonce <= confirmed then
       Some (Nonce_used { confirmed; expires_at })
     else
-      let expected = first_missing_nonce entry.tx.from confirmed in
-      if expected < entry.tx.nonce then
-        Some (Wait_nonce { expected; expires_at })
-      else match entry.preview with
-        | Some held when Option.fold ~none:true ~some:(fun head -> head < held.after) head ->
-          Some (Wait_preview { after = held.after; attempts = held.count; expires_at })
-        | _ -> Some (Ready { expires_at })
+      let pin = lazy (Option.map price_parent fee_parent) in
+      let rec first_blocker expected rows = match rows () with
+        | Seq.Cons (((sender, nonce, _), row), rest) when sender = entry.tx.from && nonce = expected ->
+          if not (quoted_at pin row.tx && Option.fold ~none:true ~some:fits (ordinary row.tx)) then Wait_price {expires_at}
+          else (match row.preview with
+            | Some held when Option.fold ~none:true ~some:(fun h -> h < held.after) head ->
+              Wait_preview {after = held.after; attempts = held.count; expires_at}
+            | _ when nonce = entry.tx.nonce -> Ready {expires_at}
+            | _ -> first_blocker (expected + 1) rest)
+        | _ -> Wait_nonce {expected; expires_at} in
+      let expected = confirmed + 1 in
+      Some (first_blocker expected (Index.to_seq_from (entry.tx.from, expected, "") !view_index))
 
 let sample limit =
   first (max 0 limit) (Index.to_seq !view_index) []
@@ -398,50 +470,62 @@ let recent limit =
 let clear () =
   List.iter Hashtbl.clear [staging; hash_index];
   view_index := Index.empty;
+  price_index := Index.empty;
   evict_index := Evict_index.empty;
-  byte_index := Byte_index.empty;
+  byte_index := Prices.empty;
   recent_index := Recent_index.empty;
   Hashtbl.clear virtual_balances;
   Hashtbl.clear virtual_nonces;
   total_ou := Z.zero;
   byte_usage := Staging_bytes.zero;
-  Hashtbl.clear sender_byte_usage
+  Hashtbl.clear sender_byte_usage;
+  arrivals := 0;
+  incr generation
+
+let turn_of h = Option.map (fun e -> e.turn) (Hashtbl.find_opt hash_index h)
 
 let find_by_hash h =
-  Hashtbl.find_opt hash_index h |> Option.map (fun e -> e.tx)
+  Option.bind (Hashtbl.find_opt hash_index h) (fun e -> ordinary e.tx)
 
-let insert ~bytes ~usage tx ou =
+let find_member h = Option.map (fun e -> member e.tx) (Hashtbl.find_opt hash_index h)
+
+let insert ?previous ?(turn = 0) ?(duty = false) ~hash ~bytes ~usage tx ou =
   let key = tx.Transaction.from ^ string_of_int tx.nonce in
-  let hash = Transaction.hash tx in
   let added = usage in
   let total = Staging_bytes.add !byte_usage added in
   let sender = Staging_bytes.add (sender_bytes tx.from) added in
-  let entry = { tx; ou; key; added_at = Unix.gettimeofday (); hash; bytes; usage;
-    preview = None } in
+  let added_at, preview = match previous with
+    | Some entry -> entry.added_at, entry.preview
+    | None -> Unix.gettimeofday (), None in
+  let entry = {tx; ou; key; added_at; hash; bytes; usage; turn; duty; preview} in
+  arrivals := max !arrivals turn;
+  incr generation;
+  (match tx.ou with Fixed _ -> () | Reserved _ ->
+    price_index := Index.add (index_key entry) entry !price_index);
   Hashtbl.add staging key entry;
   Hashtbl.add hash_index hash entry;
-  view_index := Index.add (index_key entry) entry !view_index;
+  set_sender_index tx.from (Index.add (index_key entry) entry !view_index);
   evict_index := Evict_index.add entry !evict_index;
-  if usage.regular > 0 then
-    byte_index := Byte_index.add entry !byte_index;
   recent_index := Recent_index.add entry !recent_index;
   total_ou := Z.add !total_ou ou;
   byte_usage := total;
   Hashtbl.replace sender_byte_usage tx.from sender;
   Hashtbl.replace virtual_balances tx.from
-    (Z.sub (Hashtbl.find virtual_balances tx.from) (public_balance_cost tx));
+    (Z.sub (Hashtbl.find virtual_balances tx.from) (retained tx));
   Hashtbl.replace virtual_nonces tx.from
     (max (Hashtbl.find virtual_nonces tx.from) tx.nonce)
 
 let evict entry =
+  incr generation;
   let removed = entry.usage in
   let total = Staging_bytes.remove !byte_usage removed in
   let sender = Staging_bytes.remove (sender_bytes entry.tx.from) removed in
+  (match entry.tx.ou with Fixed _ -> () | Reserved _ ->
+    price_index := Index.remove (index_key entry) !price_index);
   Hashtbl.remove staging entry.key;
   Hashtbl.remove hash_index entry.hash;
-  view_index := Index.remove (index_key entry) !view_index;
+  set_sender_index entry.tx.from (Index.remove (index_key entry) !view_index);
   evict_index := Evict_index.remove entry !evict_index;
-  byte_index := Byte_index.remove entry !byte_index;
   recent_index := Recent_index.remove entry !recent_index;
   total_ou := Z.sub !total_ou entry.ou;
   byte_usage := total;
@@ -449,7 +533,7 @@ let evict entry =
   else Hashtbl.replace sender_byte_usage entry.tx.from sender;
   Hashtbl.replace virtual_balances entry.tx.from
     (Z.add (Hashtbl.find virtual_balances entry.tx.from)
-       (public_balance_cost entry.tx))
+       (retained entry.tx))
 
 let evict_nonce_dependents sender nonce =
   sender_entries sender
@@ -492,27 +576,42 @@ let pending_nonce addr confirmed =
 let better_rate fee cost entry =
   Z.gt
     (Z.mul fee entry.ou)
-    (Z.mul entry.tx.Transaction.ou cost)
+    (Z.mul (bid entry.tx) cost)
 
-let rbf_bump_ok new_tx new_ou old =
+let rbf_bump_ok fee new_ou old =
   Z.geq
-    (Z.mul (Z.mul new_tx.Transaction.ou old.ou) (Z.of_int 100))
-    (Z.mul (Z.mul old.tx.Transaction.ou new_ou) (Z.of_int 110))
+    (Z.mul (Z.mul fee old.ou) (Z.of_int 100))
+    (Z.mul (Z.mul (bid old.tx) new_ou) (Z.of_int 110))
 
 let pending_balance_check ~balance ~confirmed tx =
   let existing = Hashtbl.find_opt staging (tx.Transaction.from ^ string_of_int tx.nonce) in
   if Option.fold ~none:false ~some:(fun old ->
-      not (rbf_bump_ok tx (Transaction.ou_cost tx) old)) existing then
+      not (rbf_bump_ok tx.ou (Transaction.ou_cost tx) old)) existing then
     Error "duplicate nonce (fee rate bump < 10%)"
   else
     let reserved = sender_entries tx.from |> List.fold_left (fun total entry ->
       if entry.tx.nonce > confirmed && entry.tx.nonce <> tx.nonce then
-        Z.add total (public_balance_cost entry.tx) else total) Z.zero in
+        Z.add total (retained entry.tx) else total) Z.zero in
     if Z.gt (Z.add reserved (public_balance_cost tx)) balance then
       Error "insufficient balance (including pending)"
     else Ok ()
 
-let byte_plan limits ~ou_limit ~tx_limit ~added tx ou bytes =
+let duty (tx : _ Transaction.body) = tx.op_type = Transaction.ValidatorReady
+
+let turn_for ~priced ~duty ~next = if not priced || duty then 0 else next
+
+let next_turn () = !arrivals + 1
+
+let kept_turn ~priced ~previous ~duty =
+  if previous.duty = duty then previous.turn else turn_for ~priced ~duty ~next:(next_turn ())
+
+let latest () =
+  Hashtbl.fold (fun _ entry found -> match found with
+    | _ when entry.duty -> found
+    | Some best when compare (best.turn, best.hash) (entry.turn, entry.hash) >= 0 -> found
+    | _ -> Some entry) staging None
+
+let plan_bytes ?(priced = false) limits ~ou_limit ~tx_limit ~added tx ou bytes =
   let sender = sender_bytes tx.Transaction.from in
   let check total = Staging_bytes.plan limits ~total ~sender
     ~removed:Staging_bytes.zero ~added in
@@ -521,63 +620,134 @@ let byte_plan limits ~ou_limit ~tx_limit ~added tx ou bytes =
   | Ok () ->
     match check !byte_usage with
     | Ok () -> Ok []
-    | Error reason when added.duty > 0 -> Error reason
+    | Error reason when added.duty > 0 || priced -> Error reason
     | Error reason ->
       let compute_full = Z.gt (Z.add !total_ou ou) ou_limit
         || Hashtbl.length staging >= tx_limit in
-      let better entry =
-        entry.usage.regular > 0
-        && not (String.equal tx.from entry.tx.from)
-        && Z.gt (Z.mul tx.ou (Z.of_int entry.bytes))
-          (Z.mul entry.tx.ou (Z.of_int bytes))
-        && (not compute_full || better_rate tx.ou ou entry) in
-      let last index sender =
-        match Index.find_last_opt (fun (address, _, _) -> String.compare address sender <= 0) index with
-        | Some (_, entry) when String.equal entry.tx.from sender -> Some entry
-        | _ -> None in
+      let offers = if compute_full then Prices.to_seq_at_most (bid tx, ou, false) else Prices.to_seq in
+      let pending = match final_regular !view_index tx.from with
+        | None -> !byte_index | Some own -> Prices.remove own !byte_index in
       let rec choose pending index selected total cost count =
         if check total = Ok () && Z.leq (Z.add cost ou) ou_limit
            && count < tx_limit then Ok (Byte_index.elements selected)
-        else match Byte_index.min_elt_opt pending with
-        | None -> Error reason
-        | Some entry ->
-          let pending = Byte_index.remove entry pending in
-          let final = match last index entry.tx.from with
-            | Some final -> String.equal entry.key final.key
-            | None -> false in
-          if not final || not (better entry) then
-            choose pending index selected total cost count
-          else
-            let index = Index.remove (index_key entry) index in
-            let pending = match last index entry.tx.from with
-              | Some previous when previous.usage.regular > 0 ->
-                Byte_index.add previous pending
-              | _ -> pending in
-            choose pending index (Byte_index.add entry selected)
-              (Staging_bytes.remove total entry.usage)
-              (Z.sub cost entry.ou) (count - 1) in
-      choose !byte_index !view_index Byte_index.empty
+        else match offers pending () with
+        | Seq.Nil -> Error reason
+        | Seq.Cons ((entry, _), _) when Z.leq (Z.mul (bid tx) (Z.of_int entry.bytes))
+            (Z.mul (bid entry.tx) (Z.of_int bytes)) -> Error reason
+        | Seq.Cons ((entry, _), _) ->
+          let pending = Prices.remove entry pending in
+          let index = Index.remove (index_key entry) index in
+          let pending = Option.fold ~none:pending ~some:(fun e -> add_price e pending) (final_regular index entry.tx.from) in
+          choose pending index (Byte_index.add entry selected) (Staging_bytes.remove total entry.usage)
+            (Z.sub cost entry.ou) (count - 1) in
+      choose pending !view_index Byte_index.empty
         !byte_usage !total_ou (Hashtbl.length staging)
 
-let add_planned ?head ?(ou_limit = max_ou) ?(tx_limit = max_staging_txs) ?byte_limits
-    ~accept ~lookup tx =
+let byte_plan limits ~ou_limit ~tx_limit ~added tx =
+  plan_bytes limits ~ou_limit ~tx_limit ~added (fixed tx)
+
+let covers block (tx : Transaction.t) = Result.fold ~error:(fun _ -> false) ~ok:(Z.geq tx.ou) (Fee_state.required block tx)
+
+let stray (entry : entry) = duty entry.tx && not entry.duty
+
+let stuck ~confirmed market index =
+  let fits (entry : entry) = match market with
+    | Unread -> true
+    | Read fits -> Option.fold ~none:true ~some:fits (ordinary entry.tx) in
+  let visit (sender, next, found) ((from, nonce, _), entry) =
+    let next = if sender = Some from then next else Some (confirmed from + 1) in
+    match next with
+    | Some expected when nonce < expected -> Some from, next, found
+    | Some expected when nonce = expected && not (stray entry) && fits entry -> Some from, Some (expected + 1), found
+    | _ -> Some from, None, if entry.duty then found else entry :: found in
+  let _, _, found = Seq.fold_left visit (None, None, []) (Index.to_seq index) in
+  List.sort (fun a b -> compare (stray b, b.turn, b.hash) (stray a, a.turn, a.hash)) found
+
+let stuck_memo = ref None
+
+let stuck_at ?head ~confirmed market index =
+  let read = match market with Unread -> false | Read _ -> true in
+  match head, !stuck_memo with
+  | Some head, Some (seen, at, priced, found) when seen = !generation && at = head && priced = read -> found
+  | _ ->
+    let found = stuck ~confirmed market index in
+    stuck_memo := Option.map (fun head -> !generation, head, read, found) head;
+    found
+
+type pool = { index : entry Index.t; size : int; cost : Z.t; space : Staging_bytes.usage }
+
+let pool () = {index = !view_index; size = Hashtbl.length staging; cost = !total_ou; space = !byte_usage}
+
+let owned index sender =
+  Index.to_seq_from (sender, min_int, "") index
+  |> Seq.take_while (fun ((from, _, _), _) -> String.equal from sender)
+  |> Seq.map snd |> List.of_seq
+
+let spent entries = List.fold_left (fun total (entry : entry) -> Staging_bytes.add total entry.usage) Staging_bytes.zero entries
+
+type freed = { taken : int; cost : Z.t; space : Staging_bytes.usage }
+
+let unfreed = {taken = 0; cost = Z.zero; space = Staging_bytes.zero}
+
+let release ~room blocked =
+  let free (freed : freed) (entry : entry) = {taken = freed.taken + 1; cost = Z.add freed.cost entry.ou;
+    space = Staging_bytes.add freed.space entry.usage} in
+  let rec take chosen freed = function
+    | _ when room freed -> Some (List.rev chosen)
+    | [] -> None
+    | entry :: rest -> take (entry :: chosen) (free freed entry) rest in
+  take [] unfreed blocked
+
+let roomy limits ~tx_limit ~ou_limit (pool : pool) ~own ~ou ~usage (freed : freed) =
+  pool.size - freed.taken < tx_limit
+  && Z.leq (Z.add (Z.sub pool.cost freed.cost) ou) ou_limit
+  && Result.is_ok (Staging_bytes.plan limits ~total:(Staging_bytes.remove pool.space freed.space) ~sender:own
+    ~removed:Staging_bytes.zero ~added:usage)
+
+let plan limits ~tx_limit ~ou_limit ~confirmed ~blocked (pool : pool) (tx : price Transaction.body) ~ou ~usage =
+  let ( let* ) = Result.bind in
+  let mine = owned pool.index tx.from in
+  let missing = missing_after (confirmed tx.from) mine in
+  let own = spent mine in
+  let check total = Staging_bytes.plan limits ~total ~sender:own ~removed:Staging_bytes.zero ~added:usage in
+  let room = roomy limits ~tx_limit ~ou_limit pool ~own ~ou ~usage in
+  let ahead = List.filter (fun (entry : entry) -> entry.tx.Transaction.nonce > missing) mine in
+  if tx.nonce > missing && List.length ahead >= future_limit then Error "too many future nonces from the sender" else
+  let* () = check own in
+  if room unfreed then Ok [] else
+  let full = Result.fold ~ok:(fun () -> "staging full (insufficient evictable capacity)") ~error:Fun.id (check pool.space) in
+  let others = List.filter (fun (entry : entry) -> entry.tx.Transaction.from <> tx.from) (Lazy.force blocked) in
+  Option.to_result ~none:full (release ~room others)
+
+let spare (tx : Transaction.t) = match Staging_bytes.measure tx, byte_config with
+  | Ok bytes, Ok limits ->
+    let current = pool () in
+    roomy limits ~tx_limit:max_staging_txs ~ou_limit:max_ou current ~own:(spent (owned current.index tx.from))
+      ~ou:(Transaction.ou_cost tx) ~usage:Staging_bytes.{regular = bytes; duty = 0} unfreed
+  | _ -> false
+
+let add_planned ?head ?available ?(priced = false) ?seated ?market ?(ou_limit = max_ou) ?(tx_limit = max_staging_txs) ?byte_limits
+    ~hash ~bytes ~ou ~accept ~lookup tx =
   let ( let* ) = Result.bind in
   let* byte_limits = match byte_limits with
     | Some limits -> Ok limits
     | None -> byte_config in
-  let* bytes = Staging_bytes.measure tx in
-  let* () = Preview.send (Check (head, Transaction.hash tx)) in
-  let ou = Transaction.ou_cost tx in
+  let* () = Preview.send (Check (head, hash)) in
   let key = tx.Transaction.from ^ string_of_int tx.nonce in
-  let total_cost = public_balance_cost tx in
+  let total_cost = retained tx in
+  let funded cost = match available with
+    | Some balance -> Z.geq balance cost
+    | None -> check_virtual_balance tx.from cost in
+  let accept () = let* () = accept () in
+    Option.iter (Hashtbl.replace virtual_balances tx.from) available; Ok () in
   let existing = Hashtbl.find_opt staging key in
-  let base_nonce = match lookup tx.from with
-    | Some (_, n) -> n | None -> 0 in
+  let confirmed sender = Option.fold ~none:0 ~some:snd (lookup sender) in
+  let base_nonce = confirmed tx.from in
+  let duty = duty tx && Option.value seated ~default:true in
   let usage =
-    if tx.op_type = Transaction.ValidatorReady
-       && Int64.of_int tx.nonce <> Int64.succ (Int64.of_int base_nonce) then
-      Staging_bytes.{regular = bytes; duty = 0}
-    else Staging_bytes.of_tx tx bytes in
+    let measured = Staging_bytes.of_tx tx bytes in
+    if duty && Int64.of_int tx.nonce = Int64.succ (Int64.of_int base_nonce) then measured
+    else Staging_bytes.{regular = measured.regular + measured.duty; duty = 0} in
   let check_bytes removed = Staging_bytes.plan byte_limits
     ~total:!byte_usage ~sender:(sender_bytes tx.from) ~removed
     ~added:usage in
@@ -593,14 +763,17 @@ let add_planned ?head ?(ou_limit = max_ou) ?(tx_limit = max_staging_txs) ?byte_l
   else
     match existing with
     | Some existing ->
-      if not (rbf_bump_ok tx ou existing) then
+      let renew = existing.hash = hash && match existing.tx.ou, tx.ou with
+        | Reserved old, Reserved next -> old.parent <> next.parent
+        | _ -> false in
+      if not (renew || rbf_bump_ok (bid tx) ou existing) then
         Error "duplicate nonce (fee rate bump < 10%)"
       else
         let next_ou = Z.add (Z.sub !total_ou existing.ou) ou in
-        let delta = Z.sub total_cost (public_balance_cost existing.tx) in
+        let delta = Z.sub total_cost (retained existing.tx) in
         if Z.gt next_ou ou_limit || Hashtbl.length staging > tx_limit then
           Error "staging full (insufficient evictable capacity)"
-        else if Z.gt delta Z.zero && not (check_virtual_balance tx.from delta) then
+        else if (Option.is_some available || Z.gt delta Z.zero) && not (funded delta) then
           Error "insufficient balance for replacement"
         else
           let* () = check_bytes existing.usage in
@@ -608,26 +781,42 @@ let add_planned ?head ?(ou_limit = max_ou) ?(tx_limit = max_staging_txs) ?byte_l
           begin
           evict existing;
           let dropped =
-            record_drop
+            if renew then [] else [record_drop
               existing.hash
               existing.tx
               Evicted
-              "replaced by higher fee-rate"
+              "replaced by higher fee-rate"]
           in
-          insert ~bytes ~usage tx ou;
-          Ok [dropped]
+          insert ?previous:(if renew then Some existing else None) ~turn:(kept_turn ~priced ~previous:existing ~duty) ~duty ~hash ~bytes ~usage tx ou;
+          Ok dropped
         end
     | None ->
-      if not (check_virtual_balance tx.from total_cost) then
+      if not (funded total_cost) then
         Error "insufficient balance (including pending)"
       else
-      let* removals = byte_plan byte_limits ~ou_limit ~tx_limit ~added:usage tx ou bytes in
+      let place victims =
+        let* () = accept () in
+        let dropped = List.map (fun entry ->
+          evict entry;
+          record_drop entry.hash entry.tx Evicted "cannot enter the next block") victims in
+        insert ~turn:(turn_for ~priced ~duty ~next:(next_turn ())) ~duty ~hash ~bytes ~usage tx ou;
+        Ok dropped in
+      let planned = match market with
+        | Some market when priced ->
+          let blocked = lazy (stuck_at ?head ~confirmed market !view_index) in
+          Some (plan byte_limits ~tx_limit ~ou_limit ~confirmed ~blocked (pool ()) tx ~ou ~usage)
+        | _ -> None in
+      match planned with
+      | Some (Ok victims) -> place victims
+      | Some (Error reason) when not duty -> Error reason
+      | _ ->
+      let* removals = plan_bytes ~priced byte_limits ~ou_limit ~tx_limit ~added:usage tx ou bytes in
       if removals <> [] then begin
         let* () = accept () in
         let dropped = List.map (fun entry ->
           evict entry;
           record_drop entry.hash entry.tx Evicted "outbid by higher byte fee") removals in
-        insert ~bytes ~usage tx ou;
+        insert ~turn:(turn_for ~priced ~duty ~next:(next_turn ())) ~duty ~hash ~bytes ~usage tx ou;
         Ok dropped
       end
       else
@@ -636,11 +825,13 @@ let add_planned ?head ?(ou_limit = max_ou) ?(tx_limit = max_staging_txs) ?byte_l
         if needs_eviction then begin
           let ou_deficit = Z.max Z.zero (Z.sub (Z.add !total_ou ou) ou_limit) in
           let count_deficit = max 0 (Hashtbl.length staging + 1 - tx_limit) in
-          match Evict_index.min_elt_opt !evict_index with
+          let victim = if not priced then Evict_index.min_elt_opt !evict_index
+            else if duty then latest () else None in
+          match victim with
           | Some entry
             when count_deficit <= 1
                  && Z.geq entry.ou ou_deficit
-                 && better_rate tx.Transaction.ou ou entry ->
+                 && (priced || better_rate (bid tx) ou entry) ->
             let* () = accept () in
             evict entry;
             let dropped =
@@ -648,48 +839,92 @@ let add_planned ?head ?(ou_limit = max_ou) ?(tx_limit = max_staging_txs) ?byte_l
                 entry.hash
                 entry.tx
                 Evicted
-                "outbid by higher fee-rate"
+                (if priced then "evicted by duty transaction" else "outbid by higher fee-rate")
             in
             let deps =
               evict_nonce_dependents
                 entry.tx.Transaction.from
                 entry.tx.Transaction.nonce
             in
-            insert ~bytes ~usage tx ou;
+            insert ~turn:(turn_for ~priced ~duty ~next:(next_turn ())) ~duty ~hash ~bytes ~usage tx ou;
             Ok (dropped :: deps)
           | _ ->
             Error "staging full (insufficient evictable capacity)"
         end
-        else let* () = accept () in insert ~bytes ~usage tx ou; Ok []
+        else let* () = accept () in insert ~turn:(turn_for ~priced ~duty ~next:(next_turn ())) ~duty ~hash ~bytes ~usage tx ou; Ok []
 
-let add_smart ?head ?ou_limit ?tx_limit ?byte_limits ?(accept = fun () -> Ok ()) ~lookup tx =
+let stage ?head ?available ?priced ?seated ?market ?ou_limit ?tx_limit ?byte_limits ~hash ~bytes ~ou ~accept ~lookup tx =
   let clean sender =
     if not (sender_has_pending sender) then begin
       Hashtbl.remove virtual_balances sender;
       Hashtbl.remove virtual_nonces sender
     end in
   Fun.protect ~finally:(fun () -> clean tx.Transaction.from) (fun () ->
-    let result = add_planned ?head ?ou_limit ?tx_limit ?byte_limits ~accept ~lookup tx in
+    let result = add_planned ?head ?available ?priced ?seated ?market ?ou_limit ?tx_limit ?byte_limits ~hash ~bytes ~ou ~accept ~lookup tx in
     begin match result with
     | Ok drops -> List.iter (fun drop -> clean drop.d_from) drops
     | Error _ -> ()
     end;
     result)
 
-let get_ordered_txs () =
-  let by_sender = Hashtbl.create 50 in
-  List.iter (fun (tx : Transaction.t) ->
-    let prev = match Hashtbl.find_opt by_sender tx.from with
-      | Some l -> l | None -> [] in
-    Hashtbl.replace by_sender tx.from (tx :: prev)
-  ) (all ());
-  let sorted_senders = Hashtbl.fold (fun k _ acc -> k :: acc) by_sender []
-    |> List.sort String.compare in
-  List.concat_map (fun sender ->
-    match Hashtbl.find_opt by_sender sender with
-    | Some txs -> List.sort (fun (a : Transaction.t) b -> compare a.nonce b.nonce) txs
-    | None -> []
-  ) sorted_senders
+let add_smart ?head ?priced ?seated ?market ?ou_limit ?tx_limit ?byte_limits ?(accept = fun () -> Ok ()) ~lookup tx =
+  Result.bind (Staging_bytes.measure tx) (fun bytes ->
+    stage ?head ?priced ?seated ?market ?ou_limit ?tx_limit ?byte_limits ~hash:(Transaction.hash tx) ~bytes ~ou:(Transaction.ou_cost tx)
+      ~accept ~lookup (fixed tx))
+
+let stage_program ?accounts ?ou_limit ?tx_limit ?byte_limits ?window ?(inspect = fun ~held:_ _ -> Lwt.return_ok ()) ?(accept = fun () -> Ok ())
+    ~store ~rules ~block ~head wire =
+  let open Lwt_result.Syntax in
+  let parent = Fee_state.parent block in
+  let* order, reserve = Fee_state.pool_order store block ~rules ~head wire in
+  let* account = Lwt_result.ok (Store_irmin.get_account store order.from) in
+  let* a = Lwt.return (Option.to_result ~none:"Program sender account missing" account) in
+  let* () = Lwt.return (
+    if head () <> Some parent || Store_irmin.batch_open store then Error "Program check parent differs"
+    else if Option.fold ~none:false ~some:(fun key -> order.public_key <> Some key) a.public_key then Error "Program sender key differs"
+    else if order.nonce <= a.nonce then Error "nonce too low (already used)"
+    else if Option.fold ~none:false ~some:(fun n -> Int64.sub (Int64.of_int order.nonce) (Int64.of_int a.nonce) > Int64.of_int n) window then Error "nonce too far ahead"
+    else if Z.lt a.balance (Z.add order.amount reserve.held) then Error "insufficient balance (including pending)"
+    else Ok ()) in
+  let* () = inspect ~held:reserve.held order in
+  let* current = Lwt_result.ok (Fee_state.at_tip store block) in
+  Lwt.return begin
+  let ( let* ) = Result.bind in
+  let pending = sender_entries order.from in
+  if not current || head () <> Some parent || Store_irmin.batch_open store then Error "Program check parent differs"
+  else if List.exists (fun e -> e.tx.nonce <= a.nonce) pending then Error "Program sender queue awaiting retirement" else
+  let available = List.fold_left (fun cash e -> Z.sub cash (retained e.tx)) a.balance pending in
+  let lookup sender = if sender = order.from then Some (a.balance, a.nonce) else Option.bind accounts (fun read -> read sender) in
+  let* bytes = Staging_bytes.measure_order ~held:reserve.held order in
+  let hash = Transaction.request_id (Budgeted order) in
+  let allowed () = if head () = Some parent && not (Store_irmin.batch_open store) then accept ()
+    else Error "Program check parent differs" in
+  let tx = {order with Transaction.ou = Reserved {limits = order.ou; held = reserve.held; parent = price_parent parent}} in
+  let market = match accounts with Some _ when Fee_state.full block -> Some (Read (covers block)) | _ -> None in
+  let* dropped = stage ~head:(Int64.of_int parent.epoch_id) ~available ~priced:(Fee_state.full block) ?market ?ou_limit ?tx_limit ?byte_limits
+    ~hash ~bytes ~ou:reserve.work ~accept:allowed ~lookup tx in
+  Ok (hash, dropped)
+  end
+
+let refresh_orders ~store ~rules ~block ~head ~current =
+  let open Lwt.Syntax in
+  let parent = Fee_state.parent block in
+  let pin = lazy (Some (price_parent parent)) in
+  let rec visit count rows =
+    if not (current ()) then Lwt.return count else
+    match rows () with
+    | Seq.Nil -> Lwt.return count
+    | Seq.Cons ((_, entry), rest) ->
+      let present () = current () && Option.fold ~none:false ~some:((==) entry) (Hashtbl.find_opt hash_index entry.hash)
+        && Unix.gettimeofday () < entry.added_at +. staging_ttl in
+      let* () = Lwt.pause () in
+      if not (present ()) || quoted_at pin entry.tx then visit count rest else
+      let accept () = if present () then Ok () else Error "queued Program changed" in
+      let* result = stage_program ~store ~rules ~block ~head ~accept (Transaction.request_wire (member entry.tx)) in
+      visit (if Result.is_ok result then count + 1 else count) rest in
+  visit 0 (Index.to_seq !price_index)
+
+let has_orders () = not (Index.is_empty !price_index)
 
 let max_ou_per_epoch = Z.of_int 10_000_000_000
 
@@ -710,6 +945,14 @@ let sender_queues () =
     Sender_queue.empty
   |> Sender_queue.map (List.sort compare_sender_entry)
 
+let get_ordered_txs () =
+  let rec prefix acc = function
+    | [] -> List.rev acc
+    | e :: rest -> match ordinary e.tx with
+      | None -> List.rev acc
+      | Some tx -> prefix (tx :: acc) rest in
+  Sender_queue.bindings (sender_queues ()) |> List.concat_map (fun (_, entries) -> prefix [] entries)
+
 let add_selection_head sender queue heads =
   match queue with
   | entry :: _ -> Selection_head.add (sender, entry) heads
@@ -718,37 +961,41 @@ let add_selection_head sender queue heads =
 let selection_heads queues =
   Sender_queue.fold add_selection_head queues Selection_head.empty
 
-let rec select_epoch_txs capacity queues heads used batch =
+let rec select_epoch_txs pick private_work capacity queues heads used batch =
   match Selection_head.min_elt_opt heads with
   | None -> List.rev batch
   | Some (sender, entry) ->
     let heads = Selection_head.remove (sender, entry) heads in
     match Sender_queue.find_opt sender queues with
     | Some (current :: rest) when String.equal current.hash entry.hash ->
-      if Z.gt (Z.add used entry.ou) capacity then
-        select_epoch_txs
+      let ou = Option.value (Resource_lanes.assigned_ou private_work entry.tx.op_type) ~default:entry.ou in
+      let next = Z.add used ou in
+      begin match (if Z.gt next capacity then None else pick entry.tx) with
+      | None ->
+        select_epoch_txs pick private_work
           capacity
           (Sender_queue.remove sender queues)
           heads
           used
           batch
-      else
+      | Some tx ->
         let queues =
           match rest with
           | [] -> Sender_queue.remove sender queues
           | _ -> Sender_queue.add sender rest queues
         in
-        select_epoch_txs
+        select_epoch_txs pick private_work
           capacity
           queues
           (add_selection_head sender rest heads)
-          (Z.add used entry.ou)
-          (entry.tx :: batch)
+          next
+          (tx :: batch)
+      end
     | _ -> invalid_arg "staging selection state"
 
 let get_epoch_txs ~capacity =
   let queues = sender_queues () in
-  select_epoch_txs
+  select_epoch_txs ordinary None
     capacity
     queues
     (selection_heads queues)
@@ -768,22 +1015,33 @@ let ready_queue ~confirmed queue =
   if confirmed < 0 || confirmed = max_int then []
   else take (confirmed + 1) [] queue
 
-let ready_epoch_txs ~accept ~capacity ~confirmed_nonce =
+let select_ready pick private_work ~capacity ~confirmed_nonce =
   let queues =
     sender_queues ()
     |> Sender_queue.mapi (fun sender queue ->
       match confirmed_nonce sender with
       | None -> []
       | Some confirmed ->
-        List.filter (fun entry -> accept entry.tx) queue
-        |> ready_queue ~confirmed)
+        ready_queue ~confirmed queue)
   in
-  select_epoch_txs
+  select_epoch_txs pick private_work
     capacity
     queues
     (selection_heads queues)
     Z.zero
     []
+
+let ready_epoch_txs_with private_work ~accept =
+  select_ready (fun tx -> match ordinary tx with Some item when accept item -> Some item | _ -> None) private_work
+
+let pick_members ~parent ~pick =
+  let pin = lazy (Option.map price_parent parent) in
+  select_ready (fun tx -> if quoted_at pin tx then pick (member tx) else None)
+
+let ready_members ~parent ~accept =
+  pick_members ~parent:(Some parent) ~pick:(fun item -> if accept item then Some item else None)
+
+let ready_epoch_txs = ready_epoch_txs_with None
 
 let remove_by_hash h =
   match Hashtbl.find_opt hash_index h with
@@ -816,7 +1074,7 @@ let drop_preview tx =
     remove_processed [hash];
     Some (record_drop hash entry.tx Evicted "preview rejected")
 
-let expire_duty ?sender ?(marks = false) ?(mode = Rule_graph.Prior) ~head () =
+let expire_duty ?sender ?timed ?(marks = false) ?(mode = Rule_graph.Prior) ?cfg ~head () =
   match head with
   | None -> []
   | Some _ ->
@@ -828,12 +1086,12 @@ let expire_duty ?sender ?(marks = false) ?(mode = Rule_graph.Prior) ~head () =
     let removed =
       List.filter (fun entry ->
         entry.tx.Transaction.op_type = Transaction.ValidatorReady
-        && (not (Tx_payload.size_ok ~limits:Tx_payload.standard entry.tx)
-            || duty_expired ~marks ~mode ~head entry.tx)) entries
+        && Option.fold ~none:false ~some:(fun tx -> not (Tx_payload.size_ok ~limits:Tx_payload.standard tx)
+            || duty_expired ?timed ~marks ~mode ?cfg ~head tx) (ordinary entry.tx)) entries
     in
     let records =
       List.map (fun entry ->
-        if Tx_payload.size_ok ~limits:Tx_payload.standard entry.tx then
+        if Tx_payload.size_ok ~limits:Tx_payload.standard (Option.get (ordinary entry.tx)) then
           record_drop entry.hash entry.tx Expired "validator ready head has expired"
         else
           record_drop entry.hash entry.tx Evicted
@@ -898,18 +1156,17 @@ let staging_usage_pct () =
   if Z.equal max_ou Z.zero then 0
   else Z.to_int (Z.div (Z.mul !total_ou (Z.of_int 100)) max_ou)
 
-let min_relay_fee tx =
-  let usage = staging_usage_pct () in
-  let base = Transaction.ou_cost tx in
-  if usage < 50 then base
-  else if usage < 80 then base
+let relay_floor ~usage base =
+  if usage < 80 then base
   else if usage < 95 then Z.mul base (Z.of_int 2)
   else Z.mul base (Z.of_int 5)
 
-let stats_of ?(sender = fun (tx : Transaction.t) -> tx.from) txs =
+let min_relay_fee tx = relay_floor ~usage:(staging_usage_pct ()) (Transaction.ou_cost tx)
+
+let sender_totals ~sender ~cost txs =
   let by_sender = Hashtbl.create 50 in
-  List.iter (fun (tx : Transaction.t) ->
-    let cost = public_balance_cost tx in
+  List.iter (fun tx ->
+    let cost = cost tx in
     let address = sender tx in
     let count, total = match Hashtbl.find_opt by_sender address with
       | Some (c, t) -> (c + 1, Z.add t cost)
@@ -918,6 +1175,9 @@ let stats_of ?(sender = fun (tx : Transaction.t) -> tx.from) txs =
     Hashtbl.replace by_sender address (count, total)
   ) txs;
   by_sender
+
+let stats_of ?(sender = fun (tx : Transaction.t) -> tx.from) txs =
+  sender_totals ~sender ~cost:public_balance_cost txs
 
 let get_stats () =
   let txs = all () in

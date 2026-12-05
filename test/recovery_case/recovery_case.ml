@@ -13,6 +13,9 @@ module Recovery = Octra_core.Startup_recovery
 let expect label ok = if not ok then failwith label
 let hash c = String.make 64 c
 
+let devnet_env name =
+  if name = "OCTRA_CHAIN_ID" then Some "octra-devnet-9871-cluster" else None
+
 let with_stores dir action =
   let chain = SC.open_chaindata (Filename.concat dir "chaindata") in
   Fun.protect ~finally:(fun () -> SC.close chain) (fun () ->
@@ -20,7 +23,7 @@ let with_stores dir action =
     Fun.protect ~finally:(fun () -> Lwt_main.run (SI.close store))
       (fun () -> action chain store))
 
-let prepare dir =
+let prepare ?(populate = fun _ -> ()) ?(tx_json = {|{"from":"octFROM","to_":"octTO"}|}) dir =
   with_stores dir (fun chain store ->
     Lwt_main.run (SI.set_meta store "last_epoch" "-1");
     let pre_root = Option.get (Lwt_main.run (SI.get_head_hash store)) in
@@ -30,6 +33,7 @@ let prepare dir =
     Lwt_main.run (SI.set_meta store "current_epoch" "1");
     Lwt_main.run (SI.set_meta store "total_supply" "0");
     Lwt_main.run (SI.set_account store "octFROM" Octra_core.Ledger_types.empty_account);
+    populate store;
     Lwt_main.run (SI.commit_epoch_batch store "test epoch zero");
     let ledger_root = Option.get (Lwt_main.run (SI.get_head_hash store)) in
     let irmin_commit = Lwt_main.run (SI.get_commit_hash store) in
@@ -37,7 +41,7 @@ let prepare dir =
     let start_txid = SC.next_txid chain in
     let tx_hash = hash 'a' in
     SC.save_tx chain ~hash:tx_hash ~epoch_id:0 ~from_addr:"octFROM" ~to_addr:"octTO"
-      ~tx_json:{|{"from":"octFROM","to_":"octTO"}|}
+      ~tx_json
       ~op_type:"standard" ~encrypted_data:"" ~message:"";
     let epoch_hash, root = Eic.next_root ~prev:Eic.genesis_root ~epoch_id:0
       [Eic.item ~txid:start_txid ~hash:tx_hash] in
@@ -66,6 +70,14 @@ let read path =
   let channel = open_in_bin path in
   Fun.protect ~finally:(fun () -> close_in_noerr channel) (fun () ->
     really_input_string channel (in_channel_length channel))
+
+let rec inventory dir =
+  Sys.readdir dir |> Array.to_list |> List.sort String.compare |> List.concat_map (fun name ->
+    let path = Filename.concat dir name in
+    match (Unix.lstat path).st_kind with
+    | Unix.S_DIR -> (path, "directory") :: inventory path
+    | Unix.S_REG -> [path, Digestif.SHA256.(to_hex (digest_string (read path)))]
+    | _ -> failwith "unexpected test file")
 
 let rec files dir =
   if not (Sys.file_exists dir) then []
@@ -106,12 +118,13 @@ let recover dir =
       exit 2)
   | pid -> wait pid
 
-let advance dir head =
+let advance ?(populate = fun _ -> ()) dir head =
   with_stores dir (fun chain store ->
     Lwt_main.run (SI.tag_epoch store 0);
     Lwt_main.run (SI.begin_epoch_batch store);
     Lwt_main.run (SI.set_meta store "last_epoch" "1");
     Lwt_main.run (SI.set_meta store "current_epoch" "2");
+    populate store;
     Lwt_main.run (SI.commit_epoch_batch store "test epoch one");
     let ledger_root = Option.get (Lwt_main.run (SI.get_head_hash store)) in
     SC.begin_batch chain;

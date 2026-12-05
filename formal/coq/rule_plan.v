@@ -28,6 +28,50 @@ Print Assumptions published_trace.
 End Trace.
 End Stages.
 
+Module ProfileRows.
+Section Read.
+Variable digest : Type.
+Variables prior active : digest.
+
+Definition rows (height : nat) :=
+  match height with
+  | 0 => [(0, active)]
+  | S _ => [(0, prior); (height, active)]
+  end.
+
+Definition pick epoch (items : list (nat * digest)) :=
+  fold_left (fun found row => if fst row <=? epoch then Some (snd row) else found) items None.
+
+Theorem row_select : forall height epoch,
+  pick epoch (rows height) = Some (if epoch <? height then prior else active).
+Proof.
+  intros [|h] epoch.
+  - destruct epoch; reflexivity.
+  - change ((if S h <=? epoch then Some active else Some prior) =
+      Some (if epoch <? S h then prior else active)).
+    destruct (S h <=? epoch) eqn:E.
+    + apply Nat.leb_le in E. apply Nat.ltb_ge in E. now rewrite E.
+    + apply Nat.leb_gt in E. apply Nat.ltb_lt in E. now rewrite E.
+Qed.
+
+Theorem change_height : forall expected listed,
+  prior <> active ->
+  pick expected (rows listed) = Some prior ->
+  pick (S expected) (rows listed) = Some active ->
+  listed = S expected.
+Proof.
+  intros expected listed distinct first second.
+  rewrite row_select in first, second.
+  destruct (expected <? listed) eqn:L; [apply Nat.ltb_lt in L | congruence].
+  destruct (S expected <? listed) eqn:R; [congruence | apply Nat.ltb_ge in R].
+  lia.
+Qed.
+
+End Read.
+Print Assumptions row_select.
+Print Assumptions change_height.
+End ProfileRows.
+
 Record plan := {
   start : nat;
   anchor : nat
@@ -703,3 +747,107 @@ Print Assumptions ack_keeps.
 Print Assumptions ack_repeat.
 
 End Appeals.
+
+Module CircleRows.
+
+Inductive op := Invoke | Code | Write (kind : nat).
+
+Definition permits (start at_epoch : nat) calls code (local : op -> bool) item :=
+  if Nat.leb start at_epoch then
+    match item with Invoke => calls | Code => code | Write _ => false end
+  else match item with Invoke => false | _ => local item end.
+
+Inductive joined : list op -> list op -> list op -> Prop :=
+  | empty : joined [] [] []
+  | confirmed : forall a b rows x, joined a b rows -> joined (x :: a) b (x :: rows)
+  | refused : forall a b rows x, joined a b rows -> joined a (x :: b) (x :: rows).
+
+Lemma parts : forall (allow : op -> bool) a b rows, joined a b rows ->
+  forallb allow rows = (forallb allow a && forallb allow b).
+Proof.
+  intros allow a b rows J. induction J; simpl; auto.
+  - rewrite IHJ. destruct (allow x); reflexivity.
+  - rewrite IHJ. destruct (allow x), (forallb allow a); reflexivity.
+Qed.
+
+Theorem same_rights : forall start at_epoch calls code left right rows,
+  Nat.le start at_epoch ->
+  forallb (permits start at_epoch calls code left) rows =
+  forallb (permits start at_epoch calls code right) rows.
+Proof.
+  intros. unfold permits. now rewrite (proj2 (Nat.leb_le _ _) H).
+Qed.
+
+Theorem closed_record : forall start at_epoch calls code local a b rows kind,
+  Nat.le start at_epoch -> joined a b rows ->
+  In (Write kind) a \/ In (Write kind) b ->
+  forallb (permits start at_epoch calls code local) rows = false.
+Proof.
+  intros start at_epoch calls code local a b rows kind H J M.
+  set (allow := permits start at_epoch calls code local).
+  assert (allow (Write kind) = false) as N.
+  { unfold allow, permits. now rewrite (proj2 (Nat.leb_le _ _) H). }
+  rewrite (parts allow a b rows J).
+  destruct (forallb allow a) eqn:A; [|reflexivity].
+  destruct (forallb allow b) eqn:B; [|reflexivity].
+  rewrite forallb_forall in A, B.
+  destruct M as [M|M]; [specialize (A _ M)|specialize (B _ M)]; congruence.
+Qed.
+
+Print Assumptions same_rights.
+Print Assumptions closed_record.
+End CircleRows.
+
+Module CircleImage.
+
+Inductive field := Class (public : bool) | Image (present : bool) | Other.
+
+Definition value (x : option bool) := match x with None => [] | Some b => [b] end.
+
+Definition permitted (classes images : list bool) :=
+  match classes with
+  | [p] => match images with [] | [false] => true | [true] => p | _ => false end
+  | _ => false
+  end.
+
+Fixpoint read (items : list field) (privacy image : option bool) :=
+  match items with
+  | [] => permitted (value privacy) (value image)
+  | Class p :: rest =>
+    match privacy with Some _ => false | None => read rest (Some p) image end
+  | Image i :: rest =>
+    match image with Some _ => false | None => read rest privacy (Some i) end
+  | Other :: rest => read rest privacy image
+  end.
+
+Fixpoint collect (pick : field -> option bool) (items : list field) :=
+  match items with [] => [] | x :: rest => value (pick x) ++ collect pick rest end.
+
+Definition classes := collect (fun x => match x with Class b => Some b | _ => None end).
+Definition images := collect (fun x => match x with Image b => Some b | _ => None end).
+
+Lemma image_twice : forall cs a b more, permitted cs (a :: b :: more) = false.
+Proof. intros [|p [|q rest]] [] b more; reflexivity. Qed.
+
+Theorem read_exact : forall items privacy image,
+  read items privacy image =
+  permitted (value privacy ++ classes items) (value image ++ images items).
+Proof.
+  induction items as [|[p|i|] rest IH]; intros privacy image.
+  - cbn. now rewrite !app_nil_r.
+  - destruct privacy; [reflexivity | apply IH].
+  - destruct image; [symmetry; apply image_twice | apply IH].
+  - apply IH.
+Qed.
+
+Theorem explicit_public : forall items,
+  read items None None = true -> In true (images items) -> classes items = [true].
+Proof.
+  intros items. rewrite read_exact. cbn.
+  destruct (classes items) as [|[] [|q rest]]; try discriminate; try reflexivity.
+  destruct (images items) as [|[] [|i more]]; simpl; intuition discriminate.
+Qed.
+
+Print Assumptions read_exact.
+Print Assumptions explicit_public.
+End CircleImage.

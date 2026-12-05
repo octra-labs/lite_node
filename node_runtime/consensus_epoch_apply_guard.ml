@@ -157,7 +157,7 @@ type post_root_context_input = {
   validators_sha : string;
   tx_count : int;
   plan : Octra_core.Epoch_exec.reward_plan;
-  prev_supply : Z.t;
+  prev_supply : Z.t option;
   emission_remaining : Z.t;
   confirmed_fees : Z.t;
   replay_subtrees : (string * string) list;
@@ -285,9 +285,9 @@ let post_root_context_of_input i =
     proposer_total = Z.to_string plan.proposer_total;
     each_validator = Z.to_string plan.each_validator;
     remainder = Z.to_string plan.remainder;
-    prev_supply = Z.to_string i.prev_supply;
+    prev_supply = Option.fold ~none:"unknown" ~some:Z.to_string i.prev_supply;
     emission_remaining = Z.to_string i.emission_remaining;
-    next_supply = Z.to_string plan.new_total_supply;
+    next_supply = Option.fold ~none:"unknown" ~some:Z.to_string plan.new_total_supply;
     next_emission = Z.to_string plan.new_emission_remaining;
     fees = Z.to_string i.confirmed_fees;
     accounts_hash = assoc_or_none "accounts" i.replay_subtrees;

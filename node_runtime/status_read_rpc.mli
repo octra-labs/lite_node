@@ -6,6 +6,7 @@ type rpc_result = (Yojson.Safe.t, Octra_core.Rpc.rpc_error) result Lwt.t
 type enrollment_snapshot = {
   head_epoch : int;
   head_proposal_id : string option;
+  recent : (int64 * string) list;
   state_root : string;
   chain_id : string;
   config_hash : string;
@@ -15,6 +16,8 @@ type enrollment_snapshot = {
 }
 
 type read_ctx = {
+  signing : unit -> Octra_core.Tx_signature.t;
+  rules : Octra_core.Rule_graph.t;
   data_dir : string;
   ledger : Octra_core.Ledger.t;
   store : Octra_core.Store_irmin.t;
@@ -25,19 +28,21 @@ type read_ctx = {
   validator_priv_b64 : string;
   chain_id : string;
   program_trust_hash : string option;
+  profile : Consensus_profile.peer_profile option;
   runtime_profile_hash : string option;
   validator_view_pub : string;
   validator_set_ref : Octra_consensus.C_types.validator_set ref;
   scheduled_validator_set_ref : Octra_consensus.C_config.scheduled option ref;
   current_epoch : int ref;
   total_tx_count : int ref;
-  encrypted : unit -> Z.t;
+  supply : Supply_read.reader;
   swarm : unit -> Octra_net.P2p_swarm.t option;
   driver_ref : Octra_consensus.C_driver.t option ref;
   validator_enrollment : unit -> (enrollment_snapshot, string) result;
 }
 
 type 'handler dispatch_adapters = {
+  node_read : (tree_ref:Octra_core.Tree.t ref -> validator:string -> wallet_duty:Ready_actor.activity option -> rpc_result) -> 'handler;
   status_read : (Yojson.Safe.t -> read_ctx -> rpc_result) -> 'handler;
 }
 
@@ -54,6 +59,8 @@ val node_version :
   rpc_result
 
 val runtime_version :
+  signing:Octra_core.Tx_signature.t ->
+  profile:Consensus_profile.peer_profile option ->
   chain_id:string ->
   epoch:int ->
   validator_address:string ->
@@ -91,6 +98,12 @@ val head_proposal_id :
   head:Octra_core.Head_manifest.t ->
   (string, string) result
 
+val pin_duty :
+  source:(Consensus_parent_commit.source, string) result -> chain_id:string ->
+  head:(unit -> Octra_core.Head_manifest.t option) ->
+  history:(Octra_core.Head_manifest.t -> (Octra_core.Set_fold.t, string) result) ->
+  epoch:int64 -> Octra_core.Validator_registry.ready_payload -> (unit -> bool, string) result
+
 val duty_state :
   store:Octra_core.Store_irmin.t ->
   head:Octra_core.Head_manifest.t ->
@@ -106,6 +119,7 @@ val load_validator_enrollment :
   (enrollment_snapshot, string) result Lwt.t
 
 val validator_enrollment :
+  rules:Octra_core.Rule_graph.t option ->
   snapshot:(enrollment_snapshot, string) result ->
   validator_address:string ->
   validator_pubkey:string ->
@@ -126,6 +140,7 @@ val consensus_peer_states :
 val node_status :
   tree_ref:Octra_core.Tree.t ref ->
   validator:string ->
+  wallet_duty:Ready_actor.activity option ->
   rpc_result
 
 type sync_target
@@ -165,7 +180,7 @@ val node_stats :
   chaindata:Octra_core.Store_chaindata.t ->
   current_epoch:int ->
   total_confirmed:int ->
-  encrypted:Z.t ->
+  supply:Supply_read.reader ->
   rpc_result
 
 val node_version_params :
@@ -219,11 +234,6 @@ val tx_inclusion_proof_params :
   rpc_result
 
 val consensus_peer_states_params :
-  Yojson.Safe.t ->
-  read_ctx ->
-  rpc_result
-
-val node_status_params :
   Yojson.Safe.t ->
   read_ctx ->
   rpc_result

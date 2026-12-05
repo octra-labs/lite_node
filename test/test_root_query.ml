@@ -41,7 +41,7 @@ let validators = E.make_validator_set
 let weighted_set entries = match T.make_weighted_validator_set entries with
   | Ok value -> value | Error reason -> failwith reason
 
-let make ?(head = fun () -> 40L) ?(policy = P.for_chain chain_id)
+let make ?time_for ?(head = fun () -> 40L) ?(policy = P.for_chain chain_id)
     ?(validator_set = validators) () =
   let swarm = Swarm.create {
     listen_port = 0; chain_id;
@@ -74,7 +74,7 @@ let make ?(head = fun () -> 40L) ?(policy = P.for_chain chain_id)
     load_scheduled_validator_set_config = (fun () -> Lwt.return_none);
     resource_committee_config = None;
   } in
-  D.create_for_policy policy ~config ~validator_set ~swarm ~start_height:41L
+  D.create_for_policy ?time_for policy ~config ~validator_set ~swarm ~start_height:41L
     ~sync_log:(Octra_consensus.C_sync_log.memory ())
     ~relief_log:(Octra_consensus.C_relief_log.memory ())
     ~vote_log:(Octra_consensus.C_vote_log.memory ())
@@ -585,7 +585,11 @@ let health_query_link () =
     member, Z.of_int (if index = 0 then 100 else 1)) validators.T.validators) in
   let current = weighted_set (List.mapi (fun index member ->
     member, Z.of_int (if index = 3 then 1000 else 1)) validators.T.validators) in
-  let driver = make ~policy ~validator_set:current () in
+  let module Clock = Octra_consensus.C_epoch_time_policy in
+  let activation = Some Clock.{anchor_epoch = 40; anchor_state_root = String.make 64 '0';
+    activation_epoch = 44} in
+  let time_for = Clock.select ~chain_id:"octra-mainnet" ~activation in
+  let driver = make ~time_for ~policy ~validator_set:current () in
   let unused () = failwith "health query invoked unrelated effect" in
   let deps = W.{
     root_set = (fun epoch -> if epoch = 40L then Some historical else None);
@@ -617,6 +621,10 @@ let health_query_link () =
     };
   } in
   let linked = W.driver_probe_deps deps driver in
+  let ceiling head = Octra_node_runtime.Consensus_health_probe.target_ceiling
+    ~time_for:linked.time_for ~head ~head_time:(Some 100.) ~now:101. ~allowance:2 in
+  expect "health link lost the assigned interval"
+    (ceiling 39L = Some 42L && ceiling 40L = Some (Int64.of_int (max_int - 1)));
   let weights = match linked.root_weights ~epoch_id:40L with
     | Some value -> value | None -> failwith "health historical weights unavailable" in
   expect "health link selected current weights"
@@ -1010,7 +1018,7 @@ let target_final ?(epoch = 40L) time =
   T.{chain_id; epoch_id = epoch; commit_round = 0; header; proposal_id;
     precommits; parent_commit = None}
 
-let with_target ?(history = 0) action =
+let with_target ?time_for ?(history = 0) action =
   let module Store = Octra_core.Store_chaindata in
   let module Head = Octra_core.Head_manifest in
   let module Log = Octra_core.Epochlog in
@@ -1040,7 +1048,7 @@ let with_target ?(history = 0) action =
   (match J.seed ~chain_id ~validator_set:target_set ~finalize:final directory with
    | Ok _ -> () | Error _ -> failwith "target journal seed failed");
   let policy = P.make ~count_epoch:0L ~stake_epoch:(Some 1L) ~round_epoch:(Some 1L) in
-  let driver = make ~head:(fun () -> Int64.of_int epoch) ~policy ~validator_set:target_set () in
+  let driver = make ?time_for ~head:(fun () -> Int64.of_int epoch) ~policy ~validator_set:target_set () in
   driver.engine.state <- {driver.engine.state with height = Int64.of_int (epoch + 1)};
   driver.D.running <- true;
   let targets = ref [] in
@@ -1093,9 +1101,28 @@ let target_json = function
 let target_value name result = Yojson.Safe.Util.member name (target_json result)
 
 let target_route () =
-  let routes = Octra_node_runtime.Status_read_rpc.dispatch {status_read = Fun.id} in
+  let routes = Octra_node_runtime.Status_read_rpc.dispatch {status_read = ignore; node_read = ignore} in
   expect "sync target is public" (not (List.mem_assoc "octra_syncTarget" routes));
   Lwt.return_unit
+
+let target_clock () =
+  let open Lwt.Syntax in
+  Lwt_list.iter_s (fun (activation_epoch, signers, expected) ->
+    let module Clock = Octra_consensus.C_epoch_time_policy in
+    let activation = Some Clock.{anchor_epoch = 10; anchor_state_root = String.make 64 '0';
+      activation_epoch} in
+    let time_for = Clock.select ~chain_id:"octra-mainnet" ~activation in
+    with_target ~time_for (fun _ _ _ driver open_target ->
+      let pending = Octra_node_runtime.Status_read_rpc.sync_target (open_target ()) in
+      let* () = await_target driver in
+      let replies = List.map (fun index -> index, 999L, false) signers in
+      let* () = Lwt_list.iter_s (send_target driver) replies in
+      let* result = pending in
+      expect "sync target differs at next reachable height" (target_value "targetEpoch" result = expected);
+      let status = if expected = `Null then "no_agreement" else "agreed" in
+      expect "sync target returned another status" (target_value "status" result = `String status);
+      Lwt.return_unit)) [1000, [0; 1; 2], `Null; 44, [0; 1; 2], `String "999";
+        41, [0; 1; 2], `String "999"; 41, [2], `Null]
 
 let target_replies () =
   let open Lwt.Syntax in
@@ -1612,7 +1639,8 @@ let control_routes () =
     expect "control accepted another route" (Yojson.Safe.Util.member "error" response <> `Null))
     [wire "node_status" (`List []); wire "octra_syncTarget" (`List [`Int 1]); "[" ^ body ^ "]"] in
   expect "refused control request reached probe" (!calls = 1);
-  let routes = R.Status_read_rpc.dispatch {status_read = (fun _ _ () -> query ())} in
+  let routes = R.Status_read_rpc.dispatch {status_read = (fun _ _ () -> query ());
+    node_read = (fun _ _ () -> query ())} in
   let* () = Lwt_list.iter_s (fun headers ->
     let request = Cohttp.Request.make ~meth:`POST ~headers:(Cohttp.Header.of_list headers)
       (Uri.of_string "/rpc") in
@@ -1959,12 +1987,28 @@ let control_pause_stop () =
     (fun () -> Lwt.cancel server; Lwt.cancel request; Lwt.async_exception_hook := prior;
       Test_workspace.remove directory; Lwt.return_unit)
 
+let snapshot_age target ~started ~collecting =
+  let module Read = Octra_node_runtime.Status_read_rpc in
+  let now = Octra_node_runtime.Sync_probe.monotonic in
+  let ms seconds = int_of_float (seconds *. 1000.) in
+  let before = now () in
+  let open Lwt.Syntax in
+  let+ value = Read.sync_snapshot target in
+  let low = ms (before -. collecting) and high = ms (now () -. started) in
+  (match target_value "ageMs" value with
+   | `Int age when low <= age && age <= high -> ()
+   | found -> failwith (Printf.sprintf "snapshot age %s outside acquisition interval [%d,%d] ms"
+       (Yojson.Safe.to_string found) low high));
+  value
+
 let target_delayed () = with_target (fun _ _ _ driver open_target ->
   let module Read = Octra_node_runtime.Status_read_rpc in
   let open Lwt.Syntax in
   let target = open_target () in
+  let started = Octra_node_runtime.Sync_probe.monotonic () in
   Read.start_sync_target target;
   let* () = await_target driver in
+  let collecting = Octra_node_runtime.Sync_probe.monotonic () in
   let* () = Lwt_unix.sleep 2.6 in
   expect "background ended before delayed replies" (listening driver 40L);
   let* first = Read.sync_snapshot target in
@@ -1977,7 +2021,7 @@ let target_delayed () = with_target (fun _ _ _ driver open_target ->
     [0, 42L, false; 1, 42L, false; 2, 42L, false] in
   let* checked = Read.sync_target target in
   expect "delayed signed target was lost" (target_value "targetEpoch" checked = `String "42");
-  let+ snapshot = Read.sync_snapshot target in
+  let+ snapshot = snapshot_age target ~started ~collecting in
   expect "delayed target was not published" (target_value "status" snapshot = `String "agreed"))
 
 let target_delayed_change () = with_target (fun _ _ _ driver open_target ->
@@ -2022,6 +2066,7 @@ let target_snapshot () = with_target (fun _ _ head driver open_target ->
   let module Http = Octra_node_runtime.Rpc_http in
   let open Lwt.Syntax in
   let target = open_target () in
+  let acquisition = Octra_node_runtime.Sync_probe.monotonic () in
   Read.start_sync_target target;
   let begun = Octra_node_runtime.Sync_probe.monotonic () in
   let* first = Read.sync_snapshot target in
@@ -2029,17 +2074,16 @@ let target_snapshot () = with_target (fun _ _ head driver open_target ->
     (Octra_node_runtime.Sync_probe.monotonic () -. begun < 0.05);
   expect "empty snapshot was not explicit" (target_value "status" first = `String "starting");
   let* () = await_target driver in
+  let collecting = Octra_node_runtime.Sync_probe.monotonic () in
   let* () = Lwt_list.iter_s (send_target driver) [0, 42L, false; 1, 42L, false; 2, 42L, false] in
   let* checked = Read.sync_target target in
   expect "background sample was not verified" (target_value "status" checked = `String "agreed");
   let started = Octra_node_runtime.Sync_probe.monotonic () in
-  let* results = Lwt_list.map_s (fun _ -> Read.sync_snapshot target) (List.init 300 Fun.id) in
+  let* results = Lwt_list.map_s (fun _ -> snapshot_age target ~started:acquisition ~collecting) (List.init 300 Fun.id) in
   expect "snapshot started a new read" (Octra_node_runtime.Sync_probe.monotonic () -. started < 0.05);
   List.iter (fun value ->
     expect "snapshot changed head" (target_value "headRoot" value = `String head.state_root);
-    expect "snapshot lost agreement" (target_value "status" value = `String "agreed");
-    expect "snapshot age missing" (match target_value "ageMs" value with
-      | `Int age -> age >= 2000 && age < 2500 | _ -> false)) results;
+    expect "snapshot lost agreement" (target_value "status" value = `String "agreed")) results;
   let wire params = Yojson.Safe.to_string (`Assoc [
     "jsonrpc", `String "2.0"; "id", `Int 1; "method", `String "octra_syncTarget";
     "params", params]) in
@@ -2069,6 +2113,8 @@ let () =
       controls
     else if Array.length Sys.argv = 3 && Sys.argv.(1) = "--control" then
       [Sys.argv.(2), List.assoc Sys.argv.(2) controls]
+    else if Array.to_list Sys.argv = [Sys.argv.(0); "--clock"] then
+      ["target_clock", target_clock; "health_query_link", health_query_link]
     else if Array.to_list Sys.argv = [Sys.argv.(0); "--records"] then
       ["target_records", target_records; "target_floor", target_floor] else
     ["bundle_join", bundle_join; "bundle_cancel", bundle_cancel; "bundle_expire", bundle_expire;
@@ -2084,7 +2130,7 @@ let () =
       "probe_coalesce", probe_coalesce; "probe_failure", probe_failure;
       "probe_drain", probe_drain; "control_routes", control_routes] @ controls @
     ["target_send_window", target_send_window; "target_parallel", target_parallel;
-      "target_route", target_route; "target_replies", target_replies;
+      "target_clock", target_clock; "target_route", target_route; "target_replies", target_replies;
       "target_changes", target_changes; "target_fresh", target_fresh;
       "target_offline", target_offline; "target_timeout", target_timeout;
       "joined", joined; "cancel_one", cancel_one; "cancel_all", cancel_all;

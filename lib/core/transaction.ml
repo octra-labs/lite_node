@@ -5,7 +5,7 @@ type priority = Low | Normal | High | Express
 
 type op_type =
   | Standard | EncryptOp | DecryptOp | PrivateOp
-  | ContractDeploy | ProgramDeploy | ContractCall | ProgramExec | MultiExec | ContractUpgrade
+  | LegacyDeploy | ProgramDeploy | LegacyCall | ProgramExec | MultiExec | LegacyUpgrade
   | CircleDeploy | CircleProgramUpdate | CircleAssetPut | CircleAssetPutEncrypted
   | CircleSealedSlotPut | CircleSlotPolicyPut
   | CircleStateDescriptorPut
@@ -20,14 +20,31 @@ type op_type =
   | Op01Burn
   | ComputeFund | ComputeReturn | ComputeSettle
 
+let all_ops = [
+  Standard; EncryptOp; DecryptOp; PrivateOp;
+  LegacyDeploy; ProgramDeploy; LegacyCall; ProgramExec; MultiExec; LegacyUpgrade;
+  CircleDeploy; CircleProgramUpdate; CircleAssetPut; CircleAssetPutEncrypted;
+  CircleSealedSlotPut; CircleSlotPolicyPut;
+  CircleStateDescriptorPut;
+  CircleBalanceCellPut; CircleRegisterCellPut;
+  CircleTransportPolicyPut; CircleHfhePolicyPut; CircleKeyPolicyPut;
+  CircleKeyGrant; CircleKeyExtend; CircleKeyRevoke; CircleKeyErase;
+  CircleOutboxOpen; CircleRelayClaim; CircleRelayCancel; CircleIngressCommit;
+  CircleCall;
+  ValidatorSetUpdate; ValidatorReady;
+  ValidatorBond; ValidatorExit; ValidatorWithdraw; ValidatorEvidence;
+  StealthOp; ClaimOp; RecryptOp; KeySwitch;
+  Op01Burn;
+  ComputeFund; ComputeReturn; ComputeSettle]
+
 let op_type_to_string = function
   | Standard -> "standard" | EncryptOp -> "encrypt"
   | DecryptOp -> "decrypt" | PrivateOp -> "private"
-  | ContractDeploy -> "deploy" | ContractCall -> "call"
+  | LegacyDeploy -> "deploy" | LegacyCall -> "call"
   | ProgramDeploy -> "program_deploy"
   | ProgramExec -> "program_exec"
   | MultiExec -> "multi_exec"
-  | ContractUpgrade -> "upgrade"
+  | LegacyUpgrade -> "upgrade"
   | CircleDeploy -> "deploy_circle"
   | CircleProgramUpdate -> "circle_program_update"
   | CircleAssetPut -> "circle_asset_put"
@@ -91,17 +108,17 @@ let bft_circle_noncall op =
 
 type bft_crypto_profile =
   | Crypto_off
-  | Private_v1
+  | Crypto_private
 
 type bft_release_profile =
   | Release_off
-  | Devnet_private_v1
-  | Devnet_full_v1
+  | Devnet_private
+  | Devnet_full
 
 let bft_release_profile_of getenv =
   match getenv "OCTRA_BFT_RELEASE_PROFILE" with
-  | Some "devnet_private_v1" -> Devnet_private_v1
-  | Some "devnet_full_v1" -> Devnet_full_v1
+  | Some "devnet_private_v1" -> Devnet_private
+  | Some "devnet_full_v1" -> Devnet_full
   | Some _
   | None -> Release_off
 
@@ -110,16 +127,16 @@ let bft_release_profile () =
 
 let bft_release_profile_name = function
   | Release_off -> "off"
-  | Devnet_private_v1 -> "devnet_private_v1"
-  | Devnet_full_v1 -> "devnet_full_v1"
+  | Devnet_private -> "devnet_private_v1"
+  | Devnet_full -> "devnet_full_v1"
 
 let bft_crypto_profile_of getenv =
   match bft_release_profile_of getenv with
-  | Devnet_private_v1
-  | Devnet_full_v1 -> Private_v1
+  | Devnet_private
+  | Devnet_full -> Crypto_private
   | Release_off ->
     match getenv "OCTRA_BFT_CRYPTO_PROFILE" with
-    | Some "private_v1" -> Private_v1
+    | Some "private_v1" -> Crypto_private
     | Some _
     | None -> Crypto_off
 
@@ -128,7 +145,9 @@ let bft_crypto_profile () =
 
 let bft_crypto_profile_name = function
   | Crypto_off -> "off"
-  | Private_v1 -> "private_v1"
+  | Crypto_private -> "private_v1"
+
+let balance_op = function EncryptOp | DecryptOp -> true | _ -> false
 
 let bft_crypto_op = function
   | EncryptOp
@@ -139,7 +158,7 @@ let bft_crypto_op = function
   | _ -> false
 
 let bft_crypto_active () =
-  bft_crypto_profile () = Private_v1
+  bft_crypto_profile () = Crypto_private
 
 let bft_experimental_can_admit = function
   | op when bft_circle_noncall op -> true
@@ -156,18 +175,18 @@ let bft_allow_token_matches token op =
 
 let bft_lab_op_allowed op =
   match bft_release_profile () with
-  | Devnet_private_v1 -> bft_crypto_op op
-  | Devnet_full_v1 ->
+  | Devnet_private -> bft_crypto_op op
+  | Devnet_full ->
     bft_crypto_op op
     || bft_circle_noncall op
     || begin
       match op with
-      | ContractDeploy
+      | LegacyDeploy
       | ProgramDeploy
-      | ContractCall
+      | LegacyCall
       | ProgramExec
       | MultiExec
-      | ContractUpgrade
+      | LegacyUpgrade
       | ComputeFund
       | ComputeReturn
       | ComputeSettle
@@ -189,14 +208,17 @@ let bft_admits_op = function
   | Standard -> true
   | op -> bft_lab_op_allowed op
 
-let bft_consensus_admits_op = function
+let bft_base_op = function
+  | Standard
   | ValidatorSetUpdate
   | ValidatorReady
   | ValidatorBond
   | ValidatorExit
-  | ValidatorWithdraw -> true
+  | ValidatorWithdraw
   | ValidatorEvidence -> true
-  | op -> bft_admits_op op
+  | _ -> false
+
+let bft_consensus_admits_op op = bft_base_op op || bft_lab_op_allowed op
 
 let bft_reject_reason op =
   Printf.sprintf
@@ -206,12 +228,12 @@ let bft_reject_reason op =
 let op_type_of_string = function
   | "standard" -> Ok Standard
   | "encrypt" -> Ok EncryptOp | "decrypt" -> Ok DecryptOp
-  | "private" -> Ok PrivateOp | "deploy" -> Ok ContractDeploy
+  | "private" -> Ok PrivateOp | "deploy" -> Ok LegacyDeploy
   | "program_deploy" -> Ok ProgramDeploy
-  | "call" -> Ok ContractCall
+  | "call" -> Ok LegacyCall
   | "program_exec" -> Ok ProgramExec
   | "multi_exec" -> Ok MultiExec
-  | "upgrade" -> Ok ContractUpgrade
+  | "upgrade" -> Ok LegacyUpgrade
   | "deploy_circle" -> Ok CircleDeploy
   | "circle_program_update" -> Ok CircleProgramUpdate
   | "circle_asset_put" -> Ok CircleAssetPut
@@ -248,12 +270,12 @@ let op_type_of_string = function
   | "compute_settle" -> Ok ComputeSettle
   | value -> Error ("unsupported op_type: " ^ value)
 
-type t = {
+type 'price body = {
   from : string;
   to_ : string;
   amount : Z.t;
   nonce : int;
-  ou : Z.t;
+  ou : 'price;
   timestamp : float;
   signature : string;
   public_key : string option;
@@ -262,25 +284,43 @@ type t = {
   encrypted_data : string option;
 }
 
+type t = Z.t body
+type limits = {max_fee : Z.t; vm_budget : Z.t}
+type fee_order = limits body
+type request = Exact of t | Budgeted of fee_order
+
+let renews_wallet tx = tx.op_type = KeySwitch && tx.message = Some "wallet_renewal"
+
+let enters_wallet tx = tx.op_type = KeySwitch && tx.message = Some "wallet_entry"
+
 let compare_by_ou a b = Z.compare b.ou a.ou
 
 let opt_field k = function None -> [] | Some v -> [k, `String v]
 
-let to_yojson tx =
-  `Assoc ([
+let money_fields price tx = [
     "from", `String tx.from;
     "to_", `String tx.to_;
     "amount", `String (Z.to_string tx.amount);
     "nonce", `Int tx.nonce;
-    "ou", `String (Z.to_string tx.ou);
-    "timestamp", `Float tx.timestamp;
-    "signature", `String tx.signature;
+  ] @ price tx.ou @ ["timestamp", `Float tx.timestamp]
+
+let exact_fields fee = ["ou", `String (Z.to_string fee)]
+let limit_fields limits = ["max_fee", `String (Z.to_string limits.max_fee); "vm_budget", `String (Z.to_string limits.vm_budget)]
+
+let wire price tx =
+  `Assoc (money_fields price tx @ ["signature", `String tx.signature;
     "op_type", `String (op_type_to_string tx.op_type);
   ] @ opt_field "public_key" tx.public_key
     @ opt_field "message" tx.message
     @ opt_field "encrypted_data" tx.encrypted_data)
 
-let of_yojson = function
+let to_yojson tx = wire exact_fields tx
+
+let request_wire = function Exact tx -> to_yojson tx | Budgeted tx -> wire limit_fields tx
+
+let request_bytes tx = Yojson.Safe.to_string (request_wire tx)
+
+let read_body price = function
   | `Assoc f ->
     let str k = match List.assoc_opt k f with
       | Some (`String s) -> Ok s | _ -> Error k in
@@ -292,7 +332,8 @@ let of_yojson = function
           let v = Z.of_string s in
           if Z.sign v < 0 then Error (k ^ ":negative")
           else Ok v
-         with _ -> Error (k ^ ":parse"))
+         with Out_of_memory -> raise Out_of_memory
+         | _ -> Error (k ^ ":parse"))
       | Some (`Int n) ->
         if n < 0 then Error (k ^ ":negative")
         else Ok (Z.of_int n)
@@ -305,10 +346,11 @@ let of_yojson = function
     let op = match List.assoc_opt "op_type" f with
       | Some (`String s) -> op_type_of_string s | _ -> Ok Standard in
     (match str "from", str "to_", z "amount", int "nonce",
-           z "ou", fl "timestamp", str "signature", op with
+           price z, fl "timestamp", str "signature", op with
     | Ok from, Ok to_, Ok amount, Ok nonce,
       Ok ou, Ok timestamp, Ok signature, Ok op_type ->
-      Ok { from; to_; amount; nonce; ou; timestamp; signature;
+      if not (Float.is_finite timestamp) then Error "transaction time is not finite"
+      else Ok { from; to_; amount; nonce; ou; timestamp; signature;
            public_key = opt "public_key";
            message = opt "message";
            op_type;
@@ -316,28 +358,43 @@ let of_yojson = function
     | _ -> Error "Malformed JSON: missing or invalid fields")
   | _ -> Error "Expected JSON object"
 
+let of_yojson json = read_body (fun z -> z "ou") json
+
 let network_number_chars = 1_024
 
-let of_network_yojson json =
+let read_numbers names read json =
   let oversized = match json with
     | `Assoc fields -> List.find_opt (fun (name, value) ->
-        (name = "amount" || name = "ou") && match value with
+        List.mem name names && match value with
         | `String raw | `Intlit raw -> String.length raw > network_number_chars
         | _ -> false) fields
     | _ -> None in
   match oversized with
   | Some (name, _) -> Error (name ^ " exceeds network numeric character limit")
-  | None -> of_yojson json
+  | None -> read json
 
-let serialize_for_signing tx =
-  let base = [
-    "from", `String tx.from; "to_", `String tx.to_;
-    "amount", `String (Z.to_string tx.amount);
-    "nonce", `Int tx.nonce;
-    "ou", `String (Z.to_string tx.ou);
-    "timestamp", `Float tx.timestamp;
-    "op_type", `String (op_type_to_string tx.op_type);
-  ] in
+let of_network_yojson = function
+  | `Assoc fields when List.mem_assoc "max_fee" fields || List.mem_assoc "vm_budget" fields ->
+    Error "fee limits require a separate transaction format"
+  | json -> read_numbers ["amount"; "ou"] of_yojson json
+
+let read_limits json =
+  let ( let* ) = Result.bind in
+  let price z =
+    let* max_fee = z "max_fee" in
+    let* vm_budget = z "vm_budget" in
+    Ok {max_fee; vm_budget} in
+  let* order = read_numbers ["amount"; "max_fee"; "vm_budget"] (read_body price) json in
+  let canon = match json with
+    | `Assoc fields -> `Assoc (List.map (function
+      | "timestamp", `Int n when Z.equal (Z.of_int n) (Z.of_float order.timestamp) -> "timestamp", `Float order.timestamp
+      | item -> item) fields)
+    | value -> value in
+  if Yojson.Safe.equal canon (wire limit_fields order)
+  then Ok order else Error "fee order fields differ"
+
+let signing_body price tx =
+  let base = money_fields price tx @ ["op_type", `String (op_type_to_string tx.op_type)] in
   let fields = match tx.encrypted_data with
     | Some ed -> base @ ["encrypted_data", `String ed]
     | None -> base
@@ -347,6 +404,8 @@ let serialize_for_signing tx =
     | None -> fields
   in
   `Assoc fields |> Yojson.Safe.to_string
+
+let serialize_for_signing tx = signing_body exact_fields tx
 
 let sign_with_privkey tx priv_b64 =
   match Mirage_crypto_ec.Ed25519.priv_of_octets (Base64.decode_exn priv_b64) with
@@ -408,13 +467,17 @@ let program_deploy_min_ou_from_wire_len encoded_size =
   Z.of_int
     (200_000 + ((((max 0 encoded_size) + 1_023) / 1_024) * 1_000))
 
+let call_minimum = Z.of_int 1_000
+
+let source_minimum = Z.of_int 200_000
+
 let ou_cost tx = match tx.op_type with
   | EncryptOp | DecryptOp -> Z.of_int 3_000
   | PrivateOp | StealthOp ->
     stealth_min_ou_of Sys.getenv_opt
   | ClaimOp -> Z.of_int 3_000
   | RecryptOp -> Z.of_int 5_000
-  | ContractDeploy -> Z.of_int 200_000
+  | LegacyDeploy -> Z.of_int 200_000
   | ProgramDeploy ->
     let encoded_size =
       match tx.encrypted_data with
@@ -422,7 +485,7 @@ let ou_cost tx = match tx.op_type with
       | None -> 0
     in
     program_deploy_min_ou_from_wire_len encoded_size
-  | ContractCall | ProgramExec -> Z.of_int 1_000
+  | LegacyCall | ProgramExec -> call_minimum
   | MultiExec ->
     let base = 1_000 in
     let per_call = 1_000 in
@@ -441,7 +504,7 @@ let ou_cost tx = match tx.op_type with
       | None -> 1
     in
     Z.of_int (base + (per_call * max 1 count))
-  | ContractUpgrade -> Z.of_int 200_000
+  | LegacyUpgrade -> Z.of_int 200_000
   | CircleDeploy -> Z.of_int 200_000
   | CircleProgramUpdate -> Z.of_int 200_000
   | CircleAssetPut -> circle_asset_min_ou tx.encrypted_data
@@ -505,22 +568,20 @@ let compare_by_priority a b =
 
 let opt_json = function None -> `Null | Some v -> `String v
 
-let hash tx =
-  `Assoc [
-    "from", `String tx.from;
-    "to_", `String tx.to_;
-    "amount", `String (Z.to_string tx.amount);
-    "nonce", `Int tx.nonce;
-    "ou", `String (Z.to_string tx.ou);
-    "timestamp", `Float tx.timestamp;
+let body_hash price tx =
+  `Assoc (money_fields price tx @ [
     "signature", `String tx.signature;
     "op_type", `String (op_type_to_string tx.op_type);
     "public_key", opt_json tx.public_key;
     "message", opt_json tx.message;
     "encrypted_data", opt_json tx.encrypted_data;
-  ] |> Yojson.Safe.to_string
+  ]) |> Yojson.Safe.to_string
   |> Digestif.SHA256.digest_string
   |> Digestif.SHA256.to_hex
+
+let hash tx = body_hash exact_fields tx
+
+let request_id = function Exact tx -> hash tx | Budgeted tx -> body_hash limit_fields tx
 
 let compare_consensus a b =
   let sender = String.compare a.from b.from in
@@ -532,6 +593,12 @@ let compare_consensus a b =
 
 let consensus_order txs =
   List.sort compare_consensus txs
+
+let request_position = function Exact tx -> tx.from, tx.nonce | Budgeted tx -> tx.from, tx.nonce
+
+let request_order items = List.sort (fun a b ->
+  let pos = compare (request_position a) (request_position b) in
+  if pos <> 0 then pos else String.compare (request_id a) (request_id b)) items
 
 let parse_raw_json s =
   match Yojson.Safe.from_string s |> of_yojson with

@@ -21,9 +21,9 @@ type deps = {
 type tx_deps = {
   gate : unit -> Private_gate.reject option;
   needs_legacy_audit : Transaction.t -> bool;
-  legacy_replay : string -> Octra_core.Pvac_legacy_public_replay.decision;
+  legacy_replay : Private_ledger.history_lookup;
   apply_tx :
-    ?legacy_public_replay:Octra_core.Pvac_legacy_public_replay.decision ->
+    ?history:Private_ledger.history_lookup ->
     Transaction.t ->
     Private_ledger.key_switch_outcome Lwt.t;
   reject_gate : Private_gate.reject -> unit Lwt.t;
@@ -39,9 +39,9 @@ type tx_deps = {
 type live_tx_args = {
   gate : unit -> Private_gate.reject option;
   needs_legacy_audit : Transaction.t -> bool;
-  legacy_replay : string -> Octra_core.Pvac_legacy_public_replay.decision;
+  legacy_replay : Private_ledger.history_lookup;
   apply_tx :
-    ?legacy_public_replay:Octra_core.Pvac_legacy_public_replay.decision ->
+    ?history:Private_ledger.history_lookup ->
     Transaction.t ->
     Private_ledger.key_switch_outcome Lwt.t;
   reject_gate : Private_gate.reject -> unit Lwt.t;
@@ -60,7 +60,7 @@ type live_ledger_tx_args = {
   math : bool;
   keyed : bool;
   cipher_mode : Octra_core.Rule_graph.mode;
-  legacy_replay : string -> Octra_core.Pvac_legacy_public_replay.decision;
+  legacy_replay : Private_ledger.history_lookup;
   gate : unit -> Private_gate.reject option;
   reject_gate : Private_gate.reject -> unit Lwt.t;
   record_rejected : Transaction.t -> string -> string -> unit;
@@ -102,7 +102,7 @@ let run (deps : deps) =
 
 let legacy_replay (deps : tx_deps) (tx : Transaction.t) =
   if deps.needs_legacy_audit tx then
-    Some (deps.legacy_replay tx.from)
+    Some deps.legacy_replay
   else
     None
 
@@ -114,7 +114,7 @@ let run_tx (deps : tx_deps) tx =
       | None ->
         deps.apply_tx tx
       | Some replay ->
-        deps.apply_tx ~legacy_public_replay:replay tx);
+        deps.apply_tx ~history:replay tx);
     reject_gate = deps.reject_gate;
     reject_key_switch = deps.reject_key_switch;
     log_applied = deps.log_applied;
@@ -158,11 +158,11 @@ let run_live_ledger_tx args tx =
           ~cipher_mode:args.cipher_mode
           ~field_policy:args.field_policy;
       legacy_replay = args.legacy_replay;
-      apply_tx = (fun ?legacy_public_replay tx ->
+      apply_tx = (fun ?history tx ->
         Private_ledger.apply_key_switch ~registered:args.registered ~keyed:args.keyed ~math:args.math ~cipher_mode:args.cipher_mode
           ~field_policy:args.field_policy
           ~strict:args.strict
-          ?legacy_public_replay
+          ?history
           args.ledger
           tx);
       reject_gate = args.reject_gate;

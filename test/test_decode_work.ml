@@ -2,7 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 open Octra_vm
-open Contract_vm
+open Program_vm
 
 let require condition reason = if not condition then failwith reason
 

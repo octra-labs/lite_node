@@ -269,6 +269,89 @@ Proof.
   split; lia.
 Qed.
 
+Lemma exact_cost minimum maximum fee :
+  cost minimum maximum fee = Z.max floor fee.
+Proof.
+  unfold cost, allowance. destruct ((minimum <=? fee) && (fee <=? maximum)); lia.
+Qed.
+
+Fixpoint fits left fees : bool :=
+  match fees with
+  | [] => true
+  | fee :: rest =>
+    let next := left - Z.max floor fee in
+    (0 <=? next) && fits next rest
+  end.
+
+Example two_calls : fits 20000000 [700000; 19000000] = true /\
+  fits 20000000 [700000; 19000001] = false.
+Proof. split; reflexivity. Qed.
+
+Theorem fits_total fees minimum maximum left :
+  0 <= left -> (fits left fees = true <-> total minimum maximum fees <= left).
+Proof.
+  revert left. induction fees as [|fee rest step]; intros left initial.
+  - change (true = true <-> 0 <= left). intuition.
+  - change ((0 <=? left - Z.max floor fee) && fits (left - Z.max floor fee) rest = true
+      <-> cost minimum maximum fee + total minimum maximum rest <= left).
+    rewrite exact_cost. destruct (0 <=? left - Z.max floor fee) eqn:room.
+    + apply Z.leb_le in room. simpl. rewrite step by exact room. lia.
+    + apply Z.leb_gt in room. simpl. pose proof (total_positive rest minimum maximum).
+      split; [discriminate | lia].
+Qed.
+
+Theorem call_count fees minimum maximum :
+  floor * Z.of_nat (length fees) <= total minimum maximum fees.
+Proof.
+  induction fees as [|fee rest step].
+  - change (floor * 0 <= 0). lia.
+  - change (floor * Z.of_nat (S (length rest)) <= cost minimum maximum fee + total minimum maximum rest).
+    rewrite Nat2Z.inj_succ, exact_cost. unfold floor in *. lia.
+Qed.
+
+Theorem replay_fits (rows : list (Z * bool)) left :
+  0 <= left -> fits left (map fst rows) = true ->
+  fits left (map fst (filter snd rows)) = true.
+Proof.
+  intros room all. apply (fits_total _ 0 0 _ room) in all.
+  apply (fits_total _ 0 0 _ room). eapply Z.le_trans; [|exact all].
+  clear all. induction rows as [|[fee paid] rest step].
+  - apply Z.le_refl.
+  - destruct paid; cbn [filter snd map fst].
+    + change (cost 0 0 fee + total 0 0 (map fst (filter snd rest)) <= cost 0 0 fee + total 0 0 (map fst rest)). lia.
+    + change (total 0 0 (map fst (filter snd rest)) <= cost 0 0 fee + total 0 0 (map fst rest)).
+      pose proof (cost_covers 0 0 fee) as [_ [_ nonnegative]]. lia.
+Qed.
+
+Example replay_alone_is_insufficient :
+  let rows := [(700000, true); (19000001, false)] in
+  fits 20000000 (map fst (filter snd rows)) = true /\ fits 20000000 (map fst rows) = false.
+Proof. split; reflexivity. Qed.
+
+Theorem peak_room fees peak left :
+  0 <= left -> Forall (fun fee => fee <= peak) fees ->
+  Z.of_nat (length fees) * Z.max floor peak <= left -> fits left fees = true.
+Proof.
+  intros room prices seats. apply (fits_total fees 0 0 left room).
+  eapply Z.le_trans; [|exact seats]. clear room seats.
+  induction prices as [|fee rest price prices step].
+  - reflexivity.
+  - change (cost 0 0 fee + total 0 0 rest <= Z.of_nat (S (length rest)) * Z.max floor peak).
+    rewrite Nat2Z.inj_succ, Z.mul_succ_l, exact_cost.
+    assert (Z.max floor fee <= Z.max floor peak) by lia. lia.
+Qed.
+
+Theorem peak_exact n peak left :
+  0 <= left -> (fits left (repeat peak n) = true <-> Z.of_nat n * Z.max floor peak <= left).
+Proof.
+  intro room. rewrite (fits_total _ 0 0 _ room).
+  assert (total 0 0 (repeat peak n) = Z.of_nat n * Z.max floor peak) as exact.
+  { induction n as [|n step]; [reflexivity|].
+    change (cost 0 0 peak + total 0 0 (repeat peak n) = Z.of_nat (S n) * Z.max floor peak).
+    rewrite Nat2Z.inj_succ, Z.mul_succ_l, exact_cost, step. lia. }
+  now rewrite exact.
+Qed.
+
 Example exact_capacity :
   admit (-4611686018427387904) 4611686018427387903 0 10000000
     (repeat 10000 10) = Some 10000000.
@@ -281,6 +364,11 @@ Proof. reflexivity. Qed.
 
 End Vm.
 
+Print Assumptions Vm.fits_total.
+Print Assumptions Vm.replay_fits.
+Print Assumptions Vm.peak_room.
+Print Assumptions Vm.peak_exact.
+Print Assumptions Vm.call_count.
 Print Assumptions Vm.admit_exact.
 Print Assumptions Vm.admit_capacity.
 Print Assumptions Vm.work_capacity.

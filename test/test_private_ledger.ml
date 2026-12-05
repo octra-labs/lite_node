@@ -24,10 +24,10 @@ let run_responsive name task =
   ok name (delay < 0.5);
   result
 
-let tx ?encrypted_data ?(op=T.EncryptOp) ?(amount=Z.of_int 1) ?(ou=Z.of_int 3_000) () =
+let tx ?(sender = "octFrom") ?encrypted_data ?(op = T.EncryptOp) ?(amount = Z.of_int 1) ?(ou = Z.of_int 3_000) () =
   T.{
-    from = "octFrom";
-    to_ = "octFrom";
+    from = sender;
+    to_ = sender;
     amount;
     nonce = 1;
     ou;
@@ -70,13 +70,13 @@ let hex_string raw =
   String.iter (fun c -> Buffer.add_string buf (Printf.sprintf "%02x" (Char.code c))) raw;
   Buffer.contents buf
 
-let payload pk sk amount seed_ch =
+let payload ?(keyed = false) ?(math = false) pk sk amount seed_ch =
   let amount_i64 = Z.to_int64 amount in
   let blind = seed seed_ch in
   let ct = Pvac_ffi.enc_value_seeded pk sk amount_i64 (seed (Char.chr (Char.code seed_ch + 1))) in
   let cipher = FB.encode_cipher ct in
   let commitment = b64 (Pvac_ffi.pedersen_commit_amount amount_i64 blind) in
-  let proof = FB.encode_zero_proof (Pvac_ffi.make_zero_proof_bound ~keyed:false pk sk ct amount_i64 blind) in
+  let proof = FB.encode_zero_proof (Pvac_ffi.make_zero_proof_bound ~keyed ~math pk sk ct amount_i64 blind) in
   cipher, commitment, proof, b64 blind
 
 let payload_json ?range_proof_balance (cipher, amount_commitment, zero_proof, blinding) =
@@ -189,6 +189,7 @@ let test_private_version_wrong_type () =
         match field_policy with
         | P.First_field -> "first"
         | P.Unique_fields -> "unique"
+        | P.Public_debit_fields -> "public_debit"
       in
       P.stealth_plan ~registered:false
         ~field_policy
@@ -502,6 +503,18 @@ let test_key_cache () =
   ok "changed key differs" (not (current first));
   ok "short key alias differs"
     (not (current { first with old_key_hash = changed_key.old_key_hash }));
+  let superseded = {first with old_key_hash = changed_key.old_key_hash} in
+  List.iter (fun registered ->
+    let before = Octra_core.Ledger.find_opt state operation.from in
+    let refused = Lwt_main.run (P.apply_key_switch_plan ~registered ~fee:operation.ou state operation superseded) in
+    ok "changed source key refused before debit"
+      (match refused with
+       | P.Key_switch_rejected r -> not r.consume_nonce && r.failure.reason = "source key changed during key switch verification"
+       | P.Key_switch_applied _ -> false);
+    ok "changed source key refusal kept account and binding"
+      (Octra_core.Ledger.find_opt state operation.from = before
+       && Lwt_main.run (Octra_core.Ledger.get_pvac_key_hash state operation.from)
+          = Some (Octra_core.Pvac_registry.full_key_hash changed_blob))) [false; true];
   ok "new prepared key matches" (current changed_key);
   ok "batch key change checked" (restored != changed_key);
   ok "batch key plan follows source"
@@ -527,7 +540,7 @@ let test_key_cache () =
         (P.bind_key_switch_artifact ~registered:false ~keyed:false ~field_policy:P.Unique_fields
            ~strict:true state operation artifact)
     with
-    | P.Key_switch_bound (P.Prepared_key_switch value) -> value
+    | P.Key_switch_prepared (P.Prepared_key_switch value) -> value
     | _ -> fail "local plan not retained"
   in
   ok "binding preserves cache" (rolled == plan (check operation));
@@ -594,7 +607,7 @@ let test_apply_decrypt () =
   in
   let next_ct = Pvac_ffi.ct_sub pk current_ct delta_ct in
   let next_range =
-    FB.encode_bound_range_proof
+    FB.encode_keyed_range_proof
       (Pvac_ffi.make_zero_proof_bound_range ~keyed:false pk sk next_ct 15L (seed '\014'))
   in
   ignore (Octra_core.Ledger.update_enc_balance ledger "octFrom" (FB.encode_cipher current_ct));
@@ -749,6 +762,108 @@ let test_key_switch_locked () =
     ignore pk
   | P.Key_switch_applied _ -> fail "key switch with encrypted balance accepted"
 
+let check_prior_payments state sender (deposit, withdrawal) =
+  let field_policy = P.Unique_fields in
+  let check op name data apply =
+    let operation = tx ~sender ~op ?encrypted_data:data ~ou:Z.one ~amount:Z.one () in
+    match Lwt_main.run (apply state operation) with
+    | Error e -> ok (name ^ " refusal")
+      (e.P.tag = "bad_zero_proof" && e.reason = name ^ ": no pvac pubkey registered")
+    | Ok _ -> fail (name ^ " changed prior cipher") in
+  check T.EncryptOp "encrypt" deposit (P.apply_encrypt ~registered:true ~keyed:true ~math:true ~field_policy ~strict:true
+    ~result_policy:Octra_core.Private_result_policy.Recoverable);
+  check T.DecryptOp "decrypt" withdrawal (P.apply_decrypt ~registered:true ~keyed:true ~math:true ~field_policy ~strict:true
+    ~result_policy:Octra_core.Private_result_policy.Recoverable)
+
+let check_prior_routes state sender (deposit, withdrawal) free =
+  let module A = Octra_core.Private_transition in
+  let module E = Octra_core.Epoch_exec in
+  let module G = Octra_core.Rule_graph in
+  let env = E.{chain_id = "prior-cipher"; epoch_id = 1; proposer_addr = "octFrom"; validator_addrs = [];
+    validator_pubkeys = []; prev_state_root = String.make 64 '0'; epoch_ts = 1.;
+    ready_state_root_at = None; ready_max_lag = 0} in
+  let backend = E.make_live_backend ~math:true state.Octra_core.Ledger.store state in
+  let route = A.create ~rules:None ~registered:true ~preverify:None ~ledger:state ~epoch_id:env.epoch_id
+    ~owner_migration_mode:G.Prior ~cipher_mode:G.Prior ~proof_mode:G.Active ~keyed:true ~math:true
+    ~field_policy:P.Unique_fields ~result_policy:Octra_core.Private_result_policy.Recoverable
+    ~limits:{max_fhe = 1; max_stealth = 1}
+    ~legacy_replay:(fun ~epoch:_ ~address:_ ~cipher:_ -> fail "unexpected history read") in
+  let key = Octra_core.Wallet_material.absent in
+  List.iter (fun (op, data, refusal) ->
+    let operation = tx ~sender ~op ?encrypted_data:data ~ou:Z.one () in
+    let operation = if op = T.StealthOp then {operation with to_ = "stealth"; amount = Z.zero} else operation in
+    ok (T.op_type_to_string op ^ " source refusal")
+      (Lwt_main.run (A.process route ~backend ~env operation) = Error refusal))
+    [T.EncryptOp, deposit, key; T.DecryptOp, withdrawal, key; T.StealthOp, None, key;
+     T.ClaimOp, claim_json free, key; T.PrivateOp, None, ("private_disabled", "legacy private operation is disabled");
+     T.RecryptOp, None, ("recrypt_disabled", "recrypt transaction profile is not released")]
+
+let test_prior_cipher () =
+  let module L = Octra_core.Ledger in
+  let module S = Octra_core.Store_irmin in
+  let run = Lwt_main.run in
+  let state = ledger "prior_cipher" in
+  let addr = "oct" ^ String.make 44 '1' in
+  let next, secret = Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (seed '\021') in
+  let key = Bytes.to_string (Pvac_ffi.serialize_pubkey next) in
+  let old, reader = Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (seed '\024') in
+  let get = function Ok x -> x | Error reason -> fail reason in
+  let original = Pvac_ffi.enc_value_seeded old reader 7L (seed '\025') in
+  let stored = FB.encode_cipher original in
+  let fields = payload ~keyed:true ~math:true old reader Z.one '\026' in
+  let delta, _, _, _ = fields in
+  let rest = Pvac_ffi.ct_sub old original (get (FB.decode_cipher delta)) in
+  let range = Pvac_ffi.make_zero_proof_bound_range ~keyed:true ~math:true old reader rest 6L (seed '\028')
+    |> FB.encode_keyed_range_proof in
+  let payment = payload_json fields, payload_json ~range_proof_balance:range fields in
+  get (L.add_account state addr (Z.of_int 100));
+  get (L.update_enc_balance state addr stored);
+  run (L.flush_dirty_lwt state);
+  let free = claim_output state (Z.of_int 7) "" "" in
+  let spent = claim_output state (Z.of_int 2) "" "" in
+  get (run (L.mark_stealth_claimed state spent "claim"));
+  let output store id = run (S.get_stealth_output_by_id store id) |> Option.get in
+  let outputs store = output store free, output store spent in
+  let ready, used = outputs state.store in
+  ok "prior output states" (free <> spent && ready.claimed = 0 && used.claimed = 1);
+  let before = L.find state addr in
+  let plan = P.{old_key_hash = "none"; old_pubkey = None; new_key_hash = Octra_core.Pvac_registry.key_hash key;
+    new_pubkey = key; new_cipher = None; source_cipher = stored} in
+  let operation = tx ~sender:addr ~op:T.KeySwitch ~ou:Z.one ~amount:Z.zero () in
+  let replacement = FB.encode_cipher (Pvac_ffi.enc_value_seeded next secret 7L (seed '\023')) in
+  let refuse state registered new_cipher =
+    match run (P.apply_key_switch_plan ~registered ~fee:operation.T.ou state operation {plan with new_cipher}) with
+    | P.Key_switch_rejected r ->
+      ok "prior cipher refusal" (not r.consume_nonce && r.failure.tag = "key_switch_rejected"
+        && r.failure.reason = "encrypted balance has no registered source key")
+    | P.Key_switch_applied _ -> fail "prior cipher key changed" in
+  let check root state =
+    List.iter (fun registered -> List.iter (refuse state registered) [None; Some replacement]) [false; true];
+    check_prior_payments state addr payment;
+    check_prior_routes state addr payment free;
+    ok "prior account changed before flush" (L.find state addr = before);
+    run (L.flush_dirty_lwt state);
+    ok "prior account changed on disk" (run (S.get_account state.store addr) = Some before
+      && run (S.get_pvac_hash state.store addr) = None && outputs state.store = (ready, used)
+      && run (S.state_hash state.store) = root) in
+  check (run (S.state_hash state.store)) state;
+  let public = Bytes.to_string (Pvac_ffi.serialize_pubkey old) in
+  let digest = S.pvac_hash public in
+  run (S.store_opening_key state.store ~address:addr ~digest public);
+  ok "stored Program cannot read published key" (run (S.program_pubkey state.store addr) = Some public);
+  let root = run (S.state_hash state.store) in
+  check root state;
+  let path = state.store.store_path in
+  let target = path ^ "_snapshot" in
+  let expected_commit = run (S.get_commit_hash state.store) |> Option.get in
+  ignore (get (run (S.create_compact_store state.store ~expected_commit ~target)));
+  run (S.close state.store);
+  List.iter (fun dir ->
+    let store = run (S.open_store dir) in
+    Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
+      ok "prior commit after open" (run (S.get_commit_hash store) = Some expected_commit);
+      check root (L.create store))) [path; target]
+
 let test_apply_key_switch_success () =
   let ledger = ledger "key_switch_success" in
   let pk, _ = pvac ledger (Z.of_int 100) in
@@ -804,10 +919,14 @@ let test_json_tree () =
         [P.First_field; P.Unique_fields])
 
 let () =
-  test_json_tree ();
-  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--json" then
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--prior-cipher" then begin
+    test_prior_cipher ();
+    print_endline "status = pass test = prior_cipher"
+  end else if Array.length Sys.argv = 2 && Sys.argv.(1) = "--json" then begin
+    test_json_tree ();
     print_endline "status = pass test = private_json"
-  else begin
+  end else begin
+  test_json_tree ();
   test_encrypt_missing ();
   test_key_memory ();
   test_decrypt_invalid_amount ();
@@ -828,6 +947,7 @@ let () =
   test_key_switch_debit ();
   test_key_switch_payload ();
   test_key_switch_locked ();
+  test_prior_cipher ();
   test_apply_key_switch_success ();
   print_endline "status = pass test = private_ledger"
   end

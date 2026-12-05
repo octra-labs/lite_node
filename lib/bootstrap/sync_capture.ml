@@ -11,6 +11,9 @@ module Epochlog = Octra_core.Epochlog
 
 open Lwt.Infix
 
+type opening = Octra_core.Rule_graph.t * Octra_core.Rule_graph.activation * Sync_anchor.t *
+  (int64 -> (Octra_consensus.C_types.parent_commit, string) result)
+
 type source = {
   data_dir : string;
   head : Head.t;
@@ -134,12 +137,11 @@ let copy_pvac source target hashes =
     if file_hash target_path <> hash then
       failwith "state sync PVAC blob hash mismatch") hashes
 
-let copy_migration_state source target =
-  let source_path = Filename.concat source.data_dir Migration.state_relative_path in
-  if Sys.file_exists source_path then
-    copy_whole
-      source_path
-      (Filename.concat target Migration.state_relative_path)
+let write_records migration source target =
+  Option.iter (fun (chain_id, expected_root) ->
+    match Migration.read_state ~chain_id ~expected_root ~data_dir:source.data_dir with
+    | Error reason -> failwith reason
+    | Ok (_, body) -> write_file (Migration.state_path target) body) migration
 
 let snapshot_shape root =
   State_sync.list_files root
@@ -160,7 +162,7 @@ let format ~chain_id ~epoch =
   | Octra_core.Rule_graph.Active -> Image.Shared
   | Octra_core.Rule_graph.Prior -> Image.Flat
 
-let stage_owned ?(format = Image.Flat) archive source ~target =
+let stage_owned ?opening ?migration ?(format = Image.Flat) archive source ~target =
   match Sync_archive.owns archive target, point source.head with
   | false, _ -> Lwt.return_error "state sync target differs from archive"
   | true, (Error _ as error) -> Lwt.return error
@@ -178,7 +180,10 @@ let stage_owned ?(format = Image.Flat) archive source ~target =
               Lwt_preemptive.detach (fun () ->
                 mkdir_p (Filename.dirname target);
                 Unix.mkdir stage 0o750;
-                Sync_archive.mark_stage archive (Filename.basename target)) ()
+                Sync_archive.mark_stage archive (Filename.basename target);
+                Option.iter (fun (rules, plan, anchor, read) ->
+                  match Roots.write_opening ~rules ~plan ~anchor ~values:source.roots ~read stage with
+                  | Ok () -> () | Error reason -> failwith reason) opening) ()
               >>= fun () ->
               Image.write
                 ~format
@@ -192,7 +197,7 @@ let stage_owned ?(format = Image.Flat) archive source ~target =
               | Ok image ->
                   Lwt_preemptive.detach (fun () ->
                     copy_pvac source stage image.pvac_hashes;
-                    copy_migration_state source stage;
+                    write_records migration source stage;
                     write_file
                       (Filename.concat stage "HEAD.json")
                       (Head.to_json reference);
@@ -220,10 +225,10 @@ let stage_owned ?(format = Image.Flat) archive source ~target =
                 () >>= fun () ->
               Lwt.return_error reason)
 
-let build_owned ?format archive source ~target =
+let build_owned ?opening ?migration ?format archive source ~target =
   Lwt.catch
     (fun () ->
-      stage_owned ?format archive source ~target >>= function
+      stage_owned ?opening ?migration ?format archive source ~target >>= function
       | Error _ as error -> Lwt.return error
       | Ok report ->
           Lwt_preemptive.detach (fun () ->
@@ -233,6 +238,6 @@ let build_owned ?format archive source ~target =
       Lwt_preemptive.detach (fun () -> remove_stage archive target) () >>= fun () ->
       Lwt.return_error (Printexc.to_string exn))
 
-let build ?format source ~target =
+let build ?opening ?migration ?format source ~target =
   Sync_archive.run_lwt (Filename.dirname target)
-    (fun archive -> build_owned ?format archive source ~target)
+    (fun archive -> build_owned ?opening ?migration ?format archive source ~target)

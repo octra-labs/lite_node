@@ -30,6 +30,9 @@ let capability_effects = function
   | Program_type_flow.Transfer -> ["transfer"]
   | Program_type_flow.Deploy -> ["deploy"]
   | Program_type_flow.Fhe -> ["fhe"]
+  | Program_type_flow.Emit -> ["emit"]
+  | Program_type_flow.Journal -> ["journal"]
+  | Program_type_flow.Stored_call -> ["storage_read";"storage_write";"emit";"call";"transfer";"deploy";"journal";"fhe"]
 
 let nodes code (facts : Program_type_flow.facts) =
   let targets =

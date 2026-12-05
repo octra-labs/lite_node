@@ -41,7 +41,8 @@ val ct_square_seeded : ?math:bool -> pubkey -> cipher -> bytes -> cipher
 val ct_recrypt_seeded : pubkey -> evalkey -> cipher -> bytes -> cipher
 
 val commit_ct : pubkey -> cipher -> bytes
-val cipher_has_key_bound_material : cipher -> bool
+val cipher_has_key_linked_material : cipher -> bool
+val historical_source_shape : cipher -> bool
 val cipher_base_layers : cipher -> int
 val cipher_shape : cipher -> cipher_shape
 val cipher_matches_key : pubkey -> cipher -> bool
@@ -60,7 +61,14 @@ val cipher_mul_depth : cipher -> int
 val cipher_is_wrapped_scalar : cipher -> bool
 val pubkey_is_key_bound_extension : pubkey -> pubkey -> bool
 val pubkey_powers_ok : pubkey -> bool
+val balance_key : pubkey -> bool
+val balance_key_size : unit -> int
+val wallet_key_wire : string -> bool
+val wallet_key_material : string -> bool
+val read_wallet_key : string -> pubkey option
+val wallet_key_terms : unit -> bytes
 val pubkey_supports_alias_rejection : pubkey -> bool
+val has_historical_commitment : pubkey -> bool
 val cipher_is_key_bound_extension : cipher -> cipher -> bool
 
 val make_zero_proof : ?math:bool -> keyed:bool -> pubkey -> seckey -> cipher -> zero_proof
@@ -72,6 +80,8 @@ val make_zero_proof_bound : ?math:bool -> keyed:bool -> pubkey -> seckey -> ciph
 val verify_zero_bound : ?math:bool -> keyed:bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
 
 val verify_zero_amount_prior : ?math:bool -> keyed:bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
+
+val make_key_balance : ?math:bool -> keyed:bool -> pubkey -> seckey -> cipher -> int64 -> bytes -> zero_proof
 
 val verify_zero_bound_key_switch :
   ?math:bool -> keyed:bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
@@ -105,6 +115,8 @@ val serialize_agg_range_proof : agg_range_proof -> bytes
 
 val verify_range_any : ?math:bool -> keyed:bool -> pubkey -> cipher -> bytes -> bool -> bool
 val verify_range_bound : ?math:bool -> keyed:bool -> pubkey -> cipher -> bytes -> bytes -> bool
+val verify_owner_switch : signer:string -> stored:string -> public:string -> receipt:string ->
+  pubkey -> cipher -> bytes -> bool
 val verify_range_amount_prior : ?math:bool -> keyed:bool -> pubkey -> cipher -> bytes -> bytes -> bool
 
 val serialize_cipher : cipher -> bytes

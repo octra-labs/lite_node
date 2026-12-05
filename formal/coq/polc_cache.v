@@ -465,48 +465,162 @@ End QueryDelivery.
 
 Module QuerySweep.
 
-Definition step (through : nat) (state : nat * nat) :=
+Definition interval (floor through : nat) (state : nat * nat) :=
   let '(cursor, limit) := state in
-  if limit <=? cursor then (0, through) else (S cursor, limit).
+  (Nat.max floor cursor, if limit <? floor then through else limit).
 
-Fixpoint run (count : nat) (heads : nat -> nat) (state : nat * nat) :=
+Definition step (floor through : nat) (state : nat * nat) :=
+  let '(cursor, limit) := interval floor through state in
+  if limit <=? cursor then (floor, through) else (S cursor, limit).
+
+Fixpoint run (floor count : nat) (heads : nat -> nat) (state : nat * nat) :=
   match count with
   | 0 => state
-  | S rest => step (heads rest) (run rest heads state)
+  | S rest => step floor (heads rest) (run floor rest heads state)
   end.
 
-Theorem fixed_pass : forall count heads cursor limit,
-  cursor + count <= limit -> run count heads (cursor, limit) = (cursor + count, limit).
+Lemma inside : forall floor through cursor limit,
+  floor <= cursor <= limit ->
+  interval floor through (cursor, limit) = (cursor, limit).
 Proof.
-  induction count; intros heads cursor limit H; simpl.
+  intros. unfold interval. rewrite Nat.max_r by lia.
+  assert (limit <? floor = false) as E by (apply Nat.ltb_ge; lia).
+  now rewrite E.
+Qed.
+
+Theorem lock_advances : forall floor through cursor limit,
+  cursor <= limit < floor -> floor <= through ->
+  interval floor through (cursor, limit) = (floor, through).
+Proof.
+  intros. unfold interval. rewrite Nat.max_l by lia.
+  assert (limit <? floor = true) as E by (apply Nat.ltb_lt; lia).
+  now rewrite E.
+Qed.
+
+Theorem lock_inside : forall floor through cursor limit,
+  cursor < floor <= limit ->
+  interval floor through (cursor, limit) = (floor, limit).
+Proof.
+  intros. unfold interval. rewrite Nat.max_l by lia.
+  assert (limit <? floor = false) as E by (apply Nat.ltb_ge; lia).
+  now rewrite E.
+Qed.
+
+Theorem fixed_pass : forall count floor heads cursor limit,
+  floor <= cursor -> cursor + count <= limit ->
+  run floor count heads (cursor, limit) = (cursor + count, limit).
+Proof.
+  induction count; intros floor heads cursor limit F H; simpl.
   - now rewrite Nat.add_0_r.
-  - rewrite IHcount by lia. unfold step.
+  - rewrite IHcount by lia. unfold step. rewrite inside by lia.
     assert (limit <=? cursor + count = false) as E by (apply Nat.leb_gt; lia).
     rewrite E. f_equal. lia.
 Qed.
 
-Theorem every_round : forall heads cursor limit target,
-  cursor <= target <= limit ->
-  fst (run (target - cursor) heads (cursor, limit)) = target.
+Theorem every_round : forall floor heads cursor limit target,
+  floor <= cursor -> cursor <= target <= limit ->
+  fst (run floor (target - cursor) heads (cursor, limit)) = target.
 Proof.
   intros. rewrite fixed_pass by lia. simpl. lia.
 Qed.
 
-Theorem pass_returns : forall heads cursor limit,
-  cursor <= limit -> fst (run (S (limit - cursor)) heads (cursor, limit)) = 0.
+Theorem pass_returns : forall floor heads cursor limit,
+  floor <= cursor <= limit ->
+  run floor (S (limit - cursor)) heads (cursor, limit) = (floor, heads (limit - cursor)).
 Proof.
   intros. simpl. rewrite fixed_pass by lia.
   replace (cursor + (limit - cursor)) with limit by lia.
-  unfold step. now rewrite Nat.leb_refl.
-Qed.
-
-Theorem current_head_after_pass : forall heads cursor limit,
-  cursor <= limit ->
-  snd (run (S (limit - cursor)) heads (cursor, limit)) = heads (limit - cursor).
-Proof.
-  intros. simpl. rewrite fixed_pass by lia.
-  replace (cursor + (limit - cursor)) with limit by lia.
-  unfold step. now rewrite Nat.leb_refl.
+  unfold step. rewrite inside by lia. now rewrite Nat.leb_refl.
 Qed.
 
 End QuerySweep.
+
+Module ServedProof.
+
+Definition choose (ctx r p : nat) (live : option proof) (stored : option (nat * proof)) :=
+  match live, stored with
+  | Some item, _ => Some item
+  | None, Some (prior, item) =>
+    if (ctx =? prior) && matches r p item then Some item else None
+  | None, None => None
+  end.
+
+Definition checked (verify : nat -> proof -> Prop) ctx r p item :=
+  verify ctx item /\ round item = r /\ pid item = p.
+
+Theorem origin : forall verify ctx r p live stored reply,
+  (forall item, live = Some item -> checked verify ctx r p item) ->
+  (forall prior item, stored = Some (prior, item) -> verify prior item) ->
+  choose ctx r p live stored = Some reply ->
+  checked verify ctx r p reply.
+Proof.
+  intros verify ctx r p [item|] stored reply current saved found.
+  - simpl in found. inversion found; subst. now apply current.
+  - destruct stored as [[prior item]|]; simpl in found; [|discriminate].
+    destruct ((ctx =? prior) && matches r p item) eqn:E; [|discriminate].
+    inversion found; subst. apply andb_true_iff in E as [H M].
+    apply Nat.eqb_eq in H. subst prior. unfold matches in M.
+    apply andb_true_iff in M as [R P]. apply Nat.eqb_eq in R, P.
+    split; [now apply saved with (prior := ctx)|tauto].
+Qed.
+
+Theorem after_prune : forall ctx item,
+  choose ctx (round item) (pid item) None (Some (ctx, item)) = Some item.
+Proof.
+  intros. simpl. unfold matches. now rewrite !Nat.eqb_refl.
+Qed.
+
+Theorem changed_roster : forall ctx prior r p item,
+  ctx <> prior -> choose ctx r p None (Some (prior, item)) = None.
+Proof.
+  intros. simpl. apply Nat.eqb_neq in H. now rewrite H.
+Qed.
+
+End ServedProof.
+
+Module JournalRounds.
+
+Definition keep r (pair : nat * nat) :=
+  let '(a, b) := pair in
+  if a <? r then (r, a) else if r <? a then (a, Nat.max b r) else (a, b).
+
+Definition pick t (pair : nat * nat) :=
+  let '(a, b) := pair in if a <? t then a else b.
+
+Definition before t r := if r <? t then r else 0.
+
+Ltac compare_rounds :=
+  repeat match goal with
+  | |- context [Nat.ltb ?x ?y] =>
+    let H := fresh in destruct (x <? y) eqn:H;
+      [apply Nat.ltb_lt in H | apply Nat.ltb_ge in H]; simpl
+  end.
+
+Lemma keep_range : forall t r a b, b <= a -> a <= t -> r <= t ->
+  snd (keep r (a, b)) <= fst (keep r (a, b)) /\ fst (keep r (a, b)) <= t.
+Proof.
+  intros. unfold keep. compare_rounds; lia.
+Qed.
+
+Lemma keep_pick : forall t r a b, b <= a -> a <= t -> r <= t ->
+  pick t (keep r (a, b)) = Nat.max (before t r) (pick t (a, b)).
+Proof.
+  intros. unfold keep, pick, before. compare_rounds; lia.
+Qed.
+
+Definition scan (rows : list nat) := fold_right keep (0, 0) rows.
+
+Theorem newest_before : forall t rows, Forall (fun r => r <= t) rows ->
+  snd (scan rows) <= fst (scan rows) /\ fst (scan rows) <= t /\
+  pick t (scan rows) = fold_right Nat.max 0 (map (before t) rows).
+Proof.
+  intros t rows H. induction H as [|r rows R H IH].
+  - destruct t; simpl; repeat split; lia.
+  - change (scan (r :: rows)) with (keep r (scan rows)).
+    destruct (scan rows) as [a b] eqn:E. simpl in IH.
+    destruct IH as [B [A P]]. destruct (keep_range t r a b B A R) as [L U].
+    split; [exact L|]. split; [exact U|].
+    rewrite keep_pick by assumption. simpl. now rewrite P.
+Qed.
+
+End JournalRounds.

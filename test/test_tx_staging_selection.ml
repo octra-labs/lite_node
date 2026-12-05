@@ -82,7 +82,7 @@ let check_cost_rate_order () =
   let deployment =
     transaction
       ~fee:400_000
-      ~op_type:Transaction.ContractDeploy
+      ~op_type:Transaction.LegacyDeploy
       (sender 5)
       1
   in
@@ -101,7 +101,7 @@ let check_capacity_skip () =
   let deployment =
     transaction
       ~fee:400_000
-      ~op_type:Transaction.ContractDeploy
+      ~op_type:Transaction.LegacyDeploy
       (sender 8)
       1
   in

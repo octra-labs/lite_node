@@ -1,7 +1,7 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-module V = Octra_vm.Contract_vm
+module V = Octra_vm.Program_vm
 module L = Octra_vm.Local_vm
 
 let check yes reason = if not yes then failwith reason
@@ -169,7 +169,7 @@ let native_checks () =
 
 let () =
   List.iter (fun (name, arity) ->
-    check (Octra_vm.Contract.extract_method_arity (Octra_vm.Contract.fix_jumps code) name = Some arity)
+    check (Octra_vm.Program.extract_method_arity (Octra_vm.Program.fix_jumps code) name = Some arity)
       ("token network arity differs: " ^ name)) ["pull", 3; "mint", 2; "burn", 1];
   let methods = match Array.to_list Sys.argv with
     | [_] -> ["pull"; "mint"; "burn"]

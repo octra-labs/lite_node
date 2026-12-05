@@ -42,6 +42,10 @@ let empty = { entries = []; slashes = [] }
 let entries registry = registry.entries
 let slashes registry = registry.slashes
 
+let burned_at registry ~epoch =
+  List.fold_left (fun amount record ->
+    if record.applied_epoch = epoch then Z.add amount record.amount else amount) Z.zero registry.slashes
+
 let put_string buffer value =
   Buffer.add_string buffer (string_of_int (String.length value));
   Buffer.add_char buffer ':';
@@ -94,6 +98,13 @@ let find address (registry : t) =
     (fun (entry : Validator_entry.entry) ->
       String.equal entry.Validator_entry.address address)
     registry.entries
+
+let seated ~voters ~registry address =
+  match voters, registry with
+  | Ok voters, _ when List.mem address voters -> Ok true
+  | _, Ok registry when Option.is_some (find address registry) -> Ok true
+  | Ok _, Ok _ -> Ok false
+  | Error reason, _ | _, Error reason -> Error reason
 
 let validate_unique (entries : Validator_entry.entry list) =
   let addresses = Hashtbl.create (List.length entries) in

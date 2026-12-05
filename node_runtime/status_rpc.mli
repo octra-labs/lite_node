@@ -28,7 +28,7 @@ val epoch_tags :
   count:int ->
   min_epoch:int ->
   max_epoch:int ->
-  keep_epochs:int ->
+  keep_epochs:int option ->
   split_epoch:int option ->
   gc_enabled:bool ->
   gc_running:bool ->
@@ -37,6 +37,7 @@ val epoch_tags :
 
 val enrollment_epoch : int64 option -> Yojson.Safe.t
 val validator_enrollment :
+  rules:Octra_core.Rule_graph.t option ->
   chain_id:string ->
   head_epoch:int ->
   address:string ->
@@ -57,6 +58,7 @@ val consensus_peer_states :
   Yojson.Safe.t
 
 val node_status :
+  wallet_duty:Ready_actor.activity option ->
   epoch:int ->
   validator:string ->
   roots:int ->

@@ -82,20 +82,20 @@ let encode_into buf source =
 let decode_public_key cursor =
   O.get_option
     (fun cursor ->
-      let value = O.get_bytes_bounded ~max:32 cursor in
+      let value = O.get_bytes_limited ~max:32 cursor in
       if String.length value <> 32 then
         failwith "reward source public key length is invalid";
       value)
     cursor
 
 let decode_weight cursor =
-  let raw = O.get_string_bounded ~max:max_weight_bytes cursor in
+  let raw = O.get_string_limited ~max:max_weight_bytes cursor in
   try Z.of_string raw
   with _ -> failwith "reward source weight is invalid"
 
 let decode_member cursor =
   let reward_address =
-    O.get_string_bounded ~max:max_address_bytes cursor
+    O.get_string_limited ~max:max_address_bytes cursor
   in
   let reward_public_key = decode_public_key cursor in
   let reward_weight = decode_weight cursor in
@@ -107,11 +107,11 @@ let decode_member cursor =
 
 let decode_from cursor =
   let reward_proposer_addr =
-    O.get_string_bounded ~max:max_address_bytes cursor
+    O.get_string_limited ~max:max_address_bytes cursor
   in
   let reward_proposer_public_key = decode_public_key cursor in
   let reward_members =
-    O.get_list_bounded ~max:max_members decode_member cursor
+    O.get_list_limited ~max:max_members decode_member cursor
   in
   let source = {
     reward_proposer_addr;

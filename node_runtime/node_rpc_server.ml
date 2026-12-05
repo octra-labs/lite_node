@@ -10,8 +10,10 @@ module Store_irmin = Octra_core.Store_irmin
 module Store_chaindata = Octra_core.Store_chaindata
 
 type deps = {
-  validate : Submit_rpc.validate;
-  encrypted_supply : unit -> Z.t;
+  signing : unit -> Octra_core.Tx_signature.t;
+  accept : Submit_rpc.accept;
+  required : Octra_core.Transaction.t -> Tx_view.price Lwt.t;
+  program : Submit_rpc.program option;
   notify_staging_update : unit -> unit;
   bft_mode : unit -> bool;
   account_path_profile_enabled : bool;
@@ -22,12 +24,15 @@ type deps = {
     limit:int ->
     offset:int ->
     Octra_core.Tx_drop.row list;
+  wallet_duty : unit -> Ready_actor.activity option;
   validator_enrollment :
     unit ->
     (Status_read_rpc.enrollment_snapshot, string) result;
 }
 
 type config = {
+  opening_fees : unit -> Octra_core.Fee_state.block option;
+  snapshot : Snapshot_authority.t;
   port : int;
   grpc : Grpc_config.setting;
   data_dir : string;
@@ -73,6 +78,10 @@ type ctx = {
   rules : Octra_core.Rule_graph.t;
   consensus_driver_ref : Octra_consensus.C_driver.t option ref;
   resource_compute : Resource_compute_service.t;
+  profile : Consensus_profile.peer_profile option;
+  supply : Supply_read.reader;
+  fee : Yojson.Safe.t -> (Yojson.Safe.t, Rpc.rpc_error) result Lwt.t;
+  opening_fees : unit -> Octra_core.Fee_state.block option;
   token_rpc : Octra_vm.Token_rpc_actor.t;
   pvac_status : Pvac_status_actor.t;
   deps : deps;
@@ -89,16 +98,11 @@ let with_account =
     ~find_account:(fun ctx addr -> Ledger.find_opt ctx.ledger addr)
 
 let status_read_ctx (ctx : ctx) =
-  let runtime_profile_hash =
-    if !(ctx.consensus_config_hash_ref) = String.make 32 '\x00' then None
-    else
-      Some
-        (Consensus_profile.hash
-           ~chain_id:ctx.chain_id
-           ~epoch:!(ctx.current_epoch)
-           Sys.getenv_opt)
-  in
+  let runtime_profile_hash = Consensus_profile.status_hash ctx.profile ~chain_id:ctx.chain_id
+    ~epoch:!(ctx.current_epoch) ~config_hash:!(ctx.consensus_config_hash_ref) Sys.getenv_opt in
   Status_read_rpc.{
+    signing = ctx.deps.signing;
+    rules = ctx.rules;
     data_dir = ctx.data_dir;
     ledger = ctx.ledger;
     store = ctx.store;
@@ -109,13 +113,14 @@ let status_read_ctx (ctx : ctx) =
     validator_priv_b64 = ctx.wallet.Wallet.priv;
     chain_id = ctx.chain_id;
     program_trust_hash = Octra_vm.Program_trust.config_hash ctx.program_trust;
+    profile = ctx.profile;
     runtime_profile_hash;
     validator_view_pub = ctx.validator_view_pub;
     validator_set_ref = ctx.consensus_validator_set_ref;
     scheduled_validator_set_ref = ctx.scheduled_validator_set_ref;
     current_epoch = ctx.current_epoch;
     total_tx_count = ctx.total_tx_count;
-    encrypted = ctx.deps.encrypted_supply;
+    supply = ctx.supply;
     swarm = ctx.deps.swarm;
     driver_ref = ctx.consensus_driver_ref;
     validator_enrollment = ctx.deps.validator_enrollment;
@@ -135,20 +140,10 @@ let octra_account params ctx =
       ~addr
       ~account)
 
-let octra_supply _params ctx =
-  Account_read_rpc.supply
-    ctx.store
-    ctx.ledger
-    ~encrypted:(ctx.deps.encrypted_supply ())
+let octra_supply _params ctx = Account_read_rpc.supply ctx.supply
 
 let octra_total_transactions _params ctx =
   Account_read_rpc.total_transactions ~confirmed:!(ctx.total_tx_count)
-
-let octra_submit params ctx =
-  Submit_rpc.submit ~validate:ctx.deps.validate params
-
-let octra_submit_batch params ctx =
-  Submit_rpc.submit_batch ~validate:ctx.deps.validate params
 
 let octra_transactions_by_epoch params ctx =
   History_read_rpc.transactions_by_epoch
@@ -162,6 +157,9 @@ let octra_transaction params ctx =
     ~account_nonce:(fun addr ->
       Ledger.find_opt ctx.ledger addr
       |> Option.map (fun account -> account.Ledger.nonce))
+    ~fits:(fun tx -> match run_s (ctx.deps.required tx) with
+      | Tx_view.Required {required; _} -> Z.geq tx.Octra_core.Transaction.ou required
+      | Tx_view.Unpriced | Tx_view.Unread -> true)
     ctx.chaindata
     ~params
 
@@ -175,8 +173,6 @@ let octra_transactions_by_address params ctx =
 
 let staging_remove params ctx =
   Submit_rpc.staging_remove
-    ~find_tx:Octra_core.Tx_staging.find_by_hash
-    ~remove_tx:Octra_core.Tx_staging.remove_by_hash
     ~notify:ctx.deps.notify_staging_update
     params
 
@@ -247,14 +243,30 @@ let no_params = Rpc_read_adapters.no_params
 
 let json0_read = Rpc_read_adapters.json0_read ~param_json:Rpc.param_json
 
+let validator ctx () =
+  let member set = Octra_consensus.C_types.is_validator set ctx.wallet.Wallet.address in
+  member !(ctx.consensus_validator_set_ref)
+  || Option.fold ~none:false ~some:(fun (next : Octra_consensus.C_config.scheduled) -> member next.validator_set)
+    !(ctx.scheduled_validator_set_ref)
+
 let program_info_read params ctx =
-  Octra_vm.Contract_rpc.program_info_params
+  Fee_read_rpc.program_info
+    ~opening_fees:ctx.opening_fees
+    ~trust:ctx.program_trust
+    ~validator:(validator ctx)
+    ~head:Octra_core.Head_manifest.get_cached
+    ~rules:ctx.rules
     ~store:ctx.store
     ~ledger:ctx.ledger
     params
 
+let circle_info_read params ctx =
+  Fee_read_rpc.circle_info ~opening_fees:ctx.opening_fees ~trust:ctx.program_trust ~validator:(validator ctx)
+    ~head:Octra_core.Head_manifest.get_cached ~rules:ctx.rules ~store:ctx.store ~ledger:ctx.ledger
+    ~prior:(Circle_read_rpc.info_public_params ctx.store) params
+
 let program_list_read params ctx =
-  Octra_vm.Contract_rpc.list_contracts_params
+  Octra_vm.Program_rpc.list_programs_params
     ~store:ctx.store
     ~ledger:ctx.ledger
     params
@@ -266,7 +278,7 @@ let circle_asset_public_read f params ctx =
     ~current_epoch:!(ctx.current_epoch)
     ~reveal_sensitive_fields:false
 
-let contract_save_abi _params _ctx =
+let program_save_abi _params _ctx =
   Lwt.return
     (Error
        (Rpc.err
@@ -275,27 +287,22 @@ let contract_save_abi _params _ctx =
           None))
 
 let program_tokens_by_address params ctx =
-  Octra_vm.Contract_rpc.tokens_by_address_params
+  Octra_vm.Program_rpc.tokens_by_address_params
     ~actor:ctx.token_rpc
     params
 
 let fhe_pubkey_loader store addr =
   match run_s (Store_irmin.get_pvac_pubkey ~registered:true store addr) with
   | None -> None
-  | Some blob -> Some (Octra_vm.Contract_vm.Key_bytes blob)
+  | Some blob -> Some (Octra_vm.Program_vm.Key_bytes blob)
 
 let profile_at ctx ~epoch =
-  Octra_vm.Contract_rpc.view_profile ctx.rules ~epoch
+  Octra_vm.Program_rpc.view_profile ctx.rules ~epoch
   |> Result.map_error (fun fault ->
     Rpc.err (-32005) (Octra_core.Rule_graph.fault_message fault) None)
 
-let view_profile ctx =
-  match profile_at ctx ~epoch:!(ctx.current_epoch) with
-  | Ok profile -> profile
-  | Error error -> failwith error.Rpc.message
-
-let contract_call params ctx =
-  Octra_vm.Contract_rpc.call_params
+let program_call params ctx =
+  Octra_vm.Program_rpc.call_params
     ~trusted:(Octra_vm.Program_trust.keys ctx.program_trust)
     ~profile:(profile_at ctx)
     ~store:ctx.store
@@ -307,16 +314,17 @@ let contract_call params ctx =
 let circle_view params ctx =
   Circle_read_rpc.view_rpc ~authenticated:false
     ~trusted:(Octra_vm.Program_trust.keys ctx.program_trust)
-    ~profile:(profile_at ctx) ~store:ctx.store ~ledger:ctx.ledger params
+    ~profile:(Circle_read_rpc.circle_profile ctx.rules) ~store:ctx.store ~ledger:ctx.ledger params
 
 let circle_view_auth params ctx =
   Circle_read_rpc.view_rpc ~authenticated:true
     ~trusted:(Octra_vm.Program_trust.keys ctx.program_trust)
-    ~profile:(profile_at ctx) ~store:ctx.store ~ledger:ctx.ledger params
+    ~profile:(Circle_read_rpc.circle_profile ctx.rules) ~store:ctx.store ~ledger:ctx.ledger params
 
 let with_key_mode ctx action =
-  let mode = Octra_core.Rule_graph.program_inputs_at ~chain_id:ctx.chain_id ~epoch:!(ctx.current_epoch) in
-  action ~registered:(mode = Octra_core.Rule_graph.Active)
+  match Octra_core.Rule_graph.program_inputs ctx.rules ~epoch:!(ctx.current_epoch) with
+  | Ok mode -> action ~registered:(mode = Octra_core.Rule_graph.Active)
+  | Error fault -> Lwt.return_error (Rpc.err (-32005) (Octra_core.Rule_graph.fault_message fault) None)
 
 let octra_register_pvac_pubkey params ctx = with_key_mode ctx (fun ~registered ->
   Registration_rpc.pvac_pubkey
@@ -328,7 +336,7 @@ let octra_register_pvac_pubkey params ctx = with_key_mode ctx (fun ~registered -
     params)
 
 let octra_private_transfer params ctx =
-  Submit_rpc.private_transfer ~validate:ctx.deps.validate params
+  Submit_rpc.private_transfer ~validate:(fun tx -> Lwt_result.map fst (ctx.deps.accept tx)) params
 
 let octra_register_public_key params ctx =
   Registration_rpc.public_key
@@ -360,6 +368,7 @@ let octra_pvac_migration_status params ctx = with_key_mode ctx (fun ~registered 
   | Ok (owner_migration_mode, cipher_mode, proof_mode, math, proof_key) ->
     with_account params ctx (fun addr account ->
       Account_read_rpc.pvac_migration_status
+        ~bft_rules:(if ctx.deps.bft_mode () then Some ctx.rules else None)
         ~registered
         ~keyed:(proof_key = Octra_core.Rule_graph.Active)
         ctx.pvac_status
@@ -374,7 +383,9 @@ let octra_pvac_migration_status params ctx = with_key_mode ctx (fun ~registered 
         ~account))
 
 let status_dispatch_adapters =
-  Status_read_rpc.{ status_read }
+  let node_read read _ (ctx : ctx) =
+    read ~tree_ref:ctx.tree_ref ~validator:ctx.wallet.Wallet.address ~wallet_duty:(ctx.deps.wallet_duty ()) in
+  Status_read_rpc.{status_read; node_read}
 
 let account_dispatch_adapters =
   Account_read_rpc.{
@@ -388,6 +399,12 @@ let account_dispatch_adapters =
       store_ledger_address_lwt_read (f ~registered) params ctx));
     account_lwt_read;
     pvac_migration_status = octra_pvac_migration_status;
+    archived_pvac_pubkey = (fun params ctx ->
+      let stopped = Option.map (fun (s : Octra_core.Rule_graph.stopped) -> s.head)
+        (Octra_core.Rule_graph.stopped_parent ctx.rules) in
+      Archival_key.read ?stopped ctx.store ~params);
+    pvac_status = (fun params ctx -> Account_read_rpc.pvac_status ~rules:ctx.rules
+      ~chain_id:ctx.chain_id ~epoch:!(ctx.current_epoch) ctx.store ~params);
     account = octra_account;
     supply = octra_supply;
     total_transactions = octra_total_transactions;
@@ -416,15 +433,14 @@ let rest_dispatch =
     no_params;
     epoch_current = rest_epoch_current;
     epoch_list = rest_epoch_list;
-    recommended_fee = (fun params _ctx ->
-      Rest_read_rpc.recommended_fee_from_env ~params);
+    recommended_fee = (fun params ctx -> ctx.fee params);
   }
 
 let circle_dispatch =
-  Circle_read_rpc.dispatch Circle_read_rpc.{
+  Circle_read_rpc.dispatch ~info:circle_info_read Circle_read_rpc.{
     store_read;
     program_read = (fun f params ctx ->
-      f ~profile:(profile_at ctx) ctx.store params);
+      f ~profile:(Circle_read_rpc.circle_profile ctx.rules) ctx.store params);
     epoch_read;
     public_asset_read = circle_asset_public_read;
     circle_view;
@@ -438,29 +454,30 @@ let program_dispatch =
     chaindata_read;
     no_ctx;
     json0_read;
-    compile_read = (fun handler params ctx ->
-      Program_read_rpc.compile_at ~chain_id:ctx.chain_id
-        ~epoch:!(ctx.current_epoch) handler params);
+    compile_read = (fun params ctx ->
+      Program_read_rpc.compile_params_at ~rules:ctx.rules ~store:ctx.store ~chain_id:ctx.chain_id
+        ~epoch:!(ctx.current_epoch) params);
+    compile_files_read = (fun params ctx ->
+      Program_read_rpc.compile_files_at ~rules:ctx.rules ~chain_id:ctx.chain_id
+        ~epoch:!(ctx.current_epoch) params);
     program_info = program_info_read;
-    program_call = contract_call;
+    program_call = program_call;
     program_verify = (fun params ctx ->
       store_chaindata_read
-        (Octra_vm.Contract_rpc.verify_params ~chain_id:ctx.chain_id) params ctx);
+        (Octra_vm.Program_rpc.verify_params ~rules:ctx.rules) params ctx);
     program_abi = (fun params ctx ->
       store_chaindata_read
-        (Octra_vm.Contract_rpc.abi_params
-          ~point_ops:(view_profile ctx).point_ops
+        (Octra_vm.Program_rpc.abi_params
+          ~profile:(profile_at ctx)
           ~trusted:(Octra_vm.Program_trust.keys ctx.program_trust))
         params ctx);
     program_list = program_list_read;
-    program_save_abi = contract_save_abi;
+    program_save_abi = program_save_abi;
     program_tokens_by_address;
   }
 
 let effect_dispatch =
   Rpc_effect_dispatch.dispatch Rpc_effect_dispatch.{
-    submit = octra_submit;
-    submit_batch = octra_submit_batch;
     staging_remove;
     register_public_key = octra_register_public_key;
     register_pvac_pubkey = octra_register_pvac_pubkey;
@@ -513,10 +530,10 @@ let read_dispatch ?(page_lock = Lwt_mutex.create ()) visibility :
       name, (fun params ctx -> Epoch_page.admit page_lock (fun () -> handler params ctx))
     else name, handler)
 
-let dispatch ?page_lock visibility :
+let dispatch ?page_lock ~submission visibility :
     (string * (Yojson.Safe.t -> ctx -> rpc_result Lwt.t)) list =
   read_dispatch ?page_lock visibility
-  @ effect_dispatch.submission
+  @ submission
   @ effect_dispatch.staging
   @ effect_dispatch.mutation
   @ compute_dispatch
@@ -543,16 +560,24 @@ let state_sensitive_http req =
 
 let start (cfg : config) =
   let { Wallet.address; _ } = cfg.wallet in
+  let profile = match Consensus_profile.assigned_profile (Some cfg.rules) ~chain_id:cfg.chain_id
+    ~height:(Int64.of_int !(cfg.current_epoch)) Sys.getenv_opt with
+    | Ok value -> value
+    | Error reason -> failwith reason in
+  let head () = Option.map (fun h -> h.Octra_core.Head_manifest.epoch_id) (Octra_core.Head_manifest.get_cached ()) in
+  let supply = Supply_read.create ~rules:cfg.rules ~chain_id:cfg.chain_id ~head ~read:(Store_irmin.get_meta cfg.store)
+    ~public:(fun () -> Ledger.get_total_supply cfg.ledger) Sys.getenv_opt in
+  let fee = match Fee_read_rpc.create ~opening_fees:cfg.opening_fees ~rules:cfg.rules ~chain_id:cfg.chain_id cfg.store
+    ~head:Octra_core.Head_manifest.get_cached ~prior:(fun params -> Rest_read_rpc.recommended_fee_from_env ~params) with
+    | Ok read -> read | Error reason -> failwith reason in
   let token_rpc = Octra_vm.Token_rpc_actor.create ~store:cfg.store () in
-  let ranges = Sync_range_read.create ~chaindata:cfg.chaindata
-    ~data_dir:cfg.data_dir ~chain_id:cfg.chain_id in
+  let ranges = Sync_range_read.create ~rules:cfg.rules ~data_dir:cfg.data_dir ~chain_id:cfg.chain_id cfg.chaindata in
   let pvac_status =
     Pvac_status_actor.create {
       load_pubkey = (fun ~registered ~addr ->
         Octra_core.Store_irmin.get_pvac_pubkey ~registered cfg.store addr);
       hash_pubkey = Octra_core.Store_irmin.pvac_hash;
-      classify_cipher = Octra_core.Pvac_migration.classify_cipher;
-      classify_key = Octra_core.Pvac_migration.classify_key;
+      inspect_key = Octra_core.Pvac_migration.inspect_key;
     }
   in
   let rpc_ctx = {
@@ -575,6 +600,10 @@ let start (cfg : config) =
     rules = cfg.rules;
     consensus_driver_ref = cfg.consensus_driver_ref;
     resource_compute = cfg.resource_compute;
+    profile;
+    supply;
+    fee;
+    opening_fees = cfg.opening_fees;
     token_rpc;
     pvac_status;
     deps = cfg.deps;
@@ -582,7 +611,9 @@ let start (cfg : config) =
   let page_lock = Lwt_mutex.create () in
   let sync_target = Status_read_rpc.create_sync_target ~chain_id:cfg.chain_id
     ~data_dir:cfg.data_dir ~chaindata:cfg.chaindata ~driver_ref:cfg.consensus_driver_ref in
-  let routes = dispatch ~page_lock cfg.epoch_visibility in
+  let submission = Rpc_effect_dispatch.priced_submission ~required:cfg.deps.required ~accept:cfg.deps.accept ~program:cfg.deps.program
+    |> List.map (fun (name, handle) -> name, (fun params _ -> handle params)) in
+  let routes = dispatch ~page_lock ~submission cfg.epoch_visibility in
   let read_routes = read_dispatch ~page_lock cfg.epoch_visibility in
   let rpc_handler =
     Rpc_http.handle_rpc_post
@@ -590,17 +621,16 @@ let start (cfg : config) =
         Rpc_dispatch.process_body meta body_str rpc_ctx routes)
   in
   let state_http req body =
-    State_sync_http.handle
+    State_sync_http.handle ~rules:cfg.rules ~authority:(Snapshot_authority.certificate cfg.snapshot)
       ~data_dir:cfg.data_dir
       ~ledger:cfg.ledger
       ~tree_ref:cfg.tree_ref
       ~validator:address
       ~chain_id:cfg.chain_id
-      ~config_hash:!(cfg.consensus_config_hash_ref)
       ~validator_set:!(cfg.consensus_validator_set_ref)
       ~current_epoch:cfg.current_epoch
       ~ranges
-      ~encrypted_supply:cfg.deps.encrypted_supply
+      ~supply
       req
       body
   in
@@ -619,9 +649,9 @@ let start (cfg : config) =
       state_http req body
   in
   let callback =
-    Rpc_http.route_rpc_or_fallback
+    Rpc_http.route_rpc_or_default
       ~rpc_handler
-      ~fallback_handler:state_http_handler
+      ~default_handler:state_http_handler
   in
   let serve () =
     let http = Rpc_http.create_server ~port:cfg.port ~callback in
@@ -632,7 +662,7 @@ let start (cfg : config) =
         Rpc_dispatch.handle_request meta request rpc_ctx read_routes
       in
       let submit meta request =
-        Rpc_dispatch.handle_request meta request rpc_ctx ["octra_submit", octra_submit]
+        Rpc_dispatch.handle_request meta request rpc_ctx (List.filter (fun (name, _) -> name = "octra_submit") submission)
       in
       Grpc_http2.serve config ~call ~submit ~http
   in

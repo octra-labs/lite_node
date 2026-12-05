@@ -81,3 +81,41 @@ Qed.
 Theorem zero_compatible : can_load (Some "0") = true
   /\ normalize (Some "0") = None.
 Proof. split; reflexivity. Qed.
+
+Fixpoint read_pinned (values : list (option string)) :=
+  match values with
+  | [] => Some []
+  | cipher :: rest =>
+    if can_load cipher then option_map (cons cipher) (read_pinned rest) else None
+  end.
+
+Example pinned_zero : read_pinned [None; Some "0"] = Some [None; Some "0"].
+Proof. reflexivity. Qed.
+
+Example pinned_refusal : read_pinned [Some "0"; Some "00"] = None.
+Proof. reflexivity. Qed.
+
+Theorem pinned_rows values result :
+  read_pinned values = Some result <->
+  result = values /\ Forall (fun cipher => can_load cipher = true) values.
+Proof.
+  revert result. induction values as [|cipher rest later]; intros result; simpl.
+  - split.
+    + intros equal. inversion equal. split; [reflexivity | constructor].
+    + intros [equal _]. now subst result.
+  - destruct (can_load cipher) eqn:allowed.
+    + split.
+      * destruct (read_pinned rest) as [rows|] eqn:stored; simpl; [|discriminate].
+        intros equal. inversion equal; subst result.
+        destruct (proj1 (later rows) eq_refl) as [same valid]. subst rows.
+        split; [reflexivity | now constructor].
+      * intros [same valid]. subst result. inversion valid; subst.
+        assert (stored : read_pinned rest = Some rest) by (apply later; now split).
+        now rewrite stored.
+    + split; [discriminate |]. intros [_ valid].
+      inversion valid; subst. congruence.
+Qed.
+
+Example prior_loses_zero :
+  [Some "0"] <> [None] /\ load [Some "0"] = load [None].
+Proof. split; [discriminate | reflexivity]. Qed.

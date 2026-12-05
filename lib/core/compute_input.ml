@@ -60,12 +60,12 @@ let load store path =
   | Some raw, tree ->
     let tree = Option.value tree ~default:(Tree.empty ()) in
     let chain_id, epoch, state, validators, hash = Wire.decode (fun cursor ->
-      let chain_id = Wire.get_string_bounded ~max:128 cursor in
+      let chain_id = Wire.get_string_limited ~max:128 cursor in
       let epoch = Wire.get_u64 cursor in
       let state = Wire.get_hash32 cursor in
-      let validators = Wire.get_string_bounded ~max:1_000_000 cursor
+      let validators = Wire.get_string_limited ~max:1_000_000 cursor
         |> Codec.decode_validator_set in
-      let hash = Wire.get_string_bounded ~max:128 cursor in
+      let hash = Wire.get_string_limited ~max:128 cursor in
       chain_id, epoch, state, validators, hash) raw in
     if chain_id = "" || epoch < 0L || validators.n = 0 || hash <> tree_hash tree then
       Lwt.fail_with "compute input state corrupt"
@@ -110,12 +110,12 @@ let retained_set ?snapshot store epoch =
   let+ raw = Store.read ?snapshot store (root_path epoch @ ["meta"]) in
   Option.bind raw (fun raw ->
     let chain_id, saved, validators = Wire.decode (fun cursor ->
-      let chain_id = Wire.get_string_bounded ~max:128 cursor in
+      let chain_id = Wire.get_string_limited ~max:128 cursor in
       let saved = Wire.get_u64 cursor in
       ignore (Wire.get_hash32 cursor);
-      let validators = Wire.get_string_bounded ~max:1_000_000 cursor
+      let validators = Wire.get_string_limited ~max:1_000_000 cursor
         |> Codec.decode_validator_set in
-      ignore (Wire.get_string_bounded ~max:128 cursor);
+      ignore (Wire.get_string_limited ~max:128 cursor);
       chain_id, saved, validators) raw in
     if chain_id = "" || saved < 0L || validators.n = 0 then
       failwith "compute input state corrupt"
@@ -144,7 +144,7 @@ let prepare store ~max_fee ~(header : Protocol.header) =
     let id = Certificate.request_id request in
     let* raw = Store.read store (session @ ["uses"]) in
     let ids = match raw with None -> [] | Some raw ->
-      Wire.decode (Wire.get_list_bounded ~max:64 Wire.get_hash32) raw in
+      Wire.decode (Wire.get_list_limited ~max:64 Wire.get_hash32) raw in
     if List.mem id ids || List.length ids >= 64 then
       Lwt.return_error "compute input session capacity" else
     let* saved = load store session in
@@ -257,7 +257,7 @@ let prepare store ~max_fee ~(header : Protocol.header) =
 let commit store id plan =
   let* raw = Store.read store (plan.session @ ["uses"]) in
   let ids = match raw with None -> [] | Some raw ->
-    Wire.decode (Wire.get_list_bounded ~max:64 Wire.get_hash32) raw in
+    Wire.decode (Wire.get_list_limited ~max:64 Wire.get_hash32) raw in
   if List.mem id ids || List.length ids >= 64 then Lwt.fail_with "compute input session capacity" else
   let* () = Store.write store (plan.session @ ["uses"])
     (Wire.encode (fun buffer -> Wire.put_list Wire.put_hash32 buffer (id :: ids))) in
@@ -275,7 +275,7 @@ let release store id =
     let session = ["compute"; "models"; key] in
     let* raw = Store.read store (session @ ["uses"]) in
     let ids = match raw with None -> failwith "compute input references missing" | Some raw ->
-      Wire.decode (Wire.get_list_bounded ~max:64 Wire.get_hash32) raw in
+      Wire.decode (Wire.get_list_limited ~max:64 Wire.get_hash32) raw in
     if not (List.mem id ids) then Lwt.fail_with "compute input reference missing" else
     let ids = List.filter ((<>) id) ids in
     let* () = Store.remove_path store (input_path id) in

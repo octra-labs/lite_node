@@ -12,6 +12,7 @@ type outcome =
 
 type event =
   | Finalized of int64
+  | Table_changed of { epoch : int64; height : int64 }
   | Finalized_after of {
       epoch : int64;
       minimum : int64;
@@ -27,8 +28,9 @@ type effect =
 
 type t = {
   published : int64 option;
-  running : int64 option;
+  running : (int64 * bool) option;
   seen : int64 option;
+  missed : int64 option;
 }
 
 let policy ~interval ~retain =
@@ -51,10 +53,11 @@ let init ~published = {
   published;
   running = None;
   seen = published;
+  missed = None;
 }
 
 let published t = t.published
-let running t = t.running
+let running t = Option.map fst t.running
 
 let target policy epoch =
   Int64.sub epoch (Int64.rem epoch policy.interval)
@@ -64,7 +67,7 @@ let due published epoch =
   | None -> true
   | Some prior -> Int64.compare epoch prior > 0
 
-let finalized policy t epoch minimum =
+let finalized ~change policy t epoch minimum =
   if Int64.compare epoch 0L < 0 then
     Error "finalized epoch is negative"
   else if Int64.compare minimum 0L < 0 then
@@ -76,24 +79,31 @@ let finalized policy t epoch minimum =
     | Some seen when Int64.compare epoch seen < 0 -> Ok (t, [])
     | _ ->
         let next = { t with seen = Some epoch } in
-        let target = Int64.max minimum (target policy epoch) in
+        let pending = change && due t.published minimum in
+        let exact = pending && t.missed <> Some minimum in
+        let target = if exact then minimum else if pending then epoch
+          else Int64.max minimum (target policy epoch) in
         begin
           match t.running with
           | Some _ -> Ok (next, [])
           | None when due t.published target ->
-              Ok ({ next with running = Some target }, [Capture target])
+              Ok ({ next with running = Some (target, exact) }, [Capture target])
           | None -> Ok (next, [])
         end
 
 let completed policy t epoch outcome =
   match t.running with
   | None -> Error "sync completion has no active capture"
-  | Some running when running <> epoch ->
+  | Some (running, _) when running <> epoch ->
       Error "sync completion epoch mismatch"
-  | Some _ ->
+  | Some (_, exact) ->
       begin
         match outcome with
-        | Failed -> Ok ({ t with running = None }, [])
+        | Failed ->
+            let missed = if exact then Some epoch else t.missed in
+            Ok ({ t with running = None; missed }, [])
+        | Published height when exact && height <> epoch ->
+            Error "table snapshot height differs"
         | Published published_epoch ->
             if Int64.compare published_epoch epoch < 0 then
               Error "sync published epoch precedes capture target"
@@ -103,10 +113,11 @@ let completed policy t epoch outcome =
               | None -> published_epoch
               | Some prior -> Int64.max prior published_epoch
             in
-            Ok ({ t with published = Some published; running = None }, [Retain policy.retain])
+            Ok ({ t with published = Some published; running = None; missed = None }, [Retain policy.retain])
       end
 
 let step policy t = function
-  | Finalized epoch -> finalized policy t epoch 0L
-  | Finalized_after { epoch; minimum } -> finalized policy t epoch minimum
+  | Finalized epoch -> finalized ~change:false policy t epoch 0L
+  | Finalized_after { epoch; minimum } -> finalized ~change:false policy t epoch minimum
+  | Table_changed { epoch; height } -> finalized ~change:true policy t epoch height
   | Completed { epoch; outcome } -> completed policy t epoch outcome

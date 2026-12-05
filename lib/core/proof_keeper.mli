@@ -20,6 +20,10 @@ val run : t -> control:Proof_link.control Atomic.t -> deadline:float -> Pvac_ver
 val settle : t -> token -> Proof_warm.confirmation -> unit
 val recover : t -> recovery -> Proof_warm.recovery_result -> unit
 val current : string -> t option
+val members : string -> t list
+val slot_memory : workers:int -> int -> int
+val with_slot : memory:int -> string -> (t -> int -> 'a) -> 'a option
+val matches : t -> memory:int -> bool
 val footprint : unit -> int
 val processes : unit -> int list
-val shared : memory:int -> string -> t option
+val shared : ?workers:int -> memory:int -> string -> t option

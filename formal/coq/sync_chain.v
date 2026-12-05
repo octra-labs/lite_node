@@ -644,6 +644,41 @@ Qed.
 
 Print Assumptions join_paths.
 Print Assumptions accepted_path_checks_source.
+Theorem wrong_interior_link prefix start middle local rest :
+  run start prefix = Some middle -> middle <> source local ->
+  run start (prefix ++ local :: rest) = None.
+Proof.
+  revert start. induction prefix as [|item xs ih]; intros start before different; simpl in *.
+  - inversion before; subst. unfold step. apply Nat.eqb_neq in different.
+    rewrite different. reflexivity.
+  - destruct (step start item) as [next|]; [apply ih; assumption|discriminate].
+Qed.
+
+Print Assumptions wrong_interior_link.
 Print Assumptions broken_prefix_refuses.
 Print Assumptions saved_step_checks.
 End Local_relief.
+
+Module Ready_history.
+
+Inductive linked : nat -> list nat -> Prop :=
+  | tip : forall h, linked h [h]
+  | previous : forall h xs, linked h xs -> linked (S h) (S h :: xs).
+
+Lemma heights h xs who : linked h xs ->
+  (In who xs <-> who <= h /\ h < who + length xs).
+Proof.
+  intros path. induction path as [h | h xs prior ih].
+  - simpl. split; intros limits; intuition lia.
+  - simpl. rewrite ih. split; intros limits; intuition lia.
+Qed.
+
+Theorem old_root h xs width opening : linked h xs ->
+  length xs <= S width -> opening + width < h -> ~ In opening xs.
+Proof.
+  intros path count gap inside. apply (heights h xs opening path) in inside. lia.
+Qed.
+
+Print Assumptions heights.
+Print Assumptions old_root.
+End Ready_history.

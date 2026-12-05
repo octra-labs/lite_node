@@ -10,7 +10,7 @@ type effects = {
   begin_chaindata_batch : unit -> unit;
   ledger_hash : unit -> string Lwt.t;
   cached_head : unit -> Octra_core.Head_manifest.t option;
-  expected_prev_root : int -> string option;
+  expected_prev_root : int -> Head.t option -> (string option, string) result;
   check_execution : int -> Head.t option -> (unit, string) result Lwt.t;
   fatal : string -> unit;
   require_sync : Sync_need.t -> unit;
@@ -58,6 +58,27 @@ let stop effects epoch fault =
   effects.exit ();
   Lwt.fail_with "epoch preflight head root mismatch"
 
+let store_batch ?opening ~rules ~epoch ~head ledger store =
+  let module K = Octra_core in
+  let open Lwt.Syntax in
+  match K.Ledger.begin_journal ledger with
+  | Error why -> Lwt.fail_with why
+  | Ok () ->
+    Lwt.catch (fun () ->
+      let mode = K.Rule_graph.account_pack rules ~epoch |> Result.map_error K.Rule_graph.fault_message in
+      match mode with
+      | Error why -> Lwt.fail_with why
+      | Ok mode ->
+        let* () = K.Store_irmin.begin_epoch_batch ~mode store in
+        match opening with
+        | None -> Lwt.return_unit
+        | Some frame ->
+          Lwt.catch (fun () ->
+            let* used = Opening_frame.enter frame ~rules ~epoch ~head store in
+            match used with Ok () -> Lwt.return_unit | Error why -> Lwt.fail_with why)
+            (fun error -> K.Store_irmin.abort_epoch_batch store; Lwt.fail error))
+      (fun error -> ignore (K.Ledger.abort_journal ledger); Lwt.fail error)
+
 let run effects request =
   let open Lwt.Syntax in
   let* ledger_root = effects.ledger_hash () in
@@ -79,6 +100,12 @@ let run effects request =
   match check_head ~epoch:request.epoch_id ~root:ledger_root head with
   | Error fault -> stop effects request.epoch_id fault
   | Ok () ->
+    let* expected_prev = match effects.expected_prev_root request.epoch_id head with
+      | Ok root -> Lwt.return root
+      | Error reason ->
+        effects.fatal ("event = epoch_preflight action = refuse reason = " ^ reason);
+        effects.exit ();
+        Lwt.fail_with reason in
     let prev =
       Guard.run_prev_root_check
         {
@@ -89,7 +116,7 @@ let run effects request =
         {
           epoch_id = request.epoch_id;
           local_pre_root = pre_state.consensus_root;
-          expected_prev = effects.expected_prev_root request.epoch_id;
+          expected_prev;
         }
     in
     match prev with

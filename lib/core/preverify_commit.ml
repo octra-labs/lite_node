@@ -2,18 +2,26 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 type t = {
-  budgets : Resource_lanes.lane -> Resource_lanes.budget;
+  calls : Rule_graph.mode;
+  private_work : int option;
+  rate : Resource_lanes.call_rate;
+  budgets : (Resource_lanes.lane -> Resource_lanes.budget) option;
   receipts : Preverify_receipt.t list;
   artifacts : (string * Private_ledger.private_artifact) list;
   keys : (string * Private_ledger.key_switch_artifact) list;
 }
 
-let create ?(budgets = Resource_lanes.default_budget) receipts = {
+let create ?(calls = Rule_graph.Prior) ?private_work ?(rate = Resource_lanes.Declared) ?budgets receipts = {
+  calls;
+  private_work;
+  rate;
   budgets;
   receipts;
   artifacts = [];
   keys = [];
 }
+
+let with_terms (calls, private_work, rate) gate = { gate with calls; private_work; rate }
 
 let with_artifacts artifacts gate = { gate with artifacts }
 
@@ -63,13 +71,13 @@ let find_receipt hash receipts =
 let receipt_for_tx gate tx =
   find_receipt (Transaction.hash tx) gate.receipts
 
-let check_receipt tx r =
+let check_receipt ?private_work ?(payment = fun _ -> false) tx r =
   match Preverify_receipt.validate r with
   | Error e -> Error ("invalid_receipt:" ^ e)
   | Ok () ->
     let hash = tx_hash tx in
     let lane = Resource_lanes.of_op tx.Transaction.op_type in
-    let cost = Resource_lanes.cost tx in
+    let cost = Resource_lanes.cost ?private_work tx in
     let input_hash, output_hash =
       match r.Preverify_receipt.state, r.circle with
       | None, None ->
@@ -87,6 +95,9 @@ let check_receipt tx r =
     if not (String.equal r.Preverify_receipt.tx_hash hash) then Error "receipt_tx_mismatch"
     else if r.lane <> lane then Error ("receipt_lane_mismatch:" ^ hash)
     else if not r.ok then Error ("receipt_failed:" ^ hash)
+    else if (payment tx || Option.is_some private_work && Resource_lanes.private_unit tx.Transaction.op_type)
+      && Option.is_none (Option.bind r.state (fun state -> state.transition_hash))
+    then Error ("payment_receipt_transition_missing:" ^ hash)
     else if Transaction.bft_crypto_active ()
       && Transaction.bft_crypto_op tx.Transaction.op_type
       && Option.is_none r.state
@@ -149,15 +160,35 @@ let add_used used lane cost =
 
 let reserve gate used lane cost =
   let next = Resource_lanes.add (Option.value (List.assoc_opt lane used) ~default:Resource_lanes.zero) cost in
-  match Resource_lanes.over (gate.budgets lane) next with
+  let budget = match gate.budgets with
+    | Some read -> read lane
+    | None -> Resource_lanes.block_budget gate.calls lane in
+  match Resource_lanes.over budget next with
   | Some e -> Error ("lane_budget:" ^ Resource_lanes.to_string lane ^ ":" ^ e)
   | None -> Ok (add_used used lane cost)
 
 let check_budget gate used tx =
-  reserve gate used (Resource_lanes.of_op tx.Transaction.op_type) (Resource_lanes.cost tx)
+  let lane = Resource_lanes.of_op tx.Transaction.op_type in
+  let cost = match gate.calls, gate.rate, lane with
+    | Rule_graph.Active, _, Resource_lanes.Circle_compute | _, Resource_lanes.Signed _, Resource_lanes.Circle_compute ->
+      Resource_lanes.work ~rate:gate.rate tx
+    | _ -> Resource_lanes.cost ?private_work:gate.private_work tx in
+  reserve gate used lane cost
 
 let check_work gate used tx =
-  reserve gate used (Resource_lanes.of_op tx.Transaction.op_type) (Resource_lanes.work tx)
+  reserve gate used (Resource_lanes.of_op tx.Transaction.op_type) (Resource_lanes.work ?private_work:gate.private_work ~rate:gate.rate tx)
+
+let member_work gate used = function
+  | Transaction.Exact tx -> check_work gate used tx
+  | Budgeted order as input -> reserve gate used (Resource_lanes.of_op order.op_type)
+    {txs = 1; bytes = String.length (Transaction.request_bytes input); ou = order.ou.vm_budget;
+     proof = Resource_lanes.proof_cost order.op_type}
+
+let check_room ~hash ~work gate txs =
+  match dup_by hash txs with
+  | Some id -> Error ("duplicate_tx:" ^ id)
+  | None -> List.fold_left (fun checked tx -> Result.bind checked (fun used -> work gate used tx))
+    (Ok []) txs |> Result.map ignore
 
 let check_orphan txs r =
   match Index.find_opt r.Preverify_receipt.tx_hash txs with
@@ -166,7 +197,7 @@ let check_orphan txs r =
     if heavy tx then Ok ()
     else Error ("receipt_for_light_tx:" ^ r.tx_hash)
 
-let check_index gate txs =
+let inspect ?(payment = fun _ -> false) gate txs finish =
   match index_by tx_hash txs with
   | Error hash -> Error ("duplicate_tx:" ^ hash)
   | Ok tx_index ->
@@ -185,7 +216,7 @@ let check_index gate txs =
               | Ok () -> receipts rest
           end in
       let rec tx_loop used = function
-        | [] -> Ok ()
+        | [] -> Ok (finish receipt_index used)
         | tx :: rest ->
           if not (heavy tx) then tx_loop used rest
           else
@@ -193,7 +224,7 @@ let check_index gate txs =
             match Index.find_opt hash receipt_index with
             | None -> Error ("missing_receipt:" ^ hash)
             | Some r ->
-              match check_receipt tx r with
+              match check_receipt ?private_work:gate.private_work ~payment tx r with
               | Error e -> Error e
               | Ok () ->
                 match check_budget gate used tx with
@@ -203,13 +234,15 @@ let check_index gate txs =
       | Error e -> Error e
       | Ok () ->
         tx_loop (List.map (fun lane -> lane, Resource_lanes.zero) Resource_lanes.all) txs
-        |> Result.map (fun () -> receipt_index)
+
+let check_index ?payment gate txs =
+  inspect ?payment gate txs (fun index _ -> index)
 
 let check gate txs =
   check_index gate txs |> Result.map (fun _ -> ())
 
-let check_bound ledger gate txs =
-  match check_index gate txs with
+let check_sources ~payment ledger gate txs =
+  match check_index ~payment gate txs with
   | Error e -> Lwt.return_error e
   | Ok receipts ->
     Lwt_list.fold_left_s
@@ -227,6 +260,18 @@ let check_bound ledger gate txs =
       (Ok ())
       txs
 
+let check_unpaid ledger gate txs =
+  check_sources ~payment:(fun _ -> false) ledger gate txs
+
+let check_inputs ~capture ~payment ledger gate txs =
+  match gate with
+  | None when List.exists payment txs ->
+    Lwt.return_error "private payment receipts are missing"
+  | None -> Lwt.return_ok ()
+  | Some gate ->
+    let inputs = if capture then List.filter (fun tx -> tx.Transaction.op_type <> Transaction.CircleCall) txs else txs in
+    check_sources ~payment ledger gate inputs
+
 let receipts_of_strings raws =
   let rec go acc = function
     | [] -> Ok (List.rev acc)
@@ -242,12 +287,11 @@ let gate_of_strings ~required raws =
   | Ok [] when not required -> Ok None
   | Ok receipts -> Ok (Some (create receipts))
 
-let check_strings ?budgets raws txs =
+let inspect_strings ?calls ?private_work ?rate ?budgets ?payment raws txs finish =
   match receipts_of_strings raws with
   | Error e -> Error ("receipt_parse:" ^ e)
   | Ok receipts ->
-    let gate =
-      match budgets with
-      | Some budgets -> create ~budgets receipts
-      | None -> create receipts in
-    check gate txs
+    inspect ?payment (create ?calls ?private_work ?rate ?budgets receipts) txs (fun _ used -> finish used)
+
+let check_strings ?calls ?private_work ?rate ?budgets raws txs =
+  inspect_strings ?calls ?private_work ?rate ?budgets raws txs (fun _ -> ())

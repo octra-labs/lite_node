@@ -62,7 +62,8 @@ let prepare txs rejections =
     "prev_state_root", `String previous;
     "proposed_state_root", `String next_root;
   ]) in
-  let receipts_json = O.encode (W.json_of_receipts (List.map proof txs)) rejections in
+  let paid = List.filter_map (fun (row : O.rejection) -> if row.charged then Some row.tx else None) rejections in
+  let receipts_json = O.encode (W.json_of_receipts (List.map proof (T.consensus_order (txs @ paid)))) rejections in
   let record = J.{
     epoch_id = 1L;
     prev_state_root = previous;
@@ -121,6 +122,7 @@ let execute ?(txs = [confirmed]) ?(rejections = [rejection]) fault =
   let previews = ref 0 in
   let writes = ref 0 in
   let deps = R.{
+    calls = Octra_core.Rule_graph.Prior;
     head = (fun () -> Lwt.return !head);
     preverify = (fun txs ->
       expect "preverify inputs" (R.hashes txs = R.hashes inputs);
@@ -188,6 +190,12 @@ let execute ?(txs = [confirmed]) ?(rejections = [rejection]) fault =
     if fault = "next_cursor" then
       { prepared with next_cursor = { prepared.next_cursor with txid = 3L } }
     else if fault = "epoch" then { prepared with epoch_int = 2 }
+    else if fault = "paid_omitted" || fault = "unpaid_included" || fault = "paid_changed" then
+      let rows = if fault = "paid_omitted" then txs else if fault = "unpaid_included" then inputs else executed in
+      let receipts = List.map (fun tx ->
+        let row = proof tx in
+        if fault = "paid_changed" && tx.nonce = 1 then {row with reason = "different"} else row) rows in
+      {prepared with record = {prepared.record with receipts_json = O.encode (W.json_of_receipts receipts) rejections}}
     else prepared
   in
   let cursor = if fault = "txid" then { cursor with txid = 2L } else cursor in
@@ -333,7 +341,11 @@ let () =
     | Ok actual, 1 ->
       expect "paid receipt changed in trace"
         (actual.rejections = List.map O.encode_rejection rejections);
-      expect "paid receipt changed index count" (actual.confirmed = R.hashes txs)
+      expect "paid receipt changed index count" (actual.confirmed = R.hashes txs);
+      let paid = List.length (List.filter (fun (row : O.rejection) -> row.charged) rejections) in
+      expect "paid verification counts differ"
+        (List.assoc Octra_core.Resource_lanes.Pvac actual.confirmed_checks = List.length txs
+         && List.assoc Octra_core.Resource_lanes.Pvac actual.charged_checks = paid)
     | Error reason, _ -> failwith ("paid replay refused: " ^ reason)
     | _ -> failwith "paid replay write count differs")
     [[], [paid]; [tx 2], [paid]; [tx 2], [paid; later];
@@ -347,9 +359,12 @@ let () =
     match execute ~txs:[tx 2] ~rejections:[paid; later] fault with
     | Error actual, count -> expect fault (actual = reason && count = writes)
     | Ok _, _ -> failwith ("paid replay accepted " ^ fault))
-    ["paid_flag", "preview_rejection_mismatch", 0;
+    ["paid_omitted", "replay preverify receipts differ", 0;
+     "paid_changed", "replay preverify receipts differ", 0;
+     "unpaid_included", "replay preverify receipts differ", 0;
+     "paid_flag", "preview_rejection_mismatch", 0;
      "paid_reason", "preview_rejection_mismatch", 0;
      "paid_missing", "replay execution count differs", 0;
      "apply_paid_flag", "preview_rejection_mismatch", 1];
   Printf.printf "event = replay_checks status = pass cases = %d execution = sample preverify = sample\n"
-    (List.length faults + 22 + inputs)
+    (List.length faults + 25 + inputs)

@@ -14,12 +14,17 @@ import urllib.request
 from pathlib import Path
 
 from validator_common import ValidatorError
+from validator_common import JOIN_EPOCH
+from validator_common import join_open
+from validator_common import load_head
 from validator_common import load_wallet
 from validator_common import parse_env
 from validator_common import sha256_file
 from validator_common import state_ready
+from validator_common import strict_ready
 from validator_enroll import committed_enrollment
 from validator_enroll import membership
+from validator_guard import validate_ready_marker
 
 HEAD_AGE_SECONDS = 120.0
 
@@ -147,20 +152,27 @@ def age(value):
     return f"{minutes}m{seconds}s"
 
 def promotion_readiness(values, data_dir):
-    permissionless = values.get(
-        "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH",
-        "",
-    ).isdigit()
-    if (
-        values["OCTRA_OPERATOR_ROLE"] == "validator"
-        and (
-            permissionless
-            or values.get("OCTRA_VALIDATOR_READY_STRICT") != "1"
-        )
-    ):
-        return "not_required"
+    head = None
+    if values["OCTRA_OPERATOR_ROLE"] == "validator":
+        try:
+            if not strict_ready(values):
+                return "not_required"
+            if JOIN_EPOCH in values:
+                head = load_head(data_dir)
+                if join_open(values, head["epoch"]):
+                    return "not_required"
+        except ValidatorError:
+            return "unknown"
     marker = Path(data_dir) / "ready_to_vote.json"
-    return "ready" if marker.is_file() else "pending"
+    if not marker.is_file():
+        return "pending"
+    try:
+        if head is None:
+            head = load_head(data_dir)
+        validate_ready_marker(Path(data_dir), values, load_wallet(Path(data_dir) / "wallet.json"), head)
+    except (ValidatorError, KeyError, OSError, ValueError, TypeError):
+        return "invalid"
+    return "ready"
 
 def round_view(payload):
     if not isinstance(payload, dict):

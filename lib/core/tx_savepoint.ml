@@ -1,6 +1,14 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
+let on_use state save =
+  let rewind = ref Fun.id in
+  let scoped = lazy (
+    let value = Lazy.force state in
+    rewind := save value;
+    value) in
+  scoped, (fun () () -> !rewind ())
+
 let restore ledger store savepoint =
   match
     Ledger.abort_journal ledger,

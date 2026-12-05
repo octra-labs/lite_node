@@ -410,12 +410,12 @@ let put_request buf (request : Certificate.request) =
 
 let get_request ?(fuel_limit = None) ?(guest_bytes = None) ?(memory_bytes = None)
     ?(unit_price = None) ?(fee_cap = None) cursor =
-  let chain_id = Octra_net.Oce1.get_string_bounded ~max:max_chain_id_bytes cursor in
+  let chain_id = Octra_net.Oce1.get_string_limited ~max:max_chain_id_bytes cursor in
   let epoch_id = Octra_net.Oce1.get_u64 cursor in
   let expires_epoch = Octra_net.Oce1.get_u64 cursor in
   let validator_set_root = Octra_net.Oce1.get_hash32 cursor in
   let selection_root = Octra_net.Oce1.get_hash32 cursor in
-  let circle_id = Octra_net.Oce1.get_string_bounded ~max:max_circle_id_bytes cursor in
+  let circle_id = Octra_net.Oce1.get_string_limited ~max:max_circle_id_bytes cursor in
   let state_root = Octra_net.Oce1.get_hash32 cursor in
   let model_epoch = Octra_net.Oce1.get_u64 cursor in
   let model_state_root = Octra_net.Oce1.get_hash32 cursor in
@@ -423,7 +423,7 @@ let get_request ?(fuel_limit = None) ?(guest_bytes = None) ?(memory_bytes = None
   let model_root = Octra_net.Oce1.get_hash32 cursor in
   let program_root = Octra_net.Oce1.get_hash32 cursor in
   let executor_root = Octra_net.Oce1.get_hash32 cursor in
-  let caller = Octra_net.Oce1.get_string_bounded ~max:max_node_id_bytes cursor in
+  let caller = Octra_net.Oce1.get_string_limited ~max:max_node_id_bytes cursor in
   let session_id = Octra_net.Oce1.get_hash32 cursor in
   let sequence = Octra_net.Oce1.get_u64 cursor in
   let input_hash = Octra_net.Oce1.get_hash32 cursor in
@@ -481,7 +481,7 @@ let decode_header raw =
   else try
     let open Octra_net.Oce1 in
     decode (fun cursor ->
-      if get_string_bounded ~max:14 cursor <> "compute_header" then
+      if get_string_limited ~max:14 cursor <> "compute_header" then
         invalid_arg "compute header format";
       let valid_until = get_option get_u64 cursor in
       let fuel_limit = get_option get_u32_int cursor in
@@ -492,7 +492,7 @@ let decode_header raw =
       let request = get_request ~fuel_limit ~guest_bytes ~memory_bytes ~unit_price ~fee_cap cursor in
       let caller_public_key = get_hash32 cursor in
       let caller_signature = get_sig64 cursor in
-      let coordinator = get_string_bounded ~max:max_node_id_bytes cursor in
+      let coordinator = get_string_limited ~max:max_node_id_bytes cursor in
       let signature = get_sig64 cursor in
       let value = {request; valid_until; caller_public_key; caller_signature; coordinator; signature} in
       if header_shape value then Ok value else Error "compute header shape") raw
@@ -512,7 +512,7 @@ let put_vote buf (vote : Certificate.vote) =
 
 let get_vote cursor =
   let request_id = Octra_net.Oce1.get_hash32 cursor in
-  let node_id = Octra_net.Oce1.get_string_bounded ~max:max_node_id_bytes cursor in
+  let node_id = Octra_net.Oce1.get_string_limited ~max:max_node_id_bytes cursor in
   let output_hash = Octra_net.Oce1.get_hash32 cursor in
   let trace_root = Octra_net.Oce1.get_hash32 cursor in
   let output_bytes = Octra_net.Oce1.get_u32_int cursor in
@@ -549,12 +549,12 @@ let put_offer buf (offer : offer) =
   Octra_net.Oce1.put_sig64 buf offer.signature
 
 let get_offer cursor =
-  let chain_id = Octra_net.Oce1.get_string_bounded ~max:max_chain_id_bytes cursor in
+  let chain_id = Octra_net.Oce1.get_string_limited ~max:max_chain_id_bytes cursor in
   let offered_epoch = Octra_net.Oce1.get_u64 cursor in
   let expires_epoch = Octra_net.Oce1.get_u64 cursor in
-  let coordinator = Octra_net.Oce1.get_string_bounded ~max:max_node_id_bytes cursor in
+  let coordinator = Octra_net.Oce1.get_string_limited ~max:max_node_id_bytes cursor in
   let validator_set_root = Octra_net.Oce1.get_hash32 cursor in
-  let circle_id = Octra_net.Oce1.get_string_bounded ~max:max_circle_id_bytes cursor in
+  let circle_id = Octra_net.Oce1.get_string_limited ~max:max_circle_id_bytes cursor in
   let model_epoch = Octra_net.Oce1.get_u64 cursor in
   let model_state_root = Octra_net.Oce1.get_hash32 cursor in
   let graph_root = Octra_net.Oce1.get_hash32 cursor in
@@ -606,12 +606,12 @@ let put_capability buf (capability : Capability.t) =
   Octra_net.Oce1.put_sig64 buf capability.signature
 
 let get_capability cursor =
-  let chain_id = Octra_net.Oce1.get_string_bounded ~max:max_chain_id_bytes cursor in
+  let chain_id = Octra_net.Oce1.get_string_limited ~max:max_chain_id_bytes cursor in
   let observed_epoch = Octra_net.Oce1.get_u64 cursor in
   let valid_until = Octra_net.Oce1.get_u64 cursor in
   let validator_set_root = Octra_net.Oce1.get_hash32 cursor in
-  let node_id = Octra_net.Oce1.get_string_bounded ~max:max_node_id_bytes cursor in
-  let circle_id = Octra_net.Oce1.get_string_bounded ~max:max_circle_id_bytes cursor in
+  let node_id = Octra_net.Oce1.get_string_limited ~max:max_node_id_bytes cursor in
+  let circle_id = Octra_net.Oce1.get_string_limited ~max:max_circle_id_bytes cursor in
   let model_epoch = Octra_net.Oce1.get_u64 cursor in
   let model_state_root = Octra_net.Oce1.get_hash32 cursor in
   let graph_root = Octra_net.Oce1.get_hash32 cursor in
@@ -660,10 +660,10 @@ let put_commitment buf (commitment : Selection.commitment) =
   Octra_net.Oce1.put_sig64 buf commitment.signature
 
 let get_commitment cursor =
-  let chain_id = Octra_net.Oce1.get_string_bounded ~max:max_chain_id_bytes cursor in
+  let chain_id = Octra_net.Oce1.get_string_limited ~max:max_chain_id_bytes cursor in
   let offer_id = Octra_net.Oce1.get_hash32 cursor in
   let commit_epoch = Octra_net.Oce1.get_u64 cursor in
-  let node_id = Octra_net.Oce1.get_string_bounded ~max:max_node_id_bytes cursor in
+  let node_id = Octra_net.Oce1.get_string_limited ~max:max_node_id_bytes cursor in
   let graph_root = Octra_net.Oce1.get_hash32 cursor in
   let model_root = Octra_net.Oce1.get_hash32 cursor in
   let program_root = Octra_net.Oce1.get_hash32 cursor in
@@ -698,16 +698,16 @@ let put_reveal buf (reveal : Selection.reveal) =
   Octra_net.Oce1.put_sig64 buf reveal.signature
 
 let get_reveal cursor =
-  let chain_id = Octra_net.Oce1.get_string_bounded ~max:max_chain_id_bytes cursor in
+  let chain_id = Octra_net.Oce1.get_string_limited ~max:max_chain_id_bytes cursor in
   let offer_id = Octra_net.Oce1.get_hash32 cursor in
   let commit_epoch = Octra_net.Oce1.get_u64 cursor in
   let reveal_epoch = Octra_net.Oce1.get_u64 cursor in
-  let node_id = Octra_net.Oce1.get_string_bounded ~max:max_node_id_bytes cursor in
+  let node_id = Octra_net.Oce1.get_string_limited ~max:max_node_id_bytes cursor in
   let graph_root = Octra_net.Oce1.get_hash32 cursor in
   let model_root = Octra_net.Oce1.get_hash32 cursor in
   let program_root = Octra_net.Oce1.get_hash32 cursor in
   let executor_root = Octra_net.Oce1.get_hash32 cursor in
-  let nonce = Octra_net.Oce1.get_string_bounded ~max:max_nonce_bytes cursor in
+  let nonce = Octra_net.Oce1.get_string_limited ~max:max_nonce_bytes cursor in
   let evidence_root = Octra_net.Oce1.get_hash32 cursor in
   let signature = Octra_net.Oce1.get_sig64 cursor in
   ({
@@ -743,11 +743,11 @@ let get_call ?(timed = false) ?(metered = false) ?(pages = false) ?(memory = fal
   let unit_price = if priced then Some (Octra_net.Oce1.get_u64 cursor) else None in
   let fee_cap = if priced then Some (Octra_net.Oce1.get_u64 cursor) else None in
   let request = get_request ~fuel_limit ~guest_bytes ~memory_bytes ~unit_price ~fee_cap cursor in
-  let method_name = Octra_net.Oce1.get_string_bounded ~max:max_method_bytes cursor in
-  let params_json = Octra_net.Oce1.get_string_bounded ~max:max_params_bytes cursor in
+  let method_name = Octra_net.Oce1.get_string_limited ~max:max_method_bytes cursor in
+  let params_json = Octra_net.Oce1.get_string_limited ~max:max_params_bytes cursor in
   let caller_public_key = Octra_net.Oce1.get_hash32 cursor in
   let caller_signature = Octra_net.Oce1.get_sig64 cursor in
-  let coordinator = Octra_net.Oce1.get_string_bounded ~max:max_node_id_bytes cursor in
+  let coordinator = Octra_net.Oce1.get_string_limited ~max:max_node_id_bytes cursor in
   let signature = Octra_net.Oce1.get_sig64 cursor in
   {request; valid_until; method_name; params_json; caller_public_key; caller_signature; coordinator; signature}
 
@@ -772,7 +772,7 @@ let put_fetch buf fetch =
 let get_fetch ?(timed = false) ?(metered = false) ?(pages = false) ?(memory = false)
     ?(priced = false) cursor =
   let call = get_call ~timed ~metered ~pages ~memory ~priced cursor in
-  let target = Octra_net.Oce1.get_string_bounded ~max:max_node_id_bytes cursor in
+  let target = Octra_net.Oce1.get_string_limited ~max:max_node_id_bytes cursor in
   let epoch_id = Octra_net.Oce1.get_u64 cursor in
   let expires_epoch = Octra_net.Oce1.get_u64 cursor in
   let round = Octra_net.Oce1.get_u8 cursor in
@@ -791,8 +791,8 @@ let put_cancel buffer (cancel : cancellation) =
   Option.iter (Octra_net.Oce1.put_u64 buffer) cancel.until
 
 let get_cancel ?(timed = false) cursor =
-  let chain_id = Octra_net.Oce1.get_string_bounded ~max:max_chain_id_bytes cursor in
-  let caller = Octra_net.Oce1.get_string_bounded ~max:max_node_id_bytes cursor in
+  let chain_id = Octra_net.Oce1.get_string_limited ~max:max_chain_id_bytes cursor in
+  let caller = Octra_net.Oce1.get_string_limited ~max:max_node_id_bytes cursor in
   let caller_public_key = Octra_net.Oce1.get_hash32 cursor in
   let session_id = Octra_net.Oce1.get_hash32 cursor in
   let caller_signature = Octra_net.Oce1.get_sig64 cursor in
@@ -810,7 +810,7 @@ let put_cancel_round buffer (value : cancel_round) =
 
 let get_cancel_round ?(timed = false) cursor =
   let cancel = get_cancel ~timed cursor in
-  let origin = Octra_net.Oce1.get_string_bounded ~max:max_node_id_bytes cursor in
+  let origin = Octra_net.Oce1.get_string_limited ~max:max_node_id_bytes cursor in
   let epoch = Octra_net.Oce1.get_u64 cursor in
   let expires = Octra_net.Oce1.get_u64 cursor in
   let round = Octra_net.Oce1.get_u8 cursor in
@@ -894,7 +894,7 @@ let decode payload =
       | 22 -> Call (get_call ~timed:true ~metered:true ~pages:true ~memory:true ~priced:true cursor)
       | 6 ->
         let vote = get_vote cursor in
-        let output_json = Octra_net.Oce1.get_string_bounded ~max:max_output_bytes cursor in
+        let output_json = Octra_net.Oce1.get_string_limited ~max:max_output_bytes cursor in
         Result {
           vote;
           output_json;
@@ -906,7 +906,7 @@ let decode payload =
       | (26 | 29) as tag ->
         let delivery = get_cancel_round ~timed:(tag = 29) cursor in
         let origin_key = Octra_net.Oce1.get_hash32 cursor in
-        let node_id = Octra_net.Oce1.get_string_bounded ~max:max_node_id_bytes cursor in
+        let node_id = Octra_net.Oce1.get_string_limited ~max:max_node_id_bytes cursor in
         let node_key = Octra_net.Oce1.get_hash32 cursor in
         let epoch = Octra_net.Oce1.get_u64 cursor in
         let signature = Octra_net.Oce1.get_sig64 cursor in
@@ -923,7 +923,7 @@ let decode payload =
         let fetch = get_fetch ~timed:(tag <> 9) ~metered:(tag >= 15) ~pages:(tag >= 18)
           ~memory:(tag >= 21) ~priced:(tag = 24) cursor in
         let vote = get_vote cursor in
-        let output_json = Octra_net.Oce1.get_string_bounded ~max:max_output_bytes cursor in
+        let output_json = Octra_net.Oce1.get_string_limited ~max:max_output_bytes cursor in
         Answer (fetch, {vote; output_json})
       | _ -> failwith "bad resource compute message tag")
     payload

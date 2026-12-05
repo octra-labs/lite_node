@@ -18,7 +18,7 @@ type node_env = {
   current_epoch : unit -> int;
   epoch_ts : int -> float option;
   driver : unit -> Octra_consensus.C_driver.t option;
-  validator_fallback : int -> (string * string) list;
+  validator_default : int -> (string * string) list;
   ready_state_root_at : int -> string option Lwt.t;
   ready_max_lag : int;
 }

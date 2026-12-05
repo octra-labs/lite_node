@@ -78,7 +78,7 @@ let profile =
 
 let state code =
   let state =
-    Octra_vm.Contract_vm.create_state
+    Octra_vm.Program_vm.create_state
       ~strict_values:true
       ~caller:""
       ~origin:""
@@ -87,21 +87,21 @@ let state code =
       ~storage:(Hashtbl.create 0)
       ()
   in
-  require (Octra_vm.Contract_vm.run state code) "base VM refused AML code";
+  require (Octra_vm.Program_vm.run state code) "base VM refused AML code";
   state
 
 let require_int expected = function
-  | Octra_vm.Contract_vm.VInt value ->
+  | Octra_vm.Program_vm.VInt value ->
     require (Z.equal value (Z.of_int expected)) "AML result differs"
   | _ -> failwith "AML result type differs"
 
 let matches expected actual =
   match expected, actual with
-  | Int expected, Octra_vm.Contract_vm.VInt actual ->
+  | Int expected, Octra_vm.Program_vm.VInt actual ->
     Z.equal actual (Z.of_int expected)
-  | Bytes expected, Octra_vm.Contract_vm.VBytes actual ->
+  | Bytes expected, Octra_vm.Program_vm.VBytes actual ->
     String.equal expected actual
-  | Data expected, Octra_vm.Contract_vm.VString actual ->
+  | Data expected, Octra_vm.Program_vm.VString actual ->
     String.equal expected (hash actual)
   | _ -> false
 
@@ -186,7 +186,7 @@ let () =
   let base_bytes = state bytes_profile.code in
   require
     (match base_bytes.regs.(0) with
-     | Octra_vm.Contract_vm.VString value ->
+     | Octra_vm.Program_vm.VString value ->
        String.equal value "\x01\x02\x03\x04"
      | _ -> false)
     "base VM bytes result changed";
@@ -201,10 +201,10 @@ let () =
   let wide = Z.shift_left Z.one 128 in
   let wide_raw =
     Octra_vm.Bytecode.encode
-      [|Octra_vm.Contract_vm.LDI (1, Octra_vm.Contract_vm.VInt wide);
-        Octra_vm.Contract_vm.LDI (2, Octra_vm.Contract_vm.VInt wide);
-        Octra_vm.Contract_vm.MUL (0, 1, 2);
-        Octra_vm.Contract_vm.STOP|]
+      [|Octra_vm.Program_vm.LDI (1, Octra_vm.Program_vm.VInt wide);
+        Octra_vm.Program_vm.LDI (2, Octra_vm.Program_vm.VInt wide);
+        Octra_vm.Program_vm.MUL (0, 1, 2);
+        Octra_vm.Program_vm.STOP|]
   in
   let wide_profile =
     match Octra_vm.Aml_profile.decode wide_raw with
@@ -220,89 +220,89 @@ let () =
   require (wide_out.effort = 15) "wide integer effort differs";
   begin
     match wide_out.value with
-    | Octra_vm.Contract_vm.VInt value ->
+    | Octra_vm.Program_vm.VInt value ->
       require (Z.equal value (Z.mul wide wide)) "wide integer result differs"
     | _ -> failwith "wide integer result type differs"
   end;
   require_refused
     "host opcode"
     (Octra_vm.Bytecode.encode
-      [|Octra_vm.Contract_vm.EPOCH 0; Octra_vm.Contract_vm.STOP|]);
+      [|Octra_vm.Program_vm.EPOCH 0; Octra_vm.Program_vm.STOP|]);
   require_refused
     "storage opcode"
     (Octra_vm.Bytecode.encode
-      [|Octra_vm.Contract_vm.SLOAD (0, "value");
-        Octra_vm.Contract_vm.STOP|]);
+      [|Octra_vm.Program_vm.SLOAD (0, "value");
+        Octra_vm.Program_vm.STOP|]);
   require_refused
     "FHE opcode"
     (Octra_vm.Bytecode.encode
-      [|Octra_vm.Contract_vm.FHE_ADD (0, 1, 2, 3);
-        Octra_vm.Contract_vm.STOP|]);
+      [|Octra_vm.Program_vm.FHE_ADD (0, 1, 2, 3);
+        Octra_vm.Program_vm.STOP|]);
   require_refused
     "mark"
     (Octra_vm.Bytecode.encode
-      [|Octra_vm.Contract_vm.JDEST 1; Octra_vm.Contract_vm.STOP|]);
+      [|Octra_vm.Program_vm.JDEST 1; Octra_vm.Program_vm.STOP|]);
   require_refused
     "literal"
     (Octra_vm.Bytecode.encode
-      [|Octra_vm.Contract_vm.LDI (0, Octra_vm.Contract_vm.VAddr "x");
-        Octra_vm.Contract_vm.STOP|]);
+      [|Octra_vm.Program_vm.LDI (0, Octra_vm.Program_vm.VAddr "x");
+        Octra_vm.Program_vm.STOP|]);
   refuse_code
     "empty register"
-    [|Octra_vm.Contract_vm.MOV (0, 1);
-      Octra_vm.Contract_vm.STOP|];
+    [|Octra_vm.Program_vm.MOV (0, 1);
+      Octra_vm.Program_vm.STOP|];
   refuse_code
     "arithmetic kind"
-    [|Octra_vm.Contract_vm.LDI (1, Octra_vm.Contract_vm.VBool true);
-      Octra_vm.Contract_vm.LDI (2, Octra_vm.Contract_vm.VInt Z.one);
-      Octra_vm.Contract_vm.ADD (0, 1, 2);
-      Octra_vm.Contract_vm.STOP|];
+    [|Octra_vm.Program_vm.LDI (1, Octra_vm.Program_vm.VBool true);
+      Octra_vm.Program_vm.LDI (2, Octra_vm.Program_vm.VInt Z.one);
+      Octra_vm.Program_vm.ADD (0, 1, 2);
+      Octra_vm.Program_vm.STOP|];
   refuse_code
     "byte kind"
-    [|Octra_vm.Contract_vm.LDI (1, Octra_vm.Contract_vm.VString "AR1\n1");
-      Octra_vm.Contract_vm.STRLEN (0, 1);
-      Octra_vm.Contract_vm.STOP|];
+    [|Octra_vm.Program_vm.LDI (1, Octra_vm.Program_vm.VString "AR1\n1");
+      Octra_vm.Program_vm.STRLEN (0, 1);
+      Octra_vm.Program_vm.STOP|];
   refuse_code
     "data marker"
-    [|Octra_vm.Contract_vm.LDI (0, Octra_vm.Contract_vm.VString "value");
-      Octra_vm.Contract_vm.STOP|];
+    [|Octra_vm.Program_vm.LDI (0, Octra_vm.Program_vm.VString "value");
+      Octra_vm.Program_vm.STOP|];
   refuse_code
     "data operation"
-    [|Octra_vm.Contract_vm.LDI (1, Octra_vm.Contract_vm.VString "AR1\n1");
-      Octra_vm.Contract_vm.LDI (2, Octra_vm.Contract_vm.VString "AR1\n1");
-      Octra_vm.Contract_vm.EQ (0, 1, 2);
-      Octra_vm.Contract_vm.STOP|];
+    [|Octra_vm.Program_vm.LDI (1, Octra_vm.Program_vm.VString "AR1\n1");
+      Octra_vm.Program_vm.LDI (2, Octra_vm.Program_vm.VString "AR1\n1");
+      Octra_vm.Program_vm.EQ (0, 1, 2);
+      Octra_vm.Program_vm.STOP|];
   refuse_code
     "guard kind"
-    [|Octra_vm.Contract_vm.LDI (0, Octra_vm.Contract_vm.VInt Z.one);
-      Octra_vm.Contract_vm.JIF (0, 2);
-      Octra_vm.Contract_vm.JDEST 2;
-      Octra_vm.Contract_vm.STOP|];
+    [|Octra_vm.Program_vm.LDI (0, Octra_vm.Program_vm.VInt Z.one);
+      Octra_vm.Program_vm.JIF (0, 2);
+      Octra_vm.Program_vm.JDEST 2;
+      Octra_vm.Program_vm.STOP|];
   refuse_code
     "cycle"
-    [|Octra_vm.Contract_vm.JDEST 0;
-      Octra_vm.Contract_vm.JMP 0|];
+    [|Octra_vm.Program_vm.JDEST 0;
+      Octra_vm.Program_vm.JMP 0|];
   refuse_code
     "fallthrough"
-    [|Octra_vm.Contract_vm.LDI (0, Octra_vm.Contract_vm.VInt Z.one)|];
+    [|Octra_vm.Program_vm.LDI (0, Octra_vm.Program_vm.VInt Z.one)|];
   refuse_code
     "dead code"
-    [|Octra_vm.Contract_vm.LDI (0, Octra_vm.Contract_vm.VInt Z.one);
-      Octra_vm.Contract_vm.STOP;
-      Octra_vm.Contract_vm.LDI (0, Octra_vm.Contract_vm.VInt Z.zero);
-      Octra_vm.Contract_vm.STOP|];
+    [|Octra_vm.Program_vm.LDI (0, Octra_vm.Program_vm.VInt Z.one);
+      Octra_vm.Program_vm.STOP;
+      Octra_vm.Program_vm.LDI (0, Octra_vm.Program_vm.VInt Z.zero);
+      Octra_vm.Program_vm.STOP|];
   refuse_code
     "branch join"
-    [|Octra_vm.Contract_vm.LDI (0, Octra_vm.Contract_vm.VBool true);
-      Octra_vm.Contract_vm.JIF (0, 5);
-      Octra_vm.Contract_vm.LDI (1, Octra_vm.Contract_vm.VInt Z.one);
-      Octra_vm.Contract_vm.JMP 7;
-      Octra_vm.Contract_vm.NOP;
-      Octra_vm.Contract_vm.JDEST 5;
-      Octra_vm.Contract_vm.LDI (1, Octra_vm.Contract_vm.VBool true);
-      Octra_vm.Contract_vm.JDEST 7;
-      Octra_vm.Contract_vm.MOV (0, 1);
-      Octra_vm.Contract_vm.STOP|];
+    [|Octra_vm.Program_vm.LDI (0, Octra_vm.Program_vm.VBool true);
+      Octra_vm.Program_vm.JIF (0, 5);
+      Octra_vm.Program_vm.LDI (1, Octra_vm.Program_vm.VInt Z.one);
+      Octra_vm.Program_vm.JMP 7;
+      Octra_vm.Program_vm.NOP;
+      Octra_vm.Program_vm.JDEST 5;
+      Octra_vm.Program_vm.LDI (1, Octra_vm.Program_vm.VBool true);
+      Octra_vm.Program_vm.JDEST 7;
+      Octra_vm.Program_vm.MOV (0, 1);
+      Octra_vm.Program_vm.STOP|];
   List.iter check_sample samples;
   let paths = Array.to_list Sys.argv |> List.tl in
   List.iter check_path paths;

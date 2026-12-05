@@ -3,15 +3,18 @@
 
 module Bundle = Consensus_bundle_validation
 
-type accepted = {
+type 'a peer = {
   responder_addr : string;
-  bundle : Bundle.accepted;
+  bundle : 'a;
 }
+
+type accepted = Bundle.accepted peer
+type certified = Consensus_finality_journal.bundle peer
 
 type finalized =
   | Finalized_missing
   | Finalized_validate_bug
-  | Finalized_accepted of accepted
+  | Finalized_accepted of certified
 
 type proposal =
   | Proposal_missing
@@ -37,11 +40,11 @@ type finalized_deps = {
   store_empty_bundle : unit -> unit;
   validate_bundle :
     Octra_consensus.C_driver.bundle_response_record ->
-    Bundle.accepted option;
+    Consensus_finality_journal.bundle option;
   query_bundle :
     validate:(Octra_consensus.C_driver.bundle_response_record -> bool) ->
     Octra_consensus.C_driver.bundle_response_record option Lwt.t;
-  store_accepted_bundle : accepted -> unit;
+  store_accepted_bundle : certified -> unit;
 }
 
 type proposal_deps = {
@@ -60,7 +63,7 @@ type proposal_deps = {
 
 val finalized :
   response:Octra_consensus.C_driver.bundle_response_record option ->
-  bundle:Bundle.accepted option ->
+  bundle:Consensus_finality_journal.bundle option ->
   finalized
 
 val join : ready:unit Lwt.t -> 'a option Lwt.t -> 'a option Lwt.t

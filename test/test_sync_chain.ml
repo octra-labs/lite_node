@@ -1034,6 +1034,7 @@ let test_publisher () =
         let available = ref true in
         let deps = Publish.{
           data_dir = root; chain_id; store; chaindata = chain; wallet;
+          rules = None; migration = None;
           force_publish = false;
           config_hash = (fun () -> Ok (sha "config"));
           trusted_validator_set = (fun () -> Ok trusted);
@@ -1053,8 +1054,14 @@ let test_publisher () =
         let run deps = Lwt_main.run (Lwt.catch
           (fun () -> Publish.run deps)
           (function Cycle_complete -> Lwt.return_unit | exn -> Lwt.fail exn)) in
+        let records = Octra_core.Pvac_migration_check.state_path root in
+        if not (Sys.file_exists (Filename.dirname records)) then Unix.mkdir (Filename.dirname records) 0o700;
+        Out_channel.with_open_bin records (fun out -> output_string out "unassigned record");
         run deps;
         let certificate = Manifest.load_certificate path |> get in
+        check "publisher included unassigned record" (not (List.exists (fun (f : Manifest.file) ->
+          f.path = Octra_core.Pvac_migration_check.state_relative_path) certificate.manifest.files));
+        check "publisher changed source record" (In_channel.with_open_bin records In_channel.input_all = "unassigned record");
         ignore (Manifest.verify_certificate ~validator_set:trusted ~exporter_set:trusted certificate |> get);
         check "producer captured wrong epoch" (certificate.checkpoint.epoch = 0L);
         check "producer changed ledger root" (certificate.checkpoint.ledger_state_root = proof.ledger_state_root);
@@ -1063,6 +1070,17 @@ let test_publisher () =
         check "producer did not reuse verified publication" (!reads = count);
         check "producer restart changed certificate"
           (Manifest.load_certificate path |> get = certificate);
+        let notices = ref [] in
+        let archived = Octra_bootstrap.State_sync.snapshot_dir root certificate.manifest.snapshot_id in
+        let image_head = Filename.concat archived "HEAD.json" in
+        let saved_head = Filename.concat root "image-head.saved" in
+        Unix.rename image_head saved_head;
+        Fun.protect ~finally:(fun () -> Unix.rename saved_head image_head) (fun () ->
+          run {deps with migration = Some (sha "other migration"); head = (fun () -> None);
+            warn = (fun note -> notices := note :: !notices)});
+        check "publisher reused snapshot without assigned records"
+          (List.exists (fun note -> String.ends_with ~suffix:"reason = snapshot migration accept state is missing" note) !notices);
+        check "refused reuse changed published certificate" (Manifest.load_certificate path = Ok certificate);
         let run_cycle epoch published =
           let requested = ref [] in
           let deps = Publish.{ deps with
@@ -1113,6 +1131,7 @@ let test_publisher () =
 
 let () =
   match Array.to_list Sys.argv with
+  | [_; "--publisher"] -> test_publisher (); print_endline "status = pass test = sync_publisher"
   | [_; "--origin"] ->
     test_origin ();
     print_endline "status = pass test = compute_origin"

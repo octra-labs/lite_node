@@ -54,12 +54,28 @@ let committed_epochs ~max_epoch epochs =
   in
   select (-1) [] epochs
 
-let initial io head ~max_epoch epochs =
+let initial ?range ?rules io head ~max_epoch epochs =
   let* floor = match io.Index.read_meta "history_floor" with
     | None -> Ok None
-    | Some bytes -> Result.map Option.some (History_floor.of_string bytes) in
+    | Some bytes -> Result.map Option.some (History_floor.of_string ?rules bytes) in
   let* epochs = committed_epochs ~max_epoch epochs in
-  let epoch, next_txid, proof = origin floor epochs in
+  let* received = Opening_successor.received rules (io.read_meta Opening_successor.received_key) in
+  let* epoch, next_txid, proof = match range, received, floor, epochs with
+    | Some r, None, None, [] when head = Some r.Stopped_files.head && max_epoch = r.head.epoch_id
+      && Option.map (fun s -> s.Rule_graph.head) (Option.bind rules Rule_graph.stopped_parent) = head
+      && io.read_meta (Printf.sprintf "eic_epoch_root:%d" max_epoch) = None
+      && io.read_meta (Printf.sprintf "eic_epoch_hash:%d" max_epoch) = None ->
+      Ok (max_epoch, Int64.succ r.head.txid_hi, Legacy 0)
+    | Some r, None, None, first :: _ when first.id = r.Stopped_files.head.epoch_id + 1
+      && first.prev_state_root = r.head.state_root && first.start_txid = Int64.succ r.head.txid_hi
+      && Option.map (fun s -> s.Rule_graph.head) (Option.bind rules Rule_graph.stopped_parent) = Some r.head
+      && io.read_meta (Printf.sprintf "eic_epoch_root:%d" r.head.epoch_id) = None
+      && io.read_meta (Printf.sprintf "eic_epoch_hash:%d" r.head.epoch_id) = None ->
+      Ok (r.head.epoch_id, first.start_txid, Legacy 0)
+    | None, None, _, _ -> Ok (origin floor epochs)
+    | None, Some s, None, first :: _ when first.id = s.head.epoch_id + 1 && first.prev_state_root = s.head.state_root
+      && first.start_txid = Int64.succ s.head.txid_hi -> Ok (s.head.epoch_id, first.start_txid, Legacy 0)
+    | _ -> Error "received committed history boundary differs" in
   let* () = match head with
     | None when max_epoch = -1 && epochs = [] && floor = None -> Ok ()
     | None -> Error "committed repair requires HEAD"
@@ -123,14 +139,16 @@ let record_hash payload =
       | _ -> Error "transaction payload is not an object"
       | exception Yojson.Json_error _ -> Error "transaction payload is invalid JSON"
 
-let consume io state (record : Txlog.scan_record) =
+let consume ~strict io state (record : Txlog.scan_record) =
   let* state = advance io state in
   match state.epochs with
+  | [] when strict -> Error "transaction frame has no index entry"
   | [] -> Ok state
   | h :: _ ->
       let* segment, offset, length = txid_position io state.next_txid in
       let order = compare (record.segment, record.offset) (segment, offset) in
-      if order < 0 then Ok state
+      if strict && order < 0 then Error "transaction frame has no index entry"
+      else if order < 0 then Ok state
       else if order > 0 || length <> record.length || h.id <> record.epoch then
         Error (Printf.sprintf "committed transaction frame differs: txid = %Ld" state.next_txid)
       else
@@ -180,23 +198,26 @@ let verify_head head state =
             | None when h.epoch_index_root <> None -> Ok ()
             | _ -> Error "committed index chain differs from folded HEAD root"
 
-let verify ?(end_at_head = false) io ~head ~max_epoch ~txlog ~epochlog =
+let verify ?range ?rules ?(end_at_head = false) ?(strict = false) io ~head ~max_epoch ~txlog ~epochlog =
   let* extent = journal_extent txlog epochlog head in
   let epoch_end = if end_at_head then Option.bind head (fun h -> h.Head_manifest.epochlog_off) else None in
   let tx_end = if end_at_head then extent else None in
+  let start = Option.map (fun r -> r.Stopped_files.epochs) range in
+  let pos = Option.map (fun r -> r.Stopped_files.tx) range in
   let* epochs = Result.map_error Epochlog.read_error_message
-    (Epochlog.read_all_strict ?end_at:epoch_end epochlog) in
-  let* state = initial io head ~max_epoch epochs in
+    (Epochlog.read_all_strict ?start_at:start ?end_at:epoch_end epochlog) in
+  let* state = initial ?range ?rules io head ~max_epoch epochs in
+  let strict = strict || Option.is_some range || Option.is_some (io.read_meta Opening_successor.received_key) in
   let committed = state.epochs in
-  let at_end = match extent with None -> true | Some (_, offset) -> offset = Txlog.header_size in
+  let at_end = match extent with None -> true | Some (_, offset) -> extent = pos || offset = Txlog.header_size in
   let* state, at_end = Result.map_error Txlog.scan_error_message
-    (Txlog.fold_strict ?end_at:tx_end txlog ~init:(state, at_end) ~f:(fun (state, seen) record ->
+    (Txlog.fold_strict ?start_at:pos ?end_at:tx_end txlog ~init:(state, at_end) ~f:(fun (state, seen) record ->
       let finish = record.Txlog.offset + 4 + record.length in
       let within, seen = match extent with
         | None -> false, seen
         | Some limit ->
             (record.segment, finish) <= limit, seen || (record.segment, finish) = limit in
-      if within then Result.map (fun state -> state, seen) (consume io state record)
+      if within then Result.map (fun state -> state, seen) (consume ~strict io state record)
       else Ok (state, seen))) in
   let* state = advance io state in
   if state.epochs <> [] || not at_end then Error "committed transaction stream is incomplete"
@@ -206,4 +227,5 @@ let verify ?(end_at_head = false) io ~head ~max_epoch ~txlog ~epochlog =
     let legacy_epochs = match state.proof with
       | Legacy count -> count
       | Eic_chain chain -> chain.legacy_epochs in
-    Ok (state.checked, state.repaired, committed, legacy_epochs)
+    if range <> None && legacy_epochs <> 0 then Error "archive successor index commitment missing"
+    else Ok (state.checked, state.repaired, committed, legacy_epochs)

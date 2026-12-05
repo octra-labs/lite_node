@@ -25,7 +25,7 @@ let reward = R.X.{
   validators = [{ address = proposer; public_key = None; weight = Z.one }];
 }
 
-let sample ?(txs = []) ?(receipts_json = []) ~chain_id ~parent_commit
+let sample ?(creator = proposer) ?(reward = reward) ?(txs = []) ?(receipts_json = []) ~chain_id ~parent_commit
     (cursor : R.J.cursor) state_root =
   let epoch_int = Int64.to_int cursor.epoch in
   let _, expected_eic = R.E.next_root_from_hashes_i64 ~prev:cursor.eic
@@ -40,7 +40,7 @@ let sample ?(txs = []) ?(receipts_json = []) ~chain_id ~parent_commit
       "epoch_id", `Int epoch_int;
       "txid_hi", `Intlit (Int64.to_string (Int64.add
         (Int64.pred cursor.txid) (Int64.of_int (List.length txs))));
-      "creator_addr", `String proposer;
+      "creator_addr", `String creator;
       "prev_state_root", `String cursor.prev_root;
       "proposed_state_root", `String state_root;
       "parent_commit_hash", `String (R.J.root_hex64 (H.parent_commit_hash_opt parent_commit));
@@ -64,7 +64,7 @@ let sample ?(txs = []) ?(receipts_json = []) ~chain_id ~parent_commit
     receipts_json;
     receipt_root;
     epoch_ts;
-    creator_addr = proposer;
+    creator_addr = creator;
     commit_round = 0;
     reward_source = R.get (N.Consensus_reward_attribution.to_source reward);
     finality = { finalize = plan.finalize; validator_set };
@@ -149,13 +149,7 @@ let epoch (context : A.context) parent (cursor : R.J.cursor) =
      && next = Some (Int64.to_string (Int64.succ cursor.epoch)));
   Lwt.return (prepared.next_cursor, trace)
 
-let with_stores ?(readonly = false) path f =
-  let* store = S.open_store ~readonly (Filename.concat path "irmin_store") in
-  Lwt.finalize (fun () ->
-    let chaindata = D.open_chaindata ~readonly (Filename.concat path "chaindata") in
-    Lwt.finalize (fun () -> f store chaindata)
-      (fun () -> D.close chaindata; Lwt.return_unit)
-  ) (fun () -> S.close store)
+let with_stores = A.with_stores
 
 let run ~chain_id ~start ~count ~parent path =
   let* traces = with_stores path (fun store chaindata ->
@@ -257,6 +251,16 @@ let rec remove path =
     Unix.rmdir path
   | _ -> Unix.unlink path
 
+let private_context ~chain_id ~epoch_id store chaindata ledger =
+  A.{store; chaindata; ledger; chain_id;
+    trust = Octra_vm.Program_trust.empty;
+    rules = G.create_ready ~ready_config_hash:(String.make 64 'a') ~chain_id
+      ~root_at:(fun epoch -> match G.root_after_floor ~chain_id ~floor_epoch:epoch_id ~epoch with
+        | Some root -> G.Root root | None -> G.Missing);
+    ready_root = (fun _ -> Lwt.return_none);
+    legacy_replay = (fun ~epoch:_ ~address:_ ~cipher:_ -> failwith "private replay requested legacy history");
+    result_policy = (fun _ -> Octra_core.Private_result_policy.Recoverable)}
+
 let private_epoch keys path =
   let chain_id = "octra-devnet-9871-cluster" in
   let epoch_id = (Option.get (Octra_core.Rule_graph.proof_key_activation_for_chain
@@ -299,18 +303,7 @@ let private_epoch keys path =
          "last_epoch", string_of_int (epoch_id - 1);
          "current_epoch", string_of_int epoch_id] in
       let* () = S.commit_epoch_batch store "private replay input" in
-      let context = A.{store; chaindata; ledger; chain_id;
-        trust = Octra_vm.Program_trust.empty;
-        rules = G.create_ready ~ready_config_hash:(String.make 64 'a') ~chain_id
-          ~root_at:(fun epoch -> match G.root_after_floor ~chain_id
-            ~floor_epoch:epoch_id ~epoch with
-            | Some root -> G.Root root
-            | None -> G.Missing);
-        ready_root = (fun _ -> Lwt.return_none);
-        legacy_replay = (fun ~epoch:_ ~address:_ ~cipher:_ ->
-          failwith "private replay requested legacy history");
-        result_policy = (fun _ -> Octra_core.Private_result_policy.Recoverable);
-      } in
+      let context = private_context ~chain_id ~epoch_id store chaindata ledger in
       let* initial = S.state_hash store in
       let cursor = R.J.{epoch = Int64.of_int epoch_id; txid = 1L;
         eic = R.E.genesis_root;
@@ -361,12 +354,24 @@ let private_epoch keys path =
   run_case true;
   Printf.printf "event = epoch_store_private status = pass epoch = %d\n" epoch_id
 
-let rec node_root path =
-  if Sys.file_exists (Filename.concat path "lib/core/store_irmin.ml") then path
-  else
-    let parent = Filename.dirname path in
-    expect "node source root is missing" (parent <> path);
-    node_root parent
+let private_pair ~with_env keys path ~cold =
+  let prepare ~chain_id ~epoch_id ~eic store chaindata =
+    let context = private_context ~chain_id ~epoch_id store chaindata (L.create store) in
+    let* root = S.state_hash store in
+    let cursor = R.J.{epoch = Int64.of_int epoch_id; txid = 1L; eic;
+      prev_root = R.E.folded_state_root ~ledger_state_root:root ~epoch_index_root:eic} in
+    let weighted = Octra_consensus.C_quorum_policy.linear_weight ~chain_id ~epoch_id:cursor.epoch in
+    let parent_commit = parent ~weighted ~chain_id keys cursor in
+    let set = (Option.get parent_commit).validator_set in
+    let leader = C.leader_of set ~epoch_id:cursor.epoch ~round:0 in
+    let validator_pubkeys = List.map (fun (member : C.validator_info) ->
+      member.address, Base64.encode_exn member.pubkey) set.validators in
+    let reward = R.get (N.Consensus_reward_attribution.resolve_for_epoch ~chain_id ~epoch_id:cursor.epoch
+      ~proposer_addr:leader.address ~validator_pubkeys parent_commit) in
+    let make txs receipts_json root =
+      sample ~creator:leader.address ~reward ~txs ~receipts_json ~chain_id ~parent_commit cursor root in
+    Lwt.return (context, cursor, make) in
+  Private_pair.check ~prepare ~keys ~remove ~with_env path ~cold
 
 let rec with_env values f =
   match values with
@@ -377,6 +382,15 @@ let rec with_env values f =
     Fun.protect
       ~finally:(fun () -> Unix.putenv name (Option.value ~default:"" previous))
       (fun () -> with_env rest f)
+
+let epoch_profile chain_id epoch =
+  Option.map (fun profile -> R.get (R.X.execution_marker_to_string {epoch; profile}))
+    (N.Consensus_profile.execution_profile ~chain_id ~epoch Sys.getenv_opt)
+
+let set_prior store chain_id epoch =
+  match epoch_profile chain_id (epoch - 1) with
+  | None -> Lwt.return_unit
+  | Some raw -> S.set_meta store R.X.execution_meta_key raw
 
 let circle_epoch keys path =
   let chain_id = "octra-devnet-9871-cluster" in
@@ -395,10 +409,15 @@ Program ReplayOrder {
     self.observed = balance(who)
     return self.observed
   }
+  fn cancel(who: address): int {
+    self.observed = balance(who)
+    require(false, "closed")
+    return self.observed
+  }
 }
 |} in
   Option.iter failwith compiled.error;
-  let run_case epoch_id payment_first =
+  let run_case ?(refused = false) epoch_id payment_first =
     Unix.mkdir path 0o700;
     Lwt_main.run (Lwt.finalize (fun () -> with_stores path (fun store chaindata ->
       let ledger = L.create store in
@@ -414,6 +433,7 @@ Program ReplayOrder {
         (Base64.encode_exn compiled.bytecode) in
       let* () = L.flush_dirty_lwt ledger in
       let* () = S.begin_epoch_batch store in
+      let* () = set_prior store chain_id epoch_id in
       let* () = Lwt_list.iter_s (fun (name, value) -> S.set_meta store name value)
         ["total_supply", "1000000"; "emission_remaining", "0";
          "last_epoch", string_of_int (epoch_id - 1);
@@ -436,7 +456,7 @@ Program ReplayOrder {
           timestamp = float_of_int (epoch_id * 10); signature = "";
           public_key = Some public_key; op_type = if circle then CircleCall else Standard;
           message = Some (if circle then Yojson.Safe.to_string (`List [`String owner]) else "");
-          encrypted_data = if circle then Some "watch" else None} secret in
+          encrypted_data = if circle then Some (if refused then "cancel" else "watch") else None} secret in
       let active = epoch_id >= start in
       let txs = if not active then [transaction ~nonce:1 ~circle:true]
         else [transaction ~nonce:1 ~circle:(not payment_first);
@@ -445,9 +465,11 @@ Program ReplayOrder {
       let cursor = R.J.{epoch = Int64.of_int epoch_id; txid = 1L; eic = R.E.genesis_root;
         prev_root = R.E.folded_state_root ~ledger_state_root:initial
           ~epoch_index_root:R.E.genesis_root} in
-      let parent_commit = parent ~chain_id keys cursor in
+      let parent_commit = parent ~weighted:(Octra_consensus.C_quorum_policy.linear_weight ~chain_id ~epoch_id:cursor.epoch)
+        ~chain_id keys cursor in
+      let confirmed = List.filter (fun (tx : T.t) -> not refused || tx.op_type <> T.CircleCall) txs in
       let make ?(receipts_json = []) root =
-        sample ~chain_id ~parent_commit ~txs ~receipts_json cursor root in
+        sample ~chain_id ~parent_commit ~txs:confirmed ~receipts_json cursor root in
       let provisional = sample ~chain_id ~parent_commit cursor cursor.prev_root in
       let deps = A.deps context ~cursor ~prepared:provisional in
       let* batch = deps.preverify txs in
@@ -458,17 +480,20 @@ Program ReplayOrder {
       let gate = R.G.create receipts in
       let* preview = deps.preview gate txs in
       let preview = R.get preview in
-      expect "circle replay execution refused"
-        (R.hashes (List.map fst preview.artifacts.confirmed) = R.hashes txs
-         && preview.artifacts.rejected = []);
+      expect "circle replay confirmations differ" (List.map fst preview.artifacts.confirmed = confirmed);
+      let rejections = match refused, preview.artifacts.rejected with
+        | false, [] -> []
+        | true, [row] when row.charged && row.error_type = "circle_call_failed" && row.tx.op_type = T.CircleCall ->
+          R.get (R.O.build ~inputs:txs ~charged:[row.tx] [row.tx, row.error_type, row.reason])
+        | _ -> failwith "circle charged execution differs" in
       let* unchanged = S.state_hash store in
       expect "circle replay preparation wrote live state" (unchanged = initial);
       let _, index_root = R.E.next_root_from_hashes_i64 ~prev:cursor.eic
-        ~epoch_id:cursor.epoch ~start_txid:cursor.txid (R.hashes txs) in
+        ~epoch_id:cursor.epoch ~start_txid:cursor.txid (R.hashes confirmed) in
       let root = R.E.folded_state_root ~ledger_state_root:preview.post_state_root
         ~epoch_index_root:index_root in
-      let prepared = make ~receipts_json:(R.O.encode (R.W.json_of_receipts receipts) []) root in
-      let bad = {prepared with R.J.record = {prepared.record with receipts_json = []}} in
+      let prepared = make ~receipts_json:(R.O.encode (R.W.json_of_receipts receipts) rejections) root in
+      let bad = {prepared with R.J.record = {prepared.record with receipts_json = R.O.encode [] rejections}} in
       let* rejected = Lwt.catch
         (fun () -> let* _ = R.run (A.deps context ~cursor ~prepared:bad)
           ~cursor ~prepared:bad in Lwt.return_false)
@@ -478,21 +503,28 @@ Program ReplayOrder {
       let* unchanged = S.state_hash store in
       expect "circle replay refusal wrote live state" (unchanged = initial);
       let* trace = R.run (A.deps context ~cursor ~prepared) ~cursor ~prepared in
-      expect "circle replay changed confirmed order" (trace.confirmed = R.hashes txs);
+      expect "circle replay changed confirmed order" (trace.confirmed = R.hashes confirmed);
+      let* marker = S.get_meta store R.X.execution_meta_key in
+      expect "circle replay marker differs" (marker = epoch_profile chain_id epoch_id);
+      expect "circle verification counts differ"
+        (List.assoc Octra_core.Resource_lanes.Circle_compute trace.confirmed_checks = Bool.to_int (not refused)
+         && List.assoc Octra_core.Resource_lanes.Circle_compute trace.charged_checks = Bool.to_int refused);
       expect "circle replay fees differ"
         (Z.equal trace.fees (Z.of_int (100_000 * List.length txs)));
       let* stored = S.get_account store owner in
       expect "circle replay lost following nonce"
         ((Option.get stored).nonce = List.length txs);
+      if refused then expect "charged circle debit differs" ((Option.get stored).balance = Z.of_int 800000);
       let* storage = S.load_circle_stable_storage store target in
-      let expected = if payment_first then "800000" else "900000" in
+      let expected = if refused then None else Some (if payment_first then "800000" else "900000") in
       expect "circle replay observed wrong transaction state"
-        (Hashtbl.find_opt (R.get storage) "observed" = Some expected);
+        (Hashtbl.find_opt (R.get storage) "observed" = expected);
       Lwt.return_unit)) (fun () -> remove path; Lwt.return_unit)) in
   run_case (start - 1) false;
   run_case start false;
   run_case (start + 1) true;
-  Printf.printf "event = epoch_store_circle status = pass cases = 3\n"
+  run_case ~refused:true 2_000_000 true;
+  Printf.printf "event = epoch_store_circle status = pass cases = 4\n"
 
 let network key =
   let chain_id = "octra-devnet-9871-cluster" in
@@ -574,13 +606,14 @@ program PaidReplay {
     ~compiler:V.Program_package.Preview ~point_ops:true ~main:"main.aml"
     ~sources:[V.Program_package.{path = "main.aml"; body = source}]
     |> Result.map_error (fun _ -> "paid replay compilation refused") |> R.get in
-  let address = V.Contract.addr_from_code package.envelope owner 1 in
+  let address = V.Program.addr_from_code package.envelope owner 1 in
   Unix.mkdir path 0o700;
   let saved = Lwt_main.run (with_stores path (fun store chaindata ->
     let ledger = L.create store in
     R.get (L.add_account_with_pubkey ledger owner (Z.of_int 1_000_000) public);
     let* () = L.flush_dirty_lwt ledger in
     let* () = S.begin_epoch_batch store in
+    let* () = set_prior store chain_id start in
     let* () = Lwt_list.iter_s (fun (name, value) -> S.set_meta store name value)
       ["total_supply", "1000000"; "emission_remaining", "0";
        "last_epoch", string_of_int (start - 1); "current_epoch", string_of_int start] in
@@ -627,7 +660,7 @@ program PaidReplay {
         ~epoch_id:cursor.epoch ~start_txid:cursor.txid (R.hashes confirmed) in
       let root = R.E.folded_state_root ~ledger_state_root:final.post_state_root ~epoch_index_root:index_root in
       let receipts_json = R.O.encode
-        (R.W.receipt_json_for_hashes batch.ready (R.hashes confirmed)) rejections in
+        (R.W.receipt_json_for_hashes batch.ready (R.hashes executed)) rejections in
       let prepared = make ~receipts_json root in
       let* trace = R.run (A.deps context ~cursor ~prepared) ~cursor ~prepared in
       expect "paid replay receipts differ" (trace.rejections = List.map R.O.encode_rejection rejections);
@@ -639,7 +672,7 @@ program PaidReplay {
     let* cursor, first = block cursor [deploy] [deploy] [] in
     let account addr = Option.get (L.find_opt ledger addr) in
     let before = account owner in
-    let* storage = S.load_contract_storage store address in
+    let* storage = S.load_program_storage store address in
     let storage = S.sorted_storage_pairs storage in
     let call cursor nonce refuse = transaction cursor.R.J.epoch nonce T.ProgramExec "pay"
       (`List [`String payee; `Bool refuse]) 10 1000 in
@@ -651,7 +684,7 @@ program PaidReplay {
        && (account owner).balance = Z.sub before.balance (if enabled then Z.of_int 1000 else Z.zero));
     expect "paid replay retained transfer" (L.find_opt ledger payee = None);
     expect "paid replay retained value" ((account address).balance = Z.zero);
-    let* after = S.load_contract_storage store address in
+    let* after = S.load_program_storage store address in
     expect "paid replay retained storage" (S.sorted_storage_pairs after = storage);
     let denied = call cursor 3 true in
     let success = call cursor (if enabled then 4 else 2) false in
@@ -661,7 +694,7 @@ program PaidReplay {
     expect "paid replay following balance differs"
       ((account owner).balance = Z.of_int (if enabled then 596_990 else 598_990));
     expect "paid replay transfer differs" ((account payee).balance = Z.one && (account address).balance = Z.of_int 9);
-    let* storage = S.load_contract_storage store address in
+    let* storage = S.load_program_storage store address in
     let storage = S.sorted_storage_pairs storage in
     expect "paid replay storage differs" (List.assoc "counter" storage = "1");
     expect "paid replay counted refusals" (cursor.txid = 3L);
@@ -673,7 +706,7 @@ program PaidReplay {
       let* actual = S.get_account store addr in
       expect "paid replay reopened account differs" (actual = Some expected);
       Lwt.return_unit) accounts in
-    let* actual = S.load_contract_storage store address in
+    let* actual = S.load_program_storage store address in
     expect "paid replay reopened storage differs" (S.sorted_storage_pairs actual = storage);
     let* root = S.state_hash store in
     expect "paid replay reopened root differs" (root = (List.hd (List.rev traces)).ledger_root);
@@ -704,12 +737,14 @@ let () =
     paid_epoch keys Sys.argv.(2);
     exit 0
   end;
+  if Array.length Sys.argv = 3 && Sys.argv.(1) = "private-pair-replay" then begin
+    private_pair ~with_env keys Sys.argv.(2) ~cold:true;
+    exit 0
+  end;
   let public_only = Array.length Sys.argv = 2 && Sys.argv.(1) = "public" in
   expect "epoch store arguments invalid" (Array.length Sys.argv = 1 || public_only);
   network (snd (List.hd keys));
-  let data = Filename.concat (node_root (Sys.getcwd ())) "runtime_data" in
-  if not (Sys.file_exists data) then Unix.mkdir data 0o700;
-  let path = Filename.concat data (Printf.sprintf "epoch-store-%d" (Unix.getpid ())) in
+  let path = Test_workspace.unique_path "epoch-store" in
   with_env ["OCTRA_EMISSION_GUARD", "0"; "OCTRA_EMISSION_PROFILE", "";
     "OCTRA_EMISSION_ACTIVATION_EPOCH", "";
     "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH", "";
@@ -725,5 +760,8 @@ let () =
     check ~chain_id ~start:1_499_999 ~count:3 ~parent:(parent ~chain_id keys);
     check ~chain_id ~start:1_500_001 ~count:2 ~parent:(parent ~chain_id keys);
     circle_epoch keys path;
-    if not public_only then private_epoch keys path);
+    if not public_only then begin
+      private_epoch keys path;
+      private_pair ~with_env keys path ~cold:false
+    end);
   Printf.printf "event = epoch_store status = pass scope = adapter_control auth = sample execution = production epochs = 7\n"

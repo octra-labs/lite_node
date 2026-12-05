@@ -14,3 +14,9 @@ val validate : runner -> validate
 
 val run_build : build -> runner
 val run_validate : validate -> runner
+
+val for_pools :
+  private_pool:Consensus_private_preverify.t ->
+  key_pool:Consensus_key_switch_preverify.t ->
+  ((Octra_core.Transaction.t -> Octra_core.Private_ledger.prepared Octra_core.Preverify_availability.t Lwt.t) -> runner) ->
+  build * validate

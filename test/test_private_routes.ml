@@ -27,7 +27,8 @@ let owner = C.Crypto.Address.address_from_pubkey public
 let env = E.{chain_id = chain; epoch_id = epoch; proposer_addr = owner;
   validator_addrs = []; validator_pubkeys = []; prev_state_root = String.make 64 'a';
   epoch_ts = 1.; ready_state_root_at = None; ready_max_lag = -1}
-let fold height = E.prior_fold height |> Result.map (fun value ->
+let rules = G.create ~chain_id:chain ~root_at:(fun _ -> G.Missing)
+let fold height = N.Set_rule.key_fold rules height |> Result.map (fun value ->
   {value with E.standard_mode = G.Active; proof_key = G.Active; math = true})
 let transaction nonce amount op_type fields =
   T.sign_with_privkey T.{from = owner; to_ = owner; amount = Z.of_int amount;
@@ -39,7 +40,8 @@ let execute ?(mode = G.Active) ~(effects : Sender.tx_sink_refs) ~notices single 
   if single then fun tx ->
     let sink = Sender.live_tx_sink Sender.{chaindata; current_epoch = (fun () -> epoch);
       pending_tx_saves = effects.pending_tx_saves; total_tx_count = effects.total_tx_count;
-      confirmed_fees = effects.confirmed_fees; processed_hashes = effects.processed_hashes} in
+      confirmed_fees = effects.confirmed_fees; paid_fees = effects.paid_fees;
+      processed_hashes = effects.processed_hashes} in
     let module Sender = N.Consensus_epoch_apply_sender_live in
     let accepted = ref false and refused = ref None in
     run (Sender.run Sender.{ledger; store; chaindata; program_trust = V.Program_trust.empty;
@@ -49,7 +51,7 @@ let execute ?(mode = G.Active) ~(effects : Sender.tx_sink_refs) ~notices single 
       max_stealth_defer = 1; stealth_inline_verify_allowed = true;
       fhe_in_epoch_counter = ref 0; stealth_in_epoch_counter = ref 0;
       stealth_defer_count = Hashtbl.create 1; deferred_stealth_txs = ref [];
-      confirmed_fees = ref Z.zero; short_addr = Fun.id;
+      confirmed_fees = ref Z.zero; paid_fees = ref []; short_addr = Fun.id;
       log_rejected = (fun tx tag reason -> refused := Some (tag ^ ": " ^ reason); sink.reject tx tag reason);
       confirm_tx = (fun tx -> accepted := true; sink.confirm tx); notify_new_account = ignore;
       notify_confirmed = (fun tx _ -> notices := (T.hash tx, "confirmed") :: !notices);
@@ -65,15 +67,15 @@ let execute ?(mode = G.Active) ~(effects : Sender.tx_sink_refs) ~notices single 
       short = Fun.id; fatal = failwith; exit = (fun () -> failwith "unexpected exit");
       backend = (fun () -> E.make_live_backend ~fold store ledger); env = (fun () -> env);
       max_fhe_per_epoch = 4; max_stealth_per_epoch = 4;
-      process_sender = (fun _ -> failwith "unexpected sender"); confirm_tx = ignore;
-      reject_tx = (fun _ _ _ -> ()); notify_confirmed = (fun _ _ -> ());
+      process_sender = (fun _ -> failwith "unexpected sender"); confirm_tx = (fun _ ~fee:_ -> ());
+      reject_tx = (fun _ ~fee:_ _ _ -> ()); notify_confirmed = (fun _ _ -> ());
       notify_rejected = (fun _ _ -> ()); program_trust = V.Program_trust.empty;
       circle_mode = G.Prior; wasm_compute_mode = G.Prior; object_cost = false;
       owner_migration_mode = G.Active; cipher_mode = G.Active; proof_mode = mode; math = true;
       private_field_policy = C.Private_ledger.Unique_fields;
       private_result_policy = (fun _ -> C.Private_result_policy.Recoverable);
       legacy_replay = (fun ~epoch:_ ~address:_ ~cipher:_ -> failwith "unexpected migration");
-      add_rejected_fee = ignore; advance_validator_set = (fun () -> Lwt.return_unit)} in
+      advance_validator_set = (fun () -> Lwt.return_unit)} in
     fun tx -> match run (shared.shared.process tx) with
       | Ok (E.Confirmed _) -> Ok ()
       | Ok (E.Rejected_after_fee error) -> Error error.reason
@@ -100,7 +102,7 @@ let () =
   let zero = P.ct_sub pk cipher delta in
   let decrypt = transaction 3 10 T.DecryptOp
     (("range_proof_balance", `String (P.make_zero_proof_bound_range ~keyed:true ~math:true
-      pk sk zero 0L (seed 15) |> F.encode_bound_range_proof)) :: fields delta) in
+      pk sk zero 0L (seed 15) |> F.encode_keyed_range_proof)) :: fields delta) in
   let results = List.map (fun single -> Test_workspace.with_dir "private-routes" (fun dir ->
     let scoped tx = T.sign_with_privkey
       {tx with T.timestamp = (if single then 2. else 1.); signature = ""} signing in
@@ -114,7 +116,7 @@ let () =
       run (S.begin_epoch_batch ~mode:G.Active store);
       C.Store_chaindata.begin_batch chaindata;
       let effects : Sender.tx_sink_refs = {pending_tx_saves = ref []; total_tx_count = ref 0;
-        confirmed_fees = ref Z.zero; processed_hashes = ref []} in
+        confirmed_fees = ref Z.zero; paid_fees = ref []; processed_hashes = ref []} in
       let notices = ref [] in
       let prior_execute = execute ~mode:G.Prior ~effects ~notices single store ledger chaindata in
       let execute = execute ~effects ~notices single store ledger chaindata in

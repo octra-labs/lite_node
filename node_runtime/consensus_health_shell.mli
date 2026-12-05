@@ -16,6 +16,7 @@ type deps = {
   normalize_next_epoch_for_head : source:string -> unit;
   committed_head_epoch : unit -> int;
   head_time : int -> float option;
+  time_for : epoch_id:int64 -> Octra_consensus.Epoch_time.rule;
   now : unit -> float;
   root_weights : epoch_id:int64 -> C_driver.root_weights option;
   current_epoch : unit -> int;

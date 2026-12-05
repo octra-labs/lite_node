@@ -610,7 +610,7 @@ let test_eviction_path () = Test_workspace.with_dir "sync-eviction" (fun root ->
       (Anchor.verify_path ~policy:future ~validator_set:trusted (Anchor.encode anchor)
         = Error "validator eviction source epoch is invalid")))
 
-let test_eviction_keep () = Test_workspace.with_dir "eviction-keep" (fun root ->
+let test_eviction_keep ?(archive = false) () = Test_workspace.with_dir "eviction-keep" (fun root ->
   let module Chain = Octra_node_runtime.Sync_chain in
   let module J = Octra_node_runtime.Consensus_finality_journal in
   let module Store = Octra_core.Store_chaindata in
@@ -626,7 +626,7 @@ let test_eviction_keep () = Test_workspace.with_dir "eviction-keep" (fun root ->
   let next = U.validator_set plan |> get in
   let store = run (S.open_store ~fresh:true (Filename.concat root "store")) in
   let chaindata = Store.open_chaindata (Filename.concat root "chain") in
-  Fun.protect ~finally:(fun () -> run (S.close store); Store.close chaindata) (fun () ->
+  let parent, pack_off = Fun.protect ~finally:(fun () -> run (S.close store); Store.close chaindata) (fun () ->
     let signers set = List.filter (fun (member, _) -> C.is_validator set member.C.address) keys in
     let bundle = J.{tx_hashes = []; txs = []; receipts_json = []} in
     let save set final =
@@ -686,29 +686,48 @@ let test_eviction_keep () = Test_workspace.with_dir "eviction-keep" (fun root ->
     run (S.remove_path store ["meta"; U.pending_meta_key]);
     let expired = Int64.add epoch J.history_limit in
     save next (signed next expired state);
-    check "retention test did not expire journal"
-      (J.read_committed_epoch ~chain_id ~epoch root = J.Missing);
-    let height = Int64.add epoch (Int64.of_int (S.gc_keep_epochs + 2)) in
+    let span = if archive then 65536 else Option.get S.gc_keep_epochs in
+    let height = Int64.add epoch (Int64.of_int (span + 2)) in
     let tip = proof store height U.active_meta_key in
     run (S.cleanup_old_tags store (Int64.to_int height));
-    check "retention test did not remove source tag"
-      (run (S.read_at_epoch store (Int64.to_int epoch) ["meta"; U.pending_meta_key]) = None);
-    let steps = run (Chain.build deps ~head_epoch:height trusted next) |> get in
-    check "retained eviction lost Pending proof" (match steps with
-      | [{Anchor.source = Pending; finalize; update; _}] ->
-        finalize = parent && update = U.to_string plan
-      | _ -> false);
-    let final = signed next height tip in
-    let cp = {(checkpoint final tip index next) with Checkpoint.chain_id = chain_id} in
-    let anchor = Anchor.make ~steps ~finalize:final ~validator_set:next in
-    ignore (Anchor.verify ~validator_set:trusted cp (Anchor.encode anchor) |> get);
-    let other = C.make_weighted_validator_set (List.map (fun (member, weight) ->
-      member, Z.mul (Z.of_int 2) weight) (C.weights_of_set current)) |> get
-      |> Anchor.encoded_validator_set |> get in
-    check "local proof bypassed trusted prefix"
-      (Result.is_error (run (Chain.build deps ~head_epoch:height other next)));
-    check_damage steps;
-    ignore (run (Chain.build deps ~head_epoch:height trusted next) |> get)))
+    if archive then parent, run (S.collect_pack store (Int64.to_int height)) = S.Gc_off
+    else begin
+      check "retention test did not expire journal"
+        (J.read_committed_epoch ~chain_id ~epoch root = J.Missing);
+      check "retention test did not remove source tag"
+        (run (S.read_at_epoch store (Int64.to_int epoch) ["meta"; U.pending_meta_key]) = None);
+      let steps = run (Chain.build deps ~head_epoch:height trusted next) |> get in
+      check "retained eviction lost Pending proof" (match steps with
+        | [{Anchor.source = Pending; finalize; update; _}] ->
+          finalize = parent && update = U.to_string plan
+        | _ -> false);
+      let final = signed next height tip in
+      let cp = {(checkpoint final tip index next) with Checkpoint.chain_id = chain_id} in
+      let anchor = Anchor.make ~steps ~finalize:final ~validator_set:next in
+      ignore (Anchor.verify ~validator_set:trusted cp (Anchor.encode anchor) |> get);
+      let other = C.make_weighted_validator_set (List.map (fun (member, weight) ->
+        member, Z.mul (Z.of_int 2) weight) (C.weights_of_set current)) |> get
+        |> Anchor.encoded_validator_set |> get in
+      check "local proof bypassed trusted prefix"
+        (Result.is_error (run (Chain.build deps ~head_epoch:height other next)));
+      check_damage steps;
+      ignore (run (Chain.build deps ~head_epoch:height trusted next) |> get);
+      parent, false
+    end) in
+  if archive then begin
+    let cold = run (S.open_store (Filename.concat root "store")) in
+    Fun.protect ~finally:(fun () -> run (S.close cold)) (fun () ->
+      let certificate = match J.read_committed_epoch ~chain_id ~epoch root with
+        | J.Valid record -> record.finalize = parent
+        | _ -> false in
+      let state = run (S.read_at_epoch cold (Int64.to_int epoch) ["meta"; U.pending_meta_key]) = Some (U.to_string plan) in
+      let split, enabled, running, _ = run (S.pack_gc_status cold) in
+      Printf.printf "certificate = %b prior_state = %b pack_off = %b split_absent = %b\n%!"
+        certificate state pack_off (Option.is_none split);
+      check "archive lost signed certificate" certificate;
+      check "archive lost prior state" state;
+      check "archive pack collection enabled" (pack_off && not enabled && not running && Option.is_none split))
+  end)
 
 let test_import_eviction () = Test_workspace.with_dir "slash-reference" (fun root ->
   let module M = Octra_bootstrap.State_sync_manifest in
@@ -844,5 +863,10 @@ let test_import_eviction () = Test_workspace.with_dir "slash-reference" (fun roo
           && run (S.get_meta restored U.pending_meta_key) = Some (U.to_string pending)
           && Store.history_floor chaindata = Ok (Some floor)))))
 
-let () = test_eviction_keep (); test_import_eviction (); test_sync_shape (); test_eviction_size (); test_eviction_path (); test_seat_checkpoint (); test_seat_start ();
-  test_same_set (); test_restore (); test_profile (); print_endline "status = pass test = stake_sync"
+let () = match Array.to_list Sys.argv with
+  | [_; "--archive-history"] -> test_eviction_keep ~archive:true ()
+  | [_] ->
+    test_eviction_keep (); test_import_eviction (); test_sync_shape (); test_eviction_size ();
+    test_eviction_path (); test_seat_checkpoint (); test_seat_start (); test_same_set ();
+    test_restore (); test_profile (); print_endline "status = pass test = stake_sync"
+  | _ -> invalid_arg "unexpected stake sync arguments"
