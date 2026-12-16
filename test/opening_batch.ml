@@ -192,7 +192,7 @@ let check ~key ~address ~inputs wallets dir old profile store members certify =
       ?prepared ~strict:(policy.standard_mode = G.Active) batch) in
   let run_many = check_many ~prepared:(Private.observe worker) 12 ledger root in
   let verify tx =
-    Octra_core.Tx_signature.check (Octra_core.Tx_signature.at ~chain_id:A.chain ~epoch:12L) tx |> ok;
+    Octra_core.Tx_signature.check (Octra_core.Tx_signature.Network A.chain) tx |> ok;
     Pool.submit runtime ledger (fun () -> 0.2) tx;
     require "staged proof missing" (List.map fst (run (Private.collect worker [tx])) = [Tx.hash tx]);
     let batch = run (run_many [tx]) in

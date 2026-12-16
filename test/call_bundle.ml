@@ -6,6 +6,11 @@ open Source_case
 module H = Octra_consensus.C_types
 module B = Consensus_bundle_validation
 
+let second_call_room = 154_000_000 - 1_000_000
+
+let signing rules epoch =
+  C.Tx_signature.assigned (Some rules) ~chain_id:(R.chain_id rules) ~epoch:(Int64.of_int epoch) |> unwrap
+
 let packet env epoch txs receipts =
   let hashes = List.map T.hash txs in
   let raw = List.map Consensus_epoch_apply_guard.raw32_of_pre_root hashes in
@@ -132,7 +137,7 @@ let capacity rules shared store ledger env call engine reward =
   let trial image call count offer =
     let fee = Z.of_int offer in
     let txs = List.init count (fun i ->
-      C.Tx_signature.sign Historical {call with T.nonce = call.T.nonce + i; ou = fee; signature = ""} key) in
+      C.Tx_signature.sign (signing shared env.E.epoch_id) {call with T.nonce = call.T.nonce + i; ou = fee; signature = ""} key) in
     let corpus = String.concat "" (List.map T.hash txs) |> Digestif.SHA256.digest_string |> Digestif.SHA256.to_hex in
     let proposal = measured image count "preview" (fun () ->
       run (engine.Consensus_proposal_preview_shell.prepare ~epoch_id:env.epoch_id ~proposal_id:"factory-work"
@@ -171,8 +176,10 @@ let capacity rules shared store ledger env call engine reward =
 
 let check rules shared store ledger env a b =
   let key, public, owner = identity 123 in
-  let sign (tx : T.t) fee = C.Tx_signature.sign Historical {tx with ou = Z.of_int fee; signature = ""} key in
-  let higher = sign a 1000001 and a = sign a 700000 and more = sign b 19000001 and b = sign b 19000000 in
+  let sign = C.Tx_signature.sign (signing shared env.E.epoch_id) in
+  let sign (tx : T.t) fee = sign {tx with ou = Z.of_int fee; signature = ""} key in
+  let higher = sign a 1000001 and a = sign a 700000 in
+  let more = sign b (second_call_room + 1) and b = sign b second_call_room in
   let engine = Consensus_proposal_preview_shell.node_backend ~rules:shared ~program_trust:V.Program_trust.empty
     ~legacy_replay:(fun ~epoch:_ ~address:_ ~cipher:_ -> failwith "unexpected private replay")
     ~private_result_policy:(fun _ -> C.Private_result_policy.Recoverable) ~max_fhe:1 ~max_stealth:1 store ledger in
@@ -186,11 +193,11 @@ let check rules shared store ledger env a b =
   let pair = prepared [a; b] in
   let calls = pair.execution.artifacts in
   need ("ordered factory calls differ: " ^ String.concat "; " (List.map (fun row -> row.E.reason) calls.rejected))
-    (List.map fst calls.confirmed = [a; b] && calls.rejected = [] && calls.confirmed_fees = Z.of_int 19700000);
+    (List.map fst calls.confirmed = [a; b] && calls.rejected = [] && calls.confirmed_fees = Z.of_int 153_700_000);
   let receipt gate tx = C.Preverify_commit.receipt_for_tx gate tx |> unwrap |> C.Preverify_receipt.to_yojson |> Yojson.Safe.to_string in
   let first = receipt pair.preverify a and second = receipt pair.preverify b in
   let gap fee = sign {b with nonce = b.nonce + 1} fee in
-  let unpaid = gap 19000000 in
+  let unpaid = gap second_call_room in
   let mixed = prepared [a; unpaid] and paid = prepared [a] in
   let effects = mixed.execution.artifacts in
   let row = match effects.rejected with
@@ -212,7 +219,7 @@ let check rules shared store ledger env a b =
     ~preverify:checked.preverify ~parent_commit:None ~reward ~env ~txs:applied) |> unwrap in
   need "unpaid call replay differs" (applied = [a] && repeated.post_state_root = mixed.execution.post_state_root
     && repeated.artifacts.confirmed_fees = a.ou && run (S.state_hash store) = root);
-  let high = gap 19000001 in
+  let high = gap (second_call_room + 1) in
   let high_rows = C.Tx_outcome.build ~inputs:[a; high] [high, row.error_type, row.reason] |> unwrap in
   let wires = C.Tx_outcome.encode [receipt paid.preverify a] high_rows in
   let h, body, hashes = packet env 43L [a] wires in
@@ -264,9 +271,9 @@ let check rules shared store ledger env a b =
     fun epoch -> Digestif.SHA256.(of_raw_string (Consensus_profile.peer_hash ~profile ~chain_id ~epoch getenv) |> to_hex) in
   let old = profile rules and assigned = profile shared in
   Printf.printf "event = circle_profile before = %s single = %s shared = %s\n%!" (old 42) (old 43) (assigned 43);
-  need "prior Circle profile differs" (old 42 = "cf3813dc7d75a9df5b696817677f7aafc94cbbb737cef9f9a64edb1b2d04006b");
-  need "single Circle profile differs" (old 43 = "9b32bc5bbd7ed6c41ff706a4012f1cb0e3fdeabf9f31573ab3b63f79a84dccea");
-  need "shared Circle profile differs" (assigned 43 = "2321634cddb8f9b4e5ad47faa2d5e3c94e8d2ffaed148a69532670afd25309b0");
+  need "prior Circle profile differs" (old 42 = "4cdd751ed8ed2684c52f001c6a4c4c9cacc3306850f7f60a6ee69ff2f8871ed9");
+  need "single Circle profile differs" (old 43 = "ab33183151cb08423ab297ec2d4a662059ed9d771df8e4713ec6bc01379779f4");
+  need "shared Circle profile differs" (assigned 43 = "8bbbdeeb2a2d4fab88e606d6783aa7bb6db1f2454601ddfb1ae5a2823454dcbd");
   need "call profile activation differs" (old 42 = assigned 42 && old 43 <> assigned 43);
   need "historical call count changed" (verify_body ~rules ledger header txs receipts
     = Error (Consensus_proposal.Preverify_gate_failed "lane_budget:circle_compute:tx_count"))

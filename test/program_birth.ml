@@ -116,7 +116,7 @@ let apply validators dir name =
   let receipts = Yojson.Safe.from_file (path "receipts") |> Yojson.Safe.Util.to_list |> List.map Yojson.Safe.Util.to_string in
   let rejected = (C.Tx_outcome.decode ~confirmed receipts |> ok).rejections in
   let tx = match C.Tx_outcome.executed ~confirmed rejected with [tx] -> tx | _ -> failwith "factory input differs" in
-  C.Tx_signature.check Historical tx |> ok;
+  C.Tx_signature.check (Network A.chain) tx |> ok;
   let args = match C.Json_tree.read (Option.get tx.message) with
     | `Assoc fields -> List.assoc "params" fields | json -> json in
   let bytes = match args with `List [`String code; `Int 7] -> Base64.decode_exn code | _ -> failwith "factory parameters differ" in
@@ -183,7 +183,7 @@ let check ~validators ~key ~address ~certify =
         let parent = Some previous in
         let args = `List [`String (Base64.encode_exn (if packet then child.envelope else raw)); `Int 7] in
         let msg = if packet then `Assoc ["program_create", `String (Base64.encode_exn child.package); "params", args] else args in
-        let tx = C.Tx_signature.sign Historical {base with T.encrypted_data = Some "create"; ou = Z.of_int 4_000_000;
+        let tx = C.Tx_signature.sign (Network A.chain) {base with T.encrypted_data = Some "create"; ou = Z.of_int 4_000_000;
           message = Some (C.Json_tree.write msg); signature = ""} (Mirage_crypto_ec.Ed25519.priv_to_octets secret |> Base64.encode_exn) in
         let preview () = run (A.proposed ~parent_root:anchor graph store ledger validators parent 8 8. root [tx]) |> ok in
         let result = preview () and accepted = enabled && packet in

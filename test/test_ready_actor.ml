@@ -13,7 +13,7 @@ let tx =
   let item = Tx.{from = owner; to_ = owner; amount = Z.zero; nonce = 1;
     ou = Z.one; timestamp = 30.; signature = ""; public_key = Some pub;
     message = Some "clock"; op_type = ValidatorReady; encrypted_data = None} in
-  Octra_core.Tx_signature.sign Historical item (Base64.encode_exn secret)
+  Octra_core.Tx_signature.sign (Network "actor-test") item (Base64.encode_exn secret)
 
 let rec pump count =
   if count = 0 then Lwt.return_unit else Lwt.bind (Lwt.pause ()) (fun () -> pump (count - 1))
@@ -384,7 +384,7 @@ let test_wallet_owner reward_first = Test_workspace.with_dir "wallet-owner" (fun
     |> Result.get_ok |> Option.get in
   let sign nonce message =
     let draft = {tx with from = address; to_ = address; nonce; message = Some message; public_key = Some public} in
-    Octra_core.Tx_signature.sign Historical {draft with ou = Tx.ou_cost draft} (Base64.encode_exn (E.priv_to_octets key)) in
+    Octra_core.Tx_signature.sign (Network chain_id) {draft with ou = Tx.ou_cost draft} (Base64.encode_exn (E.priv_to_octets key)) in
   let reward nonce = sign nonce closing and pulse nonce = sign nonce enrollment in
   let old = if reward_first then W.Reward (reward 1) else W.Enrollment (7L, pulse 1) in
   let save, restore = W.journal ~directory ~chain_id ~address in
@@ -409,11 +409,12 @@ let test_wallet_owner reward_first = Test_workspace.with_dir "wallet-owner" (fun
     let status ?(pool = pool) ?(confirmed = Some 0) ?(gate = control) item =
       W.classify gate (Open pool) confirmed item in
     let item = W.Reward (reward 1) and enrollment = W.Enrollment (7L, pulse 1) in
-    let signing = Octra_core.Tx_signature.at_plan ~activation_epoch:(Some pool.epoch) in
-    let after nonce item = W.classify ~signing control (Open pool) (Some nonce) item in
+    let signing = fun ~chain_id ~epoch -> Octra_core.Tx_signature.assigned None ~chain_id ~epoch |> Result.get_ok in
+    let later = T.create clock ~period:1L ~first:0 ~opening:(String.make 64 'a') ~validators |> Result.get_ok in
+    let after nonce item = W.classify ~signing control (Open {pool with time = later}) (Some nonce) item in
     require "old closing duty remained current" (after 0 item = Ok A.Expired && after 1 item = Ok A.Consumed);
     let raw_key = Base64.encode_exn (E.priv_to_octets key) in
-    let low = Octra_core.Tx_signature.sign Historical {(reward 1) with ou = Z.zero} raw_key in
+    let low = Octra_core.Tx_signature.sign (Network chain_id) {(reward 1) with ou = Z.zero} raw_key in
     require "invalid saved fee released duty" (Result.is_error (after 1 (W.Reward low)));
     let other = Octra_core.Tx_signature.sign (Network "other-test") (reward 1) raw_key in
     require "other network released duty" (Result.is_error (after 1 (W.Reward other)));
@@ -444,7 +445,7 @@ let test_wallet_owner reward_first = Test_workspace.with_dir "wallet-owner" (fun
     require "corrupt assignment treated as wait" (status ~pool:{pool with work = (fun _ -> Error "bad assignment")}
       (W.Reward mark) = Error "bad assignment")
   end;
-  let deliver = W.deliver ~signing:(fun () -> Some Historical) inbox control (fun tx -> publish (W.Reward tx)) in
+  let deliver = W.deliver ~signing:(fun () -> Some (Network chain_id)) inbox control (fun tx -> publish (W.Reward tx)) in
   let wrong = match old with
     | W.Reward tx -> W.Reward {tx with signature = ""}
     | W.Enrollment (bond, tx) -> W.Enrollment (bond, {tx with signature = ""}) in
@@ -515,7 +516,7 @@ let read_mode directory epoch confirmed expected =
     |> Result.get_ok in
   let clock = T.schedule ~chain_id ~origin_ms:Z.zero ~window_ms:(Z.of_int 60000)
     ~grace_ms:(Z.of_int 120000) ~skew_ms:(Z.of_int 2000) ~windows:4 |> Result.get_ok in
-  let signing = Octra_core.Tx_signature.at_plan ~activation_epoch:(Some 12L) in
+  let signing = fun ~chain_id ~epoch -> Octra_core.Tx_signature.assigned None ~chain_id ~epoch |> Result.get_ok in
   let active = signing ~chain_id ~epoch in
   let checked = ref [] and posts = ref [] and signs = ref 0 and warnings = ref [] in
   let slot = ref true and inbox = O.{open_ = true; next = None} in
@@ -568,14 +569,17 @@ let test_mode_restart () = Test_workspace.with_dir "mode-restart" (fun directory
   let module O = Octra_node_runtime.Ready_sender in
   let chain_id = "wallet-test" and exe = Unix.realpath Sys.executable_name in
   let save, _ = O.journal ~directory ~chain_id ~address:tx.from in
-  let prior = mode_pulse Historical 1 10L and active = mode_pulse (Network chain_id) 1 10L in
+  let active = mode_pulse (Network chain_id) 1 10L in
+  let prior = Tx.sign_with_privkey active (Base64.encode_exn (String.make 32 'b')) in
   let foreign = mode_pulse (Network "other-test") 1 10L in
+  let future = mode_pulse (Network chain_id) 1 11L and aged = mode_pulse (Network chain_id) 1 8L in
   List.iter (fun (item, epoch, nonce, expected) ->
     run (save (Some (O.Enrollment (7L, item))));
     let args = [|exe; "--read-mode"; directory; string_of_int epoch; string_of_int nonce; expected|] in
     require "wallet mode restart failed" (run (Lwt_process.exec (exe, args)) = Unix.WEXITED 0))
-    [prior, 11, 0, "current"; prior, 12, 0, "expired"; prior, 13, 0, "expired"; prior, 12, 1, "spent";
-     active, 11, 0, "waiting"; active, 12, 0, "current"; active, 13, 1, "spent"; active, 14, 0, "expired";
+    [prior, 11, 0, "refused"; prior, 12, 0, "refused"; prior, 13, 0, "refused"; prior, 12, 1, "refused";
+     active, 11, 0, "current"; aged, 12, 0, "expired"; aged, 13, 0, "expired"; active, 12, 1, "spent";
+     future, 11, 0, "waiting"; active, 12, 0, "current"; active, 13, 1, "spent"; active, 14, 0, "expired";
      foreign, 12, 1, "refused"; {prior with timestamp = 31.}, 12, 0, "refused"])
 
 let test_cold_status () = Test_workspace.with_dir "cold-status" (fun dir ->

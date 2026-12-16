@@ -205,6 +205,7 @@ plan_activation_rule lib/consensus/c_driver.ml | Error C_types.Seat_cap when not
 preverify_cache_cap node_runtime/preverify_submit.ml if List.length entries >= cap_threshold then
 program_spawn_cap circle_runtime/circle_exec.ml if List.length t.spawns > spawn_cap then
 program_asset_cap circle_runtime/circle_exec.ml if List.length t.assets + List.length t.encrypted_assets > asset_effect_cap then
+circle_storage_read_work lib/core/store_irmin.ml Z.mul (Z.of_int 3) entry_cost else entry_cost in
 compute_committee_size node_runtime/resource_compute_service.ml && List.length nodes >= committee_size
 compute_member_cap node_runtime/compute_record.ml || members = [] || List.length members > Protocol.max_members
 compute_selection_size node_runtime/compute_record.ml if List.length selection.members <> committee_size

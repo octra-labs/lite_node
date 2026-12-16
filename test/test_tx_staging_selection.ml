@@ -449,6 +449,30 @@ let check_private_slots () =
     done) [0; 1; 2; 4; 8];
   Tx_staging.clear ()
 
+let check_preflight () =
+  Tx_staging.clear ();
+  let from = sender 720 in
+  let first = transaction ~fee:2_000 from 1 in
+  add first;
+  let both tx = Tx_staging.preflight ~lookup tx, Result.map ignore (Tx_staging.add_smart ~lookup tx) in
+  let refused reason tx = both tx = (Error reason, Error reason) in
+  check "staged copy passed preflight" (refused "duplicate nonce (fee rate bump < 10%)" first);
+  check "far nonce passed preflight" (refused "nonce too far ahead" (transaction from 1_002));
+  let used _ = Some (Z.of_int 1_000_000_000, 1) in
+  check "used nonce passed preflight"
+    (Tx_staging.preflight ~lookup:used (transaction from 1) = Error "nonce too low (already used)");
+  let poor _ = Some (Z.zero, 0) in
+  let unfunded = transaction (sender 721) 1 in
+  check "unfunded sender passed preflight"
+    (Tx_staging.preflight ~lookup:poor unfunded = Error "insufficient balance (including pending)"
+      && Tx_staging.add_smart ~lookup:poor unfunded = Error "insufficient balance (including pending)");
+  check "preflight changed staging" (Tx_staging.staging_size () = 1 && Tx_staging.find_by_hash (Transaction.hash first) = Some first);
+  let duty = transaction ~op_type:Transaction.ValidatorReady (sender 722) 1 in
+  add duty;
+  check "preflight decided before duty expiry" (Tx_staging.preflight ~lookup (transaction (sender 722) 1) = Ok ());
+  check "fee bump refused by preflight" (Tx_staging.preflight ~lookup (transaction ~fee:2_400 from 1) = Ok ());
+  Tx_staging.clear ()
+
 let () =
   check_fee_order ();
   check_cost_rate_order ();
@@ -463,5 +487,6 @@ let () =
   check_ready_gap ();
   check_ready_cost ();
   check_private_slots ();
+  check_preflight ();
   check_selection_time ();
   check_payload_independence ()

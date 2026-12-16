@@ -49,11 +49,11 @@ inline void set_circuit_prf_profile(
 }
 
 inline void derive_circuit_prf_material_random(PubKey& pk, SecKey& sk) {
-    sk.circuit_prf_key_v6 = rand_fp_nonzero();
+    sk.circuit_prf_key_x3 = rand_fp_nonzero();
     for (int i = 0; i < 4; ++i) {
         uint64_t w = csprng_u64();
         for (int j = 0; j < 8; ++j)
-            sk.circuit_prf_key_blind_v6[i * 8 + j] =
+            sk.circuit_prf_key_blind_x3[i * 8 + j] =
                 static_cast<uint8_t>((w >> (8 * j)) & 0xFF);
     }
     sk.circuit_prf_key = rand_fp_nonzero();
@@ -63,44 +63,44 @@ inline void derive_circuit_prf_material_random(PubKey& pk, SecKey& sk) {
             sk.circuit_prf_key_blind[i * 8 + j] =
                 static_cast<uint8_t>((w >> (8 * j)) & 0xFF);
     }
-    pk.circuit_prf_profile = CircuitPrfProfile::MIMC_X5_V7;
+    pk.circuit_prf_profile = CircuitPrfProfile::MIMC_X5;
     set_circuit_prf_commit(pk, sk);
 }
 
 inline void derive_circuit_prf_material_seeded(PubKey& pk, SecKey& sk, const uint8_t master[32]) {
-    uint8_t key_v6_bytes[32];
+    uint8_t key_x3_bytes[32];
     {
         Sha256 h;
         h.init();
         h.update(Dom::CIRCUIT_PRF_KEY, std::strlen(Dom::CIRCUIT_PRF_KEY));
         h.update(master, 32);
-        h.finish(key_v6_bytes);
+        h.finish(key_x3_bytes);
     }
-    sk.circuit_prf_key_v6 = fp_from_hash32_nonzero(key_v6_bytes);
+    sk.circuit_prf_key_x3 = fp_from_hash32_nonzero(key_x3_bytes);
     {
         Sha256 h;
         h.init();
         h.update(Dom::CIRCUIT_PRF_BLIND, std::strlen(Dom::CIRCUIT_PRF_BLIND));
         h.update(master, 32);
-        h.finish(sk.circuit_prf_key_blind_v6.data());
+        h.finish(sk.circuit_prf_key_blind_x3.data());
     }
-    uint8_t key_v7_bytes[32];
+    uint8_t key_x5_bytes[32];
     {
         Sha256 h;
         h.init();
-        h.update(Dom::CIRCUIT_PRF_KEY_V7, std::strlen(Dom::CIRCUIT_PRF_KEY_V7));
+        h.update(Dom::CIRCUIT_PRF_KEY_X5, std::strlen(Dom::CIRCUIT_PRF_KEY_X5));
         h.update(master, 32);
-        h.finish(key_v7_bytes);
+        h.finish(key_x5_bytes);
     }
-    sk.circuit_prf_key = fp_from_hash32_nonzero(key_v7_bytes);
+    sk.circuit_prf_key = fp_from_hash32_nonzero(key_x5_bytes);
     {
         Sha256 h;
         h.init();
-        h.update(Dom::CIRCUIT_PRF_BLIND_V7, std::strlen(Dom::CIRCUIT_PRF_BLIND_V7));
+        h.update(Dom::CIRCUIT_PRF_BLIND_X5, std::strlen(Dom::CIRCUIT_PRF_BLIND_X5));
         h.update(master, 32);
         h.finish(sk.circuit_prf_key_blind.data());
     }
-    pk.circuit_prf_profile = CircuitPrfProfile::MIMC_X5_V7;
+    pk.circuit_prf_profile = CircuitPrfProfile::MIMC_X5;
     set_circuit_prf_commit(pk, sk);
 }
 

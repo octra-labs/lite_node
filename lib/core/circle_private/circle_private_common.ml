@@ -64,13 +64,13 @@ let validate_epoch_window activate_after_epoch expire_after_epoch =
     Ok ()
 
 let proof_kind_requires_receipt = function
-  | Some Circle_hfhe_proof.Zero_receipt_v1
-  | Some Circle_hfhe_proof.Range_receipt_v1
-  | Some Circle_hfhe_proof.Bound_zero_receipt_v1 ->
+  | Some Circle_hfhe_proof.Zero_receipt
+  | Some Circle_hfhe_proof.Range_receipt
+  | Some Circle_hfhe_proof.Amount_zero_receipt ->
     true
   | Some Circle_hfhe_proof.No_proof
-  | Some Circle_hfhe_proof.Range_v1
-  | Some Circle_hfhe_proof.Bound_zero_v1
+  | Some Circle_hfhe_proof.Range_proof
+  | Some Circle_hfhe_proof.Amount_zero
   | None ->
     false
 

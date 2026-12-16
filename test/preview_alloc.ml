@@ -111,7 +111,7 @@ Program CipherWork {
           `String (Base64.encode_exn (Bytes.to_string cipher));
           `String proof; `Bool active]));
         op_type = CircleCall; encrypted_data = Some "decode"} in
-      let transaction = Core.Transaction.sign_with_privkey transaction secret in
+      let transaction = Core.Tx_signature.sign (Core.Tx_signature.of_graph rules) transaction secret in
       let validators = parent.Octra_consensus.C_types.validator_set.validators in
       let env = Epoch.{chain_id; epoch_id; proposer_addr = owner;
         validator_addrs = List.map (fun value -> value.Octra_consensus.C_types.address) validators;

@@ -354,7 +354,7 @@ let range_check () =
     match Input.core_octb image.inputs ["256"],
         Input.core_octb image.inputs ["-1"] with
     | Error _, Error _ -> ()
-    | _, _ -> fail "range admission"
+    | _, _ -> fail "range acceptance"
   end
 
 let unequal_check () =
@@ -439,7 +439,7 @@ let close_check () =
     | Error (Octra_vm.Code_check.Decode_error reason)
         when String.equal reason cap_error -> ()
     | Error error -> fail (Octra_vm.Code_check.error_message error)
-    | Ok _ -> fail "close prior admission"
+    | Ok _ -> fail "close prior acceptance"
   end;
   begin
     match Octra_vm.Code_check.decode ~point_ops:true raw with

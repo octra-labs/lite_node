@@ -3,19 +3,31 @@
 
 module FB = Crypto.FheBalance
 module P = Pvac_verify_protocol
+module R = Pvac_registry
 
-let proof_pubkey ~keyed blob =
-  match FB.load_pubkey_result blob with
-  | Error error -> Error error
-  | Ok pubkey ->
-    Result.map (fun () -> pubkey) (Pvac_registry.check_key ~keyed pubkey)
-
-let historical_pubkey blob =
+let historical_pubkey ~keyed blob =
   match FB.load_pubkey_result blob with
   | Error error -> Error error
   | Ok pubkey when FB.pubkey_supports_alias_rejection pubkey ->
     Error "historical migration requires a historical proof profile"
+  | Ok pubkey when keyed && not (Key_profile.verdict ~profile:Key_profile.historical blob (fun () ->
+      try Pvac_ffi.historical_key pubkey with Failure _ -> raise (Exec_resource.Unavailable Host))) ->
+    Error "historical public key profile differs"
   | Ok pubkey -> Ok pubkey
+
+let rec digests ~keyed ~math = function
+  | P.Math (P.Math _) | P.Proof_key (P.Proof_key _) | P.Ping | P.Groth16 _ -> []
+  | P.Math request -> digests ~keyed ~math:true request
+  | P.Proof_key request -> digests ~keyed:true ~math request
+  | _ when not keyed -> []
+  | P.Owner_switch _ when not math -> []
+  | P.Stored_key_claim {strict = false; _} -> []
+  | P.Historical_migration_claim {pubkey; _} -> [Key_profile.digest ~profile:Key_profile.historical pubkey]
+  | P.Owner_switch {pubkey; _} | P.Encrypt {pubkey; _} | P.Claim {pubkey; _} | P.Key_switch_claim {pubkey; _}
+  | P.Stored_key_claim {pubkey; _} | P.Range {pubkey; _} | P.Zero {pubkey; _} | P.Range_keyed {pubkey; _}
+  | P.Circle_cell {pubkey; _} -> [Key_profile.digest ~profile:Key_profile.wallet pubkey]
+
+let profile_digests request = digests ~keyed:false ~math:false request
 
 let decode_commitment encoded =
   try
@@ -66,18 +78,18 @@ let verify_circle_proof
   | P.Circle_keyed_zero ->
     begin
       match FB.decode_zero_proof proof, decode_commitment amount_commitment with
-      | Error _, _ -> Error "invalid bound zero proof"
+      | Error _, _ -> Error "invalid keyed zero proof"
       | _, Error error -> Error error
       | Ok value, Ok commitment ->
         if
-          (if strict then Pvac_ffi.verify_zero_bound ~keyed ~math
+          (if strict then Pvac_ffi.verify_zero_amount ~keyed ~math
            else Pvac_ffi.verify_zero_amount_prior ~keyed ~math)
             pubkey
             cipher
             value
             commitment
         then Ok ()
-        else Error "bound zero proof verification failed"
+        else Error "keyed zero proof verification failed"
     end
   | P.Circle_range ->
     begin
@@ -86,14 +98,14 @@ let verify_circle_proof
       | _, Error error -> Error error
       | Ok value, Ok commitment ->
         if
-          (if strict then Pvac_ffi.verify_range_bound ~keyed ~math
+          (if strict then Pvac_ffi.verify_range_amount ~keyed ~math
            else Pvac_ffi.verify_range_amount_prior ~keyed ~math)
             pubkey
             cipher
             value
             commitment
         then Ok ()
-        else Error "bound range proof verification failed"
+        else Error "keyed range proof verification failed"
     end
 
 let verify_circle_cell ~keyed ~math (value : P.circle_cell) =
@@ -106,7 +118,7 @@ let verify_circle_cell ~keyed ~math (value : P.circle_cell) =
     Error "proof exceeds verifier resource policy"
   else
     match
-      proof_pubkey ~keyed value.pubkey,
+      R.check_key ~keyed value.pubkey,
       FB.decode_cipher ~strict:value.strict ~cap:value.strict value.cipher,
       decode_commitment value.ciphertext_commitment
     with
@@ -142,7 +154,7 @@ let rec execute ~keyed ?(math = false) request =
     if not (keyed && math) then Error "owner switch requires current proofs"
     else
       let ( let* ) = Result.bind in
-      let* key = proof_pubkey ~keyed:true r.pubkey in
+      let* key = R.check_key ~keyed:true r.pubkey in
       let* cipher = FB.decode_cipher ~strict:true ~cap:true r.cipher in
       let* range = decode_range_proof r.range in
       if Pvac_ffi.verify_owner_switch ~signer:r.signer ~stored:r.stored ~public:r.public
@@ -157,7 +169,7 @@ let rec execute ~keyed ?(math = false) request =
     else Error "groth16 proof rejected"
   | P.Encrypt value ->
     begin
-      match proof_pubkey ~keyed value.pubkey with
+      match R.check_key ~keyed value.pubkey with
       | Error error -> Error error
       | Ok pubkey ->
         FB.verify_encrypt_proof ~keyed ~math
@@ -171,10 +183,10 @@ let rec execute ~keyed ?(math = false) request =
     end
   | P.Claim value ->
     begin
-      match proof_pubkey ~keyed value.pubkey with
+      match R.check_key ~keyed value.pubkey with
       | Error error -> Error error
       | Ok pubkey ->
-        FB.verify_claim_amount_v5 ~keyed ~math
+        FB.verify_stealth_claim_amount ~keyed ~math
           ~strict:value.strict
           pubkey
           value.cipher
@@ -183,7 +195,7 @@ let rec execute ~keyed ?(math = false) request =
     end
   | P.Key_switch_claim value ->
     begin
-      match proof_pubkey ~keyed value.pubkey with
+      match R.check_key ~keyed value.pubkey with
       | Error error -> Error error
       | Ok pubkey ->
         FB.verify_key_switch_claim_amount ~keyed ~math
@@ -197,7 +209,7 @@ let rec execute ~keyed ?(math = false) request =
     if not keyed || not value.strict then
       Error "stored key claim requires full key proof"
     else begin
-      match proof_pubkey ~keyed:false value.pubkey with
+      match R.check_key ~keyed value.pubkey with
       | Error error -> Error error
       | Ok pubkey ->
         FB.verify_key_switch_claim_amount ~keyed:true ~math
@@ -210,7 +222,7 @@ let rec execute ~keyed ?(math = false) request =
   | P.Historical_migration_claim value ->
     begin
       match
-        historical_pubkey value.pubkey,
+        historical_pubkey ~keyed value.pubkey,
         FB.decode_cipher ~strict:value.strict ~cap:value.strict value.cipher,
         FB.decode_zero_proof value.proof,
         decode_commitment value.commitment
@@ -222,7 +234,7 @@ let rec execute ~keyed ?(math = false) request =
       | Ok pubkey, Ok cipher, Ok proof, Ok commitment ->
         if
           (if value.strict
-           then Pvac_ffi.verify_zero_bound_historical_migration ~keyed ~math
+           then Pvac_ffi.verify_zero_amount_historical_migration ~keyed ~math
            else Pvac_ffi.verify_zero_amount_historical_prior ~keyed ~math)
             pubkey
             cipher
@@ -233,7 +245,7 @@ let rec execute ~keyed ?(math = false) request =
     end
   | P.Range value ->
     begin
-      match proof_pubkey ~keyed value.pubkey with
+      match R.check_key ~keyed value.pubkey with
       | Error error -> Error error
       | Ok pubkey ->
         if FB.verify_range ~keyed ~math ~strict:value.strict pubkey value.cipher value.proof then Ok ()
@@ -241,7 +253,7 @@ let rec execute ~keyed ?(math = false) request =
     end
   | P.Zero value ->
     begin
-      match proof_pubkey ~keyed value.pubkey with
+      match R.check_key ~keyed value.pubkey with
       | Error error -> Error error
       | Ok pubkey ->
         if FB.verify_zero ~keyed ~math pubkey value.cipher value.proof then Ok ()
@@ -250,7 +262,7 @@ let rec execute ~keyed ?(math = false) request =
   | P.Range_keyed value ->
     begin
       match
-        proof_pubkey ~keyed value.pubkey,
+        R.check_key ~keyed value.pubkey,
         FB.decode_cipher ~strict:value.strict ~cap:value.strict value.cipher
       with
       | Error error, _ -> Error error
@@ -281,7 +293,7 @@ let rec execute ~keyed ?(math = false) request =
               if Bytes.length commitment <> 32 then
                 Error "amount commitment must be 32 bytes"
               else if
-                (if value.strict then Pvac_ffi.verify_range_bound ~keyed ~math
+                (if value.strict then Pvac_ffi.verify_range_amount ~keyed ~math
                  else Pvac_ffi.verify_range_amount_prior ~keyed ~math)
                   pubkey
                   cipher
@@ -290,9 +302,9 @@ let rec execute ~keyed ?(math = false) request =
               then
                 Ok ()
               else
-                Error "bound range proof verification failed"
+                Error "keyed range proof verification failed"
           with (Out_of_memory | Stack_overflow) as error -> raise error | _ ->
-            Error "invalid bound range proof"
+            Error "invalid keyed range proof"
         end
     end
   | P.Circle_cell value ->

@@ -9,8 +9,7 @@ type scheduled = {
 let validator_set_hash (vs : C_types.validator_set) =
   let weights = C_types.weight_index vs in
   let domain =
-    if vs.weighted then "octra:consensus_validator_set:v2"
-    else "octra:consensus_validator_set:v1"
+    if vs.weighted then "octra:validator_set:weights" else "octra:validator_set:members"
   in
   Octra_net.Hash_domain.hash_encoded domain (fun buf ->
     Octra_net.Oce1.put_u32_int buf vs.n;
@@ -62,10 +61,10 @@ let hash ~chain_id ~(validator_set : C_types.validator_set) ?scheduled
   in
   let domain =
     match weighted, runtime_profile_hash, program_trust_hash with
-    | true, _, _ -> "octra:consensus_config:v4"
-    | false, None, None -> "octra:consensus_config:v1"
-    | false, None, Some _ -> "octra:consensus_config:v2"
-    | false, Some _, _ -> "octra:consensus_config:v3"
+    | true, _, _ -> "octra:consensus_config:weighted"
+    | false, None, None -> "octra:consensus_config:members"
+    | false, None, Some _ -> "octra:consensus_config:program_trust"
+    | false, Some _, _ -> "octra:consensus_config:runtime_profile"
   in
   Octra_net.Hash_domain.hash_encoded domain (fun buf ->
     Octra_net.Oce1.put_string buf chain_id;

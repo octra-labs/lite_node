@@ -49,5 +49,5 @@ let run ?checkpoint ~ledger ~store apply =
               | Error error -> rollback (); Lwt.fail_with error)
           (fun exn ->
             rollback ();
-            Lwt.fail exn)
+            Lwt.fail (Exec_resource.typed_failure exn))
     end

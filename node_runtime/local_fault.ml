@@ -11,13 +11,11 @@ let storage = function
   | _ -> false
 
 let mem = function
-  | Stack_overflow | Out_of_memory | Lwt.Canceled
-  | Octra_core.Exec_resource.Unavailable _
   | Octra_core.Private_slots.Full
   | Octra_circle_runtime.Circle_exec.Execution_unavailable _
   | Octra_vm.Tx_effects.Commit_failed _
   | Policy_unavailable _ -> true
-  | error -> storage error
+  | error -> Octra_core.Exec_resource.local_failure error || storage error
 
 let named = function
   | Octra_vm.Tx_effects.Commit_failed _ -> true

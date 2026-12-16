@@ -108,7 +108,7 @@ let test_floor_position () =
       expect "another inherited high accepted" (refused 101 0 6L && refused 101 0 (-1L));
       expect "floor accepted as its own successor" (refused 100 0 7L);
       expect "populated epoch used the inherited high" (refused 101 1 7L);
-      expect "empty boundary skipped a committed transaction" (refused 103 0 7L)))
+      expect "empty prefix end skipped a committed transaction" (refused 103 0 7L)))
 
 let test_bad_floor () =
   Test_workspace.with_dir "snapshot_bad" (fun dir ->

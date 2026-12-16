@@ -42,7 +42,7 @@ let settlement_quote (pay : Tx.t) =
       [[`Assoc ["message", `String ""]]; [`Assoc ["message", `Null]]; [`Assoc ["message", `String raw; "message", `String raw]]])
 
 let check ~block ~store ~ledger ~fold ~compute ~(env : X.env) ~leader_key ~provider ~(pay : Tx.t)
-    ~(signed : Tx.t -> Tx.t) ~held ~charged ~bill ~directory =
+    ~(signed : Tx.t -> Tx.t) ~signing ~held ~charged ~bill ~directory =
   settlement_quote pay;
   let origin = if Option.is_some block then 199000 else 180000 in
   let clock = T.schedule ~chain_id:env.chain_id ~origin_ms:(z origin) ~window_ms:(z 60000)
@@ -97,7 +97,7 @@ let check ~block ~store ~ledger ~fold ~compute ~(env : X.env) ~leader_key ~provi
   let k = Z.succ (Z.div pay.ou (z 50)) in
   let pay = signed {pay with ou = Z.succ (Z.mul (z 50) k)} in
   let repeat = signed {pay with nonce = pay.nonce + 1; ou = Z.add pay.ou (z 50)} in
-  List.iter (fun tx -> Octra_core.Tx_signature.check Historical tx |> ok) [pay; repeat];
+  List.iter (fun tx -> Octra_core.Tx_signature.check signing tx |> ok) [pay; repeat];
   let units = Z.succ (Z.mul (z 2) k) in
   let burn = Z.add (Z.mul (z 10) units) (z 2) in
   let leader = Z.mul (z 4) units and security = Z.mul (z 36) units in

@@ -182,13 +182,13 @@ let decode_pubkey encoded =
 let circle_proof_name = function
   | Circle_none -> "none"
   | Circle_zero -> "zero"
-  | Circle_keyed_zero -> "bound_zero"
+  | Circle_keyed_zero -> "amount_zero"
   | Circle_range -> "range"
 
 let circle_proof_of_name = function
   | "none" -> Ok Circle_none
   | "zero" -> Ok Circle_zero
-  | "bound_zero" -> Ok Circle_keyed_zero
+  | "amount_zero" -> Ok Circle_keyed_zero
   | "range" -> Ok Circle_range
   | _ -> Error "proof_kind_invalid"
 
@@ -275,7 +275,7 @@ let rec request_fields request =
       "proof", `String value.proof;
     ]
   | Range_keyed value ->
-    common "range_bound" value.pubkey @ [
+    common "range_amount" value.pubkey @ [
       "cipher", `String value.cipher;
       "proof", `String value.proof;
       "commitment", `String value.commitment;
@@ -446,7 +446,7 @@ let call_of_json = function
           bind (parse_value "cipher" fields) (fun cipher ->
           bind (parse_value "proof" fields) (fun proof ->
             Ok (Zero { pubkey; cipher; proof })))))
-        | "range_bound" ->
+        | "range_amount" ->
           bind (string_field "pubkey" fields) (fun encoded_pubkey ->
           bind (decode_pubkey encoded_pubkey) (fun pubkey ->
           bind (parse_value "cipher" fields) (fun cipher ->

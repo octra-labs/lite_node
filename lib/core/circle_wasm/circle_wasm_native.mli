@@ -7,11 +7,13 @@ type run_error =
 
 val max_input_bytes : int
 
+val max_update_input_bytes : int
+
 val max_call_input_bytes : int
 
 val error_message : run_error -> string
 
-val run_json_classified : ?optional:bool -> string -> (string, run_error) result
+val run_json_classified : ?optional:bool -> ?input_limit:int -> string -> (string, run_error) result
 
 val run_call : (string -> string Lwt.t) -> string -> (string, run_error) result Lwt.t
 

@@ -503,7 +503,7 @@ val asset_plaintext :
   Octra_core.Store_irmin.t ->
   circle_id:string ->
   path_key:string ->
-  canonical_path:string ->
+  asset_path:string ->
   rpc_result Lwt.t
 
 val asset_plaintext_params :
@@ -516,7 +516,7 @@ val asset_ciphertext :
   Octra_core.Store_irmin.t ->
   circle_id:string ->
   path_key:string ->
-  canonical_path:string ->
+  asset_path:string ->
   current_epoch:int ->
   reveal_sensitive_fields:bool ->
   rpc_result Lwt.t

@@ -11,15 +11,16 @@ let ok = function Ok x -> x | Error reason -> failwith reason
 let need reason value = if not value then failwith reason
 let rules chain_id = K.Rule_graph.create ~chain_id ~root_at:(fun _ -> K.Rule_graph.Missing)
 
-let offer ?encrypted_data ?(nonce = 1) op_type ou =
+let offer ?(chain_id = "octra-mainnet") ?encrypted_data ?(nonce = 1) op_type ou =
   let module E = Mirage_crypto_ec.Ed25519 in
   let bytes = String.make 32 'T' in
   let pub = E.priv_of_octets bytes |> Result.get_ok |> E.pub_of_priv |> E.pub_to_octets |> Base64.encode_exn in
   let address = K.Crypto.Address.address_from_pubkey pub in
   let tx = T.{from = address; to_ = address; amount = Z.zero; nonce; ou = Z.of_int ou; timestamp = 1.;
     op_type; encrypted_data; message = None; public_key = Some pub; signature = ""} in
-  let signed = K.Tx_signature.sign Historical tx (Base64.encode_exn bytes) in
-  K.Tx_signature.check Historical signed |> ok; signed
+  let signing = K.Tx_signature.Network chain_id in
+  let signed = K.Tx_signature.sign signing tx (Base64.encode_exn bytes) in
+  K.Tx_signature.check signing signed |> ok; signed
 
 let receipt ?private_work tx =
   let stamp = String.make 64 'c' in
@@ -30,7 +31,7 @@ let receipt ?private_work tx =
 
 let sample scope (parent : K.Head_record.t) count =
   let rules = rules (K.Reward_time.chain_id scope.K.Fee_policy.clock) in
-  let confirmed = List.init count (fun i -> offer ~nonce:(i + 1) T.EncryptOp 3000) |> T.consensus_order in
+  let confirmed = List.init count (fun i -> offer ~chain_id:(K.Rule_graph.chain_id rules) ~nonce:(i + 1) T.EncryptOp 3000) |> T.consensus_order in
   let receipts = P.json_of_receipts (List.map receipt confirmed) in
   W.demand ~rules ~height:(Int64.succ (Int64.of_int parent.epoch_id)) ~parent_root:parent.state_root ~confirmed receipts |> ok
 

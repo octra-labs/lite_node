@@ -246,7 +246,7 @@ let image_checks worker key secret =
     | _ -> failwith "native key image refused" in
   List.iter (fun raw -> List.iter (fun registry -> check_key registry raw) [false; true])
     [P.serialize_pubkey key |> Bytes.to_string;
-      P.serialize_pubkey_legacy_v2 key |> Bytes.to_string];
+      P.serialize_pubkey_historical key |> Bytes.to_string];
   List.iter (fun slots ->
     let values = Array.init slots (fun index -> Int64.of_int (index + 1)) in
     let cipher = P.enc_values_seeded key secret values (Bytes.make 32 '\027') in

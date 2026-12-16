@@ -26,7 +26,7 @@ let payment = function
   | _ -> false
 
 let unavailable () = raise (Exec_resource.Unavailable Host)
-let absent = "pvac_key_unbound", "pvac public key is not linked to consensus state"
+let absent = "pvac_key_unlinked", "pvac public key is not linked to consensus state"
 let refused = "wallet_key_refused", "wallet public key profile differs"
 let chunk = 65536
 

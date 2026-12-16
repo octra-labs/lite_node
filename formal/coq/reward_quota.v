@@ -60,7 +60,7 @@ Theorem first_backed_window slot :
 Proof.
   unfold funded_edge.
   pose proof (Z.div_mod (- elapsed) width ltac:(lia)).
-  pose proof (Z.mod_pos_bound (- elapsed) width W).
+  pose proof (Z_mod_lt (- elapsed) width (Z.lt_gt _ _ W)).
   split; intros; nia.
 Qed.
 
@@ -74,9 +74,9 @@ Proof.
   assert (A : 0 <= funded_edge).
   { unfold funded_edge.
     pose proof (Z.div_mod (- elapsed) width ltac:(lia)).
-    pose proof (Z.mod_pos_bound (- elapsed) width W). nia. }
+    pose proof (Z_mod_lt (- elapsed) width (Z.lt_gt _ _ W)). nia. }
   split; [apply Z.div_pos; lia|].
-  split; [apply Z.mod_pos_bound; lia|].
+  split; [apply Z_mod_lt; lia|].
   intros window. rewrite first_backed_window.
   pose proof (Z.div_mod funded_edge windows ltac:(lia)). nia.
 Qed.

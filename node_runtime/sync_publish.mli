@@ -87,7 +87,7 @@ val publisher_addresses :
 
 val publisher_override :
   string option ->
-  (bool, string) result
+  ([ `Default | `Force | `Off ], string) result
 
 val exporter_wallet :
   force:bool ->

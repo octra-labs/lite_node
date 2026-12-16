@@ -14,19 +14,23 @@ let expect label cond =
   if not cond then fail label
 
 let tx ?message ?(op_type = Transaction.Standard) nonce =
-  Transaction.{
-    from = "oct_sender";
+  let module Ed = Mirage_crypto_ec.Ed25519 in
+  let seed = String.make 32 'b' in
+  let key = Ed.priv_of_octets seed |> Result.get_ok in
+  let public = Ed.(pub_of_priv key |> pub_to_octets) |> Base64.encode_exn in
+  Octra_core.Tx_signature.sign (Network "octra-test") Transaction.{
+    from = Octra_core.Crypto.Address.address_from_pubkey public;
     to_ = "oct_receiver";
     amount = Z.of_int 1;
     nonce;
     ou = Z.of_int 1_000;
     timestamp = 1.0;
-    signature = "sig";
-    public_key = Some "pub";
+    signature = "";
+    public_key = Some public;
     message;
     op_type;
     encrypted_data = None;
-  }
+  } (Base64.encode_exn seed)
 
 let header epoch_id =
   C_types.{
@@ -325,6 +329,108 @@ let test_node_runtime () =
   expect "runtime empty proposal"
     (Option.is_some (runtime.lookup_raw "empty-pid"))
 
+let test_body_memo () =
+  let module B = Octra_node_runtime.Consensus_bundle_validation in
+  let cache = C.create ~cap:2 in
+  let runtime = C.node_runtime cache in
+  let item = tx 41 in
+  let hash = Digestif.SHA256.(to_raw_string (of_hex (Transaction.hash item))) in
+  let head = {(header 41L) with tx_list_hash = C_engine.tx_list_hash_for_header [hash]} in
+  let pid = C_hash.proposal_id head in
+  let save tx_hashes = runtime.C.store_bundle ~proposal_id:pid ~tx_hashes ~txs:[item] ~receipts_json:[] in
+  let read () = Option.get (C.cached_header cache head) in
+  save [Transaction.hash item];
+  let first = read () in
+  expect "body validated on each lookup" (read () == first);
+  save [Transaction.hash item];
+  expect "same body lost its check" (read () == first);
+  let bundle = runtime.cached_bundle head in
+  let saved = runtime.saved_members head in
+  let repeated = runtime.saved_members head in
+  begin match bundle, saved, repeated with
+  | Some (_, txs, _), Some (_, ([Transaction.Exact member] as members), _), Some (_, again, _) ->
+    expect "runtime body validated again" (txs == first.B.txs);
+    expect "members validated the body again" (member == List.hd first.B.txs);
+    expect "members validated again" (again == members)
+  | _ -> fail "checked body missing"
+  end;
+  save ["bad"];
+  expect "replaced body kept its check" (C.cached_header cache head = None && C.cached_header cache head = None);
+  expect "replaced members kept their check" (runtime.saved_members head = None);
+  save [Transaction.hash item];
+  let second = read () in
+  expect "new body reused the old check" (second != first && second = first);
+  List.iter (fun pid -> ignore (C.store cache ~pid ~tx_hashes:[] ~txs:[] ~receipts_json:[])) ["other-1"; "other-2"];
+  expect "evicted body still checked" (C.cached_header cache head = None);
+  save [Transaction.hash item];
+  expect "evicted check returned" (read () != second);
+  let legacy = {head with proto_version = C_types.proto_version_parent_legacy} in
+  let other = {legacy with parent_commit_hash = String.make 32 '\x01'} in
+  expect "legacy headers differ in proposal" (C_hash.proposal_id legacy = C_hash.proposal_id other);
+  runtime.store_bundle ~proposal_id:(C_hash.proposal_id legacy) ~tx_hashes:[Transaction.hash item] ~txs:[item] ~receipts_json:[];
+  let kept = Option.get (C.cached_header cache legacy) in
+  expect "other header reused the check" (Option.get (C.cached_header cache other) != kept)
+
+let test_finalized_check () =
+  let module Apply = Octra_node_runtime.Consensus_finalized_apply in
+  let module J = Octra_node_runtime.Consensus_finality_journal in
+  let module G = Octra_core.Rule_graph in
+  let item = tx 51 in
+  let hash = Digestif.SHA256.(to_raw_string (of_hex (Transaction.hash item))) in
+  let head = {(header 51L) with tx_list_hash = C_engine.tx_list_hash_for_header [hash]} in
+  let final = C_types.{chain_id = head.chain_id; epoch_id = head.epoch_id; commit_round = 0; header = head;
+    proposal_id = C_hash.proposal_id head; precommits = []; parent_commit = None} in
+  let members = C_engine.make_validator_set [C_types.{address = "val0"; pubkey = String.make 32 'k'}] in
+  let graph () = G.create ~chain_id:"octra-test" ~root_at:(fun _ -> G.Missing) in
+  let first = graph () and second = graph () in
+  let saved ?rules () =
+    let cache = C.create ~cap:4 in
+    let runtime = C.node_runtime ?rules cache in
+    runtime.C.store_bundle ~proposal_id:final.proposal_id ~tx_hashes:[Transaction.hash item] ~txs:[item] ~receipts_json:[];
+    expect "unchecked body held a check" (runtime.checked_members ~rules head = None);
+    expect "stored body refused" (Option.is_some (runtime.saved_members head));
+    runtime in
+  let finalized ?rules runtime cached =
+    let checks = ref 0 and persisted = ref [] in
+    let check ?rules final bundle = incr checks; J.validate_bundle ?rules final bundle in
+    let deps = Apply.{
+      check_finality = ignore; finish_applied = (fun _ -> false); write_finality = ignore;
+      persist_finality_certificate = (fun ~validator_set:_ value -> value); store_proposer = ignore;
+      persist_finality_bundle = (fun final bundle -> match check ?rules final bundle with
+        | Ok () -> persisted := bundle :: !persisted
+        | Error why -> fail why);
+      chaos_after_finality_log = ignore;
+      cached_bundle_data = cached;
+      checked_bundle_data = runtime.C.checked_members;
+      check_bundle = check;
+      header_has_empty_bundle = (fun _ -> false);
+      store_empty_bundle = (fun _ -> fail "unexpected empty bundle");
+      query_bundle = (fun _ ~validate:_ -> fail "unexpected bundle query");
+      store_accepted_bundle = (fun ~proposal_id:_ _ -> fail "unexpected peer bundle");
+      sleep = (fun _ -> fail "unexpected bundle wait");
+      range_bundle = (fun _ ~timeout:_ -> fail "unexpected bundle range");
+      bundle_wait_timeout_seconds = 1.;
+      bundle_wait_expired = (fun ~epoch_id:_ -> fail "unexpected bundle expiry");
+      post_finalize = (fun ~epoch_id:_ ~proposed_root:_ -> Lwt.return Octra_node_runtime.Consensus_post_finalize.Applied)} in
+    let result = Lwt_main.run (Apply.run ?rules deps ~validator_set:members final) in
+    expect "finalized apply did not finish" (result = Octra_node_runtime.Consensus_post_finalize.Applied);
+    expect "finalized bundle not persisted once" (match !persisted with
+      | [bundle] -> bundle.J.tx_hashes = [Transaction.hash item] && bundle.txs = [Transaction.Exact item]
+      | _ -> false);
+    !checks in
+  let copied runtime header = Option.map (fun (hashes, txs, receipts) ->
+    List.map Fun.id hashes, List.map Fun.id txs, List.map Fun.id receipts) (runtime.C.saved_members header) in
+  let plain = saved () in
+  expect "memo body validated again before persist" (finalized plain plain.saved_members = 1);
+  expect "copied body not validated" (finalized plain (copied plain) = 3);
+  let ruled = saved ~rules:first () in
+  expect "memo body under the same rules validated again" (finalized ~rules:first ruled ruled.saved_members = 1);
+  expect "memo body under other rules not validated" (finalized ~rules:second ruled ruled.saved_members = 3);
+  expect "memo body without rules served other rules" (finalized ~rules:first plain plain.saved_members = 3);
+  expect "rules memo served a body without rules" (finalized ruled ruled.saved_members = 3);
+  ruled.store_bundle ~proposal_id:final.proposal_id ~tx_hashes:["other"] ~txs:[item] ~receipts_json:[];
+  expect "replaced body kept its check" (ruled.checked_members ~rules:(Some first) head = None)
+
 let test_frozen_prune () =
   let cache = C.create ~cap:4 in
   let old_header = header 1L in
@@ -344,8 +450,9 @@ let ready_batch items =
     skipped = [];
   }
 
-let run_preverify_for cache ~purpose ~state_root txs verify =
+let run_preverify_for ?epoch cache ~purpose ~state_root txs verify =
   C.run_preverify_once
+    ?epoch
     cache
     ~purpose
     ~state_root
@@ -504,6 +611,17 @@ let test_check_roles () =
   |> ignore;
   expect "builder job ran once" (!build_calls = 1);
   expect "validator used its own role" (!validate_calls = 1)
+
+let test_check_epoch () =
+  let cache = C.create ~cap:4 and item = tx 31 and calls = ref 0 in
+  let verify txs = incr calls; Lwt.return (ready_batch txs) in
+  let run epoch =
+    run_preverify_for ~epoch cache ~purpose:C.Validate_proposal ~state_root:"parent" [item] verify
+    |> Lwt_main.run |> Octra_core.Preverify_worker.txs in
+  List.iter (fun (epoch, expected) ->
+    expect "epoch check changed the selected item" (run epoch = [item]);
+    expect "epoch check reused another height" (!calls = expected))
+    [0, 1; 1, 2; 1, 2; 2, 3; 0, 3]
 
 let test_circle_isolation () =
   let cache = C.create ~cap:4 in
@@ -897,12 +1015,15 @@ let suite () =
   test_summary_tick ();
   test_log_empty ();
   test_node_runtime ();
+  test_body_memo ();
+  test_finalized_check ();
   test_frozen_prune ();
   test_check_reuse ();
   test_check_cancel ();
   test_check_retry ();
   test_check_defer ();
   test_check_roles ();
+  test_check_epoch ();
   test_circle_isolation ();
   test_check_hash ();
   print_endline "status = pass test = bundle_cache"

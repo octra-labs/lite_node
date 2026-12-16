@@ -311,6 +311,30 @@ let test_account_profile () =
     "account_profile tag = octra_account addr = octabc recent_count = 1 rejected_count = 1 lookup_ms = 1.00 recent_ms = 2.00 rejected_ms = 3.00 json_ms = 4.00 total_ms = 10.00"
     (H.account_profile_log_message profile_from_view)
 
+let test_row_limit () =
+  let epochs = [7; 6; 5; 4] in
+  let source = function 7 -> ["a"; "b"] | 6 -> [] | 5 -> ["c"; "d"] | _ -> ["e"] in
+  List.iter (fun (limit, expected_epochs, expected_reads) ->
+    let opened = ref [] and reads = ref [] and checked = ref [] in
+    let result = H.transactions_list_result
+      ~epoch_status:(fun epoch -> checked := epoch :: !checked; None)
+      ~status_ok:(fun _ -> true) ~status_fields:(fun _ -> [])
+      ~load_epoch:(fun epoch ->
+        opened := epoch :: !opened;
+        List.to_seq (source epoch)
+        |> Seq.map (fun hash -> reads := hash :: !reads; hash, "{}"))
+      (`List [`Null; `Int limit]) epochs in
+    let all = List.concat_map (fun epoch ->
+      List.map (fun hash -> `Assoc ["hash", `String hash; "epoch", `Int epoch]) (source epoch)) epochs in
+    let rows = List.filteri (fun i _ -> i < limit) all in
+    let expected = `Assoc ["count", `Int (List.length rows); "transactions", `List rows] in
+    let actual = Result.get_ok (H.transactions_list_response result) in
+    assert_string "history wire rows" (Yojson.Safe.to_string expected) (Yojson.Safe.to_string actual);
+    if List.rev !checked <> epochs then fail "history index checks changed";
+    if List.rev !opened <> expected_epochs || List.rev !reads <> expected_reads then
+      fail "history read beyond requested rows")
+    [3, [7; 6; 5], ["a"; "b"; "c"]; 2, [7], ["a"; "b"]; 0, [], []; -1, [], []]
+
 let test_page_responses () =
   assert_bool "has more true" true (H.page_has_more ~offset:5 ~count:5 ~total:11);
   assert_bool "has more false" false (H.page_has_more ~offset:5 ~count:5 ~total:10);
@@ -333,7 +357,7 @@ let test_page_responses () =
       ~epoch_status:(fun _ -> None)
       ~status_ok:(fun _ -> true)
       ~status_fields:(fun _ -> [])
-      ~load_epoch:(fun epoch -> [Printf.sprintf "h%d" epoch, "{}"])
+      ~load_epoch:(fun epoch -> Seq.return (Printf.sprintf "h%d" epoch, "{}"))
       (`List [`Int 8; `Int 2])
       [9; 8; 7]
   in
@@ -347,7 +371,7 @@ let test_page_responses () =
       ~epoch_status:(fun epoch -> if epoch = 9 then Some "bad" else None)
       ~status_ok:(fun _ -> false)
       ~status_fields:(fun status -> ["status", `String status])
-      ~load_epoch:(fun _ -> [])
+      ~load_epoch:(fun _ -> fail "incomplete index loaded transaction rows")
       (`List [])
       [9; 8; 7]
   in
@@ -897,6 +921,7 @@ let () =
   test_account_response ();
   test_account_profile ();
   test_page_responses ();
+  test_row_limit ();
   test_http_summary_response ();
   test_epoch_transaction_responses ();
   test_index_incomplete ();

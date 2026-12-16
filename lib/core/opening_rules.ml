@@ -30,7 +30,13 @@ let decode_table ~circles ~directory ~chain_id ~head table =
         let name = W.get_string c in
         name, if W.get_bool c then Some plan else None) in
       let tag () = if W.remaining c = 0 then None else Some (W.get_string c) in
-      let stamp, last = match tag () with
+      let source_names, last = match tag () with
+        | Some "source_names" ->
+          let labels = match Opening_labels.decode (W.get_string_limited ~max:512 c) with
+            | Ok value -> value | Error why -> failwith why in
+          Some labels, tag ()
+        | other -> None, other in
+      let stamp, last = match last with
         | Some "program_slots" -> let value = W.get_string c in Some value, tag ()
         | other -> None, other in
       let circle_calls, last = match last with
@@ -43,12 +49,18 @@ let decode_table ~circles ~directory ~chain_id ~head table =
           if names = [] then failwith "empty Circle write list";
           names, tag ()
         | other -> [], other in
+      let circle_hosts, last = match last with
+        | Some "circle_hosts" ->
+          let raw = W.get_string_limited ~max:table_limit c in
+          let names = match Circle_host_names.read raw with Ok rows -> rows | Error why -> failwith why in
+          Some names, tag ()
+        | other -> None, other in
       let circle_images, last = match last, circles with
         | Some "circle_images", Some (limit, encoded) ->
           let pin = W.get_string_limited ~max:64 c in
           if digest encoded <> pin then failwith "Circle proof digest differs";
           let root = match Head_record.checked_ledger_root old with Ok value -> value | Error why -> failwith why in
-          let images = match Circle_origin.images ~limit ~epoch:old.epoch_id ~root encoded with
+          let images = match Circle_origin.images ?hosts:circle_hosts ~limit ~epoch:old.epoch_id ~root encoded with
             | Ok value -> value | Error why -> failwith why in
           Some (pin, Circle_origin.matches images), tag ()
         | Some "circle_images", _ | _, Some _ -> failwith "Circle proof and table differ"
@@ -82,7 +94,7 @@ let decode_table ~circles ~directory ~chain_id ~head table =
         | Some "stored_programs", Some (limit, encoded) when program_calls ->
           let expected = W.get_string c in
           let root = match Head_record.checked_ledger_root old with Ok root -> root | Error why -> failwith why in
-          let images = match Program_origin.images ~limit ~epoch:old.epoch_id ~root encoded with
+          let images = match Program_origin.images ?source_names ~limit ~epoch:old.epoch_id ~root encoded with
             | Ok images -> images | Error why -> failwith why in
           let rows = Program_origin.addresses images in
           if G.program_directory rows <> expected then failwith "stored program directory differs";
@@ -134,7 +146,7 @@ let decode_table ~circles ~directory ~chain_id ~head table =
           let amounts = W.get_string c in
           Some G.{ledger; money; amounts}
         | Some _ -> failwith "opening table suffix differs" in
-      G.open_table ?tx_domain ~bonded_entry ~paid_marks ~founder_entry ~bond_release ~unearned_burn ?slot_stamp:stamp ~circle_calls ~circle_writes ?circle_images ~shared_calls ~program_calls ~program_factory ~archived_calls ~program_bytes ~program_xcalls ?stored_programs ?private_work ?fee_rows ?set_terms ?opening ~circle_code ~public_debit ?first_output ~wallet_outputs ~wallet_entry ?deploy_capacity ?result_epoch ~chain_id ~root_at ~round_epoch:round
+      G.open_table ?source_names ?tx_domain ~bonded_entry ~paid_marks ~founder_entry ~bond_release ~unearned_burn ?slot_stamp:stamp ~circle_calls ~circle_writes ?circle_hosts ?circle_images ~shared_calls ~program_calls ~program_factory ~archived_calls ~program_bytes ~program_xcalls ?stored_programs ?private_work ?fee_rows ?set_terms ?opening ~circle_code ~public_debit ?first_output ~wallet_outputs ~wallet_entry ?deploy_capacity ?result_epoch ~chain_id ~root_at ~round_epoch:round
         ~table_hash:(Octra_net.Hash_domain.hash_hex "octra:continuation_rules" table) rows in
     Result.map (fun graph -> graph, old) (W.decode decode table)
   with Failure reason | Invalid_argument reason -> Error reason

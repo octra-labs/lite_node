@@ -27,9 +27,9 @@ Lemma byte_roundtrip : forall value,
 Proof.
   intros value Hvalue.
   assert (Hhigh : value / 16 < 16).
-  { apply Nat.div_lt_upper_bound; unfold byte_ok in Hvalue; lia. }
+  { pose proof (Nat.div_mod value 16 ltac:(lia)). unfold byte_ok in Hvalue. lia. }
   assert (Hlow : value mod 16 < 16).
-  { apply Nat.mod_upper_bound; lia. }
+  { apply Nat.mod_small_iff; [lia | apply Nat.Div0.mod_mod]. }
   apply Nat.ltb_lt in Hhigh.
   apply Nat.ltb_lt in Hlow.
   unfold pair_decode, pair_encode.

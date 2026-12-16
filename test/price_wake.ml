@@ -29,6 +29,9 @@ let check ~store ~rules ~book ~tip ~ready ~future ~short_order ~withdrawn =
   let current = ref true in
   let id = T.request_id withdrawn in
   let pass = S.refresh_orders ~store ~rules ~block:price ~head ~current:(fun () -> !current) in
+  let delivered = T.request_id future in
+  S.Notices.offer delivered;
+  S.Notices.stop delivered;
   current := false;
   need "cancelled price pass changed the queue" (run pass = 0 && S.find_member id = Some withdrawn && ready () = []);
   let updates = ref 0 and reads = ref 0 and unavailable = ref true and errors = ref [] in
@@ -51,6 +54,8 @@ let check ~store ~rules ~book ~tip ~ready ~future ~short_order ~withdrawn =
   run active;
   run (worker (Head height));
   need "head notification did not reprice the signed Program" (!reads = 2 && !updates = 1 && ready () = [future]);
+  S.Notices.offer delivered;
+  need "price change announced a delivered order" (not (List.mem delivered (S.Notices.due ~now:0. ~limit:64)));
   need "price above the signed maximum reached the queue" (match S.queue_state ~fee_parent:tip ~confirmed:3
     (T.request_id short_order) with Some (S.Wait_price _) -> true | _ -> false);
   run (worker Stop);

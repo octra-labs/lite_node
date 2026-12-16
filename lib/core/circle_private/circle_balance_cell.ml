@@ -193,12 +193,12 @@ let yojson_of_put_payload (payload : put_payload) =
   ]
 
 let compatible_hfhe_profile = function
-  | Circle_state_descriptor.Balance_cell_v1
-  | Circle_state_descriptor.Commit_bound_v1 ->
+  | Circle_state_descriptor.Balance_cell_profile
+  | Circle_state_descriptor.Amount_commit ->
     true
   | Circle_state_descriptor.No_hfhe
-  | Circle_state_descriptor.Ciphertext_v1
-  | Circle_state_descriptor.Register_cell_v1 ->
+  | Circle_state_descriptor.Ciphertext_profile
+  | Circle_state_descriptor.Register_cell_profile ->
     false
 
 let ensure_descriptor_compatible (descriptor : Circle_state_descriptor.t) =
@@ -273,7 +273,7 @@ let resolve_put_payload (payload : put_payload) =
             hfhe_profile =
               Some
                 (Option.value
-                   ~default:Circle_state_descriptor.Balance_cell_v1
+                   ~default:Circle_state_descriptor.Balance_cell_profile
                    payload.hfhe_profile);
             mutable_state = payload.mutable_state;
           }

@@ -153,9 +153,9 @@ let observer_loop () =
 let idle ~observer ~follow =
   observer && not follow
 
-let node_launch_tasks ?duty_head ?orders ?ingress ?bft_mode (deps : node_launch_deps) =
+let node_launch_tasks ?duty_head ?relay ?orders ?ingress ?bft_mode (deps : node_launch_deps) =
   let swarm_task = P2p_swarm_lifecycle.node_task
-    ?duty_head ?orders ?ingress ?bft_mode ~swarm:deps.swarm deps.swarm_deps in
+    ?duty_head ?relay ?orders ?ingress ?bft_mode ~swarm:deps.swarm deps.swarm_deps in
   task_plan
     ~base_tasks:
       (transport_tasks ~p2p:deps.p2p ~rpc:deps.rpc ~swarm:swarm_task
@@ -210,19 +210,19 @@ let run_launch_tasks ?(exit_refused = fun () -> Unix._exit 78)
     ~exit_refused
     ~exit_fatal
 
-let run_node_launch_tasks ?duty_head ?orders ?ingress ?bft_mode ?(exit_refused = fun () -> Unix._exit 78)
+let run_node_launch_tasks ?duty_head ?relay ?orders ?ingress ?bft_mode ?(exit_refused = fun () -> Unix._exit 78)
     (deps : node_launch_deps)
     ~exit_fatal =
   run_join
     ~log:default_join_log
-    ~tasks:(node_launch_tasks ?duty_head ?orders ?ingress ?bft_mode deps)
+    ~tasks:(node_launch_tasks ?duty_head ?relay ?orders ?ingress ?bft_mode deps)
     ~exit_refused
     ~exit_fatal
 
-let run_node_runtime ?duty_head ?orders ?ingress ?bft_mode ?exit_refused (runtime : node_launch_runtime) =
+let run_node_runtime ?duty_head ?relay ?orders ?ingress ?bft_mode ?exit_refused (runtime : node_launch_runtime) =
   run_node_launch_tasks
     ?duty_head
-    ?orders ?ingress ?bft_mode
+    ?relay ?orders ?ingress ?bft_mode
     ?exit_refused
     (make_node_launch_deps_with_swarm
        ~p2p:runtime.p2p

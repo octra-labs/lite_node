@@ -20,11 +20,14 @@ let public_key =
   |> Result.get_ok |> Mirage_crypto_ec.Ed25519.pub_of_priv
   |> Mirage_crypto_ec.Ed25519.pub_to_octets |> b64
 let address = C.Crypto.Address.address_from_pubkey public_key
+let powers = "pvac public key powers are not cyclic"
+let profile = "wallet public key profile differs"
+let alias = "pvac pubkey proof circuit lacks alias rejection"
 
 let read path =
   let input = open_in_bin path in
   Fun.protect ~finally:(fun () -> close_in input) (fun () ->
-    let values = Array.init 14 (fun _ -> really_input_string input (input_binary_int input)) in
+    let values = Array.init 21 (fun _ -> really_input_string input (input_binary_int input)) in
     check "extra key bytes" (pos_in input = in_channel_length input);
     values)
 
@@ -36,8 +39,7 @@ let transaction blob owner =
     public_key = Some public_key; message = None; op_type = KeySwitch;
     encrypted_data = Some (Yojson.Safe.to_string (`Assoc fields))} signing
 
-let apply ?(reason = "pvac public key powers are not cyclic")
-    epoch blob owner accepted =
+let apply ?(reason = powers) epoch blob owner accepted =
   Test_workspace.with_dir "key_epoch" (fun path ->
     let store = run (S.open_store (Filename.concat path "store")) in
     Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
@@ -104,37 +106,42 @@ let () =
   Fun.protect ~finally:(fun () ->
     Unix.putenv "OCTRA_BFT_CRYPTO_PROFILE" (Option.value ~default:"" previous)) (fun () ->
       let samples = read Sys.argv.(1) in
-      let owner index secret =
-        let pk = Pvac_ffi.deserialize_pubkey (Bytes.of_string samples.(index)) in
-        let sk = Pvac_ffi.deserialize_seckey (Bytes.of_string samples.(secret)) in
+      let owner pk sk =
         let blind = C.Pvac_registry.owner_blinding address in
         let cipher = Pvac_ffi.enc_value_seeded pk sk 0L (Bytes.make 32 '\109') in
-        let proof = Pvac_ffi.make_zero_proof_bound ~keyed:true ~math:true
+        let proof = Pvac_ffi.make_zero_proof_amount ~keyed:true ~math:true
           pk sk cipher 0L blind in
         ["owner_cipher", `String (C.Crypto.FheBalance.encode_cipher cipher);
          "owner_proof", `String (C.Crypto.FheBalance.encode_zero_proof proof)] in
-      let owners = [0, owner 0 1; 2, owner 2 3; 6, owner 6 3] in
+      let sample index secret = owner (Pvac_ffi.deserialize_pubkey (Bytes.of_string samples.(index)))
+        (Pvac_ffi.deserialize_seckey (Bytes.of_string samples.(secret))) in
+      let owners = [0, sample 0 1; 2, sample 2 3; 6, sample 6 3] in
+      let pk, sk = Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (Bytes.make 32 '\077') in
+      let wallet = Pvac_ffi.serialize_pubkey pk |> Bytes.to_string in
       List.iter (fun epoch ->
+        let prior = epoch < plan.activation_epoch in
+        apply epoch wallet (owner pk sk) true;
         List.iter (fun index ->
-          apply epoch samples.(index) (List.assoc index owners) true) [0; 2; 6];
-        List.iter (fun index ->
-          apply epoch samples.(index) [] (epoch < plan.activation_epoch))
-          [4; 5; 7; 8; 9; 10; 11; 12; 13])
+          apply ~reason:profile epoch samples.(index) (List.assoc index owners) prior) [0; 2; 6];
+        List.iter (fun index -> apply ~reason:profile epoch samples.(index) [] prior) [15; 17];
+        List.iter (fun index -> apply epoch samples.(index) [] prior) [4; 5; 7; 8; 9; 10; 11; 12; 13];
+        List.iter (fun index -> apply ~reason:alias epoch samples.(index) [] false) [14; 16; 18; 19])
         [plan.activation_epoch - 1; plan.activation_epoch; plan.activation_epoch + 1];
       apply (plan.activation_epoch - 1) samples.(0) [] true;
+      apply (plan.activation_epoch - 1) wallet [] true;
       List.iter (fun name ->
         let malformed = [name, `Int 1] in
         let repeated = [name, `String "a"; name, `String "b"] in
         List.iter (fun fields ->
-          apply (plan.activation_epoch - 1) samples.(0) fields true)
+          apply (plan.activation_epoch - 1) wallet fields true)
           [malformed; repeated];
         List.iter (fun epoch ->
-          apply ~reason:(name ^ " must be a string") epoch samples.(0) malformed false;
-          apply ~reason:("duplicate " ^ name) epoch samples.(0) repeated false)
+          apply ~reason:(name ^ " must be a string") epoch wallet malformed false;
+          apply ~reason:("duplicate " ^ name) epoch wallet repeated false)
           [plan.activation_epoch; plan.activation_epoch + 1])
         ["owner_cipher"; "owner_proof"];
       apply ~reason:"key ownership proof is required"
-        plan.activation_epoch samples.(0) [] false;
+        plan.activation_epoch wallet [] false;
       apply ~reason:"key ownership proof is required"
-        (plan.activation_epoch + 1) samples.(0) [] false);
+        (plan.activation_epoch + 1) wallet [] false);
   Printf.printf "status = pass test = key_epoch\n%!"

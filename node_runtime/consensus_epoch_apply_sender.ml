@@ -199,8 +199,9 @@ let confirmed_record (tx : Transaction.t) = paid_record (Exact tx) ~fee:tx.ou
 
 let fee_receipt ~epoch_id (tx : Transaction.t) ~fee =
   if Z.sign fee < 0 || Z.gt fee tx.ou then invalid_arg "charged fee exceeds signed limit";
-  Yojson.Safe.to_string (`Assoc ["fee_charged_raw", `String (Z.to_string fee);
-    "fee_limit_raw", `String (Z.to_string tx.ou); "epoch", `Int epoch_id])
+  let amount = if tx.op_type = Transaction.Burn then ["burned_raw", `String (Z.to_string tx.amount)] else [] in
+  Yojson.Safe.to_string (`Assoc (amount @ ["fee_charged_raw", `String (Z.to_string fee);
+    "fee_limit_raw", `String (Z.to_string tx.ou); "epoch", `Int epoch_id]))
 
 let fee_record prices ~epoch_id (tx : Transaction.t) ~fee =
   if Octra_core.Fee_state.listed prices tx.op_type then Some (fee_receipt ~epoch_id tx ~fee) else None

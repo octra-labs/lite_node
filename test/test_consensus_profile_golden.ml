@@ -16,19 +16,19 @@ let raw_hex raw =
 let chain_id = "octra-devnet-9871-cluster"
 
 let standard_golden =
-  "3dc39c75172ff6ea95a5ba8eeb9b3a95cb24061709e516cc59d0f3fc4976c89c"
+  "b67f72e06e7e77145571ecd5c581ada081ccb823dc402dcd8e2c6da15444d972"
 
 let compat_golden =
-  "be146e7537bd9220f610cbf1bed813ce7520a090fe3e5f96038df72b44d43050"
+  "cd9b7460f301420f6fc85deeef58f158fa0738211136e73eace709f48a7f0878"
 
 let empty_compat_golden =
-  "cf3813dc7d75a9df5b696817677f7aafc94cbbb737cef9f9a64edb1b2d04006b"
+  "4cdd751ed8ed2684c52f001c6a4c4c9cacc3306850f7f60a6ee69ff2f8871ed9"
 
 let plan_golden =
-  "20cb24dc201d8d065e22915ca4692c06fe9d863d13fea6c0ea88c6631502e636"
+  "fdfd3a09f3006e3cb8b27baee6cbe780704cdf6993d1f3405ee915a2563ef0f7"
 
 let exit_golden =
-  "d2c2ff435a1cbf3f46022495fce1b5eac2898219e9c5b1ca61c7009aaabeab7e"
+  "2d859b30830e5e9728dba639e517535cba87930ae94734c416f34b4f45e51ff8"
 
 let sample = [
   "OCTRA_BFT_PROPOSAL_MAX_TXS", "800";
@@ -44,7 +44,7 @@ let sample = [
   "OCTRA_MULTI_EXEC_MAX_CALLS", "6";
   "OCTRA_BFT_RELEASE_PROFILE", "devnet_full_v1";
   "OCTRA_EMISSION_ACTIVATION_EPOCH", "1266000";
-  "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH", "1266000";
+  "OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH", "1266000";
   "OCTRA_FEE_RECIPIENT", "oct" ^ String.make 44 '1';
   "OCTRA_PROPOSAL_PROTOCOL_ACTIVATION_EPOCH", "1266000";
   "OCTRA_PVAC_MIGRATION_ROOT", String.make 64 'a';
@@ -65,7 +65,7 @@ let devnet = [
   "OCTRA_MULTI_EXEC_MAX_CALLS", "8";
   "OCTRA_BFT_RELEASE_PROFILE", "devnet_full_v1";
   "OCTRA_EMISSION_ACTIVATION_EPOCH", "1260767";
-  "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH", "1266000";
+  "OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH", "1266000";
   "OCTRA_PROPOSAL_PROTOCOL_ACTIVATION_EPOCH", "1265416";
   "OCTRA_PVAC_MIGRATION_ROOT",
     "35a5ff289c799e701f315d31355d1007f8ab9c9825a8df67de380ddcf85640a8";
@@ -88,7 +88,7 @@ let components ~epoch getenv =
     "set_fold_participating",
       Octra_core.Set_fold.consensus_id Octra_core.Set_fold.participating;
     "set_fold_rule", Octra_node_runtime.Set_rule.consensus_id;
-    "validator_admission",
+    "validator_entry",
       Octra_core.Validator_policy.consensus_id validator_policy;
     "emission", Octra_core.Emission_schedule.consensus_id schedule;
     "reward", Octra_core.Reward_policy.consensus_id;
@@ -112,7 +112,7 @@ let components ~epoch getenv =
      | Octra_core.Rule_graph.Active -> ["set_plan", "retain_until_activation"])
   @ (match Octra_core.Rule_graph.math_at ~chain_id ~epoch with
      | Octra_core.Rule_graph.Prior -> []
-     | Octra_core.Rule_graph.Active -> ["math", "scalar65_field_signed_cipher_zero_q16"])
+     | Octra_core.Rule_graph.Active -> ["math", "scalar65_field_signed_cipher_zero_q16:constant_cipher_product"])
   @ (match Octra_core.Rule_graph.exit_at ~chain_id ~epoch with
      | Octra_core.Rule_graph.Prior -> []
      | Octra_core.Rule_graph.Active -> ["validator_exit", Octra_core.Validator_policy.exit_id])
@@ -150,11 +150,12 @@ let components ~epoch getenv =
      | Octra_core.Rule_graph.Prior -> []
      | Octra_core.Rule_graph.Active -> [
          "proof_exec", "fhe_zero_range_commit:groth16_bn254:journal_undo:resource_abort:pure_loop_index:match_scope:if_scope:while_scope:fhe_key_io_16:fhe_key_load_16:circle_key_effort:circle_read_effort:circle_fhe_proofs:circle_value_calls:circle_storage_kinds:typed_call_args:octb_nested:circle_code_optin:circle_storage_io_16:circle_stream_io_16:call_journal_entries_32:circle_batch:circle_nested_optin:circle_spawn_optin:circle_payload_stack:circle_receipt_abort:circle_json_io_16";
-         "wasm_calls", "suspend_v1:code_optin:update_policy:journal_storage:exchange_bytes_16:exchange_entries_32:circle_delta_v1:shared_fuel:transfer_50:depth_8";
-         "wasm_limits", "full_request_v2:receipt_9233:direct_16777216:session_67108864:response_2097152:reply_67108864:guest_refusal:error_utf8_256_v1:hfhe_pairs_v2"])
+         "wasm_calls", "suspend:code_optin:update_policy:journal_storage:exchange_bytes_16:exchange_entries_32:circle_delta:shared_fuel:transfer_50:depth_8";
+         "wasm_limits", "full_request:receipt_9233:direct_16777216:session_67108864:response_2097152:reply_67108864:guest_refusal:error_utf8_256:hfhe_refusals"])
   @ (match Octra_core.Rule_graph.vm_bytes_at ~chain_id ~epoch with
      | Octra_core.Rule_graph.Prior -> []
-     | Octra_core.Rule_graph.Active -> ["vm_bytes", Octra_vm.Byte_work.consensus_id;
+     | Octra_core.Rule_graph.Active -> ["vm_bytes",
+       "bytes:key_16777216:value_4194304:copy_16777216:write_4194304:alloc_134217728:unit_32:receipt_4194304:event_count_256:returns:shared_gross:inspect_isolated";
        "compute_transfers", Octra_core.Compute_bill.consensus_id])
   @ (match Octra_core.Rule_graph.settle_at ~chain_id ~epoch with
      | Octra_core.Rule_graph.Prior -> []
@@ -169,11 +170,12 @@ let components ~epoch getenv =
         else Octra_vm.Program_record.released_id)])
   @ (match Octra_core.Rule_graph.seatless_at ~chain_id ~epoch with
      | Octra_core.Rule_graph.Prior -> []
-     | Octra_core.Rule_graph.Active -> ["execution_profile", "octra:execution_profile:1";
+     | Octra_core.Rule_graph.Active -> ["execution_profile", "octra:execution_profile";
          "slash_reward", "burn_source_share"; "slash_set", "exact_source_next"])
   @ (match Octra_core.Rule_graph.scalar_work_at ~chain_id ~epoch with
      | Octra_core.Rule_graph.Prior -> []
-     | Octra_core.Rule_graph.Active -> ["scalar_work", Octra_vm.Scalar_work.consensus_id])
+     | Octra_core.Rule_graph.Active -> ["scalar_work", Octra_vm.Scalar_work.consensus_id;
+         "program_code", "compile_source:opening_immutable:owner_offer_accept_renounce:octb_circle:source_author"])
   @ (match Octra_core.Rule_graph.proof_key_at ~chain_id ~epoch with
      | Octra_core.Rule_graph.Prior -> []
      | Octra_core.Rule_graph.Active -> ["proof_key", "pvac.proof.public_key.fields";
@@ -189,6 +191,7 @@ let components ~epoch getenv =
      | Octra_core.Rule_graph.Prior -> []
      | Octra_core.Rule_graph.Active ->
        ["cipher_migration", Octra_core.Private_ledger.cipher_proof_id])
+  @ ["tx_network", Octra_core.Tx_signature.consensus_id; "tx_domain", chain_id]
   @ (match Octra_core.Rule_graph.program_inputs_at ~chain_id ~epoch with
      | Octra_core.Rule_graph.Prior -> []
      | Octra_core.Rule_graph.Active -> ["program_inputs", Octra_core.Rule_graph.program_inputs_id])
@@ -220,7 +223,7 @@ let test_execution_parent () =
     (P.execution_profile ~chain_id ~epoch:(epoch - 1) env = None);
   expect "prior profile bytes preserved"
     (raw_hex (P.hash ~chain_id ~epoch:(epoch - 1) env)
-      = "023ced80e6e33bfdec1f5deb70c944d6faef9caf57b828e5312fe4c07d1cf5e1");
+      = "8a9d2a888ee269662861c89bafd571274b27d9fd52acbbf6a73b5bfd5f28a51f");
   let profile = Option.get (P.execution_profile ~chain_id ~epoch env) in
   expect "execution profile is raw32" (String.length profile = 32);
   expect "execution profile matches consensus" (profile = P.hash ~chain_id ~epoch env);
@@ -324,7 +327,30 @@ let test_execution_parent () =
     check "active_advance" (epoch + 1) (Some epoch) (number (epoch + 1)) (number (epoch + 2))
       (marker epoch profile) (Error "execution profile last epoch differs"))
 
-let () =
+let vectors () =
+  let sample = getenv and chain name = List.assoc_opt name devnet in
+  let show label value = Printf.printf "profile = %s hash = %s\n%!" label (raw_hex value) in
+  let standard label env epoch =
+    let value = derived ~epoch env in
+    expect ("profile components differ at " ^ label) (value = P.standard_hash ~chain_id ~epoch env);
+    show label value in
+  show "empty" (P.compat_hash (fun _ -> None));
+  show "sample" (P.compat_hash sample);
+  show "prior" (P.compat_hash chain);
+  standard "standard" sample 1_500_000;
+  List.iter (fun (label, epoch) -> standard label chain epoch)
+    ["active", 1_500_000; "plan", 1_510_000; "exit", 1_572_000; "envelope", 1_614_500;
+     "proof", 1_663_000; "next", 1_688_734; "stake", 1_737_333; "round", 1_740_000];
+  Option.iter (fun (row : Octra_core.Rule_graph.activation) -> standard "scalar" chain row.activation_epoch)
+    (Octra_core.Rule_graph.scalar_work_activation_for_chain chain_id)
+
+let run () =
+  List.iter (fun (calls, pin) ->
+    let input = P.circle_update_input ~calls ~enhanced_update:true in
+    expect "Circle storage work profile" (Digestif.SHA256.(to_hex (digest_string input)) = pin))
+    Octra_core.Rule_graph.[
+      Prior, "866e795095b111d9ae46741b5e5e24af450f7394e8b8970756b5545b377cc7ca";
+      Active, "23a328b55ccd7e92d97191af12a607f649828cdb97096c9b1cfef682c25c6eb4"];
   test_execution_parent ();
   expect "historical time components differ" (P.time_components Historical = [] && P.time_components Uniform = []);
   expect "ready time components differ" (P.time_components Ready = [
@@ -333,6 +359,11 @@ let () =
     "fee_custody", "inclusion_slot:work_marks:stake_rate:window_count_times_cap:separate_claims";
       "issue_payout", "window_rate:period_cash:funded_carry";
   ]);
+  let module Entry = Octra_core.Validator_policy in
+  expect "configured entry epoch differs"
+    (Entry.activation_epoch (Entry.of_env_exn getenv) = Some 1_266_000);
+  expect "missing entry setting enabled membership"
+    (Entry.activation_epoch (Entry.of_env_exn (fun _ -> None)) = None);
   expect "profile validates" (P.validate getenv = Ok ());
   let standard = P.standard_hash ~chain_id ~epoch:1_500_000 getenv in
   let compat = P.compat_hash getenv in
@@ -346,7 +377,7 @@ let () =
     (String.equal (raw_hex (P.compat_hash (fun _ -> None))) empty_compat_golden);
   expect "standard hash binds every component"
     (String.equal standard (derived ~epoch:1_500_000 getenv));
-  expect "component count" (List.length (components ~epoch:1_500_000 getenv) = 19);
+  expect "component count" (List.length (components ~epoch:1_500_000 getenv) = 21);
   List.iter
     (fun epoch ->
       expect "prior epoch selects compat"
@@ -365,10 +396,10 @@ let () =
     (P.hash ~chain_id ~epoch:1_509_999 getenv = standard);
   let devnet_env name = List.assoc_opt name devnet in
   let prior_hash =
-    "14bac4b24aa67795bcaecf618b6c10a6ef0f3b2a113ded7f5f9117362375cee6"
+    "92169384b4074ace95f12be4d65cb255501fd77a2392deae727366ef822674ab"
   in
   let active_hash =
-    "adb84cb6daf4e71f58e2ce9830136a8854b2e705bad09d866b0221059c5565c9"
+    "16007cb590b3df8ccf2d53667c28877536f2c749ef7230f33ee7a65688fc181c"
   in
   List.iter
     (fun (epoch, expected) ->
@@ -382,7 +413,7 @@ let () =
     (P.switch_after ~chain_id ~applied_epoch:1_509_999);
   List.iter (fun epoch ->
     let value = P.hash ~chain_id ~epoch getenv in
-    expect "math component count" (List.length (components ~epoch getenv) = 21);
+    expect "math component count" (List.length (components ~epoch getenv) = 23);
     expect "set plan hash binds components" (value = derived ~epoch getenv);
     expect "set plan hash differs" (value <> standard);
     expect "exit switch follows last prior epoch"
@@ -418,7 +449,7 @@ let () =
   Printf.printf "event = tx_envelope_profile epoch = 1614500 hash = %s\n%!" (raw_hex envelope);
   expect "envelope profile differs" (envelope <> current);
   expect "envelope profile golden"
-    (raw_hex envelope = "1d46b19e336be6978b7a27b3fc04eda930cd58114858fd8a822c29c2e96ff13a");
+    (raw_hex envelope = "55c2ecdd1c545e37f2ae7239fec91fd19089bd5a188ee6923fb791825b3d01b6");
   expect "envelope binds components" (envelope = derived ~epoch:1_614_500 devnet_env);
   expect "envelope profile stable after activation"
     (envelope = P.hash ~chain_id ~epoch:1_614_501 devnet_env
@@ -431,7 +462,7 @@ let () =
      1_660_999; 1_661_000; 1_661_001];
   let proof = P.hash ~chain_id ~epoch:1_663_000 devnet_env in
   expect ("proof profile golden = " ^ raw_hex proof)
-    (raw_hex proof = "86a3e354b18cad2cd2ec35c63a61924aa78363fef2e93e1b5f5b37badd7d0c0c");
+    (raw_hex proof = "3d14df17a528d24debd766fa7afd9d73d334cfa48da3325ee5f4d5b708bc806b");
   expect "proof profile differs" (proof <> envelope);
   expect "proof binds components" (proof = derived ~epoch:1_663_000 devnet_env);
   List.iter (fun epoch ->
@@ -441,7 +472,7 @@ let () =
   let next = P.hash ~chain_id ~epoch:1_688_734 devnet_env in
   expect "next profile differs" (next <> proof);
   expect ("next profile golden = " ^ raw_hex next)
-    (raw_hex next = "4b40557ade107a3f6cb618319ea1ea005df7c3c6b03c527279bcb50c6b499d6f");
+    (raw_hex next = "71ca03bdf600c6a9a25d2214dcbacd3c6bd412df9a241fe1eabae501ada4dd9e");
   expect "next profile components" (next = derived ~epoch:1_688_734 devnet_env);
   let activation = (Option.get
     (Octra_core.Rule_graph.stake_activation_for_chain chain_id)).activation_epoch in
@@ -453,7 +484,7 @@ let () =
   expect "stake profile epoch" (activation = 1_737_333);
   Printf.printf "event = stake_profile epoch = %d hash = %s\n%!" activation (raw_hex released);
   expect ("stake profile golden = " ^ raw_hex released)
-    (raw_hex released = "dc5e4fe61b74b9ead7dcb6b2d56f851893be6796fc21b58b8db07db4a867d941");
+    (raw_hex released = "3c79eef4b3f121361d4ff8c40bc573724e12d01749873f6139411f80eb15fc34");
   expect "stake profile differs" (released <> next);
   expect "stake profile components" (released = derived ~epoch:activation devnet_env);
   let second = Option.get (Octra_consensus.C_quorum_policy.round_epoch ~chain_id) |> Int64.to_int in
@@ -463,7 +494,7 @@ let () =
     [activation + 1; second - 1];
   let rounds = P.hash ~chain_id ~epoch:second devnet_env in
   expect ("round profile golden = " ^ raw_hex rounds)
-    (raw_hex rounds = "023ced80e6e33bfdec1f5deb70c944d6faef9caf57b828e5312fe4c07d1cf5e1");
+    (raw_hex rounds = "8a9d2a888ee269662861c89bafd571274b27d9fd52acbbf6a73b5bfd5f28a51f");
   expect "round profile components" (rounds = derived ~epoch:second devnet_env);
   if Option.is_some (Octra_core.Rule_graph.scalar_work_activation_for_chain chain_id) then begin
     let scalar = Option.get (Octra_core.Rule_graph.scalar_work_activation_for_chain chain_id) in
@@ -477,7 +508,7 @@ let () =
     let scalar_profile = P.hash ~chain_id ~epoch:scalar.activation_epoch devnet_env in
     expect "scalar profile components" (scalar_profile = derived ~epoch:scalar.activation_epoch devnet_env);
     expect ("work profile golden = " ^ raw_hex scalar_profile)
-      (raw_hex scalar_profile = "411961058b28f0c7c8ccbdc33040033aec9fe51b37e2d6210c540c296a13a5d6");
+      (raw_hex scalar_profile = "86f43a22b5144e83ba13bda8b0233530c5880de0cf56666eca4857c5160e8817");
     expect "scalar profile differs" (scalar_profile <> rounds);
     expect "scalar profile next epoch" (scalar_profile = P.hash ~chain_id ~epoch:(scalar.activation_epoch + 1) devnet_env);
     expect "scalar profile persists" (scalar_profile = P.hash ~chain_id ~epoch:max_int devnet_env);
@@ -554,3 +585,8 @@ let () =
   expect "standard binds chain"
     (not (String.equal standard (P.standard_hash ~chain_id:"octra-mainnet" ~epoch:1_500_000 getenv)));
   print_endline "status = pass test = consensus_profile_golden"
+
+let () = match Array.to_list Sys.argv with
+  | [_] -> run ()
+  | [_; "--vectors"] -> vectors ()
+  | _ -> fail "unknown profile action"

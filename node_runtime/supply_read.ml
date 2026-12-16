@@ -75,4 +75,4 @@ let create ~rules ~chain_id ~head ~read ~public getenv =
       match C.Reward_cycle.total money with
       | None when public_within_ceiling money public -> Lwt.return_ok Unknown_total
       | None -> Lwt.return_error "public balances exceed observed ceiling"
-      | Some total -> Lwt.return (view public total (Ok (money.remaining, Z.zero)))
+      | Some total -> Lwt.return (view public total (Ok (money.remaining, money.retired)))

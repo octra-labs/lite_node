@@ -52,8 +52,8 @@ let factory = "program Factory { state { made: bool } constructor() { self.made 
 let child pad = "program Child { state { number: int } constructor(n: int) { require(n > 0, \"positive\") self.number = n } }" ^
   String.make pad ' '
 
-let three_rows = ["8a42ffa2647309ad315bbd4c595e1ac3b403fe3915f2e3fb89f194b4452ebe59";
-  "93edf335b828300dc963e8cf4dd5ab2eff2a469b701d93083746d70b5fd8ca70"]
+let three_rows = ["89a3315881a94d3fe6a78797a2aa77866d322c9577ed3401ef2eb8af253861f9";
+  "3b1cdc09c6e8bcfdb2d599f244e542aee35f30d8b8a681e91f3d8dfb07ef1436"]
 
 let least size = 200_000 + 1_000 * ((size + 1_023) / 1_024)
 
@@ -71,33 +71,35 @@ let launch_pvac = window "pvac" ["3"; "7"; "8"; "3000"; "6000"]
 let launch_fhe = window "fhe" ["1"; "3"; "8"; "3000"; "6000"]
   ["circle_balance_cell_put", "5000"; "circle_register_cell_put", "5000"; "key_switch", "3000"; "recrypt", "5000"]
 
-let prices full =
+let prices ?(owners = false) full =
   let circle, pvac, fhe, raw = Price_opening.terms "1" in
   let target, room, speed, floor, ceiling = Table_block.market in
   let text values = `List (List.map (fun value -> `String (string_of_int value)) values) in
   let row = `List [`String "standard"; text [target; room; speed; floor; ceiling];
     `List (List.map (fun op -> `List [`String op; `String (string_of_int (Table_block.floor_of op))]) Table_block.listed)] in
-  raw (if full then [row; circle; launch_pvac; launch_fhe] else [circle; pvac "17"; fhe])
+  let metadata = window "circle_metadata" ["4"; "16"; "8"; "1000"; "100000"] ["circle_slot_policy_put", "1000"] in
+  raw (if full then [row; circle] @ (if owners then [metadata] else []) @ [launch_pvac; launch_fhe] else [circle; pvac "17"; fhe])
 
-let wire ?(rules = []) ?(cap = capacity) ?stamp ?(tags = []) ?domain ?(circle = false) ~full ~deploy directory head =
+let wire ?(rules = []) ?(cap = capacity) ?stamp ?(tags = []) ?domain ?(circle = false) ?(owners = false) ~full ~deploy directory head =
   Opening_pair.table ~extra:(["program_result"; "program_source"; "tx_envelope"; "vm_bytes"; "proof_exec"; "scalar_work";
     "private_payload"; "circle"; "wasm_compute"] @ rules) head
   ^ W.encode (fun buf ->
     Option.iter (fun value -> W.put_string buf "program_slots"; W.put_string buf value) stamp;
     if circle then W.put_string buf "circle_calls";
+    if owners then begin W.put_string buf "circle_writes"; W.put_list W.put_string buf ["circle_slot_policy_put"] end;
     if deploy then begin W.put_string buf "deploy_capacity"; W.put_u64 buf (Int64.of_int cap) end;
     if circle then W.put_string buf "shared_calls";
     List.iter (W.put_string buf) (["program_calls"; "stored_programs"; directory] @ tags @ ["private_work"]);
     W.put_u64 buf 8123L;
     W.put_string buf "verification_prices";
-    W.put_string buf (prices full);
+    W.put_string buf (prices ~owners full);
     Option.iter (fun value -> W.put_string buf "tx_domain"; W.put_string buf value) domain)
 
-let packet ?(full = true) ?rules ?cap ?stamp ?tags ?domain ?circle ~deploy store (first : H.t) profile =
+let packet ?(full = true) ?rules ?cap ?stamp ?tags ?domain ?circle ?owners ~deploy store (first : H.t) profile =
   let limit = Octra_bootstrap.State_sync_manifest.manifest_limit in
   let proof, rows = run (K.Program_origin.produce store ~limit ~epoch:first.epoch_id
     ~commit:(Option.get first.irmin_commit) ~root:(H.ledger_state_root first)) |> ok in
-  let wire = wire ?rules ?cap ?stamp ?tags ?domain ?circle ~full ~deploy (K.Rule_graph.program_directory rows) and ready = Opening_pair.ready in
+  let wire = wire ?rules ?cap ?stamp ?tags ?domain ?circle ?owners ~full ~deploy (K.Rule_graph.program_directory rows) and ready = Opening_pair.ready in
   J.to_string (`Assoc ["head", `String (H.to_json first); "directory", `String proof; "profile", `String profile;
     "table", `String (Base64.encode_exn (wire first));
     "record", `String (Opening_pair.payment_record first ~wire ~ready ~profile ~payments:true)])
@@ -126,7 +128,8 @@ let compiled graph height body =
     ~main:"main.aml" ~sources:[Package.{path = "main.aml"; body}]
   |> Result.map_error Package.error_message |> ok
 
-let sign (owner : Cipher_payment.wallet) (tx : T.t) fee = K.Tx_signature.sign Historical {tx with T.ou = z fee; signature = ""} owner.signing
+let sign (owner : Cipher_payment.wallet) (tx : T.t) fee =
+  K.Tx_signature.sign (Network A.chain) {tx with T.ou = z fee; signature = ""} owner.signing
 
 let body (owner : Cipher_payment.wallet) op_type ~target nonce fee message data =
   sign owner T.{from = owner.address; to_ = target; public_key = Some owner.public; amount = Z.zero; nonce; ou = Z.zero;
@@ -178,6 +181,7 @@ let gates graph store (head : H.t) (owner : Cipher_payment.wallet) txs =
       | Ok (Some pin) when pin.K.Fee_state.full && Z.equal pin.required (z minimum) && pin.head = head -> "pinned"
       | Ok (Some _) -> "pin differs" | Ok None -> "unpriced" | Error why -> why in
     need ("pool pin differs: " ^ name) (pin under = short && pin at = "pinned" && pin above = "pinned");
+    Opening_ingress.roles ~fees:book state ledger at;
     Fun.protect ~finally:Q.clear (fun () ->
       Q.clear ();
       need ("pool took a signature under the minimum: " ^ name) (staged state ledger book under = Error short && Q.staging_size () = 0);
@@ -251,7 +255,7 @@ let routes graph bare three (head : H.t) (deploy : T.t) =
   need "deployment without capacity differs" (open_to graph = (true, true) && open_to bare = (false, false));
   let limit ?rate fee = N.Program_work.deployment_limit ~capacity ?rate true {deploy with ou = z fee} in
   need "deployment work limit differs" (limit (least (size deploy)) = 1_000_000 && limit (2 * capacity) = capacity);
-  let rate rules = let _, _, rate = K.Fee_opening.gate_terms ~rules ~chain_id:A.chain epoch |> ok in rate in
+  let rate rules = let _, _, rate, _ = K.Fee_opening.gate_terms ~rules ~chain_id:A.chain epoch |> ok in rate in
   need "deployment rate differs" (rate graph = K.Resource_lanes.Signed {capacity = Some capacity}
     && rate bare = K.Resource_lanes.Signed {capacity = None} && rate three = K.Resource_lanes.Declared);
   need "signed deployment limit differs" (limit ~rate:(rate graph) (least (size deploy)) = capacity);
@@ -364,11 +368,15 @@ let preview graph store members parent height txs =
 
 let shown found = String.concat " " (List.map (fun (_, kind, charged) -> kind ^ ":" ^ Bool.to_string charged) found)
 
+let block_fee (tx : T.t) = match tx.op_type with
+  | ProgramOwner | CircleOwner -> 1000
+  | _ -> Z.to_int tx.ou
+
 let block dir graph store members certify parent height (owner : Cipher_payment.wallet) txs kinds =
   let txs = T.consensus_order txs in
   rates graph store height txs;
   let stamp, root, wire, result, found = preview graph store members parent height txs in
-  let fees = List.map (fun (tx : T.t) -> Z.to_int tx.ou) txs in
+  let fees = List.map block_fee txs in
   let total = List.fold_left ( + ) 0 fees in
   need ("author refusals differ found = " ^ shown found)
     (found = List.filter_map (fun tx -> Option.map (fun kind -> tx, kind, true) (List.assoc_opt tx kinds)) txs);
@@ -388,7 +396,7 @@ let block dir graph store members certify parent height (owner : Cipher_payment.
   let refused = List.map (fun (row : X.tx_reject) -> row.tx, row.reason) result.artifacts.rejected in
   if List.mem height faults then begin
     let root = run (S.state_hash store) in
-    let stopped = match fault height (fun () -> P.apply ~refused dir ~commit:true graph store members parent cert txs wire (fun _ -> ())) with
+    let stopped = match fault height (fun () -> P.apply ~fees:(z total) ~refused dir ~commit:true graph store members parent cert txs wire (fun _ -> ())) with
       | () -> "applied"
       | exception error -> Printexc.to_string error in
     let blank rows = List.for_all Option.is_none rows in
@@ -396,7 +404,7 @@ let block dir graph store members certify parent height (owner : Cipher_payment.
     need ("faulty apply differs result = " ^ stopped) (holds stopped "Commit_failed");
     need "faulty apply moved the state" (account () = before && supply () = supply_before && run (S.state_hash store) = root)
   end;
-  P.apply ~refused dir ~commit:true graph store members parent cert txs wire (fun _ -> ());
+  P.apply ~fees:(z total) ~refused dir ~commit:true graph store members parent cert txs wire (fun _ -> ());
   let after = account () in
   let returned = if owner.address = leader then List.fold_left (fun sum fee -> sum + author fee) 0 fees else 0 in
   need ("Program block debit differs height = " ^ string_of_int height) (Z.equal (Z.sub before.balance after.balance) (z (total - returned))
@@ -482,7 +490,8 @@ let replay graph store members copy path (parent : C.parent_commit) height =
   let head = P.point store (height - 1) parent.certificate.header.ts in
   First_wallet.with_head head (fun () ->
     let wire = prepare graph store members parent height cert.certificate.header.ts (run (S.state_hash store)) txs in
-    P.apply ~refused:(refused_at (file ^ ".refused") txs) copy ~commit:true graph store members parent cert txs wire (fun _ -> ()));
+    let fees = List.fold_left (fun sum tx -> Z.add sum (z (block_fee tx))) Z.zero txs in
+    P.apply ~fees ~refused:(refused_at (file ^ ".refused") txs) copy ~commit:true graph store members parent cert txs wire (fun _ -> ()));
   cert
 
 let cold dir raw =
@@ -690,9 +699,21 @@ let circle_three graph store parent (head : H.t) (owner : Cipher_payment.wallet)
     && Fee_quote.field "work_cap" quoted = `Null && Fee_quote.field "lane" quoted = `String "circle_compute");
   work
 
-let circles dir profile original members certify (owner : Cipher_payment.wallet) three work =
+let signed_circle_work three_work =
+  let key = K.Circle_hfhe_policy.require_live_key_policy_key and value = "false" in
+  let raw = K.Circles.(yojson_of_stable_entry (make_stable_entry key (Inline value))) |> J.to_string in
+  let words bytes = (bytes + 15) / 16 in
+  let old_table = 17 + words (2 * String.length key + String.length value) in
+  let prior = 16 + words (String.length raw) + 3 * old_table in
+  let active = 4 * 640 + words (3 * String.length raw)
+    + 3 * words (3 * (String.length key + String.length value)) in
+  three_work + active - prior
+
+let circles dir profile original members certify (owner : Cipher_payment.wallet) three three_work =
   let module L = K.Resource_lanes in
   let module Gate = K.Preverify_commit in
+  let work = signed_circle_work three_work in
+  let cap = 154_000_000 and short_reason = "circle storage effort exceeds limit" in
   let dir = Filename.concat dir "circle" in
   let copy = Filename.concat dir "replay" in
   List.iter (fun root -> Unix.mkdir root 0o700) [dir; copy];
@@ -730,9 +751,11 @@ let circles dir profile original members certify (owner : Cipher_payment.wallet)
         (fst reference = "confirmed" && measured = work);
       let fee = (work + 999) / 1000 in
       let exact = call fee and short = call (fee - 1) in
+      Opening_ingress.roles ~fees:book (Table_block.runtime graph head) (K.Ledger.create store) exact;
       let captured = List.map (circle_capture graph store parent head owner) [exact; short] in
       let executed = List.map (fun tx -> let found, _, _, _ = circle_run graph store parent head (Some prices) owner tx in fst found)
         [exact; short] in
+      let short_circle = "circle_call_failed:" ^ short_reason in
       let both = ["confirmed"; short_circle] in
       need ("circle capture differs capture = " ^ String.concat " " (List.map fst captured) ^ " execution = " ^ String.concat " " executed)
         (List.map fst captured = both && executed = both);
@@ -746,20 +769,14 @@ let circles dir profile original members certify (owner : Cipher_payment.wallet)
       let reserve rules tx = lane_reserve rules head L.Circle_compute tx in
       need "signed circle reserve differs" (reserve graph exact = Ok (z (1000 * fee)) && reserve three exact = Ok (z 1_000_000));
       let terms = K.Fee_opening.gate_terms ~rules:graph ~chain_id:A.chain epoch |> ok in
-      let calls, _, _ = terms in
+      let calls, _, _, enhanced_update = terms in
       let checked = Gate.with_terms terms (Gate.create []) in
-      let many count = List.init count (fun index -> call ~at:(index + 1) fee) in
+      let many fee count = List.init count (fun index -> call ~at:(index + 1) fee) in
       let room txs = Gate.check_room ~hash:T.hash ~work:Gate.check_work checked txs in
       let budget txs = Result.map ignore (List.fold_left (fun used tx -> Result.bind used (fun used -> Gate.check_budget checked used tx))
         (Ok []) txs) in
       let block txs = K.Tx_envelope.check_block_payments ~rules:graph ~chain_id:A.chain ~epoch:height txs in
-      let fits = 20_000_000 / (1000 * fee) and full = Error "lane_budget:circle_compute:ou" in
       let show = Result.fold ~ok:(fun () -> "ok") ~error:Fun.id in
-      need ("shared circle room differs fits = " ^ string_of_int fits ^ " room = " ^ show (room (many (fits + 1)))
-        ^ " budget = " ^ show (budget (many (fits + 1))) ^ " block = " ^ show (block (many (fits + 1))))
-        (calls = K.Rule_graph.Active && fits < 20 && room (many fits) = Ok () && budget (many fits) = Ok () && block (many fits) = Ok ()
-          && room (many (fits + 1)) = full && budget (many (fits + 1)) = full
-          && block (many (fits + 1)) = Error "circle work exceeds block budget");
       let big = call 20_000_001 in
       let mode = L.queue_after (Some graph) ~chain_id:A.chain (Some (Int64.of_int head.epoch_id)) |> ok in
       let wire txs = List.map (fun tx -> J.to_string (K.Preverify_receipt.to_yojson (circle_receipt tx (snd (List.hd captured))))) txs in
@@ -776,14 +793,22 @@ let circles dir profile original members certify (owner : Cipher_payment.wallet)
           ts = 0.25} in
         Result.map ignore (N.Consensus_bundle_validation.body ~rules:graph ~header
           (hashes, List.map (fun tx -> J.to_string (T.to_yojson tx)) txs, wire txs)) in
-      let over = Error ("bundle preverify: " ^ Result.get_error full) in
       need ("wide circle call differs demand = " ^ Result.fold ~ok:(fun _ -> "ok") ~error:Fun.id demand
         ^ " policy = " ^ show (policy [big]) ^ " bundle = " ^ show (bundle [big]))
-        (reserve graph big = Ok (z 20_000_000) && room [big] = Ok () && budget [big] = Ok () && block [big] = Ok ()
-          && L.queue_check ~mode ~rate big = Ok () && Result.is_ok demand && policy [big] = Ok () && bundle [big] = Ok ());
-      need ("shared circle receipts differ policy = " ^ show (policy (many (fits + 1))) ^ " bundle = " ^ show (bundle (many (fits + 1))))
-        (policy (many fits) = Ok () && bundle (many fits) = Ok () && policy (many (fits + 1)) = full
-          && bundle (many (fits + 1)) = over);
+        (calls = K.Rule_graph.Active && enhanced_update && reserve graph big = Ok (z cap)
+          && room [big] = Ok () && budget [big] = Ok () && block [big] = Ok ()
+          && L.queue_check ~enhanced_update ~mode ~rate big = Ok () && Result.is_ok demand && policy [big] = Ok () && bundle [big] = Ok ());
+      let check_fits fee slots cause block_over =
+        let fits = min 20 (cap / (1000 * fee)) in
+        let inside = many fee fits and outside = many fee (fits + 1) in
+        let why = "lane_budget:circle_compute:" ^ cause in
+        need ("shared circle room differs: " ^ cause) (fits = slots
+          && List.for_all (fun check -> check inside = Ok () && check outside = Error why) [room; budget; policy]
+          && block inside = Ok () && block outside = block_over
+          && bundle inside = Ok () && bundle outside = Error ("bundle preverify: " ^ why));
+        fits in
+      let fits = check_fits fee 20 "tx_count" (Ok ()) in
+      ignore (check_fits (cap / (20 * 1000) + 1) 19 "ou" (Error "circle work exceeds block budget"));
       let balance = (K.Ledger.find (K.Ledger.create store) owner.address).balance in
       let pooled = pool graph head (K.Ledger.create store) big and ready = staging graph store head owner big in
       let quiet, seen = chosen graph store head parent owner big in
@@ -792,7 +817,7 @@ let circles dir profile original members certify (owner : Cipher_payment.wallet)
         (Z.lt balance big.ou && pooled = Error "insufficient balance (including pending)" && ready = [big] && quiet && seen = Some [big]);
       let quoted = Fee_quote.quote (Fee_quote.reader graph store head) "circle_call" in
       need ("signed circle quote differs: " ^ J.to_string quoted) (Fee_quote.field "work_per_raw" quoted = `String "1000"
-        && Fee_quote.field "work_cap" quoted = `String "20000000");
+        && Fee_quote.field "work_cap" quoted = `String (string_of_int cap));
       let least = Fee_quote.number "minimum" quoted in
       Printf.printf "event = table_circle work = %d exact = %d short = %d limit = %d fits = %d reserve = %d\n%!"
         work fee (fee - 1) limit fits (1000 * fee);
@@ -804,7 +829,7 @@ let circles dir profile original members certify (owner : Cipher_payment.wallet)
       need ("circle estimate differs: " ^ J.to_string quoted) (least > 0 && text "work" quoted = string_of_int work
         && text "ou_needed" quoted = string_of_int (max least fee) && Fee_quote.field "parent_epoch" quoted = `Int head.epoch_id
         && text "parent_root" quoted = head.state_root && text "work_per_raw" quoted = "1000"
-        && text "work_cap" quoted = "20000000" && text "circle_id" quoted = circle_id && text "amount" quoted = "0"
+        && text "work_cap" quoted = string_of_int cap && text "circle_id" quoted = circle_id && text "amount" quoted = "0"
         && Fee_quote.field "checks" quoted = `Int 0 && text "check_price" quoted <> "");
       need ("program estimate differs: " ^ J.to_string added) (Fee_quote.field "checks" added = `Int 0
         && text "parent_root" added = head.state_root && Option.fold ~none:false ~some:(fun work -> work > 0)
@@ -852,7 +877,7 @@ let circles dir profile original members certify (owner : Cipher_payment.wallet)
         && Fee_quote.field "data" old = `String "preview_state_changed" && Fee_quote.field "code" again = `Int 110);
     let _, why = First_wallet.with_head next (fun () ->
       block dir graph store members certify cert (height + 1) owner [short] [short, "circle_call_failed"]) in
-    need ("circle block refusal differs = " ^ List.assoc short why) (List.assoc short why = "circle input effort exceeds limit");
+    need ("circle block refusal differs = " ^ List.assoc short why) (List.assoc short why = short_reason);
     let field name raw = J.Util.member name (J.from_string raw) in
     let kept = receipts dir graph [exact] in
     need "circle block work differs" (List.map (Option.map (field "effort")) kept = [Some (`Int work)]
@@ -918,7 +943,7 @@ let lanes graph three store (head : H.t) (owner : Cipher_payment.wallet) loaded 
   let module Worker = K.Preverify_worker in
   let epoch = Int64.of_int (head.epoch_id + 1) in
   let terms rules = K.Fee_opening.gate_terms ~rules ~chain_id:A.chain epoch |> ok in
-  let calls, private_work, rate = terms graph in
+  let calls, private_work, rate, _ = terms graph in
   need "call rate differs" (rate = L.Signed {capacity = Some capacity}
     && K.Fee_opening.call_rate ~rules:three ~chain_id:A.chain epoch = Ok L.Declared);
   let before = List.filter (fun at -> not (K.Rule_graph.table_started graph ~epoch:at)) (List.init (head.epoch_id + 2) Int64.of_int) in
@@ -1083,6 +1108,71 @@ let rated dir profile original members certify (owner : Cipher_payment.wallet) t
     && List.for_all Option.is_some saved && List.for_all Option.is_some written);
   work
 
+let owner_blocks dir profile original members certify =
+  let dir = Filename.concat dir "upgrades" in
+  let copy = Filename.concat dir "replay" in
+  List.iter (fun path -> Unix.mkdir path 0o700) [dir; copy];
+  let clone store path =
+    let target = Filename.concat path "irmin_store" in
+    ignore (run (S.create_compact_store store ~expected_commit:(Option.get (run (S.get_commit_hash store))) ~target) |> ok);
+    Opening_cipher.copy store target in
+  let owner, other = Opening_cipher.owners () in
+  clone original dir;
+  let first, rejected_txs, root = Fee_store_case.open_store dir (fun store ->
+    let first = P.anchor store in
+    let raw = packet ~owners:true ~rules:["tx_network"] ~domain:A.chain ~deploy:true store first profile in
+    Out_channel.with_open_bin (Filename.concat dir "rules.json") (fun out -> output_string out raw);
+    let graph = Price_lock.rules raw in
+    let parent = P.first_block store graph members first 0.001 certify in
+    Opening_chain.save (Filename.concat dir "11") parent [];
+    clone store copy;
+    let nonce (who : Cipher_payment.wallet) = (K.Ledger.find (K.Ledger.create store) who.address).nonce + 1 in
+    let apply parent height payer txs kinds =
+      let head = P.point store (height - 1) parent.C.certificate.header.ts in
+      First_wallet.with_head head (fun () -> block dir graph store members certify parent height payer txs kinds) in
+    let code = compiled graph 12 meter in
+    let target = V.Program.addr_from_code code.envelope owner.address (nonce owner) in
+    let tx = deployment owner ~target (nonce owner) code.package in
+    let deployed, _ = apply parent 12 owner [tx] [] in
+    let state () = run (S.get_program_meta store target), run (S.read store ["contracts"; target; "bytecode"]),
+      S.sorted_storage_pairs (run (S.load_program_storage store target)),
+      K.Ledger.find_opt (K.Ledger.create store) target in
+    let initial = state () in
+    let change signer n (before : Package.compiled) (after : Package.compiled) =
+      let previous = Digestif.SHA256.(digest_string before.envelope |> to_hex) in
+      let msg = J.to_string (`Assoc ["expected_code_hash", `String previous]) in
+      body signer T.ProgramUpgrade ~target n 400_000 (Some msg) (Base64.encode_exn after.package) in
+    let next = compiled graph 13 orders and final = compiled graph 14 grow in
+    let foreign = change other (nonce other) code next in
+    let middle, why = apply deployed 13 other [foreign] [foreign, "program_upgrade_rejected"] in
+    need "foreign source upgrade changed state or reason"
+      (why = [foreign, "only the program owner can upgrade"] && state () = initial);
+    let n = nonce owner in
+    let first_change = change owner n code next and second = change owner (n + 1) next final in
+    need "two upgrades admitted to the deployment lane"
+      (K.Tx_envelope.check_block_payments ~rules:graph ~chain_id:A.chain ~epoch:14 [first_change; second] =
+       Error "program deployment lane full");
+    let updated, _ = apply middle 14 owner [first_change] [] in
+    let installed, why = apply updated 15 owner [second] [] in
+    let meta, bytes, rows, balance = state () and _, _, old_rows, held = initial in
+    need "successive upgrades changed state or installed a different image"
+      (why = [] && (Option.get meta).owner = owner.address && (Option.get meta).check = "source" &&
+       bytes = Some (Base64.encode_exn final.envelope) && rows = old_rows && balance = held);
+    let renounce = sign other {foreign with T.op_type = ProgramOwner; nonce = nonce other;
+      message = Some "{\"renounce\":true}"; encrypted_data = None} 2000 in
+    let before = state () in
+    let _, reasons = apply installed 16 other [renounce] [renounce, K.Code_owner.state_refusal] in
+    need "refused owner change altered the target" (before = state () && reasons = [renounce, "only the owner can change ownership"]
+      && run (S.read store ["contracts"; target; "pending_owner"]) = None);
+    first, [foreign; renounce], run (S.state_hash store)) in
+  let exe = Unix.realpath Sys.executable_name in
+  need "owner cold replay failed" (run (Lwt_process.exec (exe, [|exe; "--read-table-program"; dir; H.to_json first|])) = Unix.WEXITED 0);
+  let graph = Price_lock.rules (In_channel.with_open_bin (Filename.concat dir "rules.json") In_channel.input_all) in
+  let refused = rejected dir graph rejected_txs in
+  need "owner receipt or root differs on cold replay" (List.for_all Option.is_some refused &&
+    rejected copy graph rejected_txs = refused && Fee_store_case.open_store copy (fun store -> run (S.state_hash store)) = root);
+  Printf.printf "event = owner_blocks height = 16 cold = passed\n%!"
+
 let check dir profile original members certify =
   let dir = Filename.concat dir "program" in
   let copy = Filename.concat dir "replay" in
@@ -1140,6 +1230,9 @@ let check dir profile original members certify =
     let broken = body owner T.ProgramDeploy ~target:born (nonce + 3) 300_000 (Some "[]") "not a package" in
     First_wallet.with_head head (fun () ->
       gates graph store head owner [call, 1000; refused, 1000; deploy, least (size deploy)];
+      let calls = J.to_string (`List [`Assoc ["to", `String recorded; "method", `String "place"; "params", `List [`Bool true]]]) in
+      let batch = body owner T.MultiExec ~target:"multi_exec" (nonce + 1) 5000 (Some calls) "" in
+      Opening_ingress.roles ~fees:(K.Fee_opening.read graph |> ok |> Option.get) (Table_block.runtime graph head) ledger batch;
       inputs graph store head [blank; garbled] listless broken;
       levels graph bare three store head deploy;
       routes graph bare three head deploy;

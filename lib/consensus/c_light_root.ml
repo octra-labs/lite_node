@@ -38,7 +38,7 @@ let sane t =
   && opt_hash_ok t.epoch_index_root
 
 let sign_bytes t =
-  Octra_net.Hash_domain.hash_encoded "octra:light_root:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:light_root" (fun buf ->
     Octra_net.Oce1.put_string buf t.chain_id;
     Octra_net.Oce1.put_string buf t.validator_addr;
     Octra_net.Oce1.put_u64 buf t.head_epoch;

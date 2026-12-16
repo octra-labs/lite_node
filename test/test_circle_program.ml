@@ -93,95 +93,336 @@ let save_circle ?(runtime = Circles.Octb) store circle_id owner code_b64 =
   Lwt_main.run (Store.save_circle_program_code_b64 store circle_id code_b64);
   Lwt_main.run (Store.set_circle_asset_usage_bytes store circle_id 0L)
 
-let test_update_auth () =
-  with_store (fun store ->
-    let owner = "oct11111111111111111111111111111111111111111111" in
-    let circle = "octMESSAGE_AUTH" in
-    let installed, signer = compile_signed () in
-    save_circle store circle owner (Base64.encode_exn installed);
-    let build = Vm.Oct_compile.compile_program
-      "program Mail { view fn version(): int { return 2 } }" in
-    let raw result = match result.Vm.Oct_compile.error, result.program_envelope with
-      | None, Some code -> Base64.encode_exn code
-      | _ -> fail "replacement compilation failed" in
-    let trust k = Vm.Program_trust.of_env (fun _ -> Some
-      (k.Vm.Program_attestation.id ^ "=" ^ Base64.encode_exn k.public_key)) |> Result.get_ok in
-    let check trust code_b64 =
-      let message = Circles.yojson_of_program_update_payload {code_b64} |> Yojson.Safe.to_string in
-      let tx = Octra_core.Transaction.{from = owner; to_ = circle; amount = Z.zero; nonce = 2;
-        ou = Z.of_int 1_000_000; timestamp = 0.; signature = ""; public_key = None;
-        op_type = CircleProgramUpdate; message = Some message; encrypted_data = None} in
-      Lwt_main.run (Octra_node_runtime.Consensus_circle_code_check.admit ~scalar_work:true
-        ~point_ops:true ~store ~program_trust:trust tx) in
-    let signed = raw (Vm.Oct_compile.attest_program ~key_id:signer.id
-      ~private_key:(String.make 32 '\042') build) in
-    let refusal why = Error ("circle_program_invalid", "program compiler attestation: " ^ why) in
-    require (check (trust signer) signed = Ok ()) "trusted replacement refused";
-    require (check (trust signer) (raw build) = refusal "program compiler attestation missing")
-      "unsigned replacement refusal differs";
-    let other = key (String.make 32 '\043') in
-    require (check (trust other) signed = refusal "program compiler attestation signature invalid")
-      "replacement accepted a different compiler key")
+let test_inputs ~ctx store circle caller =
+  let run = Lwt_main.run in
+  begin match run (Circle_program.load ~point_ops:true ~table_mode:Active store circle) with
+  | Ok {code = Circle_program.Octb {profile = Vm.Code_check.Program _; _}; _} -> ()
+  | _ -> fail "installed Circle Program profile missing"
+  end;
+  let call input = (run (Circle_exec.execute_call ~ctx store circle "echo" [input] caller Z.zero)).receipt in
+  let view input = run (Circle_exec.execute_view_call ~ctx store circle "read_echo" [input] caller) in
+  List.iter (fun (name, invoke) ->
+    let bad : Vm.Program.exec_result = invoke (`String "7") in
+    require (not bad.success && bad.error = Some "invalid program parameter at index 0")
+      (name ^ " refused for a reason other than its parameter: " ^ Option.value bad.error ~default:"success");
+    let good = invoke (`Int 7) in
+    require (good.success && good.return_value = Some (Vm.Program_vm.VInt (Z.of_int 7)))
+      (name ^ " did not return the integer argument"))
+    ["Circle call", call; "Circle view", view]
 
-let test_inputs () =
+let test_source_preview store circle_id caller expected =
+  let read ?running prompt = Lwt_main.run (Circle_exec.execute_view_call ?running store circle_id
+    "complete_preview" [`String prompt; `Int 1] caller) in
+  let direct = Lwt_main.run (Circle_exec.execute_view_call_direct
+    store circle_id "complete_preview" [`String "1"; `Int 1] caller) in
+  require (direct.success && direct.return_value = Some (Vm.Program_vm.VString expected))
+    "direct preview differs from installed source";
+  let info = Option.get (Lwt_main.run (Store.get_circle_info store circle_id)) in
+  let scope = Circle_exec.preview_scope Vm.Program_vm.default_ctx info in
+  let prompt = "1," ^ expected in
+  let continuation = Circle_exec.preview_cache_key ~keyed:false ~scope ~trusted:[] ~math:false circle_id caller prompt in
+  let rpc () =
+    let result = read ~running:(fun () -> true) "1" in
+    require (result.success && result.return_value = direct.return_value) "RPC preview result differs";
+    require (not (Hashtbl.mem Circle_exec.preview_session_inflight continuation)) "RPC queued a preview continuation";
+    require (Circle_exec.preview_cache_lookup continuation 1 = None) "RPC cached a preview continuation";
+    result in
+  require ((rpc ()).effort_used > 0) "first RPC preview reused a different image";
+  require ((rpc ()).effort_used = 0) "repeated RPC preview missed the cache";
+  let first = read "1" in
+  require (first.success && first.return_value = direct.return_value)
+    "source preview failed";
+  let cached = read "1" in
+  require (cached.success && cached.effort_used = 0 && cached.return_value = direct.return_value)
+    "cached source preview failed";
+  let rec drain () =
+    if Hashtbl.mem Circle_exec.preview_session_inflight continuation then
+      Lwt.bind (Lwt_unix.sleep 0.001) drain
+    else Lwt.return_unit in
+  Lwt_main.run (Lwt.pick [drain ();
+    Lwt.bind (Lwt_unix.sleep 120.) (fun () -> Lwt.fail_with "preview prefetch timed out")]);
+  require (Circle_exec.preview_cache_lookup continuation 1 = Some expected)
+    "source preview prefetch did not populate cache";
+  let next = read ~running:(fun () -> true) prompt in
+  require (next.success && next.effort_used = 0 && next.return_value = direct.return_value)
+    "source preview continuation failed"
+
+let test_code_writes wasm_image =
+  let module E = Octra_core.Epoch_exec in
+  let module T = Octra_core.Transaction in
+  let module P = Vm.Program_package in
+  let module Check = Octra_node_runtime.Consensus_circle_code_check in
+  let module Sig = Octra_core.Tx_signature in
+  let module D = Octra_core.Circle_deploy in
+  let prior = Result.get_ok (E.prior_fold 0) in
+  let fold = {prior with slots = true; registered = true; program_mode = Active;
+    fhe_work = Active; proof_exec = Active; program_records = Active; program_overlap = false;
+    scalar_work = Some true} in
+  let run = Lwt_main.run in
+  let identity ch =
+    let secret = Result.get_ok (Mirage_crypto_ec.Ed25519.priv_of_octets (String.make 32 ch)) in
+    let public = Base64.encode_exn (Mirage_crypto_ec.Ed25519.pub_to_octets
+      (Mirage_crypto_ec.Ed25519.pub_of_priv secret)) in
+    Octra_core.Crypto.Address.address_from_pubkey public, public,
+    Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets secret) in
+  let owner, pk, sk = identity 'p' and stranger, other_pk, other_sk = identity 'q' in
+  let compile ?(padding = 0) number = P.compile_source_fields ~slots:true ~view:true ~metered:true ~loops:true
+    ~compiler:Preview ~point_ops:true ~main:"main.aml" ~sources:[P.{path = "main.aml";
+    body = Printf.sprintf {|program Pocket {
+      view fn number(): int { return %d }
+      fn echo(x: int): int { return x }
+      view fn read_echo(x: int): int { return x }
+      view fn complete_preview(prompt: string, count: int): string { return "%d" }
+    }|} number (number + 1) ^ String.make padding ' '}]
+    |> Result.get_ok in
+  let first = compile 1 and second = compile 2 in
+  let source = Base64.encode_exn first.package and replacement = Base64.encode_exn second.package in
+  let data = Circles.{runtime = Octb; privacy_class = Public; browser_mode = Native_sealed;
+    resource_mode = Public_resources; code_b64 = Some source; policy_hash = None; members_root = None;
+    export_policy = None; limits = default_limits} in
+  let addr payload = Circles.circle_id_of_deploy ~deployer:owner ~nonce:1 payload in
+  let circle = addr data in
+  let chain_id = "circle-owner-test" in
+  let signing = Sig.for_domain ~chain_id ~domain:chain_id in
+  let tx ?(ou = Z.of_int 1_000_000) op to_ nonce message from public secret =
+    let signed = Sig.sign signing T.{from; to_; amount = Z.zero; nonce; ou;
+      timestamp = 0.; signature = ""; public_key = Some public; op_type = op; encrypted_data = None;
+      message = Some (Yojson.Safe.to_string message)} secret in
+    let wire = Result.get_ok (T.of_yojson (T.to_yojson signed)) in
+    require (Sig.check signing wire = Ok ()) "Circle signature or sender differs";
+    wire in
+  let deploy ?ou payload = tx ?ou T.CircleDeploy (addr payload) 1 (Circles.yojson_of_deploy_payload payload)
+    owner pk sk in
+  let update code = tx T.CircleProgramUpdate circle 2 (Circles.yojson_of_program_update_payload {code_b64=code}) in
+  let expect_error label expected = function
+    | Error actual when actual = expected -> ()
+    | Error (kind, reason) -> fail (label ^ ": " ^ kind ^ ": " ^ reason)
+    | Ok _ -> fail (label ^ ": accepted") in
+  let owner_writes runtime (submitted, image) (next, next_image) = with_store (fun store ->
+    let limits = {data.limits with max_wasm_bytes =
+      Int64.of_int (max (String.length image) (String.length next_image))} in
+    let payload = {data with runtime; limits; code_b64 = Some submitted} in
+    let target = addr payload in
+    let ledger = Octra_core.Ledger.create store in
+    List.iter (fun who -> require (Octra_core.Ledger.add_account ledger who
+      (Z.of_int 5_000_000) = Ok ()) "fund Circle signer") [owner; stranger];
+    let backend = E.make_live_backend ~fold:(fun _ -> Ok fold) store ledger in
+    run (backend.begin_batch Octra_core.Rule_graph.Prior);
+    let env = E.{chain_id; epoch_id = 0; proposer_addr = owner; validator_addrs = [];
+      validator_pubkeys = []; prev_state_root = String.make 32 '\000'; epoch_ts = 0.;
+      ready_state_root_at = None; ready_max_lag = -1} in
+    let apply signed = run (Octra_node_runtime.Consensus_vm_transition.process_tx
+      ~backend ~env ~circle_mode:Prior ~wasm_compute_mode:Prior
+      ~program_trust:Vm.Program_trust.empty ~object_cost:false signed) in
+    let prepare signed = run (Check.prepare ~fold ~backend ~point_ops:true ~scalar_work:true signed) in
+    let execute compiled signed = run (E.process_circle_operation_tx ?compiled ~backend
+      ~current_epoch:0 signed) in
+    let account who = let a = Option.get (Octra_core.Ledger.find_opt ledger who) in
+      a.balance, a.nonce in
+    let snapshot () = account owner, account stranger, Option.get (run (Store.get_batch_tree_hash store)),
+      run (Store.get_circle_info store target), run (Store.get_circle_program_code_b64 store target) in
+    let refused label error attempt =
+      let before = snapshot () in
+      expect_error label error (attempt ());
+      require (snapshot () = before) (label ^ ": account or stored state changed") in
+    let accepted signed = match apply signed with
+      | Ok (E.Confirmed fee) when Z.equal fee signed.T.ou -> ()
+      | Error (kind, reason) -> fail ("Circle write: " ^ kind ^ ": " ^ reason)
+      | Ok _ -> fail "Circle write was not confirmed for the signed fee" in
+    let installed version code package =
+      let info = Option.get (run (Store.get_circle_info store target)) in
+      require (info.runtime = runtime && info.owner = owner && info.circle_id = target &&
+        info.privacy_class = Circles.Public && info.limits = limits && info.version = Int64.of_int version &&
+        info.code_hash = Circles.sha256_hex code &&
+        run (Store.get_circle_program_code_b64 store target) = Some (Base64.encode_exn code))
+        "Circle owner, version or installed code differs";
+      require (run (Store.read store (D.source_path target)) =
+        (if runtime = Circles.Octb then Some package else None) &&
+        run (D.source_slots store info) = Ok (if runtime = Circles.Octb then Some true else None))
+        "Circle source record differs";
+      require (account owner = (Z.of_int (5_000_000 - version * 1_000_000), version) &&
+        account stranger = (Z.of_int 5_000_000, 0)) "Circle signer balance or nonce differs";
+      let ctx = {Vm.Program_vm.default_ctx with point_ops = true} in
+      let result = run (Circle_exec.execute_view_call ~ctx store target "number" [] stranger) in
+      require (result.success && result.return_value = Some (Vm.Program_vm.VInt (Z.of_int version)))
+        "Circle public view did not execute the installed image";
+      if runtime = Circles.Octb then test_inputs ~ctx store target stranger in
+    let change code nonce = tx T.CircleProgramUpdate target nonce
+      (Circles.yojson_of_program_update_payload {code_b64 = code}) in
+    let denied = "circle_access_denied", "only the owner can update circle code" in
+    refused "update before deploy" ("circle_not_found", "circle does not exist")
+      (fun () -> apply (change next 1 owner pk sk));
+    refused "deploy at another sender's address"
+      ("circle_id_mismatch", "recipient does not match derived circle id") (fun () ->
+        apply (tx T.CircleDeploy target 1 (Circles.yojson_of_deploy_payload payload)
+          stranger other_pk other_sk));
+    if runtime = Circles.Octb then begin
+      let wrong = {payload with code_b64 = Some (Base64.encode_exn image)} in
+      let body = Circles.yojson_of_deploy_payload wrong in
+      refused "target before source" ("circle_id_mismatch", "recipient does not match derived circle id")
+        (fun () -> apply (tx T.CircleDeploy target 1 body owner pk sk));
+      refused "fee before source" ("insufficient_balance", "Insufficient balance")
+        (fun () -> apply (tx ~ou:(Z.of_int 5_000_001) T.CircleDeploy (addr wrong) 1 body owner pk sk))
+    end;
+    accepted (deploy payload);
+    installed 1 image submitted;
+    if runtime = Circles.Octb then test_source_preview store target stranger "2";
+    if runtime = Circles.Octb then
+      refused "existing target before work" ("circle_exists", "circle already exists")
+        (fun () -> prepare (deploy ~ou:Z.one payload));
+    let authorized = change next 2 owner pk sk and foreign = change next 1 stranger other_pk other_sk in
+    let compiled = Result.get_ok (prepare authorized) in
+    require (Option.is_some compiled = (runtime = Circles.Octb)) "unexpected Circle compiler result";
+    if runtime = Circles.Octb then begin
+      refused "OCTB owner before code check" denied (fun () -> prepare foreign);
+      let raw = Base64.encode_exn next_image in
+      refused "standalone owner image" ("circle_program_invalid", "Circle source package required")
+        (fun () -> prepare (change raw 2 owner pk sk));
+      refused "OCTB owner before compilation" denied
+        (fun () -> prepare (change raw 1 stranger other_pk other_sk));
+      refused "missing OCTB compilation" ("circle_program_invalid", "verified Circle source package required")
+        (fun () -> execute None authorized)
+    end else begin
+      let larger = wasm_image 12345 in
+      require (String.length larger > Int64.to_int limits.max_wasm_bytes) "WASM size control differs";
+      refused "owner WASM update over declared size"
+        ("circle_code_too_large", "circle code exceeds declared max_wasm_bytes")
+        (fun () -> apply (change (Base64.encode_exn larger) 2 owner pk sk))
+    end;
+    refused "owner at execution" denied (fun () -> execute compiled foreign);
+    refused "foreign owner transition" denied (fun () -> apply foreign);
+    installed 1 image submitted;
+    accepted authorized;
+    installed 2 next_image next;
+    if runtime = Circles.Octb then test_source_preview store target stranger "3";
+    run (backend.commit_batch ())) in
+  owner_writes Circles.Octb (source, first.envelope) (replacement, second.envelope);
+  let wasm n = let raw = wasm_image n in Base64.encode_exn raw, raw in
+  owner_writes Circles.Wasm (wasm 1) (wasm 2);
   with_store (fun store ->
-    let owner = "oct11111111111111111111111111111111111111111111" in
-    let circle_id = "octCIRCLE_PROGRAM1" in
-    let envelope, trusted_key = compile_signed () in
-    let code_b64 = Base64.encode_exn envelope in
-    save_circle store circle_id owner code_b64;
-    begin
-      match Lwt_main.run (Circle_program.load ~table_mode:Octra_core.Rule_graph.Prior store circle_id) with
-      | Ok _ -> fail "untrusted Circle Program accepted"
-      | Error _ -> ()
-    end;
-    begin
-      match Lwt_main.run (Circle_program.load ~table_mode:Octra_core.Rule_graph.Prior ~trusted:[trusted_key] store circle_id) with
-      | Ok { Circle_program.code = Circle_program.Octb { profile = Vm.Code_check.Program _; _ }; _ } ->
-        ()
-      | Ok _ -> fail "Circle Program profile missing"
-      | Error _ -> fail "trusted Circle Program rejected"
-    end;
-    let bad =
-      Lwt_main.run
-        (Circle_exec.execute_call
-           ~trusted:[trusted_key]
-           store
-           circle_id
-           "echo"
-           [`String "7"]
-           owner
-           Z.zero)
-    in
-    require (not bad.receipt.success) "strict Circle argument accepted";
-    let bad_view =
-      Lwt_main.run
-        (Circle_exec.execute_view_call
-           ~trusted:[trusted_key]
-           store
-           circle_id
-           "echo"
-           [`String "7"]
-           owner)
-    in
-    require (not bad_view.success) "strict Circle view argument accepted";
-    let good =
-      Lwt_main.run
-        (Circle_exec.execute_call
-           ~trusted:[trusted_key]
-           store
-           circle_id
-           "echo"
-           [`Int 7]
-           owner
-           Z.zero)
-    in
-    require good.receipt.success "valid Circle Program call rejected";
-    match good.receipt.return_value with
-    | Some (Vm.Program_vm.VInt value) ->
-      require (Z.equal value (Z.of_int 7))
-        ("Circle Program result mismatch: " ^ Z.to_string value)
-    | _ -> fail "Circle Program result type mismatch")
+    let ledger = Octra_core.Ledger.create store in
+    require (Octra_core.Ledger.add_account ledger owner (Z.of_int 5_000_000) = Ok ()) "fund owner";
+    let backend = E.make_live_backend store ledger in
+    let apply signed =
+      let open Lwt.Syntax in
+      run (let* admitted = Check.prepare ~fold ~backend ~point_ops:true ~scalar_work:true signed in
+        match admitted with Error e -> Lwt.return_error e
+        | Ok compiled -> E.process_circle_operation_tx ?compiled ~backend ~current_epoch:0 signed) in
+    let read () = run (Circle_program.load ~point_ops:true ~table_mode:Octra_core.Rule_graph.Prior store circle) in
+    let info () = Option.get (run (Store.get_circle_info store circle)) in
+    let installed image version =
+      let current = info () in
+      require (current.owner = owner && current.version = version && current.privacy_class = Circles.Public &&
+        current.code_hash = Circles.sha256_hex image &&
+        run (Store.get_circle_program_code_b64 store circle) = Some (Base64.encode_exn image)
+        && Result.is_ok (read ())) "compiled Circle state differs" in
+    let attested, signer = compile_signed () in
+    let signed_blob = Base64.encode_exn attested in
+    require (Result.is_ok (Circle_program.decode_bytecode ~trusted:[signer] ~point_ops:true signed_blob))
+      "signed control is invalid for its signer";
+    let rejected label reason signed =
+      expect_error label ("circle_program_invalid", reason)
+        (run (Check.prepare ~fold ~scalar_work:true ~backend ~point_ops:true signed)) in
+    let work = "circle creation work refused" and mismatch = "Program source and envelope mismatch" in
+    let required = "Circle source package required" in
+    rejected "signed blob deploy" required (deploy {data with code_b64=Some signed_blob});
+    List.iter (fun (label, bytes) ->
+      rejected label required (deploy {data with code_b64=Some bytes}))
+      ["invalid source encoding", "!"; "incomplete source", Base64.encode_exn (String.sub first.package 0 12)];
+    let prepare = Option.get (P.scalar_cost source) in
+    let total = Z.add prepare (Option.get (Vm.Code_check.scalar_cost first.envelope)) in
+    require (Z.gt total prepare) "compiled image needs no work";
+    rejected "source over budget" work (deploy ~ou:(Z.pred prepare) data);
+    rejected "compiled image over budget" work (deploy ~ou:(Z.pred total) data);
+    require (Result.is_ok (run (Check.prepare ~fold ~scalar_work:true ~backend ~point_ops:true
+      (deploy ~ou:total data)))) "exact work budget refused";
+    let large = compile ~padding:15_000 3 in
+    let package = Base64.encode_exn large.package in
+    let effort = Z.add (Option.get (P.scalar_cost package)) (Option.get (Vm.Code_check.scalar_cost large.envelope)) in
+    require (Z.gt effort (Z.of_int 1_000_000) && Z.lt effort (Z.of_int 2_000_000))
+      "Circle source work not between deployment capacities";
+    let with_capacity n =
+      let graph = Compute_table_case.rules ~chain_id:"octra-mainnet" ~tx_domain:"circle.test"
+        ~root:(String.make 64 'a') ~deploy_capacity:n ~circle_code:true
+        ~call_stamp:Vm.Source_stamp.id ~factory:true
+        ~extra:["program_source"; "program_result"; "tx_envelope"; "proof_exec"; "scalar_work"; "circle";
+          "wasm_compute"; "fhe_work"; "program_records"; "source_create"] false in
+      run (Check.prepare ~at:(graph,8) ~fold ~scalar_work:true ~backend ~point_ops:true
+        (deploy ~ou:(Z.of_int 2_000_000) {data with code_b64 = Some package})) in
+    expect_error "source over table capacity" ("circle_program_invalid", work) (with_capacity 1_000_000);
+    require (Result.is_ok (with_capacity 2_000_000)) "same source refused in larger deployment capacity";
+    let module L = Octra_core.Resource_lanes in
+    let signed = deploy ~ou:(Z.of_int 3_000_000) {data with code_b64 = Some package} in
+    let revision = tx ~ou:signed.ou T.CircleProgramUpdate circle 2
+      (Circles.yojson_of_program_update_payload {code_b64 = package}) owner pk sk in
+    let cap = L.default_budget L.Circle_metadata in
+    let used = L.cost signed and more = L.work ~rate:(L.Signed {capacity = Some 2_000_000}) revision in
+    require (Z.equal used.ou signed.ou && Z.equal more.ou revision.ou &&
+      L.over cap used = None && L.over cap more = None && L.over cap (L.add used more) = Some "ou")
+      "Circle compilation not reserved in block budget";
+    let empty = deploy ~ou:signed.ou {data with code_b64 = None} in
+    let wasm = deploy ~ou:signed.ou {data with runtime = Circles.Wasm;
+      code_b64 = Some (Base64.encode_exn (wasm_image 3))} in
+    require (List.for_all (fun item -> Z.equal (L.cost item).ou (T.ou_cost item)) [empty;wasm])
+      "Circle without source used a compiler reservation";
+    require (run (Check.prepare ~fold ~scalar_work:true ~backend ~point_ops:true
+      (deploy {data with code_b64=None})) = Ok None) "empty Circle requested compilation";
+    expect_error "unchecked OCTB deploy" ("circle_program_invalid", "verified Circle source package required")
+      (run (E.process_circle_operation_tx ~backend ~current_epoch:0 (deploy {data with code_b64=Some signed_blob})));
+    let wrong_image = String.sub first.package 0
+      (String.length first.package - String.length first.envelope) ^ second.envelope in
+    require (String.length first.envelope = String.length second.envelope &&
+      first.envelope <> second.envelope) "replacement image lengths differ";
+    rejected "mismatched source and bytecode deploy" mismatch
+      (deploy {data with code_b64=Some (Base64.encode_exn wrong_image)});
+    require (Result.is_ok (apply (deploy data))) "source deploy failed";
+    installed first.envelope 1L;
+    rejected "signed blob update" required (update signed_blob owner pk sk);
+    rejected "substituted bytecode update" mismatch (update (Base64.encode_exn wrong_image) owner pk sk);
+    installed first.envelope 1L;
+    require (Result.is_ok (apply (update replacement owner pk sk))) "owner source update failed";
+    installed second.envelope 2L;
+    let mark = Option.get (run (Store.read store (D.receipt_path circle))) in
+    let key = "program/source_receipt" in
+    run (Store.save_circle_stable_entry store circle (Circles.make_stable_entry key (Circles.Inline "guest")));
+    require (run (Store.read store (D.receipt_path circle)) = Some mark)
+      "guest key changed the source receipt";
+    run (Store.remove_path store (D.receipt_path circle));
+    require (Result.is_error (read ())) "missing source receipt accepted";
+    run (Store.write store (D.receipt_path circle) mark);
+    run (Store.write store (D.source_author_path circle) stranger);
+    require (Result.is_error (read ())) "different source author accepted";
+    run (Store.remove_path store (D.source_author_path circle));
+    require (Result.is_error (read ())) "missing source author accepted";
+    run (Store.write store (D.source_author_path circle) owner);
+    run (Store.write store (D.source_path circle) source);
+    require (Result.is_error (read ())) "replaced stored source accepted";
+    run (Store.write store (D.source_path circle) replacement);
+    installed second.envelope 2L;
+    let scoped = addr {data with privacy_class = Circles.Scoped} in
+    let prior = {(info ()) with Circles.circle_id = scoped; privacy_class = Circles.Scoped} in
+    run (Store.deploy_circle store prior);
+    let change = tx T.CircleProgramUpdate scoped 3 (Circles.yojson_of_program_update_payload
+      {code_b64 = source}) owner pk sk in
+    let compiled = run (Check.prepare ~fold ~backend ~point_ops:true ~scalar_work:true change)
+      |> Result.get_ok in
+    require (Result.is_ok (run (E.process_circle_program_update_tx ?compiled ~epoch:0 ~calls:true
+      ~table_mode:Octra_core.Rule_graph.Active ~backend change))) "scoped owner source update failed";
+    let after = Option.get (run (Store.get_circle_info store scoped)) in
+    require (after = {prior with version = Int64.succ prior.version; code_hash = Circles.sha256_hex first.envelope}
+      && not (run (Octra_core.Circle_deploy.calls_enabled store after))) "scoped update granted public calls";
+    run (Store.update_circle_program store circle ~version:3L ~code_hash:(Circles.sha256_hex first.envelope)
+      ~code_b64:(Base64.encode_exn first.envelope));
+    require (Result.is_error (read ())) "different stored image and matching metadata hash accepted";
+    run (Store.remove_path store (Octra_core.Circle_deploy.source_path circle));
+    require (Result.is_error (read ())) "unproven stored unsigned envelope accepted";
+    run (Store.remove_path store (D.receipt_path circle));
+    require (Result.is_error (read ())) "source author alone admitted a Circle image";
+    run (Store.remove_path store (D.source_author_path circle));
+    save_circle store circle owner signed_blob;
+    require (Result.is_error (read ()) && Result.is_error (run (Circle_program.load
+      ~point_ops:true ~table_mode:Octra_core.Rule_graph.Active store circle)))
+      "stored signed image accepted without its source")
 
 let test_view_stop () =
   with_store (fun store ->
@@ -458,46 +699,23 @@ let test_wasm_keys () =
       "key queue lost work";
     Lwt.return_unit)
 
-let test_preview_trust () =
+let test_preview_refusal () =
   with_store (fun store ->
     let owner = "oct11111111111111111111111111111111111111111111" in
     let circle_id = "octPREVIEW_TRUST" in
     let envelope, trusted_key = compile_signed () in
     save_circle store circle_id owner (Base64.encode_exn envelope);
-    let read trusted prompt = Lwt_main.run
-      (Circle_exec.execute_view_call ~trusted store circle_id
-        "complete_preview" [`String prompt; `Int 1] owner) in
-    let trusted = [trusted_key] in
-    let direct = Lwt_main.run (Circle_exec.execute_view_call_direct ~trusted
-      store circle_id "complete_preview" [`String "1"; `Int 1] owner) in
-    require direct.success "direct signed preview failed";
-    let first = read trusted "1" in
-    require (first.success && first.return_value = direct.return_value)
-      "signed preview failed";
-    let cached = read trusted "1" in
-    require (cached.success && cached.return_value = direct.return_value)
-      "cached signed preview failed";
-    let refused = read [] "1" in
-    require (not refused.success) "preview cache accepted removed trust";
-    let other = key (String.make 32 '\043') in
-    let refused = read [other] "1" in
-    require (not refused.success) "preview cache accepted a different key";
     let info = Option.get (Lwt_main.run (Store.get_circle_info store circle_id)) in
     let scope = Circle_exec.preview_scope Vm.Program_vm.default_ctx info in
-    let key = Circle_exec.preview_cache_key ~keyed:false ~scope ~trusted ~math:false circle_id owner "1,2" in
-    let rec drain () =
-      if Hashtbl.mem Circle_exec.preview_session_inflight key then
-        Lwt.bind (Lwt_unix.sleep 0.001) drain
-      else Lwt.return_unit in
-    Lwt_main.run (Lwt.pick [drain ();
-      Lwt.bind (Lwt_unix.sleep 120.) (fun () -> Lwt.fail_with "preview prefetch timed out")]);
-    require (Circle_exec.preview_cache_lookup key 1 = Some "2")
-      "signed preview prefetch did not populate cache";
-    let next = Lwt_main.run (Circle_exec.execute_view_call
-      ~running:(fun () -> true) ~trusted store circle_id
-      "complete_preview" [`String "1,2"; `Int 1] owner) in
-    require (next.success && next.effort_used = 0 && next.return_value = direct.return_value)
-      "signed preview continuation failed")
+    let cache trusted = Circle_exec.preview_cache_key ~keyed:false ~scope ~trusted ~math:false circle_id owner "1" in
+    Circle_exec.preview_cache_store (cache [trusted_key]) "2";
+    require (Circle_exec.preview_cache_lookup (cache [trusted_key]) 1 = Some "2") "old preview cache not populated";
+    List.iter (fun trusted ->
+      let refused = Lwt_main.run (Circle_exec.execute_view_call ~trusted store circle_id
+        "complete_preview" [`String "1"; `Int 1] owner) in
+      require (not refused.success && Circle_exec.preview_cache_lookup (cache trusted) 1 = None)
+        "preview cache accepted a signed image without its signer")
+      [[]; [key (String.make 32 '\043')]])
 
 let method_info name view execution =
   `Assoc [
@@ -596,7 +814,7 @@ let test_wasm_table () =
     "{\"methods\":[]}" "OCWS1\000\000\000\000\000") in
   let run small large reason =
   let describe mode code = Lwt_main.run (Host.describe ~table_mode:mode code) in
-  require (Result.is_ok (describe Rule.Active small)) "table limit boundary refused";
+  require (Result.is_ok (describe Rule.Active small)) "table limit edge refused";
   require (Result.is_error (describe Rule.Active large)) "large table accepted";
   Option.iter (fun reason ->
     require (describe Rule.Active large = Error (Host.Rejected reason))
@@ -1239,7 +1457,7 @@ let test_preview_root () =
       Hashtbl.add cells (Circles.slot_policy_revoked_key path_key)
         (string_of_bool (epoch = 90));
       ignore (Lwt_main.run (Store.save_circle_stable_storage store circle_id cells));
-      let meta = Circles.{path_key; canonical_path = path; content_type = "text/plain";
+      let meta = Circles.{path_key; asset_path = path; content_type = "text/plain";
         encoding = "identity"; size_bytes = 1L; blob_hash = asset_blob_hash value;
         body_mode = Public_resources; plaintext_hash = None; key_id = None;
         padding_class = None; resource_key = path_key; locator_mode = Path_locator;
@@ -1501,6 +1719,26 @@ let test_wasm_inputs () =
     run_case session (-1) true) [false; true];
   Printf.printf "event = wasm_inputs status = passed\n%!"
 
+let test_active_input () =
+  let module Host = Octra_core.Circle_wasm_host in
+  let module Rule = Octra_core.Rule_graph in
+  let module Wire = Octra_core.Circle_wasm_codec in
+  let code_b64 = Base64.encode_exn (read_module "active-input" "OCWS1\000\000\000\000\000") in
+  let request_bytes = Result.get_ok (Wire.encode_request ~method_name:"input" []) in
+  let result = Lwt_main.run (Host.execute ~table_mode:Rule.Active
+    ~keyed:false ~inspect_mode:Rule.Prior ~proof_mode:Rule.Active ~call:None
+    ~code_b64 ~export_name:"octra_update" ~request_bytes
+    ~storage_tbl:(Hashtbl.create 1) ~storage_cache_key:None ~caller:"actor"
+    ~address:"circle" ~tx_hash:"active-input" ~current_epoch:1_663_000
+    ~hfhe_caps:[] ~hfhe_pubkeys:[] ~hfhe_active_key:None ~hfhe_strict:false
+    ~math:false ~float_mode:Rule.Prior
+    ~hfhe_mode:Octra_core.Circle_hfhe_transcript.Direct
+    ~public_reads:[] ~fuel_limit:1_000_000 ~is_view:false ~update_policy:false) in
+  match result with
+  | Ok value -> require (value.Host.success && value.response_value = Some Wire.Resp_null)
+      "active update input failed"
+  | Error error -> failwith (Host.error_message error)
+
 let test_wasm_effort () =
   let module VM = Vm.Program_vm in
   let module Read = Octra_core.Circle_wasm_public_read in
@@ -1529,7 +1767,7 @@ let test_wasm_effort () =
     Hashtbl.add storage Octra_core.Circle_hfhe_policy.require_live_key_policy_key "false";
     ignore (Lwt_main.run (Store.save_circle_stable_storage store circle storage));
     let data = String.make 100 'a' in
-    let meta = Circles.{path_key; canonical_path = path; content_type = "text/plain";
+    let meta = Circles.{path_key; asset_path = path; content_type = "text/plain";
       encoding = "identity"; size_bytes = 100L; blob_hash = asset_blob_hash data;
       body_mode = Public_resources; plaintext_hash = None; key_id = None;
       padding_class = None; resource_key = path_key; locator_mode = Path_locator;
@@ -1553,6 +1791,47 @@ let test_wasm_effort () =
     let reads = ref Z.zero in
     let charge cost = reads := Z.add !reads cost; true in
     let cells = Lwt_main.run (Store.load_circle_stable_storage ~charge store circle) |> Result.get_ok in
+    let active_reads = ref Z.zero in
+    let active_charge cost = active_reads := Z.add !active_reads cost; true in
+    let active_cells = Lwt_main.run (Store.load_circle_stable_storage
+      ~charge:active_charge ~enhanced_update:true store circle) |> Result.get_ok in
+    let prepaid_reads = ref Z.zero in
+    let prepaid_charge cost = prepaid_reads := Z.add !prepaid_reads cost; true in
+    let prepaid_cells = Lwt_main.run (Store.load_circle_stable_storage
+      ~charge:prepaid_charge ~enhanced_update:true ~precharge_table_entries:true
+      store circle) |> Result.get_ok in
+    let entries = Lwt_main.run (Store.list_circle_stable_entries store circle) in
+    let raw_sizes = List.map (fun entry ->
+      Circles.yojson_of_stable_entry entry |> Yojson.Safe.to_string |> String.length) entries in
+    let raw_bytes = List.fold_left ( + ) 0 raw_sizes in
+    let prior_bytes = List.fold_left (fun total size ->
+      total + ((size + 15) / 16)) 0 raw_sizes in
+    require (Hashtbl.length active_cells = Hashtbl.length cells
+      && Z.equal !reads (Z.of_int (16 * List.length entries + prior_bytes))
+      && Z.equal !active_reads (Z.of_int
+        (Octra_core.Circle_storage_work.entry_work * List.length entries
+        + (raw_bytes * Octra_core.Circle_storage_work.byte_work
+          + Octra_core.Circle_storage_work.byte_chunk - 1)
+          / Octra_core.Circle_storage_work.byte_chunk)))
+      "active storage read entry work differs";
+    require (Hashtbl.length prepaid_cells = Hashtbl.length active_cells
+      && Z.equal !prepaid_reads Z.(add !active_reads
+        (mul (of_int 2) (Octra_core.Circle_storage_work.entry_cost
+          (List.length entries)))))
+      "precharged storage work changed total effort";
+    let attempted = ref [] in
+    let reject cost = attempted := cost :: !attempted; false in
+    let denied = Lwt_main.run (Store.load_circle_stable_storage
+      ~charge:reject ~enhanced_update:true ~precharge_table_entries:true
+      store circle) in
+    require ((match denied with
+      | Error "circle storage read effort exceeds limit" -> true
+      | _ -> false)
+      && (match !attempted with
+        | [cost] -> Z.equal cost (Z.mul (Z.of_int 3)
+          (Octra_core.Circle_storage_work.entry_cost (List.length entries)))
+        | _ -> false))
+      "storage refusal traversed records before entry charge";
     let io = Z.add !reads Z.(add
       (mul (of_int 3) (Vm.Program_journal.storage_effort cells))
       (Vm.Program_journal.write_effort cells)) |> Z.to_int in
@@ -1591,6 +1870,11 @@ let number_frame value =
   let length = Bytes.create 4 in
   Bytes.set_int32_be length 0 (Int32.of_int (String.length value));
   "OCWS1\003" ^ Bytes.to_string length ^ value
+
+let test_update_auth () =
+  let manifest = "{\"methods\":[{\"name\":\"number\",\"view\":true}]}" in
+  test_code_writes (fun n -> read_module manifest (number_frame (string_of_int n)));
+  test_preview_refusal ()
 
 let test_wasm_scalar () =
   let module VM = Vm.Program_vm in
@@ -1770,6 +2054,7 @@ let () =
   else if Array.exists (String.equal "--slice") Sys.argv then test_wasm_slice ()
   else if Array.exists (String.equal "--code-seed") Sys.argv then test_code_seed ()
   else if Array.exists (String.equal "--wasm-inputs") Sys.argv then test_wasm_inputs ()
+  else if Array.exists (String.equal "--active-input") Sys.argv then test_active_input ()
   else if Array.exists (String.equal "--events") Sys.argv then test_wasm_events ()
   else if Array.exists (String.equal "--inspect") Sys.argv then begin
     test_wasm_inspect ();
@@ -1781,10 +2066,9 @@ let () =
     test_inspect_rpc ();
     test_preview_code ();
     test_preview_root ();
-    test_preview_trust ()
+    test_update_auth ()
   end
   else begin
-  test_inputs ();
   test_image_origin ();
   test_update_auth ();
   test_view_stop ();
@@ -1797,7 +2081,6 @@ let () =
   test_wasm_events ();
   test_wasm_table ();
   test_table_tx ();
-  test_preview_trust ();
   test_compute_manifest ();
   test_cache_program_identity ();
   test_code_seed ();
@@ -1809,5 +2092,6 @@ let () =
   test_preview_code ();
   test_preview_root ();
   test_wasm_inputs ();
+  test_active_input ();
   Printf.printf "status = pass test = circle_program strict_inputs = true\n%!"
   end

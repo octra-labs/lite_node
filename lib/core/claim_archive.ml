@@ -201,7 +201,7 @@ let output value index =
   let* () = require (tx.T.op_type = T.ClaimOp) "history operation is not a claim" in
   let* receipt = match tx.encrypted_data with
     | None -> Error "history claim payload missing"
-    | Some raw -> Crypto.StealthClaimV5.of_json (Yojson.Safe.from_string raw) in
+    | Some raw -> Crypto.StealthClaim.of_json (Yojson.Safe.from_string raw) in
   let path = ["stealth"; string_of_int receipt.output_id] in
   let read view = Option.map Yojson.Safe.from_string (Lwt_main.run (S.read_snapshot view path)) in
   match read value.after with

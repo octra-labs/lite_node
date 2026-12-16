@@ -15,7 +15,7 @@ type lag_mode =
 
 type probe_sample =
   | Fresh
-  | Stale of { start_head : int; live_head : int }
+  | Head_moved of { start_head : int; live_head : int }
 
 type apply_point = {
   epoch : int64;
@@ -44,7 +44,7 @@ type record_apply_decision =
   | Skip_applied_record
   | Retry_moved_head
 
-let bounded_distance high low =
+let capped_distance high low =
   let distance = Z.sub (Z.of_int64 high) (Z.of_int64 low) in
   if Z.gt distance (Z.of_int max_int) then max_int
   else Z.to_int distance
@@ -53,9 +53,9 @@ let classify_lag ~(target : int64) ~(our_head : int64) ~(max_lag : int) : lag_de
   match Int64.compare target our_head with
   | 0 -> In_sync
   | value when value < 0 ->
-    Ahead_of_target (bounded_distance our_head target)
+    Ahead_of_target (capped_distance our_head target)
   | _ ->
-    let lag = bounded_distance target our_head in
+    let lag = capped_distance target our_head in
     if lag > max_lag then Snapshot_required lag
     else Do_catchup lag
 
@@ -89,7 +89,7 @@ let record_apply_decision
 
 let classify_probe_sample ~start_head ~live_head =
   if start_head = live_head then Fresh
-  else Stale { start_head; live_head }
+  else Head_moved { start_head; live_head }
 
 let genesis_state_attested
     ~head
@@ -133,7 +133,7 @@ let verify_record_hashes
   let record_tx_hashes_hex = List.map hash32_to_hex record.tx_hashes in
   let parsed_tx_hashes_hex = List.map hash32_to_hex parsed_tx_hashes in
   let computed_tlh =
-    Octra_net.Hash_domain.hash "octra:tx_list:v1"
+    Octra_net.Hash_domain.hash "octra:tx_list"
       (String.concat "" record_tx_hashes_hex) in
   if computed_tlh <> record.tx_list_hash then
     Error (Printf.sprintf "tx_list_hash mismatch at epoch = %Ld" record.epoch_id)

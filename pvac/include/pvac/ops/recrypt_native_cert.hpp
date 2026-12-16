@@ -23,7 +23,7 @@ struct NativeResetStmt {
     std::vector<Fp> c;
     std::vector<std::vector<Fp>> alpha;
     size_t target_terms = 0;
-    HiddenCoeffBound bound;
+    HiddenCoeffBound limit;
 };
 
 struct NativeResetRows {
@@ -65,10 +65,10 @@ enum class NativeResetBindKind : uint8_t {
 
 struct NativeResetPublicSpec {
     NativeResetBindKind bind = NativeResetBindKind::NONE;
-    bool stmt_bound = false;
-    bool output_bound = false;
-    bool material_bound = false;
-    bool relation_bound = false;
+    bool stmt_linked = false;
+    bool output_linked = false;
+    bool material_linked = false;
+    bool relation_linked = false;
     bool no_basis_oracle = false;
     bool native_backend = false;
 };
@@ -168,11 +168,11 @@ struct NativeResetPublicEvalMaterial {
     NativeResetLimbPlan limb;
     NativeResetProofCircuit circuit;
     bool reusable = false;
-    bool statement_bound = false;
-    bool output_bound = false;
-    bool relation_bound = false;
-    bool trace_bound = false;
-    bool material_bound = false;
+    bool statement_linked = false;
+    bool output_linked = false;
+    bool relation_linked = false;
+    bool trace_linked = false;
+    bool material_linked = false;
     bool has_raw_rows = false;
     bool hides_rows = false;
     bool no_basis_oracle = false;
@@ -190,7 +190,7 @@ struct NativeResetPublicEvalDecision {
     bool trace = false;
     bool rejects_raw = false;
     bool rejects_reusable = false;
-    bool rejects_unbound = false;
+    bool rejects_unlinked = false;
     bool rejects_basis_oracle = false;
 };
 
@@ -201,7 +201,7 @@ struct NativeResetPublicEvalPrivacy {
     bool statement_replay = false;
     bool rejects_raw = false;
     bool rejects_oracle = false;
-    bool rejects_unbound = false;
+    bool rejects_unlinked = false;
     bool rejects_unadmitted_payload = false;
 };
 
@@ -224,10 +224,10 @@ inline NativeResetPublicDecision decide_native_reset_public_spec(const NativeRes
     decision.needs_wide_decomposition = plan.needs_wide_correction;
     decision.admitted =
         spec.bind == NativeResetBindKind::FIELD_NATIVE &&
-        spec.stmt_bound &&
-        spec.output_bound &&
-        spec.material_bound &&
-        spec.relation_bound &&
+        spec.stmt_linked &&
+        spec.output_linked &&
+        spec.material_linked &&
+        spec.relation_linked &&
         spec.no_basis_oracle &&
         spec.native_backend &&
         plan.admitted &&
@@ -241,16 +241,16 @@ inline size_t native_div_ceil(size_t a, size_t b) {
     return (a + b - 1) / b;
 }
 
-inline NativeResetLimbPlan plan_native_reset_limbs(const HiddenCoeffBound& bound, size_t limb_bits = 63, size_t max_partial_bits = 251) {
+inline NativeResetLimbPlan plan_native_reset_limbs(const HiddenCoeffBound& limit, size_t limb_bits = 63, size_t max_partial_bits = 251) {
     NativeResetLimbPlan plan;
-    if (bound.terms == 0 || limb_bits == 0 || limb_bits > 63)
+    if (limit.terms == 0 || limb_bits == 0 || limb_bits > 63)
         return plan;
-    if (bound.alpha_bits > 127 || bound.row_bits > 127)
+    if (limit.alpha_bits > 127 || limit.row_bits > 127)
         return plan;
     plan.limb_bits = limb_bits;
-    plan.alpha_limbs = native_div_ceil(bound.alpha_bits, limb_bits);
-    plan.row_limbs = native_div_ceil(bound.row_bits, limb_bits);
-    plan.chunk_terms = bound.terms;
+    plan.alpha_limbs = native_div_ceil(limit.alpha_bits, limb_bits);
+    plan.row_limbs = native_div_ceil(limit.row_bits, limb_bits);
+    plan.chunk_terms = limit.terms;
     plan.chunks = 1;
     plan.partial_bits = limb_bits + limb_bits + hidden_coeff_ceil_log2(plan.chunk_terms);
     if (plan.partial_bits > max_partial_bits) {
@@ -262,8 +262,8 @@ inline NativeResetLimbPlan plan_native_reset_limbs(const HiddenCoeffBound& bound
             static_cast<size_t>(1) << headroom;
         if (max_terms == 0)
             return plan;
-        plan.chunk_terms = bound.terms < max_terms ? bound.terms : max_terms;
-        plan.chunks = native_div_ceil(bound.terms, plan.chunk_terms);
+        plan.chunk_terms = limit.terms < max_terms ? limit.terms : max_terms;
+        plan.chunks = native_div_ceil(limit.terms, plan.chunk_terms);
         plan.partial_bits = limb_bits + limb_bits + hidden_coeff_ceil_log2(plan.chunk_terms);
     }
     plan.needs_p_correction = plan.partial_bits >= 127;
@@ -276,17 +276,17 @@ inline NativeResetLimbPlan plan_native_reset_limbs(const HiddenCoeffBound& bound
     return plan;
 }
 
-inline NativeResetPublicDecision decide_native_reset_public_limb_spec(const NativeResetPublicSpec& spec, const HiddenCoeffBound& bound) {
-    auto direct = plan_hidden_coeff(bound);
-    auto limb = plan_native_reset_limbs(bound);
+inline NativeResetPublicDecision decide_native_reset_public_limb_spec(const NativeResetPublicSpec& spec, const HiddenCoeffBound& limit) {
+    auto direct = plan_hidden_coeff(limit);
+    auto limb = plan_native_reset_limbs(limit);
     auto decision = decide_native_reset_public_spec(spec, direct);
     decision.needs_wide_decomposition = direct.needs_wide_correction && !limb.admitted;
     decision.admitted =
         spec.bind == NativeResetBindKind::FIELD_NATIVE &&
-        spec.stmt_bound &&
-        spec.output_bound &&
-        spec.material_bound &&
-        spec.relation_bound &&
+        spec.stmt_linked &&
+        spec.output_linked &&
+        spec.material_linked &&
+        spec.relation_linked &&
         spec.no_basis_oracle &&
         spec.native_backend &&
         direct.admitted &&
@@ -395,8 +395,8 @@ inline std::array<uint8_t, 32> native_reset_layer_trace_digest(const NativeReset
     sha256_acc_u64(h, proof.sha_slots);
     sha256_acc_u64(h, proof.base_binding_relation ? 1 : 0);
     sha256_acc_u64(h, proof.product_binding_relation ? 1 : 0);
-    sha256_acc_u64(h, proof.message_bound ? 1 : 0);
-    sha256_acc_u64(h, proof.digest_bound ? 1 : 0);
+    sha256_acc_u64(h, proof.message_linked ? 1 : 0);
+    sha256_acc_u64(h, proof.digest_linked ? 1 : 0);
     sha256_acc_u64(h, proof.sha_transition ? 1 : 0);
     sha256_acc_u64(h, proof.field_transition ? 1 : 0);
     sha256_acc_u64(h, proof.hides_witness ? 1 : 0);
@@ -604,7 +604,7 @@ inline bool native_reset_layer_trace_sha_stack_ok(const NativeResetLayerTracePro
     return true;
 }
 
-inline NativeResetLayerTraceProof make_native_reset_sha_compat_trace_boundary(const NativeResetLayerWitness& wit, const NativeResetProofParams& params, const std::array<uint8_t, 32>& seed) {
+inline NativeResetLayerTraceProof make_native_reset_sha_compat_trace_edge(const NativeResetLayerWitness& wit, const NativeResetProofParams& params, const std::array<uint8_t, 32>& seed) {
     NativeResetLayerTraceProof proof;
     proof.kind = NativeResetLayerTraceKind::BRANCH_SHA256;
     proof.params = native_reset_arith_params_from_proof(params);
@@ -618,8 +618,8 @@ inline NativeResetLayerTraceProof make_native_reset_sha_compat_trace_boundary(co
     proof.new_layer_digest = native_reset_layer_stack_digest(wit.new_layers);
     proof.base_binding_relation = true;
     proof.product_binding_relation = true;
-    proof.message_bound = true;
-    proof.digest_bound = true;
+    proof.message_linked = true;
+    proof.digest_linked = true;
     proof.sha_transition = proof.sha_soundness_bits >= proof.sha_target_bits;
     proof.hides_witness = true;
     proof.no_basis_oracle = true;
@@ -700,8 +700,8 @@ inline NativeResetLayerTraceDecision decide_native_reset_layer_trace(const Nativ
         native_digest_eq(proof.challenge, native_reset_layer_trace_challenge(proof, old_layer_digest, new_layer_digest));
     decision.openings = decision.transcript;
     decision.response = decision.openings && native_digest_eq(proof.response_digest, native_reset_layer_trace_response_digest(proof));
-    decision.message = decision.response && proof.message_bound;
-    decision.digest = decision.response && proof.digest_bound;
+    decision.message = decision.response && proof.message_linked;
+    decision.digest = decision.response && proof.digest_linked;
     decision.base_binding = decision.response && proof.base_binding_relation;
     decision.product_binding = decision.response && proof.product_binding_relation;
     auto field_decision = decide_native_reset_field_proof(proof.field_proof, old_layer_digest, new_layer_digest);
@@ -791,10 +791,10 @@ inline std::array<uint8_t, 32> native_reset_proof_challenge(const NativeResetStm
     h.update(cert.output_digest.data(), cert.output_digest.size());
     h.update(cert.relation_digest.data(), cert.relation_digest.size());
     sha256_acc_u64(h, static_cast<uint8_t>(spec.bind));
-    sha256_acc_u64(h, spec.stmt_bound ? 1 : 0);
-    sha256_acc_u64(h, spec.output_bound ? 1 : 0);
-    sha256_acc_u64(h, spec.material_bound ? 1 : 0);
-    sha256_acc_u64(h, spec.relation_bound ? 1 : 0);
+    sha256_acc_u64(h, spec.stmt_linked ? 1 : 0);
+    sha256_acc_u64(h, spec.output_linked ? 1 : 0);
+    sha256_acc_u64(h, spec.material_linked ? 1 : 0);
+    sha256_acc_u64(h, spec.relation_linked ? 1 : 0);
     sha256_acc_u64(h, spec.no_basis_oracle ? 1 : 0);
     sha256_acc_u64(h, spec.native_backend ? 1 : 0);
     native_hash_proof_params(h, payload.params);
@@ -908,7 +908,7 @@ inline bool native_reset_proof_traces_ok(const NativeResetProofPayload& payload)
 inline NativeResetProofPayload make_native_reset_proof_payload(const NativeResetStmt& stmt, const NativeResetOutput& out, const NativeResetCert& cert, const NativeResetPublicSpec& spec) {
     NativeResetProofPayload proof;
     proof.params = make_native_reset_proof_params();
-    proof.limb = plan_native_reset_limbs(stmt.bound);
+    proof.limb = plan_native_reset_limbs(stmt.limit);
     proof.circuit = plan_native_reset_proof_circuit(stmt);
     std::vector<NativeResetTraceOpening> branches;
     branches.reserve(proof.params.rounds * proof.params.branches);
@@ -944,10 +944,10 @@ inline NativeResetProofPayload make_native_reset_proof_payload(const NativeReset
 inline NativeResetProofDecision decide_native_reset_proof_payload(const NativeResetStmt& stmt, const NativeResetOutput& out, const NativeResetCert& cert, const NativeResetPublicSpec& spec, const NativeResetProofPayload& payload) {
     NativeResetProofDecision decision;
     decision.params = native_reset_proof_params_ok(payload.params);
-    auto spec_decision = decide_native_reset_public_limb_spec(spec, stmt.bound);
+    auto spec_decision = decide_native_reset_public_limb_spec(spec, stmt.limit);
     decision.spec = spec_decision.admitted;
     auto expected_circuit = plan_native_reset_proof_circuit(stmt);
-    auto expected_limb = plan_native_reset_limbs(stmt.bound);
+    auto expected_limb = plan_native_reset_limbs(stmt.limit);
     decision.circuit =
         expected_circuit.admitted &&
         payload.circuit.slots == expected_circuit.slots &&
@@ -1067,11 +1067,11 @@ inline NativeResetPublicEvalMaterial make_native_reset_public_eval_material(cons
     material.material_digest = native_reset_public_eval_label(stmt, out, cert, payload, kind, false, NativeResetReuseKind::NONE);
     material.limb = payload.limb;
     material.circuit = payload.circuit;
-    material.statement_bound = true;
-    material.output_bound = true;
-    material.relation_bound = true;
-    material.trace_bound = true;
-    material.material_bound = true;
+    material.statement_linked = true;
+    material.output_linked = true;
+    material.relation_linked = true;
+    material.trace_linked = true;
+    material.material_linked = true;
     material.hides_rows = true;
     material.no_basis_oracle = true;
     material.native_backend = true;
@@ -1094,12 +1094,12 @@ inline NativeResetPublicEvalPrivacy decide_native_reset_public_eval_privacy(cons
         !material.no_basis_oracle ||
         material.reuse == NativeResetReuseKind::CHOSEN_STATEMENT ||
         material.reuse == NativeResetReuseKind::RAW_ROW_API;
-    decision.rejects_unbound =
-        !material.statement_bound ||
-        !material.output_bound ||
-        !material.relation_bound ||
-        !material.trace_bound ||
-        !material.material_bound ||
+    decision.rejects_unlinked =
+        !material.statement_linked ||
+        !material.output_linked ||
+        !material.relation_linked ||
+        !material.trace_linked ||
+        !material.material_linked ||
         !material.native_backend;
     decision.statement_replay = material.reusable && material.reuse == NativeResetReuseKind::STATEMENT_REPLAY;
     decision.rejects_unadmitted_payload = material.reusable && !payload_decision.admitted;
@@ -1107,7 +1107,7 @@ inline NativeResetPublicEvalPrivacy decide_native_reset_public_eval_privacy(cons
         payload_decision.ready &&
         !decision.rejects_raw &&
         !decision.rejects_oracle &&
-        !decision.rejects_unbound;
+        !decision.rejects_unlinked;
     decision.reusable_safe =
         !material.reusable ||
         (
@@ -1116,7 +1116,7 @@ inline NativeResetPublicEvalPrivacy decide_native_reset_public_eval_privacy(cons
             material.kind != NativeResetPublicEvalKind::RAW_ROWS &&
             !decision.rejects_raw &&
             !decision.rejects_oracle &&
-            !decision.rejects_unbound
+            !decision.rejects_unlinked
         );
     decision.admitted = decision.publish_safe && decision.reusable_safe;
     return decision;
@@ -1124,7 +1124,7 @@ inline NativeResetPublicEvalPrivacy decide_native_reset_public_eval_privacy(cons
 
 inline NativeResetPublicEvalDecision decide_native_reset_public_eval_material(const NativeResetStmt& stmt, const NativeResetOutput& out, const NativeResetCert& cert, const NativeResetPublicSpec& spec, const NativeResetProofPayload& payload, const NativeResetPublicEvalMaterial& material) {
     NativeResetPublicEvalDecision decision;
-    auto spec_decision = decide_native_reset_public_limb_spec(spec, stmt.bound);
+    auto spec_decision = decide_native_reset_public_limb_spec(spec, stmt.limit);
     auto payload_decision = decide_native_reset_proof_payload(stmt, out, cert, spec, payload);
     auto privacy_decision = decide_native_reset_public_eval_privacy(material, payload_decision);
     decision.spec = spec_decision.admitted;
@@ -1133,12 +1133,12 @@ inline NativeResetPublicEvalDecision decide_native_reset_public_eval_material(co
     decision.reusable_safe = privacy_decision.reusable_safe;
     decision.rejects_raw = material.kind == NativeResetPublicEvalKind::RAW_ROWS || material.has_raw_rows;
     decision.rejects_reusable = material.reusable && !privacy_decision.reusable_safe;
-    decision.rejects_unbound =
-        !material.statement_bound ||
-        !material.output_bound ||
-        !material.relation_bound ||
-        !material.trace_bound ||
-        !material.material_bound ||
+    decision.rejects_unlinked =
+        !material.statement_linked ||
+        !material.output_linked ||
+        !material.relation_linked ||
+        !material.trace_linked ||
+        !material.material_linked ||
         !material.native_backend;
     decision.rejects_basis_oracle = !material.hides_rows || !material.no_basis_oracle;
     auto expected_trace = native_reset_proof_trace_digest(payload);
@@ -1148,7 +1148,7 @@ inline NativeResetPublicEvalDecision decide_native_reset_public_eval_material(co
         (material.kind == NativeResetPublicEvalKind::STATEMENT_TRACE || material.kind == NativeResetPublicEvalKind::HIDDEN_CARRIER) &&
         !decision.rejects_raw &&
         !decision.rejects_reusable &&
-        !decision.rejects_unbound &&
+        !decision.rejects_unlinked &&
         !decision.rejects_basis_oracle &&
         decision.privacy &&
         native_digest_eq(material.stmt_digest, native_reset_stmt_digest(stmt)) &&
@@ -1273,9 +1273,9 @@ inline bool native_reset_stmt_shape(const NativeResetStmt& stmt) {
         return false;
     if (!native_matrix_shape(stmt.alpha, stmt.alpha.size(), stmt.c.size()))
         return false;
-    if (stmt.bound.terms != stmt.alpha.size())
+    if (stmt.limit.terms != stmt.alpha.size())
         return false;
-    return plan_hidden_coeff(stmt.bound).admitted;
+    return plan_hidden_coeff(stmt.limit).admitted;
 }
 
 inline bool native_reset_rows_shape(const NativeResetStmt& stmt, const NativeResetRows& rows) {
@@ -1968,7 +1968,7 @@ inline NativeResetFieldDecision decide_native_reset_field_proof(const NativeRese
     return decision;
 }
 
-inline NativeResetLayerTraceProof make_native_reset_field_layer_trace_boundary(const NativeResetLayerWitness& wit, const NativeResetProofParams& params, const std::array<uint8_t, 32>& seed) {
+inline NativeResetLayerTraceProof make_native_reset_field_layer_trace_edge(const NativeResetLayerWitness& wit, const NativeResetProofParams& params, const std::array<uint8_t, 32>& seed) {
     NativeResetLayerTraceProof proof;
     proof.kind = NativeResetLayerTraceKind::FIELD_NATIVE;
     proof.params = native_reset_arith_params_from_proof(params);
@@ -1979,8 +1979,8 @@ inline NativeResetLayerTraceProof make_native_reset_field_layer_trace_boundary(c
     proof.new_layer_digest = proof.field_proof.new_layer_digest;
     proof.base_binding_relation = true;
     proof.product_binding_relation = true;
-    proof.message_bound = true;
-    proof.digest_bound = true;
+    proof.message_linked = true;
+    proof.digest_linked = true;
     proof.field_transition = true;
     proof.hides_witness = true;
     proof.no_basis_oracle = true;
@@ -2523,7 +2523,7 @@ inline NativeResetLayerProof make_native_reset_layer_sha_compat_proof(const Nati
     proof.output_digest = native_reset_output_digest(out);
     proof.old_layer_digest = native_reset_layer_stack_digest(wit.old_layers);
     proof.new_layer_digest = native_reset_layer_stack_digest(wit.new_layers);
-    proof.layer_trace = make_native_reset_sha_compat_trace_boundary(wit, params, seed);
+    proof.layer_trace = make_native_reset_sha_compat_trace_edge(wit, params, seed);
     proof.inverse_relation = true;
     proof.product_layer_relation = true;
     proof.hides_witness = true;
@@ -2573,7 +2573,7 @@ inline NativeResetLayerProof make_native_reset_layer_field_proof(const NativeRes
     proof.output_digest = native_reset_output_digest(out);
     proof.old_layer_digest = native_reset_layer_stack_digest(wit.old_layers);
     proof.new_layer_digest = native_reset_layer_stack_digest(wit.new_layers);
-    proof.layer_trace = make_native_reset_field_layer_trace_boundary(wit, params, seed);
+    proof.layer_trace = make_native_reset_field_layer_trace_edge(wit, params, seed);
     proof.inverse_relation = true;
     proof.product_layer_relation = true;
     proof.hides_witness = true;
@@ -2795,7 +2795,7 @@ inline std::array<uint8_t, 32> native_reset_stmt_digest(const NativeResetStmt& s
     native_hash_vec(h, stmt.c);
     native_hash_matrix(h, stmt.alpha);
     sha256_acc_u64(h, stmt.target_terms);
-    hidden_coeff_acc_bound(h, stmt.bound);
+    hidden_coeff_acc_limit(h, stmt.limit);
     std::array<uint8_t, 32> out{};
     h.finish(out.data());
     return out;
@@ -2849,7 +2849,7 @@ inline NativeResetCert make_native_reset_witness_cert(const NativeResetStmt& stm
     cert.stmt_digest = native_reset_stmt_digest(stmt);
     cert.rows_digest = native_reset_rows_digest(rows);
     cert.output_digest = native_reset_output_digest(out);
-    cert.plan = plan_hidden_coeff(stmt.bound);
+    cert.plan = plan_hidden_coeff(stmt.limit);
     cert.check = check;
     cert.relation_digest = native_reset_relation_digest(stmt, rows, out, cert.plan, cert.check);
     return cert;
@@ -2864,7 +2864,7 @@ inline NativeResetCert make_native_hidden_reset_cert(const NativeResetStmt& stmt
     cert.stmt_digest = native_reset_stmt_digest(stmt);
     cert.rows_digest = native_reset_rows_digest(rows);
     cert.output_digest = native_reset_output_digest(out);
-    cert.plan = plan_hidden_coeff(stmt.bound);
+    cert.plan = plan_hidden_coeff(stmt.limit);
     cert.check = check;
     cert.relation_digest = native_reset_relation_digest(stmt, rows, out, cert.plan, cert.check);
     return cert;
@@ -2876,7 +2876,7 @@ inline bool verify_native_reset_witness_cert(const NativeResetStmt& stmt, const 
     auto check = check_native_reset_relation(stmt, rows, sec, out);
     if (!check.admitted)
         return false;
-    auto plan = plan_hidden_coeff(stmt.bound);
+    auto plan = plan_hidden_coeff(stmt.limit);
     if (cert.plan.sum_bits != plan.sum_bits ||
         cert.plan.needs_p_correction != plan.needs_p_correction ||
         cert.plan.needs_wide_correction != plan.needs_wide_correction ||
@@ -2908,7 +2908,7 @@ inline bool verify_native_reset_public_cert(const NativeResetStmt& stmt, const N
         return false;
     if (!native_digest_eq(cert.output_digest, native_reset_output_digest(out)))
         return false;
-    auto plan = plan_hidden_coeff(stmt.bound);
+    auto plan = plan_hidden_coeff(stmt.limit);
     if (!plan.admitted || plan.needs_wide_correction)
         return false;
     if (!decide_native_reset_public_spec(spec, plan).admitted)
@@ -2926,12 +2926,12 @@ inline bool verify_native_reset_public_cert(const NativeResetStmt& stmt, const N
     return verify_native_reset_public_cert(stmt, out, cert, spec);
 }
 
-inline HiddenCoeffBound native_reset_bound_from_stmt(const NativeResetStmt& stmt, size_t alpha_bits, size_t row_bits) {
-    HiddenCoeffBound bound;
-    bound.terms = stmt.alpha.size();
-    bound.alpha_bits = alpha_bits;
-    bound.row_bits = row_bits;
-    return bound;
+inline HiddenCoeffBound native_reset_limit_from_stmt(const NativeResetStmt& stmt, size_t alpha_bits, size_t row_bits) {
+    HiddenCoeffBound limit;
+    limit.terms = stmt.alpha.size();
+    limit.alpha_bits = alpha_bits;
+    limit.row_bits = row_bits;
+    return limit;
 }
 
 }

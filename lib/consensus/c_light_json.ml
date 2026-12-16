@@ -136,7 +136,7 @@ let rpc_result json =
   | _ -> Error "rpc response object expected"
 
 let signed_root json =
-  let* () = version "octra-signed-root-v1" json in
+  let* () = version "octra-signed-root" json in
   let* chain_id = str "chain_id" json in
   let* validator_addr = str "validator_addr" json in
   let* head_epoch = i64 "head_epoch" json in
@@ -188,18 +188,18 @@ let validator_set json =
   let* proof_version = str "version" json in
   let* program_trust_hash, runtime_profile_hash, weighted_proof =
     match proof_version with
-    | "octra-validator-set-proof-v1" -> Ok (None, None, false)
-    | "octra-validator-set-proof-v2" ->
+    | "octra-validator-members" -> Ok (None, None, false)
+    | "octra-validator-program-trust" ->
       let* hash_hex = str "program_trust_hash" json in
       let* hash = raw32 "program_trust_hash" hash_hex in
       Ok (Some hash, None, false)
-    | "octra-validator-set-proof-v3" ->
+    | "octra-validator-runtime-profile" ->
       let* trust_hex = opt_str "program_trust_hash" json in
       let* program_trust_hash = opt_raw32 "program_trust_hash" trust_hex in
       let* profile_hex = str "runtime_profile_hash" json in
       let* runtime_profile_hash = raw32 "runtime_profile_hash" profile_hex in
       Ok (program_trust_hash, Some runtime_profile_hash, false)
-    | "octra-validator-set-proof-v4" ->
+    | "octra-validator-weights" ->
       let* trust_hex = opt_str "program_trust_hash" json in
       let* program_trust_hash = opt_raw32 "program_trust_hash" trust_hex in
       let* profile_hex = opt_str "runtime_profile_hash" json in
@@ -287,7 +287,7 @@ let epoch_proof json =
 
 let account json =
   let* proof_kind = str "proof_kind" json in
-  if proof_kind <> "account_witness_v1" then Error ("proof kind mismatch: " ^ proof_kind)
+  if proof_kind <> "account_witness" then Error ("proof kind mismatch: " ^ proof_kind)
   else
     let* _inclusion = boolv "inclusion" json in
     let* chain_id = str "chain_id" json in
@@ -332,7 +332,7 @@ type account_proof = {
 
 let account_irmin_proof json =
   let* proof_kind = str "proof_kind" json in
-  if proof_kind <> "irmin_account_path_v1" && proof_kind <> "irmin_account_tree" then
+  if proof_kind <> "irmin_account_path" && proof_kind <> "irmin_account_tree" then
     Error ("proof kind mismatch: " ^ proof_kind)
   else
     let* path = list "path" (function
@@ -340,7 +340,7 @@ let account_irmin_proof json =
       | _ -> Error "path string expected") json in
     let path_ok =
       match proof_kind, path with
-      | "irmin_account_path_v1", ["accounts"; address; "data"] ->
+      | "irmin_account_path", ["accounts"; address; "data"] ->
         address <> ""
       | "irmin_account_tree", ["accounts"; address] -> address <> ""
       | _ -> false
@@ -354,15 +354,12 @@ let account_irmin_proof json =
 
 let account_proof json =
   let* version = str "version" json in
-  if version <> "octra-account-proof-v2" && version <> "octra-account-proof-v1" then
+  if version <> "octra-account-inclusion" then
     Error ("version mismatch: " ^ version)
   else
     let* root_json = field "root" json in
     let* root = signed_root root_json in
-    let* exists =
-      match version with
-      | "octra-account-proof-v2" -> boolv "exists" json
-      | _ -> Ok true in
+    let* exists = boolv "exists" json in
     let* account_json = field "account" json in
     let* account =
       match account_json with

@@ -1,12 +1,10 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-type t = Historical | Network of string | Scoped of string * string
+type t = Network of string | Scoped of string * string
 val for_domain : chain_id:string -> domain:string -> t
 val report : t -> string * string
-val at_plan : chain_id:string -> activation_epoch:int64 option -> epoch:int64 -> t
-val at : chain_id:string -> epoch:int64 -> t
-val at_graph : Rule_graph.t -> epoch:int64 -> t
+val of_graph : Rule_graph.t -> t
 val assigned : Rule_graph.t option -> chain_id:string -> epoch:int64 -> (t, string) result
 val bytes : t -> Transaction.t -> string
 val verify : t -> Transaction.t -> string -> bool

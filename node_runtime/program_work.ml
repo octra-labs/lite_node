@@ -52,7 +52,7 @@ let grant_limit ~capacity scalar ~ou grant =
 
 let deployment_limit ?capacity ?(rate = C.Resource_lanes.Declared) scalar (tx : C.Transaction.t) =
   match tx.op_type with
-  | C.Transaction.ProgramDeploy ->
+  | op when C.Transaction.compiles_program op ->
     grant_limit ~capacity:(Option.value capacity ~default:C.Resource_lanes.vm_floor) scalar ~ou:tx.ou
       (C.Resource_lanes.deploy_work rate tx)
   | _ -> V.Scalar_work.allowance scalar tx.ou C.Resource_lanes.vm_floor

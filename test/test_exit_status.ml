@@ -53,7 +53,7 @@ let check_membership () =
     (not after.active && not after.scheduled && after.next_set_epoch = None);
   let queued = read 9L (update 2L [second], update 10L [first])
     |> Result.get_ok |> Option.get in
-  expect "future admission is not active membership"
+  expect "future acceptance is not active membership"
     (not queued.active && queued.scheduled && queued.activate_epoch = Some 10L);
   expect "missing committed set stays unknown" (read 9L (None, pending) = Ok None);
   expect "invalid set is refused" (Result.is_error (read 9L (Some "invalid", pending)));

@@ -7,6 +7,7 @@ type t = private {
   policy : policy;
   origin : string option;
   remaining : Z.t;
+  retired : Z.t;
   credit : Z.t;
   period : period option;
 }
@@ -34,6 +35,8 @@ val counters : t -> (string * string) list
 val start_period : t -> id:int64 -> stake:Z.t -> (t, string) result
 val close_windows : t -> period_id:int64 -> through:int -> eligible:int -> (t * Z.t, string) result
 val burn : t -> Z.t -> (t, string) result
+val retire : t -> Z.t -> (t, string) result
+val matches_retired : t -> string option -> bool
 val fees : Z.t -> (fees, string) result
 val charged : fees -> Z.t
 val collect : t -> excluded:bool -> Z.t list -> (t * fees, string) result

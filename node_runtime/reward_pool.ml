@@ -117,7 +117,19 @@ let load ~authority ~finalized ~epoch context raw =
   let work window = Result.bind (T.work_slot time window) find in
   {context; time; authority; epoch = Int64.succ (Int64.of_int epoch); work; root = None}
 
-let profile ~rules ~chain_id ~epoch ~at ~read =
+let execution_reader rules () = Consensus_profile.execution_reader rules Sys.getenv_opt
+
+let execution_once rules =
+  let saved = ref None in
+  fun () ->
+    match !saved with
+    | Some reader -> Ok reader
+    | None ->
+      let built = execution_reader rules () in
+      Result.iter (fun reader -> saved := Some reader) built;
+      built
+
+let profile_with ~execution ~rules ~chain_id ~epoch ~at ~read =
   let open Lwt_result.Syntax in
   let* raw = Lwt_result.ok (read C.Reward_profile.key) in
   let* raw = Lwt.return (Option.to_result ~none:"reward profile is missing" raw) in
@@ -125,7 +137,7 @@ let profile ~rules ~chain_id ~epoch ~at ~read =
   let* () = match Option.bind rules C.Rule_graph.balance_profile with
     | None -> Lwt.return_ok ()
     | Some _ ->
-      let* profile = Lwt.return (Consensus_profile.execution_reader rules Sys.getenv_opt) in
+      let* profile = Lwt.return (execution ()) in
       C.Epoch_exec.check_execution_read ~profile ~chain_id ~epoch read in
   let* raw = Lwt_result.ok (read C.Reward_payout.money_key) in
   let* raw = Lwt.return (Option.to_result ~none:"reward money state is missing" raw) in
@@ -154,6 +166,8 @@ let profile ~rules ~chain_id ~epoch ~at ~read =
     if period.stake = members.Octra_consensus.C_types.total_weight
       && Octra_consensus.C_types.same_voting_set members source.context.validators
     then Lwt.return_ok source.context else Lwt.return_error "reward opening members differ"
+
+let profile ~rules = profile_with ~execution:(execution_reader rules) ~rules
 
 let view_profile ?rules ~chain_id ~epoch view =
   profile ~rules ~chain_id ~epoch ~at:(C.Reward_assignment.at view) ~read:(C.Store_irmin.get_meta view)
@@ -229,7 +243,8 @@ let mark_root ?rules ~history ~head current (mark : W.mark) =
     else Error "reward ready finalized root differs"
   | _ -> Error C.Reward_roots.missing
 
-let read_state ?rules ?(parent = missing_parent) ?(history = fun _ -> Ok None) ~store ~head ~chain_id current =
+let read_state ?rules ?(parent = missing_parent) ?(history = fun _ -> Ok None) ?(execution = execution_reader rules)
+    ~store ~head ~chain_id current =
   let open Lwt.Syntax in
   if current.C.Head_manifest.epoch_id < 0 || current.epoch_id = max_int then
     Lwt.return_error "reward pool epoch is invalid" else
@@ -239,7 +254,8 @@ let read_state ?rules ?(parent = missing_parent) ?(history = fun _ -> Ok None) ~
     | Error _ as error -> Lwt.return error
     | Ok snapshot ->
       let read key = C.Store_irmin.read_snapshot snapshot ["meta"; key] in
-      let* source = profile ~rules ~chain_id ~epoch:current.epoch_id ~at:(C.Reward_assignment.at_snapshot snapshot) ~read in
+      let* source = profile_with ~execution ~rules ~chain_id ~epoch:current.epoch_id
+        ~at:(C.Reward_assignment.at_snapshot snapshot) ~read in
       let* result = match source with
         | Error _ as error -> Lwt.return error
         | Ok context ->
@@ -255,17 +271,36 @@ let read_state ?rules ?(parent = missing_parent) ?(history = fun _ -> Ok None) ~
       if head () <> Some current then Lwt.return_error "reward pool head changed" else Lwt.return result
     end
 
-let read_with ?rules ?history parent ~store ~head ~chain_id =
+let read_with ?rules ?history ?execution parent ~store ~head ~chain_id =
   match head () with
   | Some current when current.C.Head_manifest.epoch_id < max_int ->
     begin match C.Reward_profile.active rules ~chain_id ~epoch:(current.epoch_id + 1) with
     | Error reason -> Lwt.return_error reason
     | Ok false -> Lwt.return_ok None
-    | Ok true -> read_state ?rules ?history ~parent ~store ~head ~chain_id current
+    | Ok true -> read_state ?rules ?history ?execution ~parent ~store ~head ~chain_id current
     end
   | _ -> Lwt.return_ok None
 
 let read = read_with missing_parent
+
+let keyed key fetch =
+  let saved = ref None in
+  fun () ->
+    let point = key () in
+    match !saved with
+    | Some (prior, task) when prior = point -> task
+    | _ ->
+      saved := None;
+      let task = fetch () in
+      Lwt.on_success task (function
+        | Ok _ when key () = point -> saved := Some (point, task)
+        | Ok _ | Error _ -> ());
+      task
+
+let head_reader ?rules ?history ~policy parent ~store ~head ~chain_id =
+  let execution = execution_once rules in
+  keyed (fun () -> head (), policy ())
+    (fun () -> read_with ?rules ?history ~execution parent ~store ~head ~chain_id)
 
 let pending ?at ?signing state tx =
   let marks epoch = match at with
@@ -282,7 +317,7 @@ let pending ?at ?signing state tx =
     let ( let* ) = Result.bind in
     let chain_id = T.chain_id context.clock in
     if not (C.Tx_payload.bonded_message ~chain_id ~cfg:(cfg epoch) ~marks:(marks epoch) tx.message) then Error "reward opening is not sealed" else
-    let* () = W.check_envelope ~context ~chain_id ~least ~signing:(Option.value signing ~default:(C.Tx_signature.at ~chain_id ~epoch)) tx in
+    let* () = W.check_envelope ~context ~chain_id ~least ~signing:(Option.value signing ~default:(C.Tx_signature.Network chain_id)) tx in
     let* ready = C.Validator_registry.ready_payload_of_message tx.message in
     let pubkey = ready.consensus_pubkey_b64 in
     if tx.public_key <> Some pubkey then Error "validator ready consensus key mismatch" else
@@ -293,7 +328,7 @@ let pending ?at ?signing state tx =
       ~chain_id:(T.chain_id state.context.clock) tx.message ->
     let chain_id = T.chain_id state.context.clock in
     W.check_envelope ~context:state.context ~chain_id ~least
-      ~signing:(Option.value signing ~default:(C.Tx_signature.at ~chain_id ~epoch:state.epoch)) tx
+      ~signing:(Option.value signing ~default:(C.Tx_signature.Network chain_id)) tx
   | Some (Open state) -> C.Reward_profile.pending_with ?signing ?authority:state.authority ~least ~work:state.work
       ~context:state.context ~time:state.time ~epoch:state.epoch tx
 

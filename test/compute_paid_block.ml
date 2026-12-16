@@ -65,10 +65,10 @@ let seal ~rules ~(env : X.env) ~members ~validators ~(parent : C.parent_commit) 
 
 let write path record =
   Out_channel.with_open_bin path (fun out -> output_string out
-    (Bytes_io.encode (fun buf -> Wire.encode_catchup_epoch_record_v2 buf record)))
+    (Bytes_io.encode (fun buf -> Wire.encode_catchup_epoch_record_full buf record)))
 
 let read path =
-  In_channel.with_open_bin path In_channel.input_all |> Bytes_io.decode Wire.decode_catchup_epoch_record_v2
+  In_channel.with_open_bin path In_channel.input_all |> Bytes_io.decode Wire.decode_catchup_epoch_record_full
 
 let chain_id = "octra-mainnet"
 let start = 1L
@@ -91,13 +91,13 @@ let apply ?opening ~index ~rules ~(parent : C.parent_commit) ~source ~stamp ~pro
   let execution_profile = Octra_node_runtime.Consensus_profile.execution_reader (Some rules) Sys.getenv_opt |> ok in
   let backend = X.make_live_backend ~rules ~fold ~execution_profile ~closing_source ~voting_set:(height, members)
     ~compute:(Octra_node_runtime.Compute_settle.make ()) store ledger in
-  List.iter (fun tx -> Octra_core.Tx_signature.check Historical tx |> ok) txs;
+  List.iter (fun tx -> Octra_core.Tx_signature.check (Network chain_id) tx |> ok) txs;
   Octra_node_runtime.Opening_frame.preview opening ~rules ~epoch:height backend (fun backend ->
     X.run_transition_rewarded ~reward ~preverify:(Octra_core.Preverify_commit.create []) ~backend ~env
       ~txs ~process_tx:(X.confirmed_process X.process_standard_tx))
 
 let scope ~anchor pay =
-  Octra_core.Tx_signature.check Historical pay |> ok;
+  Octra_core.Tx_signature.check (Network chain_id) pay |> ok;
   let check graph epoch expected =
     let skipped = Proposal.first_disabled_bft_tx ~rules:graph ~chain_id ~epoch [pay] in
     let allowed = Octra_core.Tx_envelope.check_epoch ~rules:graph ~chain_id ~epoch [pay] in

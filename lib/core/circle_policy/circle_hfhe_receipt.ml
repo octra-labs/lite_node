@@ -38,22 +38,22 @@ let sha256 value =
   Digestif.SHA256.digest_string value
   |> Digestif.SHA256.to_hex
 
-let rec canonical_json = function
+let rec sorted_json = function
   | `Assoc fields ->
     fields
-    |> List.map (fun (name, value) -> name, canonical_json value)
+    |> List.map (fun (name, value) -> name, sorted_json value)
     |> List.sort (fun (left, _) (right, _) -> String.compare left right)
     |> fun values -> `Assoc values
-  | `List values -> `List (List.map canonical_json values)
+  | `List values -> `List (List.map sorted_json values)
   | value -> value
 
-let canonical value =
+let sorted_text value =
   value
-  |> canonical_json
+  |> sorted_json
   |> Yojson.Safe.to_string
 
 let hash value =
-  canonical value |> sha256
+  sorted_text value |> sha256
 
 let hash_commitment encoded =
   match Base64.decode encoded with
@@ -147,13 +147,13 @@ let context_fields (context : context) =
     context.amount_commitment_hash;
   ]
 
-let subject_v1 (context : context) =
+let subject_piped (context : context) =
   String.concat "|" ("octra_circle_hfhe_receipt_v1" :: context_fields context)
 
-let subject_v2 (context : context) =
+let subject_framed (context : context) =
   frame "octra_circle_hfhe_receipt_v2" (context_fields context)
 
-let safe_v1 (context : context) =
+let pipe_safe (context : context) =
   context_fields context
   |> List.for_all (fun field -> not (String.contains field '|'))
 
@@ -188,17 +188,17 @@ let class_allowed (policy : Circle_hfhe_policy.t) active_relays signer =
   | Circle_hfhe_receipt_class.Detached ->
     not policy.require_receipt_transport_binding
     || active_relays <> []
-  | Transport_bound -> active_relays <> []
+  | Transport_linked -> active_relays <> []
   | Relay_witnessed -> active_relay active_relays signer
 
 let signature_subject (context : context) (receipt : t) =
   match receipt.version with
-  | "octra_circle_hfhe_receipt_v1" when safe_v1 context ->
-    Ok (subject_v1 context)
+  | "octra_circle_hfhe_receipt_v1" when pipe_safe context ->
+    Ok (subject_piped context)
   | "octra_circle_hfhe_receipt_v1" ->
     Error "legacy proof receipt context is ambiguous"
   | "octra_circle_hfhe_receipt_v2" ->
-    Ok (subject_v2 context)
+    Ok (subject_framed context)
   | _ -> Error "invalid proof receipt version"
 
 let verify_signature (context : context) (receipt : t) =

@@ -54,7 +54,7 @@ int pvac_pubkey_is_legacy_v1_profile(pvac_pubkey legacy, pvac_pubkey current) {
     try {
         if (!legacy || !current)
             return 0;
-        return pvac::legacy_v1_pubkey_matches(*PK(legacy), *PK(current)) ? 1 : 0;
+        return pvac::legacy_pubkey_matches(*PK(legacy), *PK(current)) ? 1 : 0;
     } catch (...) {
         return 0;
     }
@@ -270,21 +270,21 @@ int pvac_verify_zero(pvac_pubkey pk, pvac_cipher ct, pvac_zero_proof proof) {
     }
 }
 
-pvac_zero_proof pvac_make_zero_proof_bound(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct,
+pvac_zero_proof pvac_make_zero_proof_amount(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct,
                                             uint64_t amount, const uint8_t blinding[32]) {
     if (!pk || !sk || !ct || !blinding)
         return nullptr;
     try {
         const auto blind = pvac::sc_reduce256(blinding);
         return new pvac::ZeroProof(
-            pvac::make_zero_proof_bound(
+            pvac::make_zero_proof_amount(
                 *PK(pk), *SK(sk), *CT(ct), amount, blind, pvac::ScalarRule::Wide));
     } catch (...) {
         return nullptr;
     }
 }
 
-int pvac_verify_zero_bound(pvac_pubkey pk, pvac_cipher ct, pvac_zero_proof proof,
+int pvac_verify_zero_amount(pvac_pubkey pk, pvac_cipher ct, pvac_zero_proof proof,
                             const uint8_t amount_commitment[32]) {
     if (!pk || !ct || !proof || !amount_commitment)
         return 0;
@@ -294,13 +294,13 @@ int pvac_verify_zero_bound(pvac_pubkey pk, pvac_cipher ct, pvac_zero_proof proof
         pvac::ExtPoint decoded_commit;
         if (!pvac::rist_decode(decoded_commit, commit))
             return 0;
-        return pvac::verify_zero_bound(*PK(pk), *CT(ct), *ZP(proof), commit, pvac::ScalarRule::Wide) ? 1 : 0;
+        return pvac::verify_zero_amount(*PK(pk), *CT(ct), *ZP(proof), commit, pvac::ScalarRule::Wide) ? 1 : 0;
     } catch (...) {
         return 0;
     }
 }
 
-pvac_zero_proof pvac_make_zero_proof_bound_key_switch(
+pvac_zero_proof pvac_make_zero_proof_amount_key_switch(
     pvac_pubkey pk,
     pvac_seckey sk,
     pvac_cipher ct,
@@ -312,7 +312,7 @@ pvac_zero_proof pvac_make_zero_proof_bound_key_switch(
     try {
         pvac::Scalar blind = pvac::sc_reduce256(blinding);
         auto proof = std::make_unique<pvac::ZeroProof>(
-            pvac::make_zero_proof_bound_key_switch(
+            pvac::make_zero_proof_amount_key_switch(
                 *PK(pk),
                 *SK(sk),
                 *CT(ct),
@@ -325,7 +325,7 @@ pvac_zero_proof pvac_make_zero_proof_bound_key_switch(
     }
 }
 
-int pvac_verify_zero_bound_key_switch(
+int pvac_verify_zero_amount_key_switch(
     pvac_pubkey pk,
     pvac_cipher ct,
     pvac_zero_proof proof,
@@ -339,7 +339,7 @@ int pvac_verify_zero_bound_key_switch(
         pvac::ExtPoint decoded_commit;
         if (!pvac::rist_decode(decoded_commit, commit))
             return 0;
-        return pvac::verify_zero_bound_key_switch(
+        return pvac::verify_zero_amount_key_switch(
             *PK(pk),
             *CT(ct),
             *ZP(proof),
@@ -350,7 +350,7 @@ int pvac_verify_zero_bound_key_switch(
     }
 }
 
-pvac_zero_proof pvac_make_zero_proof_bound_historical_migration(
+pvac_zero_proof pvac_make_zero_proof_amount_historical_migration(
     pvac_pubkey pk,
     pvac_seckey sk,
     pvac_cipher ct,
@@ -362,7 +362,7 @@ pvac_zero_proof pvac_make_zero_proof_bound_historical_migration(
     try {
         pvac::Scalar blind = pvac::sc_reduce256(blinding);
         auto proof = std::make_unique<pvac::ZeroProof>(
-            pvac::make_zero_proof_bound_historical_migration(
+            pvac::make_zero_proof_amount_historical_migration(
                 *PK(pk),
                 *SK(sk),
                 *CT(ct),
@@ -375,7 +375,7 @@ pvac_zero_proof pvac_make_zero_proof_bound_historical_migration(
     }
 }
 
-int pvac_verify_zero_bound_historical_migration(
+int pvac_verify_zero_amount_historical_migration(
     pvac_pubkey pk,
     pvac_cipher ct,
     pvac_zero_proof proof,
@@ -389,7 +389,7 @@ int pvac_verify_zero_bound_historical_migration(
         pvac::ExtPoint decoded_commit;
         if (!pvac::rist_decode(decoded_commit, commit))
             return 0;
-        return pvac::verify_zero_bound_historical_migration(
+        return pvac::verify_zero_amount_historical_migration(
             *PK(pk),
             *CT(ct),
             *ZP(proof),
@@ -612,12 +612,12 @@ int pvac_verify_range_any(pvac_pubkey pk, pvac_cipher ct,
     if (!pk || !ct || !proof_data)
         return 0;
     try {
-        if (proof_len < 6 || proof_data[5] != pvac_ser::TAG_BOUND_RANGE_PROOF)
+        if (proof_len < 6 || proof_data[5] != pvac_ser::TAG_AMOUNT_RANGE_PROOF)
             return 0;
         auto rpa = pvac_ser::deserialize_range_proof_any(proof_data, proof_len);
-        if (rpa.format != pvac_ser::RP_BOUND)
+        if (rpa.format != pvac_ser::RP_AMOUNT)
             return 0;
-        return pvac::verify_zero_bound_range(*PK(pk), *CT(ct), rpa.bound_proof, pvac::ScalarRule::Wide) ? 1 : 0;
+        return pvac::verify_zero_amount_range(*PK(pk), *CT(ct), rpa.amount_proof, pvac::ScalarRule::Wide) ? 1 : 0;
     } catch (const std::exception& e) {
         fprintf(stderr, "[pvac_c_api] verify_range_any failed: %s\n", e.what());
         return 0;

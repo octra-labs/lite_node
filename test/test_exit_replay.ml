@@ -157,7 +157,7 @@ let check_slash_after_exit () =
   expect "slashed escrow empty" (Z.equal slashed.escrow Z.zero);
   let fee_split = Octra_core.Fee_policy.split ~active:true fee |> get "fee split" in
   expect "slashed bond retired"
-    Z.(equal slashed.retired (add before.retired (add P.min_bond fee_split.burned)));
+    Z.(equal (Option.get slashed.retired) (add (Option.get before.retired) (add P.min_bond fee_split.burned)));
   let row = run path [step mature [withdraw]] |> List.hd in
   refused "validator bond not found" row;
   expect "slashed bond not paid after restart" ((snd row).account = slashed.account)
@@ -309,6 +309,10 @@ let check_evidence_switch () =
   ]
 
 let () =
+  if assigned then begin
+    Exit_operator.assigned_replay ();
+    Stdlib.exit 0
+  end;
   Exit_operator.check_offline ();
   if Array.length Sys.argv = 2 && Sys.argv.(1) = "--offline" then Stdlib.exit 0;
   check_exit_switch ();

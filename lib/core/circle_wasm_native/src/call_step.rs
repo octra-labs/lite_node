@@ -16,13 +16,67 @@ pub(crate) fn is_request(bytes: &[u8]) -> bool {
     )).unwrap_or(false)
 }
 
-fn storage_cost(storage: &StorageData) -> Result<u64, String> {
+pub(super) const ACTIVE_STORAGE_ENTRY_WORK: u64 = 640;
+pub(super) const ACTIVE_STORAGE_BYTE_WORK: u64 = 3;
+pub(super) const ACTIVE_STORAGE_BYTE_CHUNK: u64 = 16;
+
+fn storage_cost_with(storage: &StorageData, entry_work: u64, byte_chunk: u64) -> Result<u64, String> {
     storage.iter().try_fold(0_u64, |cost, (key, value)| {
         let bytes = (key.len() as u64).checked_add(value.len() as u64)
             .ok_or_else(|| "storage bytes overflow".to_owned())?;
-        cost.checked_add(32 + bytes.div_ceil(16))
+        cost.checked_add(entry_work + bytes.div_ceil(byte_chunk))
             .ok_or_else(|| "storage effort overflow".to_owned())
     })
+}
+
+pub(super) fn storage_cost(storage: &StorageData) -> Result<u64, String> {
+    storage_cost_with(storage, 32, 16)
+}
+
+fn active_cost(entries: usize, bytes: u64) -> Result<u64, String> {
+    u64::try_from(entries).ok()
+        .and_then(|count| count.checked_mul(ACTIVE_STORAGE_ENTRY_WORK))
+        .and_then(|work| bytes.checked_mul(ACTIVE_STORAGE_BYTE_WORK)
+            .and_then(|bytes| work.checked_add(bytes.div_ceil(ACTIVE_STORAGE_BYTE_CHUNK))))
+        .ok_or_else(|| "storage effort overflow".to_owned())
+}
+
+pub(super) fn active_storage_cost(storage: &StorageData) -> Result<u64, String> {
+    let bytes = storage.iter().try_fold(0_u64, |total, (key, value)| {
+        let size = u64::try_from(key.len()).ok()
+            .and_then(|key| u64::try_from(value.len()).ok()
+                .and_then(|value| key.checked_add(value)))
+            .ok_or_else(|| "storage bytes overflow".to_owned())?;
+        total.checked_add(size).ok_or_else(|| "storage bytes overflow".to_owned())
+    })?;
+    active_cost(storage.len(), bytes)
+}
+
+fn encoded_size(value: &str) -> Result<u64, String> {
+    let raw = value.as_bytes();
+    if raw.len() % 4 != 0 {
+        return Err("circle storage encoding invalid".to_owned());
+    }
+    let padding = usize::from(raw.last() == Some(&b'='))
+        + usize::from(raw.len() >= 2 && raw[raw.len() - 2] == b'=');
+    let size = raw.len().checked_div(4)
+        .and_then(|groups| groups.checked_mul(3))
+        .and_then(|bytes| bytes.checked_sub(padding))
+        .ok_or_else(|| "circle storage size invalid".to_owned())?;
+    u64::try_from(size).map_err(|_| "circle storage size invalid".to_owned())
+}
+
+fn encoded_storage_cost(pairs: &[JsonValue]) -> Result<u64, String> {
+    let bytes = pairs.iter().try_fold(0_u64, |total, entry| {
+        let key = entry.get("key_b64").and_then(JsonValue::as_str)
+            .ok_or_else(|| "circle key missing".to_owned())?;
+        let value = entry.get("value_b64").and_then(JsonValue::as_str)
+            .ok_or_else(|| "circle value missing".to_owned())?;
+        let bytes = encoded_size(key)?.checked_add(encoded_size(value)?)
+            .ok_or_else(|| "circle storage bytes overflow".to_owned())?;
+        total.checked_add(bytes).ok_or_else(|| "circle storage bytes overflow".to_owned())
+    })?;
+    active_cost(pairs.len(), bytes)
 }
 
 fn storage_json(storage: &Storage) -> JsonValue {
@@ -38,7 +92,11 @@ pub(crate) fn suspend(
     if caller.data().is_view || caller.data().call_request.is_some() {
         return Err(WasmiError::new("circle call context invalid"));
     }
-    let cost = storage_cost(&caller.data().storage).map_err(WasmiError::new)?;
+    let cost = if caller.data().meter_guest_writes {
+        active_storage_cost(&caller.data().storage)
+    } else {
+        storage_cost(&caller.data().storage)
+    }.map_err(WasmiError::new)?;
     charge_host_fuel(caller, cost)?;
     caller.data_mut().call_request = Some(Request {bytes, output});
     Err(WasmiError::new("circle call requested"))
@@ -106,8 +164,10 @@ impl Session {
             return Err("hfhe receipt was not fully consumed".to_owned());
         }
         let fuel = self.runtime.store.get_fuel().map_err(|error| error.to_string())?;
-        Ok((0, execute_output(&self.runtime, code, code == 0,
-            &state.response_bytes, self.runtime.fuel_limit - fuel, error)))
+        let used = self.runtime.fuel_limit - fuel;
+        let response = std::mem::take(&mut self.runtime.store.data_mut().response_bytes);
+        Ok((0, charged_output(&mut self.runtime, code, code == 0,
+            &response, used, error)?))
     }
 
     fn advance(&mut self, result: Result<TypedResumableCall<i32>, WasmiError>)
@@ -159,6 +219,9 @@ impl Session {
             self.runtime.store.data_mut().check_cut += cut;
         }
         if let Some(error) = reply.get("error").and_then(JsonValue::as_str) {
+            if self.runtime.store.data().meter_guest_writes {
+                self.runtime.store.set_fuel(0).map_err(|error| error.to_string())?;
+            }
             return self.finish(-1, Some(error.to_owned()));
         }
         let response = decode_b64("response_b64", reply.get("response_b64")
@@ -168,6 +231,21 @@ impl Session {
         }
         let pairs = reply.get("storage_pairs").and_then(JsonValue::as_array)
             .ok_or_else(|| "circle storage missing".to_owned())?;
+        let effort = reply.get("effort").and_then(JsonValue::as_u64)
+            .ok_or_else(|| "circle effort invalid".to_owned())?;
+        let prepaid = if self.runtime.store.data().meter_guest_writes {
+            let cost = effort.checked_add(encoded_storage_cost(pairs)?)
+                .ok_or_else(|| "circle effort invalid".to_owned())?;
+            let fuel = self.runtime.store.get_fuel().map_err(|error| error.to_string())?;
+            if cost > fuel {
+                self.runtime.store.set_fuel(0).map_err(|error| error.to_string())?;
+                return self.finish(-1, Some("circle effort exhausted".to_owned()));
+            }
+            self.runtime.store.set_fuel(fuel - cost).map_err(|error| error.to_string())?;
+            Some(cost)
+        } else {
+            None
+        };
         let mut storage = BTreeMap::new();
         for entry in pairs {
             let key = decode_b64("key_b64", entry.get("key_b64").and_then(JsonValue::as_str)
@@ -179,15 +257,25 @@ impl Session {
                 return Err("circle key repeated".to_owned());
             }
         }
-        let cost = reply.get("effort").and_then(JsonValue::as_u64)
-            .and_then(|effort| effort.checked_add(storage_cost(&storage).ok()?))
+        let storage_cost = if prepaid.is_some() {
+            active_storage_cost(&storage)?
+        } else {
+            storage_cost(&storage)?
+        };
+        let cost = effort.checked_add(storage_cost)
             .ok_or_else(|| "circle effort invalid".to_owned())?;
-        let fuel = self.runtime.store.get_fuel().map_err(|error| error.to_string())?;
-        if cost > fuel {
-            self.runtime.store.set_fuel(0).map_err(|error| error.to_string())?;
-            return self.finish(-1, Some("circle effort exhausted".to_owned()));
+        if let Some(prepaid) = prepaid {
+            if cost != prepaid {
+                return Err("circle storage encoding differs".to_owned());
+            }
+        } else {
+            let fuel = self.runtime.store.get_fuel().map_err(|error| error.to_string())?;
+            if cost > fuel {
+                self.runtime.store.set_fuel(0).map_err(|error| error.to_string())?;
+                return self.finish(-1, Some("circle effort exhausted".to_owned()));
+            }
+            self.runtime.store.set_fuel(fuel - cost).map_err(|error| error.to_string())?;
         }
-        self.runtime.store.set_fuel(fuel - cost).map_err(|error| error.to_string())?;
         let request = self.runtime.store.data_mut().call_request.take()
             .ok_or_else(|| "circle request missing".to_owned())?;
         self.runtime.store.data_mut().storage = Arc::new(storage.into());
@@ -204,7 +292,20 @@ impl Session {
                 } else {
                     let memory = self.runtime.instance.get_memory(&self.runtime.store, "memory")
                         .ok_or_else(|| "circle memory missing".to_owned())?;
-                    if pointer < 0 || memory.write(&mut self.runtime.store, pointer as usize, &response).is_err() {
+                    if pointer < 0 || (pointer as usize).checked_add(response.len())
+                        .is_none_or(|end| end > memory.data_size(&self.runtime.store)) {
+                        return self.finish(-1, Some("circle output pointer invalid".to_owned()));
+                    }
+                    if self.runtime.store.data().meter_guest_writes {
+                        let fuel = self.runtime.store.get_fuel().map_err(|error| error.to_string())?;
+                        let cost = u64::try_from(response.len().saturating_add(64)).unwrap_or(u64::MAX);
+                        if cost > fuel {
+                            self.runtime.store.set_fuel(0).map_err(|error| error.to_string())?;
+                            return self.finish(-1, Some("circle effort exhausted".to_owned()));
+                        }
+                        self.runtime.store.set_fuel(fuel - cost).map_err(|error| error.to_string())?;
+                    }
+                    if memory.write(&mut self.runtime.store, pointer as usize, &response).is_err() {
                         return self.finish(-1, Some("circle output pointer invalid".to_owned()));
                     }
                     self.runtime.store.data_mut().circle_invoke_cache = None;
@@ -517,6 +618,37 @@ mod tests {
     }
 
     #[test]
+    fn storage_precharge() {
+        let key = "key".to_owned();
+        let value = Arc::new(native_bytes::Value::from(vec![7_u8; 1024]));
+        let storage = BTreeMap::from([(key.clone(), value)]);
+        let encoded = json!([{"key_b64": encode_b64(key.as_bytes()),
+            "value_b64": encode_b64(&vec![7_u8; 1024])}]);
+        assert_eq!(encoded_storage_cost(encoded.as_array().unwrap()).unwrap(),
+            active_storage_cost(&storage).unwrap());
+        let small = BTreeMap::from([
+            ("a".to_owned(), Arc::new(native_bytes::Value::from(vec![1_u8]))),
+            ("b".to_owned(), Arc::new(native_bytes::Value::from(vec![2_u8]))),
+        ]);
+        assert_eq!(active_storage_cost(&small).unwrap(), 2 * 640 + 1);
+        assert_eq!(storage_cost(&small).unwrap(), 66);
+        let mut input = payload(&[I::I32Const(0), I::I32Const(19), I::Call(0), I::Drop]);
+        input["meter_guest_writes"] = json!(true);
+        let input: Payload = Payload::deserialize(input).unwrap();
+        let (mut session, result) = Session::start(&input).unwrap();
+        let (code, query) = session.advance(result).unwrap();
+        assert_eq!(code, 3);
+        session.runtime.store.set_fuel(1).unwrap();
+        let answer = json!({"id": query["id"], "response_b64": encode_b64(&frame_int(42)),
+            "effort": 0, "storage_pairs": [{"key_b64": "!!!!", "value_b64": ""}]});
+        let (code, result) = session.resume(answer).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(result["success"], false);
+        assert_eq!(result["error"], "circle effort exhausted");
+        assert_eq!(session.runtime.store.get_fuel().unwrap(), 0);
+    }
+
+    #[test]
     fn response_reads() {
         let size = MAX_RESPONSE_BYTES;
         let expected = frame_string("r".repeat(size - 10));
@@ -563,6 +695,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn direct_response_write_is_metered() {
+        let response = frame_string("r".repeat(MAX_RESPONSE_BYTES - 10));
+        let method = "call_value";
+        let mut request = REQUEST_MAGIC.to_vec();
+        request.extend((method.len() as u16).to_be_bytes());
+        request.extend(method.as_bytes());
+        request.extend(0_u16.to_be_bytes());
+        let ops = [I::I32Const(0), I::I32Const(request.len() as i32),
+            I::I32Const(1024), I::I32Const(MAX_RESPONSE_BYTES as i32), I::Call(1), I::Drop];
+        let mut efforts = Vec::new();
+        for metered in [false, true] {
+            let mut input = module_bytes(&ops, "host_circle_invoke_len", false, &request, &[], 64);
+            input["meter_guest_writes"] = json!(metered);
+            input["fuel_limit"] = json!(5_000_000);
+            let input: Payload = Payload::deserialize(input).unwrap();
+            let (mut session, result) = Session::start(&input).unwrap();
+            let (code, query) = session.advance(result).unwrap();
+            assert_eq!(code, 3);
+            let answer = json!({"id": query["id"], "response_b64": encode_b64(&response),
+                "effort": 10, "storage_pairs": []});
+            let (code, result) = session.resume(answer).unwrap();
+            assert_eq!(code, 0);
+            assert_eq!(result["success"], true);
+            let memory = session.runtime.instance.get_memory(&session.runtime.store, "memory").unwrap();
+            assert_eq!(&memory.data(&session.runtime.store)[1024..1024 + response.len()], &response);
+            efforts.push(result["effort_used"].as_u64().unwrap());
+        }
+        assert_eq!(efforts[1] - efforts[0], response.len() as u64 + 64);
+
+        let mut input = module_bytes(&ops, "host_circle_invoke_len", false, &request, &[], 64);
+        input["meter_guest_writes"] = json!(true);
+        input["fuel_limit"] = json!(2_000_000);
+        let input: Payload = Payload::deserialize(input).unwrap();
+        let (mut session, result) = Session::start(&input).unwrap();
+        let (_, query) = session.advance(result).unwrap();
+        let answer = json!({"id": query["id"], "response_b64": encode_b64(&response),
+            "effort": 10, "storage_pairs": []});
+        let (code, result) = session.resume(answer).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(result["success"], false);
+        assert_eq!(result["effort_used"], 2_000_000);
+        let memory = session.runtime.instance.get_memory(&session.runtime.store, "memory").unwrap();
+        assert!(memory.data(&session.runtime.store)[1024..1024 + response.len()].iter().all(|&b| b == 0));
     }
 
     #[test]

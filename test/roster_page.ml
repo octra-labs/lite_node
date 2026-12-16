@@ -37,7 +37,7 @@ let blocks ?requests ?payment ~cash ~quorum ~payout ~address ~public path last r
   let module F = N.Consensus_finality_journal in
   let module T = Octra_core.Transaction in
   let chain_id = "octra-mainnet" in
-  let opening = N.Opening_release.for_chain ~chain_id |> get |> Option.get in
+  let opening = N.Opening_release.for_chain ~chain_id |> get in
   let weights = List.mapi (fun key weight -> (address key, public key), Z.of_int weight)
     [120000; 100000; 100000; 80000] |> List.sort compare in
   let store = D.open_chaindata ~readonly:true (Filename.concat path "chaindata") in
@@ -81,7 +81,7 @@ let blocks ?requests ?payment ~cash ~quorum ~payout ~address ~public path last r
       let rows = List.map (fun (hash, (tx : T.t)) ->
         if tx.op_type = T.ValidatorReady then begin
           require "ready author differs" (List.exists (fun ((who, _), _) -> who = tx.from) weights);
-          Octra_core.Tx_signature.check (Octra_core.Tx_signature.at ~chain_id ~epoch) tx |> get;
+          Octra_core.Tx_signature.check (Octra_core.Tx_signature.Network chain_id) tx |> get;
           if Octra_core.Reward_close.is_close tx.message then begin
             ignore (Octra_core.Reward_close.scoped tx.message |> get);
             incr closes
@@ -108,7 +108,7 @@ let blocks ?requests ?payment ~cash ~quorum ~payout ~address ~public path last r
         end else if tx.op_type = T.CircleCall && payment = Some hash then begin
           require "second circle payment differs" (not !paid && !counted > 0 && tx.nonce = 2 && tx.from = address 12
             && tx.to_ = Proof_request.circle && tx.ou = Z.of_int 19_000_000 && tx.amount = Z.of_int 11);
-          Octra_core.Tx_signature.check (Octra_core.Tx_signature.at ~chain_id ~epoch) tx |> get;
+          Octra_core.Tx_signature.check (Octra_core.Tx_signature.Network chain_id) tx |> get;
           let receipts = Octra_core.Preverify_receipt_store.read path ~epoch_id:height |> Option.get in
           let tx_hashes, txs = List.split wire in
           let verify receipts_json = F.validate_bundle ?rules:opening.rules record.finalize {txs = List.map (fun tx -> T.Exact tx) txs; tx_hashes; receipts_json} in
@@ -162,7 +162,7 @@ let pace ?(single = false) ~address ~public path root =
   let module N = Octra_node_runtime in
   let module F = N.Consensus_finality_journal in
   let chain_id = "octra-mainnet" in
-  let opening = N.Opening_release.for_chain ~chain_id |> get |> Option.get in
+  let opening = N.Opening_release.for_chain ~chain_id |> get in
   let set = List.mapi (fun i w -> C.{address = address i; pubkey = public i}, Z.of_int w)
     [120000; 100000; 100000; 80000] |> C.make_weighted_validator_set |> get in
   let raw = N.Consensus_epoch_apply_guard.raw32_of_pre_root in
@@ -181,6 +181,10 @@ let pace ?(single = false) ~address ~public path root =
         let ms = Octra_consensus.Epoch_time.of_seconds h.ts |> get in
         require "certified pace block differs" (h.epoch_id = epoch && h.prev_state_root = raw parent
           && h.proposed_state_root = raw stored.state_root && ms >= prior);
+        if single then
+          require "interrupted member did not sign the committed proposal"
+            (List.exists (fun (vote : C.vote) -> vote.validator = address 3 &&
+              Octra_consensus.C_hash.verify_vote ~pubkey_raw:(public 3) vote) record.finalize.precommits);
         let id = Digestif.SHA256.(of_raw_string record.finalize.proposal_id |> to_hex) in
         Printf.printf "epoch = %d proposal = %s root = %s time_ms = %Ld\n" height id stored.state_root ms;
         read (height + 1) stored.state_root (if height = 14 then ms else first) ms
@@ -194,7 +198,7 @@ let pair ~address ~public path key root epoch_id =
   let chain_id = "octra-mainnet" in
   require "missing four member block" (epoch_id > 14L);
   require "unexpected wallet index" (key = 1 || key = 2);
-  let opening = N.Opening_release.for_chain ~chain_id |> get |> Option.get in
+  let opening = N.Opening_release.for_chain ~chain_id |> get in
   let prior = match F.read_committed_epoch ?rules:opening.rules ~chain_id ~epoch:13L path with
     | Valid record -> record | Missing -> failwith "parent certificate missing" | Invalid reason -> failwith reason in
   require "signed parent differs" (prior.finalize.header.proposed_state_root = N.Consensus_epoch_apply_guard.raw32_of_pre_root root);

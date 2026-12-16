@@ -60,7 +60,7 @@ bool is_all_zero(const uint8_t* buf, size_t n) {
     return true;
 }
 
-bool round_trip_canonical(const char* back, size_t n, const uint8_t* buf) {
+bool round_trip_exact(const char* back, size_t n, const uint8_t* buf) {
     if (n < FE_SIZE) return false;
     size_t excess = n - FE_SIZE;
     for (size_t i = 0; i < excess; i++) {
@@ -74,7 +74,7 @@ bool fp_deserialize_strict(mclBnFp* x, const uint8_t* buf) {
     char back[SCRATCH_SIZE];
     size_t n = mclBnFp_getStr(back, sizeof(back), x, IO_BE);
     if (n == 0) return false;
-    return round_trip_canonical(back, n, buf);
+    return round_trip_exact(back, n, buf);
 }
 
 bool fp2_deserialize(mclBnFp2* x, const uint8_t* buf) {
@@ -104,7 +104,7 @@ bool fr_deserialize_strict(mclBnFr* x, const uint8_t* buf) {
     char back[SCRATCH_SIZE];
     size_t n = mclBnFr_getStr(back, sizeof(back), x, IO_BE);
     if (n == 0) return false;
-    return round_trip_canonical(back, n, buf);
+    return round_trip_exact(back, n, buf);
 }
 
 struct ParsedVK {

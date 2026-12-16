@@ -522,6 +522,13 @@ let validate_reference_body body =
         Error "reference snapshot has no ready root window"
     | None -> Ok ()
 
+let check_blob_names body =
+  let named file =
+    not (pvac_file file.path) || Filename.basename file.path = file.sha256 ^ ".pk"
+  in
+  if List.for_all named body.files then Ok ()
+  else Error "state sync PVAC blob hash mismatch"
+
 let manifest_hash (body : body) =
   let* () = validate_body body in
   Ok (manifest_hash_raw body |> raw_to_hex)
@@ -745,7 +752,7 @@ let hash_file_chunks ?(yield = fun _ -> Thread.yield ()) ~chunk_size path =
       in
       loop 0 0L (Digestif.SHA256.init ()) [])
 
-let build ~checkpoint ~source_dir ~chunk_size =
+let build_paced ~yield ~checkpoint ~source_dir ~chunk_size =
   if chunk_size < chunk_size_min || chunk_size > chunk_size_max then
     Error "invalid chunk size"
   else
@@ -767,7 +774,7 @@ let build ~checkpoint ~source_dir ~chunk_size =
         |> List.rev_map (fun path ->
           let absolute = Filename.concat source_dir path in
           let stat = Unix.stat absolute in
-          let sha256, chunks = hash_file_chunks ~chunk_size absolute in
+          let sha256, chunks = hash_file_chunks ~yield ~chunk_size absolute in
           {
             path;
             size = Int64.of_int stat.Unix.st_size;
@@ -806,6 +813,9 @@ let build ~checkpoint ~source_dir ~chunk_size =
       manifest;
       manifest_hash;
     }
+
+let build ~checkpoint ~source_dir ~chunk_size =
+  build_paced ~yield:(fun _ -> Thread.yield ()) ~checkpoint ~source_dir ~chunk_size
 
 let find_chunk manifest ~path ~index ~sha256 =
   match List.find_opt (fun file -> file.path = path) manifest.files with

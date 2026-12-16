@@ -11,7 +11,7 @@ module G = K.Rule_graph
 module PL = K.Private_ledger
 module FB = K.Crypto.FheBalance
 module SA = K.Crypto.StealthAddress
-module PT = K.Crypto.PrivateTransferV4
+module PT = K.Crypto.StealthTransfer
 module M = K.Wallet_material
 module KC = K.Key_checks
 module P = Octra_node_runtime.Consensus_private_preverify
@@ -25,8 +25,10 @@ let need = A.require
 let stamp = Output_spend.stamp
 let root = Output_spend.root
 
+let sign tx key = K.Tx_signature.sign (Network A.chain) tx key
+
 let signed (w : Pay.wallet) height nonce tx =
-  T.sign_with_privkey {tx with T.nonce; timestamp = stamp height; signature = ""} w.signing
+  sign {tx with T.nonce; timestamp = stamp height; signature = ""} w.signing
 
 let note shared amount blind =
   let nonce = String.make 12 'n' and plain = Bytes.create 40 in
@@ -59,7 +61,7 @@ let transition wire tx =
   let row = List.find (fun (r : K.Preverify_receipt.t) -> r.tx_hash = T.hash tx) receipts in
   Option.get (Option.bind row.state (fun state -> state.transition_hash))
 
-let copy (w : Pay.wallet) (tx : T.t) = T.sign_with_privkey {tx with timestamp = tx.timestamp +. 1.; signature = ""} w.signing
+let copy (w : Pay.wallet) (tx : T.t) = sign {tx with timestamp = tx.timestamp +. 1.; signature = ""} w.signing
 
 let entry_phases case dir graph store keys height w (tx : T.t) wire =
   let raw = Option.get tx.encrypted_data in
@@ -182,7 +184,7 @@ let other_key key_path graph store (d : Pay.wallet) (tx : T.t) wire =
   let fields = Yojson.Safe.from_string (Option.get tx.encrypted_data) |> Yojson.Safe.Util.to_assoc in
   let data = `Assoc (List.map (fun (name, value) ->
     name, if name = "new_pubkey" then `String (Base64.encode_exn other) else value) fields) in
-  let changed = T.sign_with_privkey {tx with encrypted_data = Some (Yojson.Safe.to_string data); signature = ""} d.signing in
+  let changed = sign {tx with encrypted_data = Some (Yojson.Safe.to_string data); signature = ""} d.signing in
   let signing = K.Tx_signature.assigned (Some graph) ~chain_id:A.chain ~epoch:15L |> ok in
   let refused = "wallet public key profile differs" and expected = transition wire tx in
   let due = ok (K.Fee_state.due None changed) and least = ok (K.Fee_state.threshold None changed) in
@@ -208,21 +210,6 @@ let memo () =
   need "key memo lost a slot of another fact" (KC.count KC.Offered <= 2 * KC.room && KC.known shape && KC.known kind
     && KC.known (slot KC.Material "fourth" 0));
   print_endline "event = key_memo status = passed"
-
-let launch package =
-  if package = "" then failwith "line opening package missing";
-  let raw = In_channel.with_open_bin package In_channel.input_all in
-  let head = Yojson.Safe.(Util.to_string (Util.member "head" (from_string raw))) in
-  let rules = ok (Octra_node_runtime.Opening_release.stopped ~sha256:(Opening_chain.digest raw) ~head raw) in
-  let height = Int64.to_int (Table_cover.first rules) in
-  let active read = (read rules ~epoch:height |> Result.map_error G.fault_message |> ok) = G.Active in
-  let entry = active G.wallet_entry and registered = active G.program_inputs and keyed = active G.proof_key in
-  let math = active G.math and strict = active G.standard and cipher = active G.cipher_migration in
-  let fields = (PL.fields_at rules ~epoch:height |> Result.map_error G.fault_message |> ok) <> PL.First_field in
-  let reused = entry && registered && keyed && math && strict && cipher && fields in
-  Printf.printf "event = entry_terms height = %d wallet_entry = %b registered = %b keyed = %b math = %b strict = %b cipher = %b unique_fields = %b reused = %b\n%!"
-    height entry registered keyed math strict cipher fields reused;
-  need "launch terms differ from the registration terms" reused
 
 let kept_plan graph store (tx : T.t) =
   let _, _, _, _, fields, _ = B.terms graph 15 in
@@ -290,7 +277,7 @@ let check key_path dir opening certify =
       send a e ~height:14 ~nonce:2 ~opening:(cipher a) ~amount:7L ~left:3L 'd'; deposit c 14 2 'u']) in
     let cert = block "send" cert 14 sent in
     let mixed = B.pinned "mixed" (fun () -> T.consensus_order [
-      Pay.withdraw ~fee:5000 ~timestamp:(stamp 15) ~nonce:1 b ~opening:(cipher b) ~balance:599993L 5L 'f' 'g' 'h';
+      signed b 15 1 (Pay.withdraw ~fee:5000 ~timestamp:(stamp 15) ~nonce:1 b ~opening:(cipher b) ~balance:599993L 5L 'f' 'g' 'h');
       send c b ~height:15 ~nonce:3 ~opening:(cipher c) ~amount:7L ~left:3L 's';
       signed e 15 2 (Wallet_opening.claim e (Output_spend.row store 8));
       signed d 15 1 (First_wallet.entry d)]) in

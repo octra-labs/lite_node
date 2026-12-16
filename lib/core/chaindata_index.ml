@@ -39,7 +39,7 @@ type t = {
   mutable batch : batch option;
 }
 
-let map_size_default = 64 * 1024 * 1024 * 1024
+let map_size_default = 512 * 1024 * 1024 * 1024
 let addr_recent_limit = 128
 let copy s = Bytes.unsafe_to_string (Bytes.of_string s)
 
@@ -112,6 +112,9 @@ let open_meta resources readonly env =
     ~key:Lmdb.Conv.string ~value:Lmdb.Conv.string ~name:"meta" env
 
 let open_index ?(readonly = false) ?(reader_lock = false) path =
+  let _, major, minor, patch = Lmdb.version in
+  if (major, minor, patch) < (0, 9, 19) then
+    failwith "chaindata index requires LMDB 0.9.19 or later";
   let resources, env = open_env ~readonly ~reader_lock path in
   Store_scope.guard resources (fun () ->
   if not readonly then reap_readers env;
@@ -538,11 +541,11 @@ let get_txid_loc_raw t txid =
 let txid_span t txid =
   try
     let raw = copy (Lmdb.Map.get t.txid_loc txid) in
-    if String.length raw <> 16 then Error "transaction boundary row differs" else
+    if String.length raw <> 16 then Error "transaction span row differs" else
     let seg_id, offset, len = decode_txid_loc raw in
-    if encode_txid_loc ~seg_id ~offset ~len <> raw then Error "transaction boundary offset differs"
+    if encode_txid_loc ~seg_id ~offset ~len <> raw then Error "transaction span offset differs"
     else Ok (Some (seg_id, offset, len))
-  with Not_found -> Ok None | exn -> Error ("transaction boundary read failed: " ^ Printexc.to_string exn)
+  with Not_found -> Ok None | exn -> Error ("transaction span read failed: " ^ Printexc.to_string exn)
 
 let addr_txids_rev t addr ~limit ~offset =
   try
@@ -605,20 +608,8 @@ let addr_tx_count t addr =
 let addr_has_txid_raw t addr txid =
   try
     Lmdb.Cursor.go Lmdb.Ro t.addr_tx (fun c ->
-      ignore (Lmdb.Cursor.seek c addr);
-      let (k0, _) = Lmdb.Cursor.current c in
-      if k0 <> addr then false else
-      let found = ref false in
-      (try
-         let (_, v0) = Lmdb.Cursor.current c in
-         if v0 = txid then found := true;
-         while not !found do
-           let v = Lmdb.Cursor.next_dup c in
-           if v = txid then found := true
-         done
-       with Not_found -> ());
-      !found
-    )
+      Lmdb.Cursor.seek_dup c addr txid;
+      true)
   with Not_found -> false
 
 let get_epoch t epoch_id =

@@ -51,7 +51,7 @@ let user_agent value =
 
 let signed_root ~validator_pubkey h signed =
   `Assoc [
-    "version", `String "octra-signed-root-v1";
+    "version", `String "octra-signed-root";
     "chain_id", `String signed.Octra_consensus.C_light_root.chain_id;
     "validator_addr", `String signed.validator_addr;
     "validator_pubkey", `String validator_pubkey;
@@ -70,7 +70,7 @@ let account_witness ~inclusion (p : Octra_consensus.C_light_account.t) =
     | Some s -> `String s
   in
   `Assoc [
-    "proof_kind", `String "account_witness_v1";
+    "proof_kind", `String "account_witness";
     "inclusion", `Bool inclusion;
     "chain_id", `String p.chain_id;
     "address", `String p.address;
@@ -95,7 +95,7 @@ let account_irmin_proof ~addr:_ (p : Octra_core.Store_irmin.account_merkle_proof
 
 let account_proof ~root ~exists ~account ~irmin_proof =
   `Assoc [
-    "version", `String "octra-account-proof-v2";
+    "version", `String "octra-account-inclusion";
     "root", root;
     "exists", `Bool exists;
     "account", account;
@@ -142,7 +142,7 @@ let validator_set_proof proof =
         | None -> `Null
         | Some hash -> `String (raw_to_hex hash)
       in
-      "octra-validator-set-proof-v4", [
+      "octra-validator-weights", [
         "program_trust_hash", trust;
         "runtime_profile_hash", runtime;
         "weighted", `Bool proof.weighted;
@@ -157,15 +157,15 @@ let validator_set_proof proof =
         | None -> `Null
         | Some hash -> `String (raw_to_hex hash)
       in
-      "octra-validator-set-proof-v3", [
+      "octra-validator-runtime-profile", [
         "program_trust_hash", trust;
         "runtime_profile_hash", `String (raw_to_hex value);
       ]
     | None ->
       match proof.program_trust_hash with
-      | None -> "octra-validator-set-proof-v1", []
+      | None -> "octra-validator-members", []
       | Some value ->
-        "octra-validator-set-proof-v2",
+        "octra-validator-program-trust",
         ["program_trust_hash", `String (raw_to_hex value)]
   in
   `Assoc ([
@@ -346,7 +346,7 @@ let runtime_version ~source_commit ~binary_hash ~consensus_standard
     | Some value -> `String (raw_to_hex value)
   in
   `Assoc [
-    "schema", `String "octra-runtime-release-v1";
+    "schema", `String "octra-runtime-release";
     "schema_version", `Int 1;
     "node", `String "octra";
     "node_version", `String "3.0.0";
@@ -523,7 +523,7 @@ let pvac_already_registered ~addr =
   `Assoc [
     "address", `String addr;
     "status", `String "already_registered";
-    "registration", `String "canonical_key_switch";
+    "registration", `String "key_switch";
   ]
 
 let pvac_status ~payments ~addr (status : Pvac_registry.status) =
@@ -532,7 +532,7 @@ let pvac_status ~payments ~addr (status : Pvac_registry.status) =
     "has_pvac_pubkey", `Bool status.has_pvac_pubkey;
     "pubkey_size", opt_int status.pubkey_size;
     "deserializable", `Null;
-    "canonical_binding", `Bool status.key_linked;
+    "key_linked", `Bool status.key_linked;
     "pubkey_format", opt_string status.pubkey_format;
     "payment_rules", payments;
   ]
@@ -558,7 +558,7 @@ let pvac_migration_status ?entry ~bft_rules ~keyed ~addr ~cipher ~epoch ~math ~o
   in
   let can_owner_proof_migrate =
     match owner_migration_mode, status.cipher_class, status.key_class, record with
-    | Rule_graph.Active, Pvac_migration.V3, Pvac_migration.Historical,
+    | Rule_graph.Active, Pvac_migration.Proven_cipher, Pvac_migration.Historical,
       Some (Ok entry)
       when
         admitted && entry.Octra_core.Pvac_migration_check.decision.audit_class
@@ -570,7 +570,7 @@ let pvac_migration_status ?entry ~bft_rules ~keyed ~addr ~cipher ~epoch ~math ~o
   let can_cipher_proof_migrate =
     admitted && cipher_mode = Rule_graph.Active
     && proof_mode = Rule_graph.Active
-    && status.cipher_class = Pvac_migration.V3
+    && status.cipher_class = Pvac_migration.Proven_cipher
     && status.source_commitment && status.source_shape in
   let replay_json =
     match record with
@@ -592,7 +592,7 @@ let pvac_migration_status ?entry ~bft_rules ~keyed ~addr ~cipher ~epoch ~math ~o
           "total", `Int 0;
           "scanned", `Int 0;
           "complete", `Bool false;
-          "admission_status", `String state;
+          "record_status", `String state;
           "audit_class", `String "unavailable";
           "can_public_migrate", `Bool false;
           "public_net", `Null;
@@ -603,7 +603,7 @@ let pvac_migration_status ?entry ~bft_rules ~keyed ~addr ~cipher ~epoch ~math ~o
       | Ok entry ->
         let decision = entry.Octra_core.Pvac_migration_check.decision in
         `Assoc [
-          "admission_status", `String "ready";
+          "record_status", `String "ready";
           "total", `Int entry.total;
           "scanned", `Int entry.total;
           "complete", `Bool true;
@@ -631,7 +631,7 @@ let pvac_migration_status ?entry ~bft_rules ~keyed ~addr ~cipher ~epoch ~math ~o
     "proof_key", `Bool keyed;
     "cipher_format", `String (Pvac_migration.format_name status.cipher_class);
     "history_recovery", `Bool history;
-    "cipher_class", `String (Pvac_migration.cipher_class_to_string status.cipher_class);
+    "cipher_class", `String (Pvac_migration.format_name status.cipher_class);
     "key_class", `String (Pvac_migration.key_class_to_string status.key_class);
     "target_key_class", `String "current";
     "migration_route", `String (Pvac_migration.route_to_string status.route);
@@ -639,7 +639,7 @@ let pvac_migration_status ?entry ~bft_rules ~keyed ~addr ~cipher ~epoch ~math ~o
     "wallet_entry", (match entry with None -> `Null | Some (chain_id, domain) ->
       `Assoc ["chain_id", `String chain_id; "domain", `String domain]);
     "can_key_switch", `Bool (admitted && Pvac_migration.can_key_switch status);
-    "can_v3_migrate", `Bool (admitted && Pvac_migration.can_keyed_migrate status);
+    "can_keyed_migrate", `Bool (admitted && Pvac_migration.can_keyed_migrate status);
     "can_owner_proof_migrate", `Bool can_owner_proof_migrate;
     "historical_source_commitment", `Bool status.source_commitment;
     "can_cipher_proof_migrate", `Bool can_cipher_proof_migrate;
@@ -657,7 +657,7 @@ let pvac_migration_status ?entry ~bft_rules ~keyed ~addr ~cipher ~epoch ~math ~o
         (match owner_migration_mode with
          | Rule_graph.Active -> "active"
          | Rule_graph.Prior -> "prior");
-    "needs_legacy_public_replay", `Bool (Pvac_migration.needs_history_migration status);
+    "needs_history_replay", `Bool (Pvac_migration.needs_history_migration status);
     "reason", `String status.reason;
     "migration_record", `Assoc [
       "root", opt_string (Records.root records);
@@ -679,23 +679,7 @@ let pvac_migration_status ?entry ~bft_rules ~keyed ~addr ~cipher ~epoch ~math ~o
         | Some (Error Records.Not_found) -> "not_found"
         | Some (Error Records.Cipher_mismatch) -> "cipher_mismatch");
     ];
-    "entitlement_root",
-      (match Records.root records with
-       | None -> `Null
-       | Some value -> `String value);
-    "entitlement_activation_epoch",
-      (match Records.activation_epoch records with
-       | None -> `Null
-       | Some value -> `Int value);
-    "entitlement_snapshot_epoch",
-      (match Records.snapshot_epoch records with
-       | None -> `Null
-       | Some value -> `Int value);
-    "entitlement_state_root",
-      (match Records.state_root records with
-       | None -> `Null
-       | Some value -> `String value);
-    "legacy_public_replay", replay_json;
+    "history_replay", replay_json;
   ]
 
 let encrypted_cipher ~addr ~cipher =
@@ -903,7 +887,7 @@ let peer_score ~now (row : Octra_net.P2p_peer_guard.score_record) =
     "drop_reason", `String row.drop_reason;
     "invalid_frame_count", `Int row.invalid_frame_count;
     "bad_signature_count", `Int row.bad_signature_count;
-    "stale_root_count", `Int row.stale_root_count;
+    "wrong_height_count", `Int row.wrong_height_count;
   ]
 
 let peer_record_rejection (row : Octra_net.P2p_peer_diag.rejection) =

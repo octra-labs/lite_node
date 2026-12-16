@@ -31,17 +31,17 @@ static int circuit_sizes() {
     };
     std::vector<Case> cases;
     for (size_t layers = 2; layers <= 8; ++layers)
-        cases.push_back({"circle", Profile::MIMC_X5_V7, 2, layers, 64, false, Limit::Default,
+        cases.push_back({"circle", Profile::MIMC_X5, 2, layers, 64, false, Limit::Default,
             254529 + 1513 * (layers - 2), 507225 + 3017 * (layers - 2),
             layers < 8 ? size_t{262144} : size_t{524288}, true});
     for (const auto& row : std::vector<Case>{
-        {"x3_range", Profile::MIMC_X3_V6, 8, 16, 64, false, Limit::Default, 689310, 1373403, 1048576, true},
-        {"x3_history", Profile::MIMC_X3_V6, 8, 16, 0, true, Limit::KeySwitchRefresh, 693735, 1382252, 1048576, true},
-        {"x5_range", Profile::MIMC_X5_V7, 5, 16, 64, false, Limit::Default, 652559, 1300438, 1048576, true},
-        {"x5_switch", Profile::MIMC_X5_V7, 6, 15, 0, false, Limit::KeySwitchRefresh, 776598, 1547617, 1048576, true},
-        {"x5_switch_limit", Profile::MIMC_X5_V7, 6, 16, 0, false, Limit::KeySwitchRefresh, 778111, 1550634, 1048576, false},
-        {"x5_prepared", Profile::MIMC_X5_V7, 4, 14, 64, false, Limit::Default, 523917, 1044079, 524288, true},
-        {"x5_unprepared", Profile::MIMC_X5_V7, 4, 15, 64, false, Limit::Default, 525430, 1047096, 1048576, true}})
+        {"x3_range", Profile::MIMC_X3, 8, 16, 64, false, Limit::Default, 689310, 1373403, 1048576, true},
+        {"x3_history", Profile::MIMC_X3, 8, 16, 0, true, Limit::KeySwitchRefresh, 693735, 1382252, 1048576, true},
+        {"x5_range", Profile::MIMC_X5, 5, 16, 64, false, Limit::Default, 652559, 1300438, 1048576, true},
+        {"x5_switch", Profile::MIMC_X5, 6, 15, 0, false, Limit::KeySwitchRefresh, 776598, 1547617, 1048576, true},
+        {"x5_switch_limit", Profile::MIMC_X5, 6, 16, 0, false, Limit::KeySwitchRefresh, 778111, 1550634, 1048576, false},
+        {"x5_prepared", Profile::MIMC_X5, 4, 14, 64, false, Limit::Default, 523917, 1044079, 524288, true},
+        {"x5_unprepared", Profile::MIMC_X5, 4, 15, 64, false, Limit::Default, 525430, 1047096, 1048576, true}})
         cases.push_back(row);
     pvac::PubKey key;
     pvac::SecKey secret;
@@ -73,13 +73,13 @@ static int circuit_sizes() {
                 || amount.hi != 0 || amount.lo != 3)
             throw std::runtime_error("cipher shape differs");
         const bool shape = row.limit == Limit::KeySwitchRefresh
-            ? pvac::key_bound_key_switch_shape_ok(key, restored)
-            : pvac::key_bound_verify_shape_ok(key, restored);
+            ? pvac::key_linked_key_switch_shape_ok(key, restored)
+            : pvac::key_linked_verify_shape_ok(key, restored);
         if (!shape) throw std::runtime_error("native cipher shape rejected");
         auto builder = pvac::bp::R1CSProver::verification(pvac::ScalarRule::Wide);
         pvac::detail::AmountBinding value;
         value.range_bits = row.range_bits;
-        pvac::detail::build_key_bound_circuit(builder, key, nullptr, restored,
+        pvac::detail::build_key_linked_circuit(builder, key, nullptr, restored,
             pvac::compute_layer_coeffs(key, restored), pvac::base_layer_indices(restored),
             nullptr, nullptr, &value, row.aliases);
         pvac::bp::ConstraintSystem system;
@@ -127,9 +127,9 @@ static int emit_large(const char* path) {
     }
     const auto blind = pvac::bp::sc_from_u64(19);
     const auto point = pvac::pedersen_commit(pvac::bp::sc_from_u64(3), blind);
-    const auto proof = pvac::make_zero_proof_bound_range(key, secret, cipher, 3, blind,
+    const auto proof = pvac::make_zero_proof_amount_range(key, secret, cipher, 3, blind,
         pvac::ScalarRule::Wide, true);
-    if (!pvac::verify_zero_bound_range_checked(key, cipher, proof, point, true,
+    if (!pvac::verify_zero_amount_range_checked(key, cipher, proof, point, true,
         pvac::ScalarRule::Wide, true)) throw std::runtime_error("large proof refused");
     const auto write = [&](const auto& bytes) {
         if (bytes.size() > UINT32_MAX) throw std::runtime_error("proof field too large");
@@ -141,7 +141,7 @@ static int emit_large(const char* path) {
     };
     write(pvac_ser::serialize_pubkey(key));
     write(pvac_ser::serialize_cipher(cipher));
-    write(pvac_ser::serialize_bound_range_proof(proof));
+    write(pvac_ser::serialize_amount_range_proof(proof));
     write(point);
     write(pvac::commit_ct(key, cipher));
     if (std::fflush(output.get()) != 0 || fsync(file) != 0)
@@ -200,7 +200,7 @@ static int history_images(bool deep) {
     };
     auto cipher = encrypt(3);
     size_t bases = deep ? 8 : 2;
-    for (const auto tag : {pvac_ser::VERSION_V1, pvac_ser::VERSION_V2}) {
+    for (const auto tag : {pvac_ser::WIRE_BASE, pvac_ser::WIRE_COMMITTED}) {
         while (pvac::base_layer_indices(cipher).size() < bases)
             cipher = pvac::ct_add(key, cipher, encrypt(0));
         const auto amount = pvac::dec_value(key, secret, cipher);
@@ -214,7 +214,7 @@ static int history_images(bool deep) {
         for (const auto& layer : cipher.L) {
             pvac_ser::write_layer_public(out, layer);
             out.raw(layer.R_com.data(), layer.R_com.size());
-            if (tag == pvac_ser::VERSION_V2) {
+            if (tag == pvac_ser::WIRE_COMMITTED) {
                 out.u64(layer.PC.size());
                 for (const auto& point : layer.PC) out.raw(point.data(), point.size());
             }
@@ -238,7 +238,7 @@ int main(int argc, char** argv) {
     if (argc != 1) return 1;
     constexpr std::array<uint64_t, 6> values = {0, 1, 8, 9, 65536, 65537};
     size_t cases = 0;
-    for (uint8_t version = pvac_ser::VERSION_V1; version <= pvac_ser::VERSION_V5; ++version) {
+    for (uint8_t version = pvac_ser::WIRE_BASE; version <= pvac_ser::WIRE_PROFILED; ++version) {
         for (bool strict : {false, true}) {
             for (bool cap : {false, true}) {
                 for (uint64_t value : values) {
@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
                         cap);
                     const bool expected = (value > 0 || (!strict && !cap)) &&
                         (!cap || value <= 65536) &&
-                        (!strict || version < pvac_ser::VERSION_V4 || value <= 8);
+                        (!strict || version < pvac_ser::WIRE_PUBLIC || value <= 8);
                     if (ok != expected || reader.failed == ok ||
                         (ok && (slots != value || reader.remaining() != 0))) {
                         std::cerr << "event = cipher_slots status = fail\n";
@@ -265,7 +265,7 @@ int main(int argc, char** argv) {
             }
         }
     }
-    for (uint8_t version = pvac_ser::VERSION_V1; version <= pvac_ser::VERSION_V5; ++version) {
+    for (uint8_t version = pvac_ser::WIRE_BASE; version <= pvac_ser::WIRE_PROFILED; ++version) {
         for (bool strict : {false, true}) {
             for (bool cap : {false, true}) {
                 pvac_ser::Writer writer;
@@ -277,7 +277,7 @@ int main(int argc, char** argv) {
                     513,
                     strict,
                     cap);
-                const bool expected = version < pvac_ser::VERSION_V4 ||
+                const bool expected = version < pvac_ser::WIRE_PUBLIC ||
                     (!strict && !cap);
                 if (ok != expected || reader.failed == ok) {
                     std::cerr << "event = cipher_cells status = fail\n";
@@ -295,11 +295,11 @@ int main(int argc, char** argv) {
         const char* error;
     };
     const std::vector<ImageCase> images = {
-        {pvac_ser::VERSION_V3, {0, 1}, false, false, "pvac_ser: count exceeds remaining data"},
-        {pvac_ser::VERSION_V3, {0}, false, false, "pvac_ser: truncated"},
-        {pvac_ser::VERSION_V3, {0, 1}, true, true, "pvac_ser: cipher slots must be positive"},
-        {pvac_ser::VERSION_V3, {0, 1}, false, true, "pvac_ser: cipher slots must be positive"},
-        {pvac_ser::VERSION_V3, {0, 0, 0, 0}, false, false, "pvac_ser: cipher slots must be positive"},
+        {pvac_ser::WIRE_KEYED, {0, 1}, false, false, "pvac_ser: count exceeds remaining data"},
+        {pvac_ser::WIRE_KEYED, {0}, false, false, "pvac_ser: truncated"},
+        {pvac_ser::WIRE_KEYED, {0, 1}, true, true, "pvac_ser: cipher slots must be positive"},
+        {pvac_ser::WIRE_KEYED, {0, 1}, false, true, "pvac_ser: cipher slots must be positive"},
+        {pvac_ser::WIRE_KEYED, {0, 0, 0, 0}, false, false, "pvac_ser: cipher slots must be positive"},
     };
     for (const auto& image : images) {
         pvac_ser::Writer writer;
@@ -317,7 +317,7 @@ int main(int argc, char** argv) {
     }
     {
         pvac_ser::Writer writer;
-        writer.header_version(pvac_ser::TAG_CIPHER, pvac_ser::VERSION_V4);
+        writer.header_version(pvac_ser::TAG_CIPHER, pvac_ser::WIRE_PUBLIC);
         writer.u64(0);
         writer.u64(1);
         writer.u8(0);

@@ -30,6 +30,10 @@ type node_deps = {
   cached_body :
     Octra_consensus.C_types.epoch_header ->
     (string list * Octra_core.Transaction.request list * string list) option;
+  checked_body :
+    rules:Octra_core.Rule_graph.t option ->
+    Octra_consensus.C_types.epoch_header ->
+    (string list * Octra_core.Transaction.request list * string list) option;
   wait_bundle : Octra_consensus.C_types.epoch_header -> unit Lwt.t;
   header_has_empty_bundle : Octra_consensus.C_types.epoch_header -> bool;
   store_empty_bundle : Octra_consensus.C_types.epoch_header -> unit;

@@ -5,23 +5,27 @@ type t = {
   calls : Rule_graph.mode;
   private_work : int option;
   rate : Resource_lanes.call_rate;
+  enhanced_update : bool;
   budgets : (Resource_lanes.lane -> Resource_lanes.budget) option;
   receipts : Preverify_receipt.t list;
   artifacts : (string * Private_ledger.private_artifact) list;
   keys : (string * Private_ledger.key_switch_artifact) list;
 }
 
-let create ?(calls = Rule_graph.Prior) ?private_work ?(rate = Resource_lanes.Declared) ?budgets receipts = {
+let create ?(calls = Rule_graph.Prior) ?private_work ?(rate = Resource_lanes.Declared)
+    ?(enhanced_update = false) ?budgets receipts = {
   calls;
   private_work;
   rate;
+  enhanced_update;
   budgets;
   receipts;
   artifacts = [];
   keys = [];
 }
 
-let with_terms (calls, private_work, rate) gate = { gate with calls; private_work; rate }
+let with_terms (calls, private_work, rate, enhanced_update) gate =
+  { gate with calls; private_work; rate; enhanced_update }
 
 let with_artifacts artifacts gate = { gate with artifacts }
 
@@ -84,8 +88,8 @@ let check_receipt ?private_work ?(payment = fun _ -> false) tx r =
         Preverify_worker.input_hash tx,
         Preverify_worker.output_hash tx "ok"
       | Some state, None ->
-        Preverify_worker.bound_input_hash tx state,
-        Preverify_worker.bound_output_hash tx state "ok"
+        Preverify_worker.state_input_hash tx state,
+        Preverify_worker.state_output_hash tx state "ok"
       | None, Some circle ->
         Preverify_worker.circle_input_hash tx circle,
         Preverify_worker.circle_output_hash tx circle "ok"
@@ -162,7 +166,7 @@ let reserve gate used lane cost =
   let next = Resource_lanes.add (Option.value (List.assoc_opt lane used) ~default:Resource_lanes.zero) cost in
   let budget = match gate.budgets with
     | Some read -> read lane
-    | None -> Resource_lanes.block_budget gate.calls lane in
+    | None -> Resource_lanes.block_budget ~enhanced_update:gate.enhanced_update gate.calls lane in
   match Resource_lanes.over budget next with
   | Some e -> Error ("lane_budget:" ^ Resource_lanes.to_string lane ^ ":" ^ e)
   | None -> Ok (add_used used lane cost)
@@ -171,12 +175,14 @@ let check_budget gate used tx =
   let lane = Resource_lanes.of_op tx.Transaction.op_type in
   let cost = match gate.calls, gate.rate, lane with
     | Rule_graph.Active, _, Resource_lanes.Circle_compute | _, Resource_lanes.Signed _, Resource_lanes.Circle_compute ->
-      Resource_lanes.work ~rate:gate.rate tx
+      Resource_lanes.work ~rate:gate.rate ~enhanced_update:gate.enhanced_update tx
     | _ -> Resource_lanes.cost ?private_work:gate.private_work tx in
   reserve gate used lane cost
 
 let check_work gate used tx =
-  reserve gate used (Resource_lanes.of_op tx.Transaction.op_type) (Resource_lanes.work ?private_work:gate.private_work ~rate:gate.rate tx)
+  reserve gate used (Resource_lanes.of_op tx.Transaction.op_type)
+    (Resource_lanes.work ?private_work:gate.private_work ~rate:gate.rate
+       ~enhanced_update:gate.enhanced_update tx)
 
 let member_work gate used = function
   | Transaction.Exact tx -> check_work gate used tx
@@ -272,26 +278,27 @@ let check_inputs ~capture ~payment ledger gate txs =
     let inputs = if capture then List.filter (fun tx -> tx.Transaction.op_type <> Transaction.CircleCall) txs else txs in
     check_sources ~payment ledger gate inputs
 
-let receipts_of_strings raws =
+let receipts_of_strings ?hosts raws =
   let rec go acc = function
     | [] -> Ok (List.rev acc)
     | raw :: rest ->
-      match Preverify_receipt.of_string raw with
+      match Preverify_receipt.of_string ?hosts raw with
       | Ok receipt -> go (receipt :: acc) rest
       | Error e -> Error e in
   go [] raws
 
-let gate_of_strings ~required raws =
-  match receipts_of_strings raws with
+let gate_of_strings ?hosts ~required raws =
+  match receipts_of_strings ?hosts raws with
   | Error _ as error -> error
   | Ok [] when not required -> Ok None
   | Ok receipts -> Ok (Some (create receipts))
 
-let inspect_strings ?calls ?private_work ?rate ?budgets ?payment raws txs finish =
-  match receipts_of_strings raws with
+let inspect_strings ?hosts ?calls ?private_work ?rate ?enhanced_update ?budgets ?payment raws txs finish =
+  match receipts_of_strings ?hosts raws with
   | Error e -> Error ("receipt_parse:" ^ e)
   | Ok receipts ->
-    inspect ?payment (create ?calls ?private_work ?rate ?budgets receipts) txs (fun _ used -> finish used)
+    inspect ?payment (create ?calls ?private_work ?rate ?enhanced_update ?budgets receipts)
+      txs (fun _ used -> finish used)
 
-let check_strings ?calls ?private_work ?rate ?budgets raws txs =
-  inspect_strings ?calls ?private_work ?rate ?budgets raws txs (fun _ -> ())
+let check_strings ?hosts ?calls ?private_work ?rate ?enhanced_update ?budgets raws txs =
+  inspect_strings ?hosts ?calls ?private_work ?rate ?enhanced_update ?budgets raws txs (fun _ -> ())

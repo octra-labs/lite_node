@@ -68,7 +68,7 @@ let () =
   let fresh = Calc.session_eval () in
   need "new session accepted reference" (fresh (Calc.map_key Calc.key_ref commit) = Error Calc.Invalid);
   let native = P.deserialize_pubkey (Bytes.of_string raw) in
-  let legacy = P.serialize_pubkey_legacy_v2 native |> Bytes.to_string in
+  let legacy = P.serialize_pubkey_historical native |> Bytes.to_string in
   let historical = Calc.eval (Calc.Read_key (false, legacy)) in
   need "historical read refused" (Result.is_ok historical);
   need "historical session differs" (execute (Calc.Read_key (false, legacy)) = historical);

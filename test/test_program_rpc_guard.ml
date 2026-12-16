@@ -807,23 +807,29 @@ let test_view_profile () =
     if Result.is_ok (V.view_profile missing ~epoch:plan.activation_epoch) then
       fail "view profile ignored anchor")
 
-let test_view_release_keys () =
+let test_view_source () =
   let module V = Octra_vm in
-  let private_key = String.make 32 '\042' in
-  let key = match Mirage_crypto_ec.Ed25519.priv_of_octets private_key with
-    | Ok key -> key | Error _ -> fail "signing key refused" in
-  let public_key = Mirage_crypto_ec.Ed25519.(pub_to_octets (pub_of_priv key)) in
-  let trusted = [V.Program_attestation.{id = "read-key"; public_key}] in
-  let compiled = V.Oct_compile.compile_program
-    "program Signed { public view fn echo(): int { return 7 } public view fn identity(): bytes { return pedersen_identity() } }"
-    |> V.Oct_compile.attest_program ~key_id:"read-key" ~private_key in
-  let raw = match compiled.program_envelope with
-    | Some raw when compiled.error = None -> raw | _ -> fail "signed compile failed" in
+  let module P = V.Program_package in
+  let get = function Ok value -> value | Error why -> fail (P.error_message why) in
+  let main = "main.aml" in
+  let body = "program Reader { public view fn echo(): int { return 7 } public view fn identity(): bytes { return pedersen_identity() } }" in
+  let built = get (P.compile_with ~compiler:P.Protocol ~point_ops:true ~main ~sources:[{path = main; body}]) in
+  let package = get (P.admit_base64 ~point_ops:true (Base64.encode_exn built.package)) in
   with_store (fun store ->
-    let address = token_address '3' in
-    Lwt_main.run (Octra_core.Store_irmin.deploy_program store ~address
+    let owner = token_address '3' in
+    let journal = V.Program_journal.create () in
+    let ctx = V.Program_vm.{default_ctx with point_ops = true} in
+    let address, receipt = V.Program.deploy ~journal ~admitted:package.program ~ctx store owner
+      "CUSTOM" [||] package.envelope 0 in
+    if not receipt.success then fail "source view deployment failed";
+    V.Program_store.stage store journal;
+    let signed = V.Oct_compile.attest_program ~key_id:"read-key" ~private_key:(String.make 32 '\042') built.result in
+    let raw = match signed.program_envelope with
+      | Some raw when signed.error = None -> raw | _ -> fail "signed control unavailable" in
+    let binary = V.Program.addr_from_code raw owner 1 in
+    Lwt_main.run (Octra_core.Store_irmin.deploy_program store ~address:binary
       ~code_hash:Digestif.SHA256.(digest_string raw |> to_hex)
-      ~version:"1" ~owner:address ~ctype:"CUSTOM" ~check:"binary"
+      ~version:built.result.version ~owner ~ctype:"CUSTOM" ~check:"binary"
       ~bytecode_b64:(Base64.encode_exn raw));
     let ledger = Octra_core.Ledger.create store in
     let profile = V.Program_rpc.{epoch = 0; math = false; slots = false; archived_image = None; program_bytes = false; program_xcalls = false; wallet_keys = false; point_ops = true;
@@ -832,47 +838,47 @@ let test_view_release_keys () =
       proof_exec = Octra_core.Rule_graph.Prior;
       proof_key = Octra_core.Rule_graph.Prior;
       wasm_float = Octra_core.Rule_graph.Prior} in
-    let read trusted =
-      V.Program_rpc.call_params ~trusted ~profile:(fun ~epoch:_ -> Ok profile) ~store ~ledger
+    let read address =
+      V.Program_rpc.call_params ~trusted:[] ~profile:(fun ~epoch:_ -> Ok profile) ~store ~ledger
         ~get_fhe_pubkey:(fun _ -> None) ~storage_json:(fun _ -> `Assoc [])
         (`List [`String address; `String "echo"; `List []]) |> Lwt_main.run in
-    let nested trusted =
-      let ctx = V.Program_rpc.make_view_ctx ~trusted ~profile ~store ~ledger
+    let nested address =
+      let ctx = V.Program_rpc.make_view_ctx ~trusted:[] ~profile ~store ~ledger
         ~get_fhe_pubkey:(fun _ -> None) () in
       Lwt_main.run (Lwt_preemptive.detach
         (fun () -> ctx.call_contract address address "echo" [] {site = None; depth = 0; limit = None; memory = ctx.fhe_memory; bytes = None}) ()) in
     with_chaindata (fun chaindata ->
-      let abi ?(point_ops = true) trusted = Lwt_main.run
+      let abi ?(point_ops = true) ?(trusted = []) address = Lwt_main.run
         (V.Program_rpc.abi_params ~trusted ~profile:(fun ~epoch -> Ok {profile with epoch; point_ops}) ~store ~chaindata
           (`List [`String address])) in
-      begin match abi ~point_ops:false trusted with
+      begin match abi ~point_ops:false address with
       | Error error when error.Octra_core.Rpc.code = 112 -> ()
-      | _ -> fail "signed ABI ignored opcode profile"
+      | _ -> fail "source ABI ignored opcode profile"
       end;
       let wrong = [V.Program_attestation.{id = "read-key";
         public_key = String.make 32 'x'}] in
       List.iter (fun keys ->
-        match abi keys with
+        match abi ~trusted:keys binary with
         | Error error when error.Octra_core.Rpc.code = 112 -> ()
         | _ -> fail "signed ABI accepted wrong trust") [[]; wrong];
-      match abi trusted with
+      match abi address with
       | Ok (`Assoc fields) when
           List.assoc_opt "methods" fields =
             Some (`List [`Assoc ["name", `String "echo"; "view", `Bool true];
               `Assoc ["name", `String "identity"; "view", `Bool true]]) -> ()
-      | Error error -> fail ("signed ABI refused: " ^ error.Octra_core.Rpc.message)
-      | Ok _ -> fail "signed ABI methods differ");
-    if Result.is_ok (read []) || Result.is_ok (nested []) then
-      fail "unsigned trust admitted signed program";
-    begin match read trusted with
+      | Error error -> fail ("source ABI refused: " ^ error.Octra_core.Rpc.message)
+      | Ok _ -> fail "source ABI methods differ");
+    if Result.is_ok (read binary) || Result.is_ok (nested binary) then
+      fail "signed control admitted without trust";
+    begin match read address with
     | Ok (`Assoc fields) when List.assoc_opt "result" fields = Some (`String "7") -> ()
-    | Error error -> fail ("signed read refused: " ^ error.Octra_core.Rpc.message)
-    | Ok _ -> fail "signed read result differs"
+    | Error error -> fail ("source read refused: " ^ error.Octra_core.Rpc.message)
+    | Ok _ -> fail "source read result differs"
     end;
-    match nested trusted with
+    match nested address with
     | Ok value when value.V.Program_vm.return_value = V.Program_vm.VInt (Z.of_int 7) -> ()
-    | Error reason -> fail ("signed nested read refused: " ^ reason)
-    | Ok _ -> fail "signed nested result differs")
+    | Error reason -> fail ("source nested read refused: " ^ reason)
+    | Ok _ -> fail "source nested result differs")
 
 let test_view_cache_upgrade () =
   let module V = Octra_vm in
@@ -1090,7 +1096,7 @@ let () =
   test_view_overlap ();
   test_view_memory ();
   test_view_cache_upgrade ();
-  test_view_release_keys ();
+  test_view_source ();
   test_view_profile ();
   test_view_effort_limit ();
   test_compile_limit ();

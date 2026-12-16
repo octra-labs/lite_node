@@ -571,6 +571,142 @@ let late_handshake () =
       let* () = close client in
       close server)
 
+let submit_frame () =
+  let module Life = Octra_node_runtime.P2p_swarm_lifecycle in
+  let module Pool = Octra_core.Tx_staging in
+  let module P = Octra_node_runtime.P2p_tx_handler in
+  let module T = Octra_core.Transaction in
+  let module Sig = Octra_core.Tx_signature in
+  let module G = Octra_net.P2p_tx_gossip in
+  let module Conn = Octra_net.P2p_conn in
+  let open Lwt.Syntax in
+  let state = swarm 0 and hello, sign = identity 9111 in
+  let pk = Base64.encode_exn hello.pubkey in
+  let address = Octra_core.Crypto.Address.address_from_pubkey pk in
+  let scope = Sig.Scoped ("preauth-test", "local-test") in
+  let order = T.{from = address; to_ = address; nonce = 1; timestamp = 1.; amount = Z.zero;
+    ou = {max_fee = Z.of_int 1000; vm_budget = Z.of_int 50}; signature = ""; public_key = Some pk;
+    op_type = ProgramExec; encrypted_data = Some "read"; message = Some "[]"} in
+  let order = {order with T.signature = Sig.order_bytes scope order |> Result.get_ok |> sign |> Base64.encode_exn} in
+  let member = T.Budgeted order in
+  let hash = T.request_id member and json = T.request_bytes member in
+  let guard = Octra_net.P2p_tx_gossip_guard.create () in
+  let tx = Life.{guard; timed = (fun () -> false); signing = (fun () -> scope);
+    has_tx = (fun _ -> false); find_tx = (fun _ -> None); sender_pk = (fun _ -> None);
+    find_account = (fun _ -> None); add_tx = (fun _ -> failwith "priced order entered fixed queue");
+    now = (fun () -> 1.); max_drift = 300.} in
+  let deps = Life.{tx; observer = true; on_consensus = (fun _ _ -> Lwt.return_unit);
+    on_resource_compute = (fun _ _ -> ())} in
+  let source = ref true and checks = ref [] and stages = ref [] in
+  let pool voter = P.{find = (fun id -> if !source && id = hash then Some order else None);
+    stage = (fun value -> require (value = order) "signed order changed"; stages := voter :: !stages;
+      Lwt.return_error ("pre_verify_unavailable", "validator relay unavailable"))} in
+  let budget ~voter ~peer:_ ~now:_ ~hash:_ ~bytes:_ = checks := voter :: !checks; true in
+  pair (fun fd peer ->
+    let conn = Conn.create ~peer_class:Octra_net.P2p_frame_budget.Observer fd
+      ~peer_id:hello.node_id ~addr:"local" ~direction:Conn.Inbound in
+    require (Swarm.add_peer state ~generation:state.generation conn hello) "peer not registered";
+    let writer = Conn.write_loop conn in
+    let handle msg = Life.handle_frame ~relay:(budget, Some (pool true)) ~orders:(pool false)
+      deps state conn Frame.{msg_type = msg_tx_gossip; payload = G.encode msg} in
+    let fetch voter =
+      let* () = handle (Get [hash]) in
+      let+ frame = Frame.read_frame peer in
+      require (Pool.relay_body hash = Some (order.op_type, String.length json)
+        && Octra_node_runtime.Submit_relay.heavy_body hash =
+          (if G.is_light frame.payload then None else Some (String.length frame.payload)))
+        "priced reply queue differs from receiver";
+      require (List.hd !checks = voter && G.decode frame.payload = Tx {hash; tx_json = json})
+        "reply membership or bytes differ";
+      frame in
+    let held = ref None and attempts = ref 0 and announced = ref [] in
+    let receiver = {tx with Life.guard = Octra_net.P2p_tx_gossip_guard.create ()} in
+    let accept ~busy frame =
+      let orders = P.{find = (fun id -> if id = hash then !held else None);
+        stage = (fun item -> incr attempts; require (item = order) "receiver got different order";
+          if busy then Lwt.return_error ("pre_verify_busy", "queue busy")
+          else (held := Some item; Lwt.return_ok hash))} in
+      let transport = Life.{send_tx_gossip = (fun _ -> failwith "unexpected reply");
+        send_batch = (fun _ -> failwith "unexpected body request");
+        broadcast_tx_gossip = (fun raw -> announced := G.decode raw :: !announced);
+        report_bad_peer = failwith; close_peer = (fun () -> failwith "unexpected close")} in
+      Life.handle_frame_with_transport ~orders ~observer:false ~peer_id:"local-observer" ~tx:receiver ~transport
+        ~on_consensus:(fun () -> failwith "unexpected consensus") ~on_resource_compute:(fun () -> failwith "unexpected compute") frame in
+    let due () = List.mem hash (Pool.Notices.due ~now:1. ~limit:64) in
+    Lwt.finalize (fun () ->
+      Pool.clear ();
+      let staged = {order with T.ou = Pool.Reserved {limits = order.ou; held = order.ou.max_fee; parent = "paid"}} in
+      ignore (Result.get_ok (Pool.stage ~hash ~bytes:(String.length json) ~ou:order.ou.vm_budget
+        ~accept:(fun () -> Ok ()) ~lookup:(fun _ -> Some (Z.of_int 100_000,0)) staged));
+      Pool.Notices.offer hash;
+      require (due ()) "order not offered";
+      let* _ = fetch false in
+      let* () = handle (Inv [hash]) in
+      require (due ()) "unlisted peer retired order";
+      Swarm.set_validator_pubkeys state [hello.pubkey] |> Result.get_ok;
+      let* body = fetch true in
+      let* () = accept ~busy:true body in
+      require (!attempts = 1 && !held = None && !announced = [] && due ()) "socket write retired order";
+      let* body = fetch true in
+      let* () = accept ~busy:false body in
+      require (!attempts = 2 && !held = Some order && !announced = [Inv [hash]] && due ()) "receiver did not stage order";
+      let* () = handle (List.hd !announced) in
+      require (not (due ())) "voter inventory did not retire order";
+      source := false;
+      let* () = handle (Tx {hash; tx_json = json}) in
+      require (!stages = [true] && !checks = [true; true; false]) "voter order skipped observer intake";
+      Lwt.return_unit) (fun () -> Pool.clear (); let* () = Conn.close conn in let* () = writer in Swarm.stop state))
+
+let submit_peers () =
+  let module Conn = Octra_net.P2p_conn in
+  let module Relay = Octra_node_runtime.Submit_relay in
+  let module G = Octra_net.P2p_tx_gossip in
+  let open Lwt.Syntax in
+  let state = swarm 0 in
+  let hello, _ = identity 9110 in
+  let* () = pair (fun left _ -> pair (fun right _ ->
+    let s = swarm 0 and other, _ = identity 9112 in
+    let add fd (row : Handshake.hello) =
+      let c = Conn.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd
+        ~peer_id:row.node_id ~addr:"local" ~direction:Conn.Inbound in
+      require (Swarm.add_peer s ~generation:s.generation c row) "voter not registered"; c in
+    let a = add left hello and b = add right other in
+    Swarm.set_validator_pubkeys s [hello.pubkey;other.pubkey] |> Result.get_ok;
+    let send () = Swarm.announce_to_voters s [String.make 64 'b'] in
+    Lwt.finalize (fun () ->
+      let* sent = send () in
+      require (sent && List.length a.writes + List.length b.writes = 1) "inventory not sent to exactly one voter";
+      let+ sent = send () in
+      require (sent && List.length a.writes = 1 && List.length b.writes = 1) "inventory did not rotate")
+      (fun () -> Swarm.stop s))) in
+  let available () = Relay.following ~recovery:false ~quarantine:false ~head:(Some 10)
+    ~finalized:11 ~queued:None ~linked:(fun () -> Swarm.has_voter state) in
+  pair (fun fd peer ->
+    let conn = Conn.create ~peer_class:Octra_net.P2p_frame_budget.Observer
+      fd ~peer_id:hello.node_id ~addr:"local" ~direction:Conn.Inbound in
+    require (Swarm.add_peer state ~generation:state.generation conn hello) "test peer not added";
+    let hashes = [String.make 64 'a'] in
+    Lwt.finalize (fun () ->
+      require (not (available ())) "observer trusted peer before membership";
+      let* sent = Swarm.announce_to_voters state hashes in
+      require (not sent && conn.writes = []) "announcement without membership";
+      Swarm.set_validator_pubkeys state [state.config.pubkey_raw] |> Result.get_ok;
+      require (not (available ())) "observer treated unlisted peer as voter";
+      let* sent = Swarm.announce_to_voters state hashes in
+      require (not sent && conn.writes = []) "announcement to unlisted peer";
+      Swarm.set_validator_pubkeys state [hello.pubkey] |> Result.get_ok;
+      require (available ()) "observer ignored listed peer";
+      let* sent = Swarm.announce_to_voters state hashes in
+      require sent "announcement not accepted by voter link";
+      let writer = Conn.write_loop conn in
+      let* frame = Frame.read_frame peer in
+      require (frame.msg_type = Frame.msg_tx_gossip && G.decode frame.payload = Inv hashes)
+        "voter received another inventory";
+      let* () = Conn.close conn in
+      let* () = writer in
+      require (not (available ())) "closed voter link available";
+      Lwt.return_unit) (fun () -> Swarm.stop state))
+
 let old_peer () =
   let module Conn = Octra_net.P2p_conn in
   let open Lwt.Syntax in
@@ -789,6 +925,8 @@ let () =
   run_case "listen_busy" listen_busy;
   run_case "late_handshake" late_handshake;
   run_case "swarm_stop" swarm_stop;
+  run_case "submit_peers" submit_peers;
+  run_case "submit_frame" submit_frame;
   run_case "old_peer" (fun () ->
     let open Lwt.Syntax in
     let* result = old_peer () in
@@ -796,4 +934,4 @@ let () =
     Lwt.return_unit);
   run_case "bootstrap_stop" bootstrap_stop;
   run_case "dial_stop" dial_stop;
-  Printf.printf "p2p_preauth = pass cases = 31\n%!"
+  Printf.printf "p2p_preauth = pass cases = 33\n%!"

@@ -19,6 +19,11 @@ type op_type =
   | StealthOp | ClaimOp | RecryptOp | KeySwitch
   | Op01Burn
   | ComputeFund | ComputeReturn | ComputeSettle
+  | ProgramUpgrade
+  | ProgramOwner | CircleOwner
+  | Burn
+
+let compiles_program = function ProgramDeploy | ProgramUpgrade -> true | _ -> false
 
 let all_ops = [
   Standard; EncryptOp; DecryptOp; PrivateOp;
@@ -35,13 +40,16 @@ let all_ops = [
   ValidatorBond; ValidatorExit; ValidatorWithdraw; ValidatorEvidence;
   StealthOp; ClaimOp; RecryptOp; KeySwitch;
   Op01Burn;
-  ComputeFund; ComputeReturn; ComputeSettle]
+  ComputeFund; ComputeReturn; ComputeSettle; ProgramUpgrade; ProgramOwner; CircleOwner; Burn]
 
 let op_type_to_string = function
   | Standard -> "standard" | EncryptOp -> "encrypt"
   | DecryptOp -> "decrypt" | PrivateOp -> "private"
   | LegacyDeploy -> "deploy" | LegacyCall -> "call"
   | ProgramDeploy -> "program_deploy"
+  | ProgramUpgrade -> "program_upgrade"
+  | ProgramOwner -> "program_owner"
+  | CircleOwner -> "circle_owner"
   | ProgramExec -> "program_exec"
   | MultiExec -> "multi_exec"
   | LegacyUpgrade -> "upgrade"
@@ -76,6 +84,7 @@ let op_type_to_string = function
   | RecryptOp -> "recrypt"
   | KeySwitch -> "key_switch"
   | Op01Burn -> "op01_burn"
+  | Burn -> "burn"
   | ComputeFund -> "compute_fund"
   | ComputeReturn -> "compute_return"
   | ComputeSettle -> "compute_settle"
@@ -230,6 +239,9 @@ let op_type_of_string = function
   | "encrypt" -> Ok EncryptOp | "decrypt" -> Ok DecryptOp
   | "private" -> Ok PrivateOp | "deploy" -> Ok LegacyDeploy
   | "program_deploy" -> Ok ProgramDeploy
+  | "program_upgrade" -> Ok ProgramUpgrade
+  | "program_owner" -> Ok ProgramOwner
+  | "circle_owner" -> Ok CircleOwner
   | "call" -> Ok LegacyCall
   | "program_exec" -> Ok ProgramExec
   | "multi_exec" -> Ok MultiExec
@@ -265,6 +277,7 @@ let op_type_of_string = function
   | "recrypt" -> Ok RecryptOp
   | "key_switch" -> Ok KeySwitch
   | "op01_burn" -> Ok Op01Burn
+  | "burn" -> Ok Burn
   | "compute_fund" -> Ok ComputeFund
   | "compute_return" -> Ok ComputeReturn
   | "compute_settle" -> Ok ComputeSettle
@@ -429,7 +442,7 @@ let circle_asset_max_encrypted_data_len =
 
 let circle_asset_message_len = 8_192
 
-let circle_asset_decoded_size_upper_bound wire_len =
+let circle_asset_decoded_size_max wire_len =
   ((wire_len + 3) / 4) * 3
 
 let circle_asset_fee_bucket raw_size =
@@ -443,7 +456,7 @@ let circle_asset_fee_bucket raw_size =
   else 640_000
 
 let circle_asset_min_ou_from_wire_len wire_len =
-  Z.of_int (circle_asset_fee_bucket (circle_asset_decoded_size_upper_bound wire_len))
+  Z.of_int (circle_asset_fee_bucket (circle_asset_decoded_size_max wire_len))
 
 let circle_asset_min_ou = function
   | None -> Z.of_int 5_000
@@ -478,7 +491,7 @@ let ou_cost tx = match tx.op_type with
   | ClaimOp -> Z.of_int 3_000
   | RecryptOp -> Z.of_int 5_000
   | LegacyDeploy -> Z.of_int 200_000
-  | ProgramDeploy ->
+  | ProgramDeploy | ProgramUpgrade ->
     let encoded_size =
       match tx.encrypted_data with
       | Some value -> String.length value
@@ -510,7 +523,7 @@ let ou_cost tx = match tx.op_type with
   | CircleAssetPut -> circle_asset_min_ou tx.encrypted_data
   | CircleAssetPutEncrypted -> circle_asset_min_ou tx.encrypted_data
   | CircleSealedSlotPut -> circle_asset_min_ou tx.encrypted_data
-  | CircleSlotPolicyPut -> Z.of_int 1_000
+  | ProgramOwner | CircleOwner | CircleSlotPolicyPut -> Z.of_int 1_000
   | CircleStateDescriptorPut -> Z.of_int 1_000
   | CircleBalanceCellPut -> circle_asset_min_ou tx.encrypted_data
   | CircleRegisterCellPut -> circle_asset_min_ou tx.encrypted_data
@@ -530,7 +543,7 @@ let ou_cost tx = match tx.op_type with
   | ValidatorBond | ValidatorExit | ValidatorWithdraw -> Z.of_int 1_000
   | ValidatorEvidence -> Z.of_int 5_000
   | KeySwitch -> Z.of_int 3_000
-  | Standard -> Z.of_int 1_000
+  | Standard | Burn -> Z.of_int 1_000
   | Op01Burn -> Z.of_int 1_000
   | ComputeFund -> Z.of_int 10_000
   | ComputeReturn -> Z.of_int 1_000

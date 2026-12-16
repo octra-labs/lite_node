@@ -84,6 +84,8 @@ let retry graph store parent head prices owner tx state raw =
     need "retried Circle paid twice" (after.nonce = before.nonce + 1
       && Z.equal (Z.sub before.balance after.balance) tx.ou))
 
+let reference = 100_000
+
 let costs graph store parent head owner call expected =
   let book = K.Fee_opening.read graph |> A.ok |> Option.get in
   let prices = run (K.Fee_state.block store book ~parent:head) |> A.ok in
@@ -92,12 +94,12 @@ let costs graph store parent head owner call expected =
   let compare = compare_modes graph store parent head prices owner in
   let wrong = {head with H.state_root = String.make 64 'f'; epoch_index_root = None; ledger_state_root = None} in
   First_wallet.with_head wrong (fun () ->
-    match G.circle_capture graph store parent head owner (call Guest.pair_id 20_000) with
+    match G.circle_capture graph store parent head owner (call Guest.pair_id reference) with
     | exception N.Consensus_vm_transition.Policy_unavailable "Circle check price parent differs" -> ()
     | _ -> failwith "Circle captured with a different price parent");
-  let (kind, paid), debit, work, raw, reference = compare (call Guest.pair_id 20_000) in
-  need ("two-check reference = " ^ kind) (kind = "confirmed" && paid = 20_000
-    && debit = paid && work > 1_000_000 && count raw = 2 && reference.transcript = expected);
+  let (kind, paid), debit, work, raw, state = compare (call Guest.pair_id reference) in
+  need ("two-check reference = " ^ kind) (kind = "confirmed" && paid = reference
+    && debit = paid && work > 1_000_000 && count raw = 2 && state.transcript = expected);
   let offer = (work + 999) / 1000 + 2 * price in
   let exact = call Guest.pair_id offer and short = call Guest.pair_id (offer - 1) in
   let (kind, paid), debit, used, raw, state = compare exact in
@@ -111,12 +113,15 @@ let costs graph store parent head owner call expected =
   need ("one raw below = " ^ kind) (String.starts_with ~prefix:"circle_call_failed:" kind
     && paid = offer - 1 && debit = paid && field "success" raw = `Bool false
     && count raw = started && state.transcript = prefix);
-  let (kind, paid), debit, _, raw, state = compare (call Guest.single_id (price - 1)) in
+  let (kind, _), _, single, raw, _ = compare (call Guest.single_id reference) in
+  need ("one-check reference = " ^ kind) (kind = "confirmed" && count raw = 1);
+  let unpaid = (single + 999) / 1000 in
+  let (kind, paid), debit, _, raw, state = compare (call Guest.single_id unpaid) in
   need ("unpaid first check = " ^ kind)
-    (kind = "circle_call_failed:" ^ Octra_vm.Check_meter.reason && paid = price - 1
+    (kind = "circle_call_failed:" ^ Octra_vm.Check_meter.reason && paid = unpaid
       && debit = paid && count raw = 0 && state.transcript = [] && field "success" raw = `Bool false);
-  Printf.printf "event = circle_price work = %d price = %d exact = %d short = %d short_checks = %d\n%!"
-    work price offer (offer - 1) started;
+  Printf.printf "event = circle_price work = %d single = %d price = %d exact = %d short = %d short_checks = %d unpaid = %d\n%!"
+    work single price offer (offer - 1) started unpaid;
   exact
 
 let committed ~window dir graph store members certify parent head owner exact =

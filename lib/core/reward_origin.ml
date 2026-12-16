@@ -72,8 +72,9 @@ let check_outputs ?epoch find rules =
   let+ actual = find output_key in
   if actual = expected then Ok () else Error "output origin differs from rule assignment"
 
-let funding_tree ~origin old funded =
+let funding_tree ?rules ~origin old funded =
   let module Tree = S.Store.Tree in
+  let* old = Opening_state_names.prepare rules old in
   let fill tree name =
     let path = ["meta"; name] in
     let* prior = Tree.find_tree old path in
@@ -145,6 +146,7 @@ let funding_inputs rules tree ~head ~registry ~amounts =
           P.require ("opening metadata differs: " ^ name)
             (Option.is_some bytes && (if name = Validator_registry.meta_key then offer = None else offer = bytes));
           Lwt.return tree in
+      let* tree = Opening_state_names.prepare (Some rules) tree in
       let+ funded = Lwt_list.fold_left_s fill tree ([
         "current_epoch", Some (string_of_int (parent.epoch_id + 1)); Validator_registry.meta_key, registry] @ funds) in
       Ok funded)
@@ -180,7 +182,7 @@ let install ?rules ?public_keys store ~source ~chain_id ~head ~record ~expected 
     let origin = Opening_funds.assigned rules in
     let* _ = Opening_funds.funding old.tree ~amounts_hash input in
     let funded = S.save_batch store |> P.unwrap in
-    let* projection = funding_tree ~origin old.tree funded.tree in
+    let* projection = funding_tree ?rules ~origin old.tree funded.tree in
     P.require "reward funding changes prior state" (tree_root projection = funded_root);
     let source = Reward_profile.decode ~chain_id profile |> P.unwrap in
     let clock = source.context.clock in
@@ -211,8 +213,8 @@ let install ?rules ?public_keys store ~source ~chain_id ~head ~record ~expected 
     let* () = Store_inventory.accounts funded.tree (fun id item ->
       (match Option.map Pvac_migration.classify_cipher item.encrypted_balance with
       | None | Some Empty -> ()
-      | Some (Legacy_hfhe | Proven_cipher) -> has_cipher := true
-      | Some (Malformed _ | Foreign) -> failwith "opening account cipher unreadable");
+      | Some (Legacy_hfhe | Proven_cipher | Malformed _) -> has_cipher := true
+      | Some Foreign -> failwith "opening account cipher unreadable");
       rows := (id, item) :: !rows) in
     let ledger = Ledger.of_accounts ?rules store !rows in
     let surplus = Option.fold ~none:Z.zero ~some:(fun a -> a.Ledger_types.balance)
@@ -280,7 +282,7 @@ let stage ~rules store ~funded ~chain_id ~head ~record ~profile ~amounts =
     match source with
     | Error why -> Lwt.return_error why
     | Ok source ->
-      let* tree = funding_tree ~origin:(Opening_funds.assigned (Some rules)) saved.tree source.tree in
+      let* tree = funding_tree ~rules ~origin:(Opening_funds.assigned (Some rules)) saved.tree source.tree in
       if tree_root tree <> source.state_root then Lwt.return_error "reward funding changes prior state" else
       let restore () = P.unwrap (S.restore_batch store saved) in
       Lwt.try_bind (fun () ->
@@ -296,6 +298,8 @@ let unopened_money ?rules ~ready find ~epoch (source : Reward_profile.t) =
   let money = R.decode ?origin source.policy raw |> P.unwrap in
   let* () = expect find Opening_funds.origin origin in
   let* () = check_unopened ~ready find money in
+  let* retired = find "supply_retired" in
+  P.require "reward opening retired supply differs" (R.matches_retired money retired);
   let* () = expect find "total_supply" (Option.map Z.to_string (R.total money)) in
   let* () = expect find "emission_remaining" (Some (Z.to_string money.remaining)) in
   let+ () = expect find "reward_epoch" (Some (string_of_int epoch)) in money

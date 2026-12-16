@@ -20,7 +20,7 @@ namespace pvac {
 struct ZeroProof {
     bp::R1CSProof proof;
 
-    bool is_bound = false;
+    bool has_amount = false;
 };
 
 namespace detail {
@@ -133,7 +133,7 @@ inline bool amount_terms_present(
     return true;
 }
 
-inline void append_key_bound_transcript_context(
+inline void append_key_linked_transcript_context(
     bp::Transcript& transcript,
     const PubKey& pk,
     const Cipher& ct,
@@ -147,7 +147,7 @@ inline void append_key_bound_transcript_context(
         reinterpret_cast<const uint8_t*>(proof_version),
         std::strlen(proof_version));
     transcript.append_message("proof_kind", reinterpret_cast<const uint8_t*>(proof_kind), std::strlen(proof_kind));
-    if (pk.circuit_prf_profile == CircuitPrfProfile::MIMC_X5_V7)
+    if (pk.circuit_prf_profile == CircuitPrfProfile::MIMC_X5)
         transcript.append_u64("circuit_prf_profile", static_cast<uint64_t>(pk.circuit_prf_profile));
     transcript.append_point("registered_key_commitment", pk.circuit_prf_key_commit);
     if (keyed) {
@@ -213,9 +213,9 @@ inline CircuitWiring build_circuit(
 
             bp::Variable v_signed = prover.commit(signed_val, rho_j);
 
-            auto bound = bp::bind_pc_value(prover, v_signed, rinv_fp);
+            auto rinv_bind = bp::bind_pc_value(prover, v_signed, rinv_fp);
 
-            w.layer_vars[lid][j] = {bound.x_var, bound.x_val, bound.limbs};
+            w.layer_vars[lid][j] = {rinv_bind.x_var, rinv_bind.x_val, rinv_bind.limbs};
         }
     }
 
@@ -290,7 +290,7 @@ inline CircuitWiring build_circuit(
     return w;
 }
 
-inline KeyBoundCircuitWiring build_key_bound_circuit(
+inline KeyBoundCircuitWiring build_key_linked_circuit(
     bp::R1CSProver& prover,
     const PubKey& pk,
     const SecKey* sk_ptr,
@@ -308,7 +308,7 @@ inline KeyBoundCircuitWiring build_key_bound_circuit(
     size_t nB = bases.size();
     const bool reject_aliases =
         force_alias_rejection ||
-        pk.circuit_prf_profile == CircuitPrfProfile::MIMC_X5_V7;
+        pk.circuit_prf_profile == CircuitPrfProfile::MIMC_X5;
 
     if (A.size() != nL)
         throw std::runtime_error("pvac: coefficient/layer size mismatch");
@@ -339,7 +339,7 @@ inline KeyBoundCircuitWiring build_key_bound_circuit(
         ? sc_reduce256(circuit_prf_blind_for_profile(*sk_ptr, pk.circuit_prf_profile).data())
         : sc_zero();
     bp::Variable key_signed_var = prover.commit(key_signed, key_blind);
-    auto key_bound = bp::bind_pc_value(prover, key_signed_var, key_fp, reject_aliases);
+    auto key_bind = bp::bind_pc_value(prover, key_signed_var, key_fp, reject_aliases);
 
     auto constrain_add_key_const = [&](
         const bp::LinearCombination& state_lc,
@@ -369,7 +369,7 @@ inline KeyBoundCircuitWiring build_key_bound_circuit(
             out_var = allocated;
         }
 
-        Scalar total = sc_sub(sc_add(sc_add(state_val, key_bound.x_val), c_sc), out_val);
+        Scalar total = sc_sub(sc_add(sc_add(state_val, key_bind.x_val), c_sc), out_val);
         Scalar p_sc = bp::sc_mersenne_p();
         Scalar q_val = prover.ops.mul(total, bp::sc_mersenne_p_inv(prover.ops));
         auto [q_var, q_r, q_out] = prover.allocate(q_val, bp::sc_from_u64(1));
@@ -379,7 +379,7 @@ inline KeyBoundCircuitWiring build_key_bound_circuit(
         );
 
         bp::LinearCombination add_lc = state_lc;
-        add_lc += bp::LinearCombination(key_bound.x_var);
+        add_lc += bp::LinearCombination(key_bind.x_var);
         add_lc += bp::LinearCombination(bp::Variable::one(), c_sc);
         add_lc -= bp::LinearCombination(out_var);
         add_lc -= bp::LinearCombination(qp_out);
@@ -411,8 +411,8 @@ inline KeyBoundCircuitWiring build_key_bound_circuit(
             bp::Variable r_signed = prover.commit(r_signed_val, alpha_j);
             bp::Variable rinv_signed = prover.commit(rinv_signed_val, rho_j);
 
-            auto r_bound = bp::bind_pc_value(prover, r_signed, r_fp, reject_aliases);
-            auto rinv_bound = bp::bind_pc_value(prover, rinv_signed, rinv_fp, reject_aliases);
+            auto r_bind = bp::bind_pc_value(prover, r_signed, r_fp, reject_aliases);
+            auto rinv_bind = bp::bind_pc_value(prover, rinv_signed, rinv_fp, reject_aliases);
 
             Fp state_fp = circuit_prf_challenge(pk, ct.L[lid].seed, j);
             Scalar state_val = Scalar{{state_fp.lo, state_fp.hi, 0, 0}};
@@ -425,7 +425,7 @@ inline KeyBoundCircuitWiring build_key_bound_circuit(
                     state_lc, state_val, state_fp, c_fp,
                     nullptr, nullptr, nullptr
                 );
-                auto t_power = pk.circuit_prf_profile == CircuitPrfProfile::MIMC_X3_V6
+                auto t_power = pk.circuit_prf_profile == CircuitPrfProfile::MIMC_X3
                     ? bp::fp_cube_gadget(prover, t_var, t_val, reject_aliases)
                     : bp::fp_fifth_gadget(prover, t_var, t_val, reject_aliases);
                 state_fp = circuit_prf_power(pk.circuit_prf_profile, t_fp);
@@ -436,22 +436,22 @@ inline KeyBoundCircuitWiring build_key_bound_circuit(
             Fp one_fp = fp_from_u64(1);
             constrain_add_key_const(
                 state_lc, state_val, state_fp, one_fp,
-                &r_bound.x_var, &r_bound.x_val, &r_fp
+                &r_bind.x_var, &r_bind.x_val, &r_fp
             );
 
-            auto inv_prod = bp::fp_mul_gadget(prover, r_bound.x_var, r_bound.x_val,
-                                                      rinv_bound.x_var, rinv_bound.x_val,
+            auto inv_prod = bp::fp_mul_gadget(prover, r_bind.x_var, r_bind.x_val,
+                                                      rinv_bind.x_var, rinv_bind.x_val,
                                                       reject_aliases);
             bp::LinearCombination inv_lc(inv_prod.var);
             inv_lc -= bp::LinearCombination(bp::Variable::one());
             prover.constrain(inv_lc);
 
             w.layer_vars[lid][j] = {
-                r_bound.x_var,
-                r_bound.x_val,
-                rinv_bound.x_var,
-                rinv_bound.x_val,
-                rinv_bound.limbs
+                r_bind.x_var,
+                r_bind.x_val,
+                rinv_bind.x_var,
+                rinv_bind.x_val,
+                rinv_bind.limbs
             };
         }
     }
@@ -543,23 +543,23 @@ inline KeyBoundCircuitWiring build_key_bound_circuit(
 
 }
 
-inline size_t key_bound_base_layer_limit(CircuitPrfProfile profile) {
-    if (profile == CircuitPrfProfile::MIMC_X3_V6)
+inline size_t key_linked_base_layer_limit(CircuitPrfProfile profile) {
+    if (profile == CircuitPrfProfile::MIMC_X3)
         return 8;
-    if (profile == CircuitPrfProfile::MIMC_X5_V7)
+    if (profile == CircuitPrfProfile::MIMC_X5)
         return 5;
     return 0;
 }
 
-inline size_t key_bound_key_switch_base_layer_limit(CircuitPrfProfile profile) {
-    if (profile == CircuitPrfProfile::MIMC_X3_V6)
+inline size_t key_linked_key_switch_base_layer_limit(CircuitPrfProfile profile) {
+    if (profile == CircuitPrfProfile::MIMC_X3)
         return 8;
-    if (profile == CircuitPrfProfile::MIMC_X5_V7)
+    if (profile == CircuitPrfProfile::MIMC_X5)
         return 6;
     return 0;
 }
 
-inline bool key_bound_verify_shape_ok_with_limit(
+inline bool key_linked_verify_shape_ok_with_limit(
     const Cipher& ct,
     size_t base_layer_limit
 ) {
@@ -575,22 +575,22 @@ inline bool key_bound_verify_shape_ok_with_limit(
     return base_layers > 0 && base_layers <= base_layer_limit;
 }
 
-inline bool key_bound_verify_shape_ok_with_limit(const PubKey&, const Cipher& ct, size_t limit) {
-    return key_bound_verify_shape_ok_with_limit(ct, limit);
+inline bool key_linked_verify_shape_ok_with_limit(const PubKey&, const Cipher& ct, size_t limit) {
+    return key_linked_verify_shape_ok_with_limit(ct, limit);
 }
 
-inline bool key_bound_verify_shape_ok(const PubKey& pk, const Cipher& ct) {
-    return key_bound_verify_shape_ok_with_limit(
+inline bool key_linked_verify_shape_ok(const PubKey& pk, const Cipher& ct) {
+    return key_linked_verify_shape_ok_with_limit(
         pk,
         ct,
-        key_bound_base_layer_limit(pk.circuit_prf_profile));
+        key_linked_base_layer_limit(pk.circuit_prf_profile));
 }
 
-inline bool key_bound_key_switch_shape_ok(const PubKey& pk, const Cipher& ct) {
-    return key_bound_verify_shape_ok_with_limit(
+inline bool key_linked_key_switch_shape_ok(const PubKey& pk, const Cipher& ct) {
+    return key_linked_verify_shape_ok_with_limit(
         pk,
         ct,
-        key_bound_key_switch_base_layer_limit(pk.circuit_prf_profile));
+        key_linked_key_switch_base_layer_limit(pk.circuit_prf_profile));
 }
 
 inline ZeroProof make_zero_proof(
@@ -598,7 +598,7 @@ inline ZeroProof make_zero_proof(
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    if (!key_bound_verify_shape_ok(pk, ct))
+    if (!key_linked_verify_shape_ok(pk, ct))
         throw std::runtime_error("pvac: key-bound proof shape rejected");
     size_t nL = ct.L.size();
     size_t S = ct.slots;
@@ -620,17 +620,17 @@ inline ZeroProof make_zero_proof(
     size_t nB = bases.size();
 
     bp::R1CSProver prover(rule);
-    auto wiring = detail::build_key_bound_circuit(prover, pk, &sk, ct, A, bases, &cache, &rinv);
+    auto wiring = detail::build_key_linked_circuit(prover, pk, &sk, ct, A, bases, &cache, &rinv);
 
     bp::Transcript transcript("pvac.verify_zero.key_bound", rule);
     transcript.append_u64("nL", nL);
     transcript.append_u64("S", S);
     transcript.append_u64("nB", nB);
-    detail::append_key_bound_transcript_context(transcript, pk, ct, "zero", nullptr, keyed);
+    detail::append_key_linked_transcript_context(transcript, pk, ct, "zero", nullptr, keyed);
 
     ZeroProof result;
     result.proof = prover.prove(transcript);
-    result.is_bound = false;
+    result.has_amount = false;
     return result;
 }
 
@@ -641,7 +641,7 @@ inline bool verify_zero(
     bool keyed = false
 ) {
     if (!is_cipher_compatible_with_pubkey(pk, ct)) return false;
-    if (!key_bound_verify_shape_ok(pk, ct)) return false;
+    if (!key_linked_verify_shape_ok(pk, ct)) return false;
     if (pk.circuit_prf_key_commit == std::array<uint8_t, 32>{}) return false;
     size_t nL = ct.L.size();
     size_t S = ct.slots;
@@ -667,7 +667,7 @@ inline bool verify_zero(
 
     auto A = compute_layer_coeffs(pk, ct);
     auto dummy = bp::R1CSProver::verification(rule);
-    detail::build_key_bound_circuit(dummy, pk, nullptr, ct, A, bases, nullptr, nullptr);
+    detail::build_key_linked_circuit(dummy, pk, nullptr, ct, A, bases, nullptr, nullptr);
 
     bp::ConstraintSystem cs;
     cs.num_gates = dummy.num_gates();
@@ -678,12 +678,12 @@ inline bool verify_zero(
     transcript.append_u64("nL", nL);
     transcript.append_u64("S", S);
     transcript.append_u64("nB", nB);
-    detail::append_key_bound_transcript_context(transcript, pk, ct, "zero", nullptr, keyed);
+    detail::append_key_linked_transcript_context(transcript, pk, ct, "zero", nullptr, keyed);
 
     return bp::r1cs_verify(transcript, cs, proof.proof);
 }
 
-inline ZeroProof make_zero_proof_bound_checked(
+inline ZeroProof make_zero_proof_amount_checked(
     const PubKey& pk, const SecKey& sk, const Cipher& ct,
     uint64_t amount, const Scalar& amount_blinding,
     size_t base_layer_limit, bp::R1CSLimitProfile limit_profile,
@@ -693,7 +693,7 @@ inline ZeroProof make_zero_proof_bound_checked(
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    if (!key_bound_verify_shape_ok_with_limit(pk, ct, base_layer_limit))
+    if (!key_linked_verify_shape_ok_with_limit(pk, ct, base_layer_limit))
         throw std::runtime_error("pvac: key-bound proof shape rejected");
     size_t nL = ct.L.size();
     size_t S = ct.slots;
@@ -721,7 +721,7 @@ inline ZeroProof make_zero_proof_bound_checked(
     bind.blinding = amount_blinding;
 
     bp::R1CSProver prover(rule);
-    auto wiring = detail::build_key_bound_circuit(
+    auto wiring = detail::build_key_linked_circuit(
         prover,
         pk,
         &sk,
@@ -738,7 +738,7 @@ inline ZeroProof make_zero_proof_bound_checked(
     transcript.append_u64("nL", nL);
     transcript.append_u64("S", S);
     transcript.append_u64("nB", nB);
-    detail::append_key_bound_transcript_context(
+    detail::append_key_linked_transcript_context(
         transcript,
         pk,
         ct,
@@ -747,43 +747,43 @@ inline ZeroProof make_zero_proof_bound_checked(
 
     ZeroProof result;
     result.proof = prover.prove(transcript, limit_profile);
-    result.is_bound = true;
+    result.has_amount = true;
     return result;
 }
 
-inline ZeroProof make_zero_proof_bound(
+inline ZeroProof make_zero_proof_amount(
     const PubKey& pk, const SecKey& sk, const Cipher& ct,
     uint64_t amount, const Scalar& amount_blinding,
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    return make_zero_proof_bound_checked(
+    return make_zero_proof_amount_checked(
         pk,
         sk,
         ct,
         amount,
         amount_blinding,
-        key_bound_base_layer_limit(pk.circuit_prf_profile),
+        key_linked_base_layer_limit(pk.circuit_prf_profile),
         bp::R1CSLimitProfile::Default, false, "pvac.verify_zero_bound.key_bound", "bound", rule, keyed);
 }
 
-inline ZeroProof make_zero_proof_bound_key_switch(
+inline ZeroProof make_zero_proof_amount_key_switch(
     const PubKey& pk, const SecKey& sk, const Cipher& ct,
     uint64_t amount, const Scalar& amount_blinding,
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    return make_zero_proof_bound_checked(
+    return make_zero_proof_amount_checked(
         pk,
         sk,
         ct,
         amount,
         amount_blinding,
-        key_bound_key_switch_base_layer_limit(pk.circuit_prf_profile),
+        key_linked_key_switch_base_layer_limit(pk.circuit_prf_profile),
         bp::R1CSLimitProfile::KeySwitchRefresh, false, "pvac.verify_zero_bound.key_bound", "bound", rule, keyed);
 }
 
-inline bool verify_zero_bound_checked(
+inline bool verify_zero_amount_checked(
     const PubKey& pk, const Cipher& ct,
     const ZeroProof& proof, const RistrettoPoint& amount_commitment,
     size_t base_layer_limit, bp::R1CSLimitProfile limit_profile,
@@ -795,7 +795,7 @@ inline bool verify_zero_bound_checked(
     bool keyed = false
 ) {
     if (!is_cipher_compatible_with_pubkey(pk, ct)) return false;
-    if (!key_bound_verify_shape_ok_with_limit(pk, ct, base_layer_limit)) return false;
+    if (!key_linked_verify_shape_ok_with_limit(pk, ct, base_layer_limit)) return false;
     if (pk.circuit_prf_key_commit == std::array<uint8_t, 32>{}) return false;
     size_t nL = ct.L.size();
     size_t S = ct.slots;
@@ -826,7 +826,7 @@ inline bool verify_zero_bound_checked(
 
     detail::AmountBinding dummy_bind;
     auto dummy = bp::R1CSProver::verification(rule);
-    detail::build_key_bound_circuit(
+    detail::build_key_linked_circuit(
         dummy,
         pk,
         nullptr,
@@ -848,7 +848,7 @@ inline bool verify_zero_bound_checked(
     transcript.append_u64("nL", nL);
     transcript.append_u64("S", S);
     transcript.append_u64("nB", nB);
-    detail::append_key_bound_transcript_context(
+    detail::append_key_linked_transcript_context(
         transcript,
         pk,
         ct,
@@ -858,19 +858,19 @@ inline bool verify_zero_bound_checked(
     return bp::r1cs_verify(transcript, cs, proof.proof, limit_profile);
 }
 
-inline bool verify_zero_bound(
+inline bool verify_zero_amount(
     const PubKey& pk, const Cipher& ct,
     const ZeroProof& proof,
     const RistrettoPoint& amount_commitment,
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    return verify_zero_bound_checked(
+    return verify_zero_amount_checked(
         pk,
         ct,
         proof,
         amount_commitment,
-        key_bound_base_layer_limit(pk.circuit_prf_profile),
+        key_linked_base_layer_limit(pk.circuit_prf_profile),
         bp::R1CSLimitProfile::Default, false, "pvac.verify_zero_bound.key_bound", "bound", true, rule, keyed);
 }
 
@@ -881,12 +881,12 @@ inline bool verify_zero_amount_prior(
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    return verify_zero_bound_checked(
+    return verify_zero_amount_checked(
         pk,
         ct,
         proof,
         amount_commitment,
-        key_bound_base_layer_limit(pk.circuit_prf_profile),
+        key_linked_base_layer_limit(pk.circuit_prf_profile),
         bp::R1CSLimitProfile::Default,
         false,
         "pvac.verify_zero_bound.key_bound",
@@ -894,19 +894,19 @@ inline bool verify_zero_amount_prior(
         false, rule, keyed);
 }
 
-inline bool verify_zero_bound_key_switch(
+inline bool verify_zero_amount_key_switch(
     const PubKey& pk, const Cipher& ct,
     const ZeroProof& proof,
     const RistrettoPoint& amount_commitment,
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    return verify_zero_bound_checked(
+    return verify_zero_amount_checked(
         pk,
         ct,
         proof,
         amount_commitment,
-        key_bound_key_switch_base_layer_limit(pk.circuit_prf_profile),
+        key_linked_key_switch_base_layer_limit(pk.circuit_prf_profile),
         bp::R1CSLimitProfile::KeySwitchRefresh, false, "pvac.verify_zero_bound.key_bound", "bound", true, rule, keyed);
 }
 
@@ -917,12 +917,12 @@ inline bool verify_zero_amount_key_switch_prior(
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    return verify_zero_bound_checked(
+    return verify_zero_amount_checked(
         pk,
         ct,
         proof,
         amount_commitment,
-        key_bound_key_switch_base_layer_limit(pk.circuit_prf_profile),
+        key_linked_key_switch_base_layer_limit(pk.circuit_prf_profile),
         bp::R1CSLimitProfile::KeySwitchRefresh,
         false,
         "pvac.verify_zero_bound.key_bound",
@@ -930,42 +930,42 @@ inline bool verify_zero_amount_key_switch_prior(
         false, rule, keyed);
 }
 
-inline ZeroProof make_zero_proof_bound_historical_migration(
+inline ZeroProof make_zero_proof_amount_historical_migration(
     const PubKey& pk, const SecKey& sk, const Cipher& ct,
     uint64_t amount, const Scalar& amount_blinding,
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    if (pk.circuit_prf_profile != CircuitPrfProfile::MIMC_X3_V6)
+    if (pk.circuit_prf_profile != CircuitPrfProfile::MIMC_X3)
         throw std::runtime_error("pvac: historical migration requires historical proof profile");
-    return make_zero_proof_bound_checked(
+    return make_zero_proof_amount_checked(
         pk,
         sk,
         ct,
         amount,
         amount_blinding,
-        key_bound_key_switch_base_layer_limit(pk.circuit_prf_profile),
+        key_linked_key_switch_base_layer_limit(pk.circuit_prf_profile),
         bp::R1CSLimitProfile::KeySwitchRefresh,
         true,
         "pvac.historical_migration.bound",
         "historical_migration", rule, keyed);
 }
 
-inline bool verify_zero_bound_historical_migration(
+inline bool verify_zero_amount_historical_migration(
     const PubKey& pk, const Cipher& ct,
     const ZeroProof& proof,
     const RistrettoPoint& amount_commitment,
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    if (pk.circuit_prf_profile != CircuitPrfProfile::MIMC_X3_V6)
+    if (pk.circuit_prf_profile != CircuitPrfProfile::MIMC_X3)
         return false;
-    return verify_zero_bound_checked(
+    return verify_zero_amount_checked(
         pk,
         ct,
         proof,
         amount_commitment,
-        key_bound_key_switch_base_layer_limit(pk.circuit_prf_profile),
+        key_linked_key_switch_base_layer_limit(pk.circuit_prf_profile),
         bp::R1CSLimitProfile::KeySwitchRefresh,
         true,
         "pvac.historical_migration.bound",
@@ -979,14 +979,14 @@ inline bool verify_zero_amount_historical_prior(
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    if (pk.circuit_prf_profile != CircuitPrfProfile::MIMC_X3_V6)
+    if (pk.circuit_prf_profile != CircuitPrfProfile::MIMC_X3)
         return false;
-    return verify_zero_bound_checked(
+    return verify_zero_amount_checked(
         pk,
         ct,
         proof,
         amount_commitment,
-        key_bound_key_switch_base_layer_limit(pk.circuit_prf_profile),
+        key_linked_key_switch_base_layer_limit(pk.circuit_prf_profile),
         bp::R1CSLimitProfile::KeySwitchRefresh,
         true,
         "pvac.historical_migration.bound",
@@ -994,13 +994,13 @@ inline bool verify_zero_amount_historical_prior(
         false, rule, keyed);
 }
 
-inline ZeroProof make_zero_proof_bound_range(
+inline ZeroProof make_zero_proof_amount_range(
     const PubKey& pk, const SecKey& sk, const Cipher& ct,
     uint64_t amount, const Scalar& amount_blinding,
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    if (!key_bound_verify_shape_ok(pk, ct))
+    if (!key_linked_verify_shape_ok(pk, ct))
         throw std::runtime_error("pvac: key-bound proof shape rejected");
     size_t nL = ct.L.size();
     size_t S = ct.slots;
@@ -1029,22 +1029,22 @@ inline ZeroProof make_zero_proof_bound_range(
     bind.range_bits = 64;
 
     bp::R1CSProver prover(rule);
-    detail::build_key_bound_circuit(prover, pk, &sk, ct, A, bases, &cache, &rinv, &bind);
+    detail::build_key_linked_circuit(prover, pk, &sk, ct, A, bases, &cache, &rinv, &bind);
 
     RistrettoPoint amount_commitment = pedersen_commit(bp::sc_from_u64(amount), amount_blinding);
     bp::Transcript transcript("pvac.verify_zero_bound_range.key_bound", rule);
     transcript.append_u64("nL", nL);
     transcript.append_u64("S", S);
     transcript.append_u64("nB", nB);
-    detail::append_key_bound_transcript_context(transcript, pk, ct, "bound_range", &amount_commitment, keyed);
+    detail::append_key_linked_transcript_context(transcript, pk, ct, "bound_range", &amount_commitment, keyed);
 
     ZeroProof result;
     result.proof = prover.prove(transcript);
-    result.is_bound = true;
+    result.has_amount = true;
     return result;
 }
 
-inline bool verify_zero_bound_range_checked(
+inline bool verify_zero_amount_range_checked(
     const PubKey& pk, const Cipher& ct,
     const ZeroProof& proof,
     const RistrettoPoint& amount_commitment,
@@ -1053,7 +1053,7 @@ inline bool verify_zero_bound_range_checked(
     bool keyed = false
 ) {
     if (!is_cipher_compatible_with_pubkey(pk, ct)) return false;
-    if (!key_bound_verify_shape_ok(pk, ct)) return false;
+    if (!key_linked_verify_shape_ok(pk, ct)) return false;
     if (pk.circuit_prf_key_commit == std::array<uint8_t, 32>{}) return false;
     size_t nL = ct.L.size();
     size_t S = ct.slots;
@@ -1085,7 +1085,7 @@ inline bool verify_zero_bound_range_checked(
     detail::AmountBinding dummy_bind;
     dummy_bind.range_bits = 64;
     auto dummy = bp::R1CSProver::verification(rule);
-    detail::build_key_bound_circuit(
+    detail::build_key_linked_circuit(
         dummy,
         pk,
         nullptr,
@@ -1107,19 +1107,19 @@ inline bool verify_zero_bound_range_checked(
     transcript.append_u64("nL", nL);
     transcript.append_u64("S", S);
     transcript.append_u64("nB", nB);
-    detail::append_key_bound_transcript_context(transcript, pk, ct, "bound_range", &amount_commitment, keyed);
+    detail::append_key_linked_transcript_context(transcript, pk, ct, "bound_range", &amount_commitment, keyed);
 
     return bp::r1cs_verify(transcript, cs, proof.proof);
 }
 
-inline bool verify_zero_bound_range(
+inline bool verify_zero_amount_range(
     const PubKey& pk, const Cipher& ct,
     const ZeroProof& proof,
     const RistrettoPoint& amount_commitment,
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    return verify_zero_bound_range_checked(
+    return verify_zero_amount_range_checked(
         pk,
         ct,
         proof,
@@ -1134,7 +1134,7 @@ inline bool verify_range_amount_prior(
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
-    return verify_zero_bound_range_checked(
+    return verify_zero_amount_range_checked(
         pk,
         ct,
         proof,
@@ -1149,7 +1149,7 @@ inline bool verify_range_amount_prior(
     bool keyed = false
 ) {
     if (!is_cipher_compatible_with_pubkey(pk, ct)) return false;
-    if (!key_bound_verify_shape_ok(pk, ct)) return false;
+    if (!key_linked_verify_shape_ok(pk, ct)) return false;
     const auto bases = base_layer_indices(ct);
     const size_t amount_idx = 1 + bases.size() * ct.slots * 2;
     if (proof.proof.V.size() != amount_idx + 1) return false;
@@ -1160,18 +1160,18 @@ inline bool verify_range_amount_prior(
         proof.proof.V[amount_idx], rule, keyed);
 }
 
-inline bool verify_zero_bound_range(
+inline bool verify_zero_amount_range(
     const PubKey& pk, const Cipher& ct,
     const ZeroProof& proof,
     ScalarRule rule = ScalarRule::Prior,
     bool keyed = false
 ) {
     if (!is_cipher_compatible_with_pubkey(pk, ct)) return false;
-    if (!key_bound_verify_shape_ok(pk, ct)) return false;
+    if (!key_linked_verify_shape_ok(pk, ct)) return false;
     const auto bases = base_layer_indices(ct);
     const size_t amount_idx = 1 + bases.size() * ct.slots * 2;
     if (proof.proof.V.size() != amount_idx + 1) return false;
-    return verify_zero_bound_range(
+    return verify_zero_amount_range(
         pk,
         ct,
         proof,

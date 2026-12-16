@@ -66,13 +66,9 @@ let table () =
   Reward_journal.journal_rules ~height:10 ~anchor:local
     ~digest:"1d53f68716cb75142044e2ff14bf11da5e9813cb9cae6e77cdf1a9f8cc3c74dd" true
 
-let key_env index name =
-  if name = "OCTRA_PROGRAM_RELEASE_KEYS" then
-    let (key : C.validator_info), _ = List.nth keys index in
-    Some (String.concat "=" ["lab"; Base64.encode_exn key.pubkey])
-  else None
+let empty_env _ = None
 
-let ready = "96684434c238810962db9504f58d8ee0594b16aa652c7fd88844165fcc183a51"
+let ready = "83e7a667f1bf16ded3211d82c2af404a20c521cfb9d2d8d3ffd70885b8252d5f"
 
 let terms ?(origin_ms = Z.of_int 10000) validators =
   let module T = Octra_core.Reward_time in
@@ -86,8 +82,8 @@ let terms ?(origin_ms = Z.of_int 10000) validators =
 let money = "1c5211096ee875dedc05fe98d6dd01620b1a8fc41bb1fea7fdb5c01de28494a8"
 
 let balance encrypt =
-  let continuation_hash = if encrypt then "202e261217412709369ca729cc84be3d516723578a0b1715f470d398b2589dc4"
-    else "eae98ff6b27dba5bbd2338574ad0081c75a838ff53b6b4eccf759c9e034ed4be" in
+  let continuation_hash = if encrypt then "c76bb22f3c42e90f0eb4f7a26819b3ff720a3cca234c111fab78ba9d5869f516"
+    else "b461a19374c5d1a41c245ecdbcbf037b95973f04c8b66e65416462dee2fe0c61" in
   let initial = C.make_weighted_validator_set (List.map (fun (v, _) -> v, Z.one) keys) |> get in
   let profile = Octra_core.Reward_profile.encode (terms initial) in
   G.bind_balance ~profile (table ()) ~old_head_hash:(String.make 64 'b') ~ready_config_hash:ready
@@ -128,7 +124,7 @@ let check_start data floor assigned trust head =
   let ok graph age = G.seatless graph ~epoch:age = Ok G.Active in
   check "source graph did not warm" (ok assigned 11);
   let trust = {trust with Octra_node_runtime.Sync_cert.rules = Some assigned} in
-  let restart = Shell.reserve_restart ~trust ~env:(key_env 0) ~lock_wait:0. data in
+  let restart = Shell.reserve_restart ~trust ~env:empty_env ~lock_wait:0. data in
   let live, store = Shell.open_stores ~restart data in
   Fun.protect ~finally:(fun () -> Fun.protect ~finally:(fun () -> Store.close live)
     (fun () -> run (S.close store))) (fun () ->
@@ -197,7 +193,7 @@ let reopen data root =
   let validators = A.encoded_validator_set (C.make_validator_set (List.map fst keys)) |> get in
   let exporters i = M.validator_set_of_entries [member i] |> get in
   let trust = Trust.{chain; config = hex "configuration"; validators; exporters = exporters 0; rules = Some rules} in
-  let start ?(env = key_env 0) ?(path = data) trust =
+  let start ?(env = empty_env) ?(path = data) trust =
     try
       let restart = Shell.reserve_restart ~trust ~env ~lock_wait:0. path in
       Shell.release_restart restart;
@@ -212,14 +208,14 @@ let reopen data root =
   let durable () = files ["HEAD.json"; "irmin_store"; "chaindata/epochlog"; "chaindata/index/data.mdb"] in
   let before = durable () in
   let unavailable = Filename.concat data "absent" in
-  let changed name = if name = "OCTRA_FEE_RECIPIENT" then Some (fst (List.hd keys)).address else key_env 0 name in
+  let changed name = if name = "OCTRA_FEE_RECIPIENT" then Some (fst (List.hd keys)).address else None in
   List.iter (fun env ->
     List.iter (fun path ->
       check "different Ready identity reached storage" (start ~env ~path trust = Error "restart ready configuration differs");
       check "refused identity changed durable files" (not (Sys.file_exists unavailable) && durable () = before))
-      [data; unavailable]) [key_env 1; changed];
+      [data; unavailable]) [changed];
   let unreadable name = if name = "OCTRA_PROGRAM_RELEASE_KEYS" then Some "unreadable" else None in
-  check "invalid program key reached storage" (start ~env:unreadable ~path:unavailable trust = Error "invalid program release key entry");
+  check "invalid program key reached storage" (start ~env:unreadable ~path:unavailable trust = Error "program release keys are not permitted");
   List.iter (fun (source, why) ->
     let answer = start source in
     check ("restart refusal differs: " ^ why ^ ": " ^ Result.fold ~ok:(fun () -> "accepted") ~error:Fun.id answer)
@@ -278,7 +274,7 @@ let reopen data root =
     start trust |> get
   end;
   let module Trees = Octra_core.Store_irmin in
-  let restart = Shell.reserve_restart ~trust ~env:(key_env 0) ~lock_wait:0. data in
+  let restart = Shell.reserve_restart ~trust ~env:empty_env ~lock_wait:0. data in
   let chaindata, store = Shell.open_stores ~restart data in
   Fun.protect ~finally:(fun () -> Fun.protect ~finally:(fun () -> Store.close chaindata) (fun () -> run (Trees.close store))) (fun () ->
     check "restored writer lost continuation" (Option.bind chaindata.rules G.balance_record = G.balance_record rules);

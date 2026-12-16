@@ -59,7 +59,7 @@ let () =
      "square", (fun () -> Pvac_ffi.ct_square_seeded pk cipher seed)];
   refused "commit" 0 (fun () -> Pvac_ffi.commit_ct pk cipher);
   refused "public_cipher" 0 (fun () -> Pvac_ffi.serialize_cipher_public cipher);
-  refused "legacy_key" 0 (fun () -> Pvac_ffi.serialize_pubkey_legacy_v2 pk);
+  refused "legacy_key" 0 (fun () -> Pvac_ffi.serialize_pubkey_historical pk);
   let module VM = Octra_vm.Program_vm in
   List.iter (fun (label, op) ->
     let state = VM.create_state ~limit:10_000_000 ~ctx:VM.default_ctx ~is_view:true
@@ -85,7 +85,7 @@ let () =
     expect (label ^ " accepted invalid bytes") (not (run ()));
     refused label 0 run)
     ["range_any", (fun () -> Pvac_ffi.verify_range_any ~keyed:false pk cipher malformed true);
-     "range_commitment", (fun () -> Pvac_ffi.verify_range_bound ~keyed:false pk cipher malformed commitment);
+     "range_commitment", (fun () -> Pvac_ffi.verify_range_amount ~keyed:false pk cipher malformed commitment);
      "range_prior", (fun () -> Pvac_ffi.verify_range_amount_prior ~keyed:false pk cipher malformed commitment)];
   Gc.full_major ();
   let zero = Pvac_ffi.enc_zero_seeded pk sk seed in
@@ -102,7 +102,7 @@ let () =
   refused "decrypt_vector" 0 (fun () -> Pvac_ffi.dec_values pk sk cipher);
   refused "zero_prove" 0 (fun () -> Pvac_ffi.make_zero_proof ~keyed:false pk sk zero);
   refused "zero_commitment_prove" 0 (fun () ->
-    (Pvac_ffi.make_zero_proof_bound ~keyed:false pk sk zero 0L seed : Pvac_ffi.zero_proof));
+    (Pvac_ffi.make_zero_proof_amount ~keyed:false pk sk zero 0L seed : Pvac_ffi.zero_proof));
   refused "range_prove" 0 (fun () ->
     (Pvac_ffi.make_range_proof ~keyed:false pk sk cipher 7L : Pvac_ffi.range_proof));
   refused "range_aggregate_prove" 0 (fun () ->

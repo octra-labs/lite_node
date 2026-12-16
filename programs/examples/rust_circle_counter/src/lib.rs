@@ -105,7 +105,7 @@ fn prepare_room(request: &rust_circle_sdk::Request) -> i32 {
             codec: "balance_cell_v1",
             schema_hash: None,
             subject_addr: Some(subject_addr),
-            hfhe_profile: HfheProfile::CommitBoundV1,
+            hfhe_profile: HfheProfile::CommitLinkedProfile,
             mutable_state: true,
         },
         policy: StatePolicyInput {
@@ -116,7 +116,7 @@ fn prepare_room(request: &rust_circle_sdk::Request) -> i32 {
         cell: BalanceCellInput {
             ciphertext_commitment,
             amount_commitment,
-            proof_kind: ProofKind::BoundZeroReceiptV1,
+            proof_kind: ProofKind::KeyedZeroReceipt,
             proof_receipt_hash: Some(proof_receipt_hash),
         },
         subject_addr,
@@ -129,7 +129,7 @@ fn prepare_room(request: &rust_circle_sdk::Request) -> i32 {
             debit_state_ref: state_ref,
             credit_state_ref: state_ref,
             amount_commitment,
-            proof_kind: ProofKind::BoundZeroReceiptV1,
+            proof_kind: ProofKind::KeyedZeroReceipt,
             proof_receipt_hash,
             status: "ready",
             intent_id: transition_ref,
@@ -142,7 +142,7 @@ fn prepare_room(request: &rust_circle_sdk::Request) -> i32 {
             activate_after_epoch: 2,
             expire_after_epoch: 90,
             transition_mode: TransitionMode::ProofRequired,
-            required_proof_kind: ProofKind::BoundZeroReceiptV1,
+            required_proof_kind: ProofKind::KeyedZeroReceipt,
             member_quorum: 2,
             allow_detach: false,
             allow_root_state_rotation: false,
@@ -196,12 +196,12 @@ fn prepare_register_lane(request: &rust_circle_sdk::Request) -> i32 {
             codec: "register_cell_v1",
             schema_hash: None,
             subject_addr: None,
-            hfhe_profile: HfheProfile::RegisterCellV1,
+            hfhe_profile: HfheProfile::RegisterCellProfile,
             mutable_state: true,
         },
         cell: RegisterCellInput {
             ciphertext_commitment,
-            proof_kind: ProofKind::ZeroReceiptV1,
+            proof_kind: ProofKind::ZeroReceipt,
             proof_receipt_hash: Some(proof_receipt_hash),
         },
         register_ref,
@@ -212,7 +212,7 @@ fn prepare_register_lane(request: &rust_circle_sdk::Request) -> i32 {
             previous_state_ref: state_ref,
             next_state_ref,
             workflow_kind: "rotate",
-            proof_kind: ProofKind::ZeroReceiptV1,
+            proof_kind: ProofKind::ZeroReceipt,
             proof_receipt_hash,
             status: "ready",
             intent_id: workflow_ref,
@@ -291,7 +291,7 @@ fn promote_room(request: &rust_circle_sdk::Request) -> i32 {
         object_ref,
         previous_state_ref,
         next_state_ref,
-        proof_kind: ProofKind::BoundZeroReceiptV1,
+        proof_kind: ProofKind::KeyedZeroReceipt,
         proof_receipt_hash,
         status: "operational",
         intent_id,
@@ -611,7 +611,7 @@ fn run_query(ptr: i32, len: i32) -> i32 {
                 Ok(value) => value,
                 Err(code) => return code,
             };
-            match Host::fhe_bound_commitment(pubkey_b64, ciphertext, amount) {
+            match Host::fhe_keyed_commitment(pubkey_b64, ciphertext, amount) {
                 Ok(value) => Host::respond_value(Value::String(value)),
                 Err(code) => code,
             }
@@ -678,7 +678,7 @@ fn run_query(ptr: i32, len: i32) -> i32 {
                 Ok(value) => value,
                 Err(code) => return code,
             };
-            match Host::fhe_verify_bound(pubkey_b64, ciphertext, proof, amount_commitment) {
+            match Host::fhe_verify_keyed(pubkey_b64, ciphertext, proof, amount_commitment) {
                 Ok(value) => Host::respond_value(Value::Bool(value)),
                 Err(code) => code,
             }

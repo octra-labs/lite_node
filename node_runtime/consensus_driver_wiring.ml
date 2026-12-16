@@ -95,12 +95,12 @@ type node_standard_adapter_runtime = {
 type standard_adapters = {
   layera_diag_live : unit -> bool;
   layera_env : unit -> string option;
-  layera_fallback_addr : string;
+  layera_local_addr : string;
   layera_meta : string -> string;
   public_key_for_tx : Transaction.t -> string option;
   verify_address_pubkey : addr:string -> pubkey:string -> bool;
   verify_tx_signature : signing:Octra_core.Tx_signature.t -> Transaction.t -> pubkey:string -> bool;
-  validator_pubkeys_fallback : int64 -> (string * string) list;
+  validator_default : int64 -> (string * string) list;
   prev_eic_root : unit -> string;
   next_txid : unit -> int64;
   read_prev_ledger_root : unit -> string option Lwt.t;
@@ -142,7 +142,7 @@ type deps = {
   proposal_limits : Consensus_proposal.limits;
   layera_diag_live : unit -> bool;
   layera_env : unit -> string option;
-  layera_fallback_addr : string;
+  layera_local_addr : string;
   layera_meta : string -> string;
   read_local_root_raw : unit -> string Lwt.t;
   read_local_ledger_root_raw : unit -> string Lwt.t;
@@ -166,7 +166,7 @@ type deps = {
   public_key_for_tx : Transaction.t -> string option;
   verify_address_pubkey : addr:string -> pubkey:string -> bool;
   verify_tx_signature : signing:Octra_core.Tx_signature.t -> Transaction.t -> pubkey:string -> bool;
-  validator_pubkeys_fallback : int64 -> (string * string) list;
+  validator_default : int64 -> (string * string) list;
   proposal_preview :
     ?catch_exn:bool ->
     Consensus_proposal.build_preview_request ->
@@ -422,9 +422,13 @@ let node_standard_adapters ?rules ?fees
     match Octra_core.Resource_lanes.queue_after rules ~chain_id:runtime.chain_id point,
       Octra_core.Rule_graph.ready_modes rules ~chain_id:runtime.chain_id next,
       Octra_core.Rule_graph.private_work ?rules ~chain_id:runtime.chain_id next,
-      Octra_core.Fee_opening.call_rate ?rules ~chain_id:runtime.chain_id next with
-    | Error _, _, _, _ | _, Error _, _, _ | _, _, Error _, _ | _, _, _, Error _ -> []
-    | Ok mode, Ok (ready, marks), Ok private_work, Ok rate ->
+      Octra_core.Fee_opening.call_rate ?rules ~chain_id:runtime.chain_id next,
+      (match rules with
+      | Some graph -> Octra_core.Rule_graph.circle_update graph ~epoch:(Int64.to_int next)
+      | None -> Ok false) with
+    | Error _, _, _, _, _ | _, Error _, _, _, _ | _, _, Error _, _, _
+    | _, _, _, Error _, _ | _, _, _, _, Error _ -> []
+    | Ok mode, Ok (ready, marks), Ok private_work, Ok rate, Ok enhanced_update ->
     let accept = match head with
       | Some head when head.epoch_id < max_int && ready = Octra_core.Rule_graph.Active ->
         let epoch = Int64.of_int (head.epoch_id + 1) in
@@ -465,7 +469,7 @@ let node_standard_adapters ?rules ?fees
       && accept tx
       && (mode <> Octra_core.Rule_graph.Active || ready_hash (Transaction.hash tx))
       && (circles || not (Octra_core.Preverify_worker.snapshot_transition tx))
-      && Result.is_ok (Octra_core.Resource_lanes.queue_check ~mode ~rate tx)
+      && Result.is_ok (Octra_core.Resource_lanes.queue_check ~enhanced_update ~mode ~rate tx)
       && match head with
       | Some head when head.epoch_id < max_int ->
         let epoch = Int64.succ (Int64.of_int head.epoch_id) in
@@ -493,7 +497,7 @@ let node_standard_adapters ?rules ?fees
       runtime.getenv "OCTRA_LAYERA_DIAG" = Some "1");
     layera_env = (fun () ->
       runtime.getenv "OCTRA_VALIDATORS");
-    layera_fallback_addr = runtime.wallet_addr;
+    layera_local_addr = runtime.wallet_addr;
     layera_meta = (fun key ->
       match runtime.get_meta key with
       | Some s when s <> "" -> s
@@ -504,7 +508,7 @@ let node_standard_adapters ?rules ?fees
       Address.verify_address_pubkey addr pubkey);
     verify_tx_signature = (fun ~signing tx ~pubkey ->
       Octra_core.Tx_signature.verify signing tx pubkey);
-    validator_pubkeys_fallback = (fun epoch_id ->
+    validator_default = (fun epoch_id ->
       runtime.validator_pubkeys_for_epoch
         ~wallet_addr:runtime.wallet_addr
         ~wallet_pub:runtime.wallet_pub
@@ -627,14 +631,14 @@ let make_layera_diag_context (deps : deps) ~validator_addrs =
 let make_layera_env_diag_context (deps : deps) () =
   Consensus_proposal.layera_env_diag_context
     ~env:(deps.layera_env ())
-    ~fallback:deps.layera_fallback_addr
+    ~local_addr:deps.layera_local_addr
     ~hash_validators:layera_hash_validators
     ~meta:deps.layera_meta
 
 let proposal_validator_pubkeys (deps : deps) epoch_id =
   Consensus_proposal.validator_pubkeys
     ~driver:!(deps.driver_ref)
-    ~fallback:(fun () -> deps.validator_pubkeys_fallback epoch_id)
+    ~default:(fun () -> deps.validator_default epoch_id)
 
 let driver_available (deps : deps) () =
   match !(deps.driver_ref) with
@@ -979,7 +983,7 @@ let config_with_standard ?methods ?rules ?market ?private_slots ?prepare_at (inp
       proposal_limits = input.proposal_limits;
       layera_diag_live = standard.layera_diag_live;
       layera_env = standard.layera_env;
-      layera_fallback_addr = standard.layera_fallback_addr;
+      layera_local_addr = standard.layera_local_addr;
       layera_meta = standard.layera_meta;
       read_local_root_raw = input.read_local_root_raw;
       read_local_ledger_root_raw = input.read_local_ledger_root_raw;
@@ -998,7 +1002,7 @@ let config_with_standard ?methods ?rules ?market ?private_slots ?prepare_at (inp
       public_key_for_tx = standard.public_key_for_tx;
       verify_address_pubkey = standard.verify_address_pubkey;
       verify_tx_signature = standard.verify_tx_signature;
-      validator_pubkeys_fallback = standard.validator_pubkeys_fallback;
+      validator_default = standard.validator_default;
       proposal_preview = input.proposal_preview;
       prev_eic_root = standard.prev_eic_root;
       next_txid = standard.next_txid;

@@ -38,7 +38,7 @@ type signature = { signer : string; bytes : string }
 type authority = { since : int64; voters : C.validator_set; voter_hash : string }
 type clock_vote = { through : int; signature : signature }
 type slot = { clock : string; index : Z.t }
-type boundary = { clock_id : string; period_id : int64; skipped : int }
+type funding_point = { clock_id : string; period_id : int64; skipped : int }
 type work = Earned | Missing | Disqualified
 type participation = { address : string; weight : Z.t; count : int; signed : marks; until : int }
 type part = { first : int; stop : int; stake : Z.t; members : participation list }
@@ -188,10 +188,10 @@ let create schedule ~period ~first ~opening ~validators =
 
 let at state window = opening_ms state.schedule (slot_index state window)
 
-let funded_time schedule boundary ~opening ~validators =
-  if boundary.clock_id <> schedule.identity then Error "reward funding clock differs" else
-  let* state = create schedule ~period:boundary.period_id ~first:0 ~opening ~validators in
-  Ok {state with closed = boundary.skipped}
+let funded_time schedule point ~opening ~validators =
+  if point.clock_id <> schedule.identity then Error "reward funding clock differs" else
+  let* state = create schedule ~period:point.period_id ~first:0 ~opening ~validators in
+  Ok {state with closed = point.skipped}
 
 let open_window state window = window >= state.closed && window < state.schedule.windows
 

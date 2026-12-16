@@ -39,7 +39,7 @@ type hard_cap_plan = {
 type io = {
   tx_hash : string;
   sender : string;
-  ptd : Octra_core.Crypto.PrivateTransferV4.t;
+  ptd : Octra_core.Crypto.StealthTransfer.t;
   strict : bool;
   math : bool;
   keyed : bool;
@@ -52,7 +52,7 @@ type io = {
     strict:bool ->
     pubkey_blob:string ->
     sender_enc:string ->
-    Octra_core.Crypto.PrivateTransferV4.t ->
+    Octra_core.Crypto.StealthTransfer.t ->
     ((bool * bool), Tx_view.preverify_error) Stdlib.result Lwt.t;
   now : unit -> float;
 }
@@ -70,7 +70,7 @@ type launcher = {
     strict:bool ->
     pubkey_blob:string ->
     sender_enc:string ->
-    Octra_core.Crypto.PrivateTransferV4.t ->
+    Octra_core.Crypto.StealthTransfer.t ->
     ((bool * bool), Tx_view.preverify_error) Stdlib.result Lwt.t;
   now : unit -> float;
 }

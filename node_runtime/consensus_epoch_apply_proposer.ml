@@ -10,11 +10,11 @@ type source =
   | Pending
   | Finalized_header
   | Epochlog_disk
-  | Round_robin_fallback
+  | Round_robin
 
 type missing =
   | Missing_consensus_proposer
-  | Missing_fallback_validator
+  | Missing_round_robin_validator
 
 type selected = {
   source : source;
@@ -69,7 +69,7 @@ let source_label = function
   | Pending -> "pending"
   | Finalized_header -> "finalized_header"
   | Epochlog_disk -> "epochlog_disk"
-  | Round_robin_fallback -> "round_robin_fallback"
+  | Round_robin -> "round_robin_fallback"
 
 let valid_addr addr =
   String.length addr > 3
@@ -103,7 +103,7 @@ let proposer_from_finalized finalize =
 
 let selected_log_line ~epoch_id ~short selected =
   match selected.source with
-  | Env | Round_robin_fallback -> None
+  | Env | Round_robin -> None
   | _ ->
     Some (
       Printf.sprintf
@@ -118,7 +118,7 @@ let missing_line ~epoch_id = function
     Printf.sprintf
       "proposer source = none epoch = %d reason = missing_consensus_proposer action = exit"
       epoch_id
-  | Missing_fallback_validator ->
+  | Missing_round_robin_validator ->
     Printf.sprintf
       "proposer source = none epoch = %d reason = missing_fallback_validator action = exit"
       epoch_id
@@ -130,14 +130,14 @@ let first_valid entries =
     | Some proposer -> Some { source; proposer }
     | None -> None)
 
-let fallback (request : request) =
+let round_robin (request : request) =
   match request.active_validators with
-  | [] -> Error Missing_fallback_validator
+  | [] -> Error Missing_round_robin_validator
   | validators ->
     let idx = request.epoch_id mod List.length validators in
     let creator_addr = List.nth validators idx in
     Ok {
-      source = Round_robin_fallback;
+      source = Round_robin;
       proposer = { Epochlog.creator_addr; commit_round = 0 };
     }
 
@@ -164,7 +164,7 @@ let choose (request : request) =
     match first_valid ((Override, request.override_proposer) :: consensus_entries) with
     | Some selected -> Ok selected
     | None when request.consensus_mode -> Error Missing_consensus_proposer
-    | None -> fallback request
+    | None -> round_robin request
 
 let choose_runtime deps request =
   let consensus_mode = request.runtime_consensus_mode in

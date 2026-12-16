@@ -52,8 +52,8 @@ let check_expiry () =
     (Relay.Offer (0, 2.5, { (item "second") with expires = 4.5 })) in
   expect "completed work remains deduplicated" (same = state && effects = []);
   let state, effects = Relay.step state (Relay.Offer (0, 2., item "third")) in
-  expect "expired admission is explicit" (effects = [Relay.Dropped "expired"]);
-  expect "expired admission does not occupy slot" (state.active = None)
+  expect "expired acceptance is explicit" (effects = [Relay.Dropped "expired"]);
+  expect "expired acceptance does not occupy slot" (state.active = None)
 
 let check_failure () =
   let state, _ = Relay.step Relay.empty (offer "first") in

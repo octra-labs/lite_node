@@ -182,7 +182,7 @@ let commit ?(rollback = true) ?(legacy = false) ?(term = false) dir head point m
             reward_proposer_public_key = None;
             reward_members = [{reward_address = "octFROM"; reward_public_key = None;
               reward_weight = Z.one}]};
-          epoch_receipts_json = []; commit_id = "inline-cut"; prev_generation = 0;
+          coins_burned = Z.zero; epoch_receipts_json = []; commit_id = "inline-cut"; prev_generation = 0;
           prior_epoch = 0;
           planned_txid_hi = start_txid; epoch_index_hash; epoch_index_root;
           progress = Commit.commit_progress ();

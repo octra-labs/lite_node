@@ -237,6 +237,12 @@ let windows ~prices tool input dir =
   let draft = packet ledger terms in
   let complete = funded draft money amounts `Null in
   supplied complete 100 449 1 true;
+  let marked value =
+    let fields = Yojson.Safe.Util.to_assoc (Yojson.Safe.from_string complete) in
+    Yojson.Safe.to_string (`Assoc (("predecessor", value) :: fields)) in
+  supplied (marked (`String "stopped_ledger")) 100 449 1 true;
+  refuse (marked (`String "other")) "100" "449" "opening predecessor differs";
+  refuse (marked `Null) "100" "449" "opening predecessor differs";
   supplied complete 100 450 0 false;
   supplied complete 100 451 (-1) false;
   refuse (funded draft amounts amounts `Null) "100" "449" "reward opening record differs";

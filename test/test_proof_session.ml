@@ -102,11 +102,13 @@ let decisions () =
   need "duplicate command accepted" (S.delta (S.Idle 4) (S.Begin 4) = (S.Closed, [S.Quit]));
   need "wrong abort accepted" (S.delta (S.Running (4, true)) (S.Cancel 3) = (S.Closed, [S.Kill false; S.Quit]));
   List.iter (fun message -> need "command encoding differs"
-    (F.command (F.command_bytes message) = message)) [F.Check (1, 32, 1024); F.Abort 1; F.Stop];
+    (F.command (F.command_bytes message) = message))
+    [F.Check (1, 32, 1024); F.Abort 1; F.Stop; F.Expect (1, String.make 32 'k')];
   List.iter (fun raw ->
     let refused = try ignore (F.command raw); false with Failure _ -> true in
     need "invalid command accepted" refused)
-    [F.pack [1; 0; 12; 1024]; F.pack [1; 1; P.max_request_bytes + 1; 1024]; F.pack [2; 1; 1; 0]];
+    [F.pack [1; 0; 12; 1024]; F.pack [1; 1; P.max_request_bytes + 1; 1024]; F.pack [2; 1; 1; 0];
+     F.pack [4; 1; 0; 0]; F.pack [4; 0; 0; 0] ^ String.make 32 'k'; F.pack [1; 1; 12; 1024] ^ String.make 32 'k'];
   List.iter (fun value -> need "proof reply encoding differs" (F.reply (F.reply_bytes value) = value))
     [F.Answer (1, 0, 0, "x"); F.Answer (1, 1, 0, "x"); F.Answer (1, 1, 1, "x")];
   List.iter (fun raw ->
@@ -289,13 +291,26 @@ let process worker =
     Printf.printf "event = proof_parent rss_mb = %d reserve_mb = %d\n%!" resident K.reserve_mb;
     let raw = P.request_bytes P.Ping in
     List.iter (fun id ->
-      match L.run ~stop ~control:(Atomic.make L.Continue) ~deadline:(F.now () +. 5.)
+      let interrupted = ref false in
+      let select read write except timeout =
+        if not !interrupted && (write = []) = (id mod 2 = 0) then begin
+          interrupted := true;
+          raise (Unix.Unix_error (Unix.EINTR, "select", ""))
+        end;
+        Unix.select read write except timeout in
+      match L.run ~select ~stop ~control:(Atomic.make L.Continue) ~deadline:(F.now () +. 5.)
         ~memory:1024 ~id link raw with
-      | L.Checked (reply, _, _) -> need "ping refused" (reply.accepted && reply.request_hash = P.hash_bytes raw)
-      | _ -> failwith "persistent check failed") [1; 2; 3; 4];
+      | L.Checked (reply, _, _) ->
+        need "ping refused" (reply.accepted && reply.request_hash = P.hash_bytes raw);
+        need "interrupted check lost its parent" (!interrupted && link.live && link.pid = parent)
+      | _ -> failwith "interrupted check failed") [1; 2; 3; 4];
     need "parent memory retained input" (F.rss parent <= resident + 8);
+    (match L.run ~keys:[String.make 32 'k'] ~stop ~control:(Atomic.make L.Continue)
+      ~deadline:(F.now () +. 5.) ~memory:1024 ~id:5 link raw with
+    | L.Checked (reply, _, _) -> need "expected key refused" (reply.accepted && link.live && link.pid = parent)
+    | _ -> failwith "expected key check failed");
     need "cancel ignored" (L.run ~stop ~control:(Atomic.make L.Cancel) ~deadline:(F.now () +. 5.)
-      ~memory:1024 ~id:5 link raw = L.Cancelled));
+      ~memory:1024 ~id:6 link raw = L.Cancelled));
   let reaped = try ignore (Unix.waitpid [Unix.WNOHANG] parent); false
     with Unix.Unix_error (Unix.ECHILD, _, _) -> true in
   need "proof parent not reaped" reaped;
@@ -320,22 +335,25 @@ let process worker =
     | _ -> failwith "negative proof not rechecked"));
   need "actor survived stop" (K.phase owner = W.Closed)
 
+let reply (link : L.t) =
+  let deadline = F.now () +. 5. in
+  let rec loop parser =
+    need "session reply timed out" (F.now () < deadline);
+    let ready, _, _ = Unix.select [link.output] [] [] 0.01 in
+    if ready = [] then loop parser else
+    let parser, reply = F.receive link.output parser in
+    match reply with Some reply -> reply | None -> loop parser in
+  loop (F.reader ())
+
+let gone pid = try Unix.kill pid 0; false with Unix.Unix_error (Unix.ESRCH, _, _) -> true
+
 let partial_cancel worker =
   let link = L.spawn worker in
   let stop = Atomic.make false in
   Fun.protect ~finally:(fun () -> L.retire link) (fun () ->
     need "cancel parent not ready" (L.ready ~stop link);
     F.write link.input (F.command_bytes (F.Check (11, P.max_request_bytes, 1024)));
-    let receive () =
-      let deadline = F.now () +. 5. in
-      let rec loop parser =
-        need "cancel reply timed out" (F.now () < deadline);
-        let ready, _, _ = Unix.select [link.output] [] [] 0.01 in
-        if ready = [] then loop parser else
-        let parser, reply = F.receive link.output parser in
-        match reply with Some reply -> reply | None -> loop parser in
-      loop (F.reader ()) in
-    let child = match receive () with F.Started (11, pid) -> pid
+    let child = match reply link with F.Started (11, pid) -> pid
       | _ -> failwith "cancel child missing" in
     need "checking child not counted" (F.children link.pid = [child]);
     if Sys.file_exists "/proc/self/oom_score_adj" then begin
@@ -351,9 +369,82 @@ let partial_cancel worker =
       Printf.printf "event = proof_oom parent = %d child = %d\n%!" (priority link.pid) (priority child)
     end;
     F.write link.input (F.command_bytes (F.Abort 11));
-    need "partial cancel not acknowledged" (receive () = F.Cancelled (11, false));
-    need "cancelled child survived" (try Unix.kill child 0; false
-      with Unix.Unix_error (Unix.ESRCH, _, _) -> true))
+    need "partial cancel not acknowledged" (reply link = F.Cancelled (11, false));
+    need "cancelled child survived" (gone child))
+
+let ended (link : L.t) =
+  let deadline = F.now () +. 10. in
+  let rec wait () = match Unix.waitpid [Unix.WNOHANG] link.pid with
+    | 0, _ when F.now () < deadline -> Thread.delay 0.01; wait ()
+    | 0, _ -> None
+    | _, status ->
+      link.live <- false;
+      List.iter F.close [link.input; link.output; link.data];
+      Some status
+    | exception Unix.Unix_error (Unix.EINTR, _, _) -> wait () in
+  wait ()
+
+let timed action =
+  let started = F.now () in
+  action ();
+  1000. *. (F.now () -. started)
+
+let profile_reuse worker =
+  let key, _ = Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (Bytes.make 32 '\131') in
+  let pubkey = Bytes.to_string (Pvac_ffi.serialize_pubkey key) in
+  let request = P.Proof_key (P.Math (P.Zero {pubkey; cipher = ""; proof = ""})) in
+  let keys = C.Pvac_verify_direct.profile_digests request in
+  need "profile digest missing" (keys = [C.Key_profile.digest ~profile:C.Key_profile.wallet pubkey]);
+  let balance = timed (fun () -> need "wallet profile refused" (Pvac_ffi.balance_key key)) in
+  let raw = P.request_bytes request in
+  let link = L.spawn worker in
+  let stop = Atomic.make false in
+  Fun.protect ~finally:(fun () -> L.retire link) (fun () ->
+    need "profile parent not ready" (L.ready ~stop link);
+    let check id = timed (fun () ->
+      match L.run ~keys ~stop ~control:(Atomic.make L.Continue) ~deadline:(F.now () +. 60.)
+        ~memory:8192 ~id link raw with
+      | L.Checked (reply, _, _) -> need "keyed check reason differs"
+          (reply.reason = "zero proof verification failed" && link.live)
+      | _ -> failwith "keyed check failed") in
+    let first = check 1 in
+    let second = check 2 in
+    Printf.printf "event = proof_key_reuse first_ms = %.1f second_ms = %.1f balance_ms = %.1f\n%!"
+      first second balance;
+    need "session verdict not reused" (first -. second > balance /. 2.))
+
+let key_order worker =
+  let digest = String.make 32 'k' in
+  let ping = P.request_bytes P.Ping in
+  let expect id = F.command_bytes (F.Expect (id, digest)) in
+  let pinged ?(keys = []) (link : L.t) id =
+    match L.run ~keys ~stop:(Atomic.make false) ~control:(Atomic.make L.Continue)
+      ~deadline:(F.now () +. 5.) ~memory:1024 ~id link ping with
+    | L.Checked (reply, _, _) -> need "keyed ping refused" (reply.accepted && link.live)
+    | _ -> failwith "keyed ping failed" in
+  List.iter (fun (name, send) ->
+    let link = L.spawn worker in
+    Fun.protect ~finally:(fun () -> L.retire link) (fun () ->
+      need "order parent not ready" (L.ready ~stop:(Atomic.make false) link);
+      let after = send link in
+      let status = ended link in
+      Printf.printf "event = proof_key_order case = %s exit = %s\n%!" name
+        (match status with Some (Unix.WEXITED code) -> string_of_int code | Some _ -> "signal" | None -> "running");
+      need ("key order accepted: " ^ name) (status = Some (Unix.WEXITED 1));
+      after ()))
+    ["repeated", (fun link ->
+      pinged ~keys:(List.init F.keys (fun index -> String.make 32 (Char.chr (97 + index)))) link 3;
+      F.write link.input (expect 3);
+      ignore);
+     "earlier", (fun link -> pinged link 3; F.write link.input (expect 2); ignore);
+     "count", (fun link -> F.write link.input (String.concat "" (List.init (F.keys + 1) (fun _ -> expect 1))); ignore);
+     "other", (fun link -> F.write link.input (expect 1 ^ F.command_bytes (F.Check (2, String.length ping, 1024)));
+       ignore);
+     "running", (fun link ->
+       F.write link.input (F.command_bytes (F.Check (1, P.max_request_bytes, 1024)));
+       let child = match reply link with F.Started (1, pid) -> pid | _ -> failwith "running child missing" in
+       F.write link.input (expect 2);
+       fun () -> need "running child survived" (gone child))]
 
 let fake () =
   F.shed ();
@@ -817,6 +908,8 @@ let () =
     need "worker path missing" (Array.length Sys.argv = 2);
     process Sys.argv.(1);
     partial_cancel Sys.argv.(1);
+    profile_reuse Sys.argv.(1);
+    key_order Sys.argv.(1);
     protocol_faults ();
     cold_recovery ();
     slot_selection ();

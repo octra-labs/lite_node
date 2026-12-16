@@ -9,9 +9,10 @@ module P = Pvac_verify_protocol
 type token = {generation : int; id : int}
 type recovery = W.recovery_ticket
 type outcome = Accepted of P.response | Recheck of token option | Recovery of recovery | Cancelled | Timed_out
-type job = {id : int; raw : string; control : L.control Atomic.t; started : float; deadline : float;
-  proof : bool; result : outcome option Atomic.t}
+type job = {id : int; raw : string; keys : string list; control : L.control Atomic.t; started : float;
+  deadline : float; proof : bool; result : outcome option Atomic.t}
 type stats = {parent : int option; accepted : int; prepared : int; rechecked : int; reused : int; refused : int}
+type slot_view = {state : Proof_warm.phase; held : bool; matches_worker : bool; counts : stats}
 type t = {program : string; memory : int; stamp : Unix.stats; lock : Mutex.t; now : unit -> float;
   stop : bool Atomic.t; mutable phase : W.phase; mutable next : int;
   mutable pending : job option; mutable settled : (token * W.confirmation) option;
@@ -138,7 +139,7 @@ let serve owner =
                 if Atomic.get job.control = L.Cancel || Atomic.get owner.stop then L.Cancelled
                 else if owner.now () >= job.deadline then L.Timed_out
                 else if reused then L.Checked (P.{request_hash = hash; accepted = true; reason = ""}, 0, 0)
-                else L.run ~stop:owner.stop ~control:job.control ~deadline:job.deadline
+                else L.run ~keys:job.keys ~stop:owner.stop ~control:job.control ~deadline:job.deadline
                   ~memory:owner.memory ~id link job.raw in
               let message, outcome = match result with
                 | L.Checked (response, sums, _) when response.accepted ->
@@ -211,8 +212,8 @@ let run owner ~control ~deadline request =
     else begin
       owner.next <- owner.next + 1;
       let started = owner.now () in
-      let job = {id = owner.next; raw = P.request_bytes request; control; started; deadline;
-        proof = proof_request request; result = Atomic.make None} in
+      let job = {id = owner.next; raw = P.request_bytes request; keys = Pvac_verify_direct.profile_digests request;
+        control; started; deadline; proof = proof_request request; result = Atomic.make None} in
       owner.pending <- Some job;
       Some job
     end) in
@@ -243,25 +244,35 @@ let registry action =
 let members program = registry (fun () ->
   List.filter_map (fun (owner, _) -> if owner.program = program then Some owner else None) !shared_slots)
 
+let configured () = registry (fun () -> !shared_slots <> [])
 let current program = List.nth_opt (members program) 0
 
 let slot_memory ~workers memory = memory - (workers - 1) * reserve_mb
 
-let with_slot ~memory program action =
-  let picked = registry (fun () ->
+let with_slot ?observe ~memory program action =
+  let picked, rows, index = registry (fun () ->
     let slot_limit = slot_memory ~workers:(List.length !shared_slots) memory in
-    let usable (owner, held) =
-      owner.program = program && not (Atomic.get held) && matches owner ~memory:slot_limit in
-    let free = List.filter usable !shared_slots in
-    let first select = List.find_opt (fun (owner, _) -> select (phase owner)) free in
-    let choice = match first (function W.Ready _ -> true | _ -> false) with
-      | Some _ as ready -> ready
-      | None -> first (function W.Dormant _ -> true | _ -> false) in
-    Option.map (fun (owner, held) -> Atomic.set held true; owner, held, slot_limit) choice) in
+    let slots = List.map (fun (owner, held) ->
+      owner, held, owner.program = program && matches owner ~memory:slot_limit) !shared_slots in
+    let rec lock_all rest action = match rest with
+      | [] -> action ()
+      | (owner, _, _) :: others -> locked owner (fun () -> lock_all others action) in
+    lock_all slots (fun () ->
+      let rows = List.mapi (fun n (owner, held, same) ->
+        n, owner, held, {state = owner.phase; held = Atomic.get held; matches_worker = same;
+          counts = owner.stats}) slots in
+      let first select = List.find_opt (fun (_, _, _, slot) ->
+        slot.matches_worker && not slot.held && select slot.state) rows in
+      let choice = match first (function W.Ready _ -> true | _ -> false) with
+        | Some _ as ready -> ready
+        | None -> first (function W.Dormant _ -> true | _ -> false) in
+      Option.map (fun (_, owner, held, _) -> Atomic.set held true; owner, held, slot_limit) choice,
+      List.map (fun (_, _, _, state) -> state) rows, Option.map (fun (i, _, _, _) -> i) choice)) in
   match picked with
-  | None -> None
+  | None -> Option.iter (fun report -> report rows index) observe; None
   | Some (owner, held, limit) ->
-    Some (Fun.protect ~finally:(fun () -> Atomic.set held false) (fun () -> action owner limit))
+    Some (Fun.protect ~finally:(fun () -> registry (fun () -> Atomic.set held false)) (fun () ->
+      Option.iter (fun report -> report rows index) observe; action owner limit))
 
 let footprint () = registry (fun () ->
   List.fold_left (fun sum (owner, _) -> if phase owner = W.Closed then sum else sum + reserve_mb) 0 !shared_slots)

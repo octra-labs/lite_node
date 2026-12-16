@@ -21,17 +21,18 @@ outside_consensus lib/core/private_ledger.ml | Ok plan -> apply_key_switch_plan 
 charged_fee lib/core/private_transition.ml match Ledger.debit t.ledger tx.T.from fee tx.nonce with
 charged_fee lib/core/private_transition.ml match Ledger.debit t.ledger tx.from fee tx.nonce with
 block_weight lib/core/resource_lanes.ml | None -> Transaction.ou_cost tx
-deploy_minimum lib/core/resource_lanes.ml | Transaction.ProgramDeploy -> deploy_grant rate ~ou:tx.ou ~minimum:(Transaction.ou_cost tx)
+deploy_minimum lib/core/resource_lanes.ml | op when Transaction.compiles_program op -> deploy_grant rate ~ou:tx.ou ~minimum:(Transaction.ou_cost tx)
 pool_weight lib/core/tx_pool.ml let ou = Transaction.ou_cost tx in
 pool_weight lib/core/tx_pool.ml (Z.add entry.tx.amount entry.ou))
 pool_weight lib/core/tx_pool.ml let ou = Transaction.ou_cost tx in
 pool_weight lib/core/tx_pool.ml let cost = Z.add tx.amount (Transaction.ou_cost tx) in
 pool_replace lib/core/tx_staging.ml not (rbf_bump_ok tx.ou (Transaction.ou_cost tx) old)) existing then
+pool_weight lib/core/tx_staging.ml let ou = Transaction.ou_cost tx in
 pool_weight lib/core/tx_staging.ml stage ?head ?priced ?seated ?market ?ou_limit ?tx_limit ?byte_limits ~hash:(Transaction.hash tx) ~bytes ~ou:(Transaction.ou_cost tx)
 pool_weight lib/core/tx_staging.ml ~ou:(Transaction.ou_cost tx) ~usage:Staging_bytes.{regular = bytes; duty = 0} unfreed
 relay_floor lib/core/tx_staging.ml let min_relay_fee tx = relay_floor ~usage:(staging_usage_pct ()) (Transaction.ou_cost tx)
 charged_fee lib/core/wallet_entry.ml match Ledger.debit ledger tx.from fee tx.nonce with
-charged_fee lib/core/wallet_renewal.ml else Lwt.return (match Ledger.debit ~encrypted_balance:cipher ledger tx.from fee tx.nonce with
+charged_fee lib/core/wallet_renewal.ml Lwt.return (match Ledger.debit ~encrypted_balance:cipher ledger tx.from fee tx.nonce with
 view_field lib/core/ws_server.ml "ou", `String (Z.to_string (Transaction.ou_cost tx));
 work_basis lib/vm/runtime/tx_effects.ml Octra_core.Ledger.Overlay.debit tx.overlay address amount nonce
 signed_record node_runtime/consensus_epoch_apply_sender.ml let confirmed_record (tx : Transaction.t) = paid_record (Exact tx) ~fee:tx.ou
@@ -51,14 +52,16 @@ work_basis node_runtime/consensus_epoch_vm_shell.ml let fee = tx.ou in
 work_basis node_runtime/consensus_epoch_vm_shell.ml deps.reject_after_fee tx.Transaction.ou "circle_call_commit_failed" e);
 work_basis node_runtime/consensus_epoch_vm_shell.ml let reject reason = runtime.reject_after_fee tx.ou "program_source_rejected" reason in
 work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.with_debited_fee tx.ou (fun () ->
-work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "program_upgrade_rejected" "program upgrade work refused"
+work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "program_upgrade_rejected" Octra_core.Program_message.stopped
 work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "program_upgrade_rejected" error
-work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "program_upgrade_rejected" "program upgrade work refused"
+work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "program_upgrade_rejected" "ProgramUpgrade is required"
 work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "program_upgrade_rejected" error
 work_basis node_runtime/consensus_epoch_vm_shell.ml ~fee:tx.ou
 work_basis node_runtime/consensus_epoch_vm_shell.ml ~fee:tx.Transaction.ou with
 work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.with_debited_fee tx.ou (fun () ->
 work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "program_deploy_rejected" reason
+work_basis node_runtime/consensus_epoch_vm_shell.ml let reject = runtime.reject_after_fee tx.ou "program_upgrade_rejected" in
+work_basis node_runtime/consensus_epoch_vm_shell.ml else runtime.with_debited_fee tx.ou (fun () ->
 work_basis node_runtime/consensus_epoch_vm_shell.ml | Error reason -> runtime.reject_after_fee tx.ou "program_source_rejected" reason
 work_basis node_runtime/consensus_epoch_vm_shell.ml runtime.reject_after_fee tx.ou "constructor_failed" reason)
 work_basis node_runtime/consensus_epoch_vm_shell.ml ~fee:tx.ou

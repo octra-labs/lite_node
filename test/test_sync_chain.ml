@@ -47,6 +47,8 @@ let trusted = C.make_validator_set [C.{ address = wallet.address; pubkey = walle
 let initial = get (Anchor.raw_validator_set trusted)
 let chain_id = "octra-sync-test"
 
+let blobs = ["publisher key"; String.init 1_200_000 (fun index -> Char.chr (index land 255))]
+
 let with_store path action =
   let store = Lwt_main.run (Irmin.open_store ~fresh:true path) in
   Fun.protect ~finally:(fun () -> Lwt_main.run (Irmin.close store))
@@ -447,10 +449,10 @@ let test_session origin (call : Protocol.call) offer capability commitment revea
     (Result.is_error (Record.Session.bills session [first_result]));
   check "session reordered results accepted"
     (Result.is_error (Record.Session.bills session [second_result; first_result]));
-  let forged = Bill.measure ~request:(snd first).call.request ~output:"false" ~trace_root:(raw "trace")
+  let altered = Bill.measure ~request:(snd first).call.request ~output:"false" ~trace_root:(raw "trace")
     ~steps:3L ~operations:1L ~outcome:Bill.Complete |> get in
   check "session unverified output accepted"
-    (Result.is_error (Record.Session.bills session [forged; second_result]));
+    (Result.is_error (Record.Session.bills session [altered; second_result]));
   let stopped = Bill.measure ~request:(snd first).call.request
     ~output:"{\"compute_stop\":7}" ~trace_root:(raw "trace")
     ~steps:3L ~operations:1L ~outcome:(Bill.Stopped 7) |> get in
@@ -1007,6 +1009,8 @@ let test_publisher () =
   Test_workspace.with_dir "sync_publisher" (fun root ->
     with_store (Filename.concat root "irmin") (fun store ->
       set store "producer" "preserved";
+      List.iteri (fun index body ->
+        Lwt_main.run (Irmin.set_pvac_pubkey store ("key" ^ string_of_int index) body)) blobs;
       let proof = proof store 0 "producer" in
       let chain = Store.open_chaindata (Filename.concat root "chaindata") in
       Fun.protect ~finally:(fun () -> Store.close chain) (fun () ->
@@ -1063,9 +1067,30 @@ let test_publisher () =
           f.path = Octra_core.Pvac_migration_check.state_relative_path) certificate.manifest.files));
         check "publisher changed source record" (In_channel.with_open_bin records In_channel.input_all = "unassigned record");
         ignore (Manifest.verify_certificate ~validator_set:trusted ~exporter_set:trusted certificate |> get);
+        let published = Octra_bootstrap.State_sync.snapshot_dir root certificate.manifest.snapshot_id in
+        List.iter (fun body ->
+          let name = "pvac/blobs/" ^ sha body ^ ".pk" in
+          let copy = Filename.concat published name in
+          check "publisher omitted blob" (List.exists (fun (file : Manifest.file) ->
+            file.path = name && file.sha256 = sha body) certificate.manifest.files);
+          check "publisher blob shares the store inode"
+            ((Unix.stat copy).st_ino <> (Unix.stat (Irmin.pvac_blob_path store (sha body))).st_ino);
+          check "publisher blob differs" (In_channel.with_open_bin copy In_channel.input_all = body)) blobs;
         check "producer captured wrong epoch" (certificate.checkpoint.epoch = 0L);
         check "producer changed ledger root" (certificate.checkpoint.ledger_state_root = proof.ledger_state_root);
         let count = !reads in
+        let publish_key = "OCTRA_STATE_SYNC_FORCE_PUBLISH" in
+        let original = Sys.getenv_opt publish_key in
+        let pauses = ref 0 in
+        Fun.protect ~finally:(fun () -> Unix.putenv publish_key (Option.value ~default:"" original)) (fun () ->
+          Unix.putenv publish_key "0";
+          run { deps with force_publish = true; sleep = (fun seconds ->
+            check "publisher off retry interval" (seconds = 60.);
+            incr pauses;
+            Lwt.fail Cycle_complete) });
+        check "publisher off did not pause" (!pauses = 1);
+        check "publisher off read a certificate" (!reads = count);
+        check "publisher off changed certificate" (Manifest.load_certificate path = Ok certificate);
         run deps;
         check "producer did not reuse verified publication" (!reads = count);
         check "producer restart changed certificate"
@@ -1112,6 +1137,7 @@ let test_publisher () =
         test_watch deps prepared;
         check "capture observer changed published certificate"
           (Manifest.load_certificate path |> get = certificate);
+        Sync_retry_case.blob_names ~run deps certificate;
         Sync_retry_case.retry ~run ~validators:trusted deps certificate;
         Sync_retry_case.retention ~run deps certificate;
         Sync_retry_case.publication ~run ~validators:trusted deps certificate;

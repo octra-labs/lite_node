@@ -73,7 +73,7 @@ let normalize_validator_entry ~weighted address pubkey_b64 weight =
         weight;
       }
 
-let canonical_validators validators =
+let unique_validators validators =
   let sorted = List.sort (fun a b -> String.compare a.address b.address) validators in
   let rec loop addresses pubkeys = function
     | [] -> Ok sorted
@@ -274,7 +274,7 @@ let parse_update = function
                     if validators = [] then
                       Error "validator set cannot be empty"
                     else
-                      match canonical_validators validators with
+                      match unique_validators validators with
                       | Error e -> Error e
                       | Ok validators ->
                         let actual =
@@ -426,7 +426,7 @@ let make_weighted ~source_epoch ~activate_epoch members =
           })
         members
     in
-    match canonical_validators entries with
+    match unique_validators entries with
     | Error _ as error -> error
     | Ok validators ->
       if validators = [] then

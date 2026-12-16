@@ -338,4 +338,18 @@ let () =
     | Ok () -> ()
     | Error (code, _, _) -> failwith code
   end;
+  let large_tbl = Hashtbl.create 600_000 in
+  for index = 0 to 599_999 do
+    Hashtbl.add large_tbl (Printf.sprintf "user:%06d" index) "v"
+  done;
+  begin
+    match
+      Storage.validate_runtime_storage_delta
+        ~proof_mode:Octra_core.Rule_graph.Active
+        large_tbl
+        large_tbl
+    with
+    | Ok () -> ()
+    | Error (code, _, _) -> failwith code
+  end;
   Printf.printf "status = pass test = wasm_guard\n%!"

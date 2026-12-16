@@ -34,7 +34,7 @@ let signed file key owner stamp =
   let sign nonce op_type fee encrypted_data message =
     let tx = T.{from = owner; to_ = parent; amount = Z.zero; nonce; op_type; ou = Z.of_int fee; timestamp = stamp;
       encrypted_data; message = Some message; public_key = Some public; signature = ""} in
-    K.Tx_signature.sign Historical tx (Mirage_crypto_ec.Ed25519.priv_to_octets signer |> Base64.encode_exn) in
+    K.Tx_signature.sign Proof_request.signing tx (Mirage_crypto_ec.Ed25519.priv_to_octets signer |> Base64.encode_exn) in
   sign 3 T.CircleDeploy (16 * String.length code) None payload ::
   List.mapi (fun i role -> sign (4 + i) T.CircleCall price (Some "spawn_media") (arguments payload role)) roles
 
@@ -56,7 +56,7 @@ let verify ~shared file store owner prior author last txs receipts =
     need "finalized factory image differs" (row.version = 1L && row.code_hash = image
       && run (S.get_circle_program_code_b64 store addr) = Some code) in
   let deploy, calls = match txs with [d; a; b] -> d, [a; b] | _ -> failwith "factory block size differs" in
-  List.iter (fun tx -> K.Tx_signature.check Historical tx |> ok;
+  List.iter (fun tx -> K.Tx_signature.check Proof_request.signing tx |> ok;
     need "factory payment destination differs" (tx.from = owner && tx.to_ = parent && tx.amount = Z.zero)) txs;
   let cost = 16 * String.length code in
   need "factory deployment differs" (deploy.nonce = 3 && deploy.op_type = T.CircleDeploy && deploy.message = Some payload
@@ -122,11 +122,11 @@ let priced_calls store (head : H.t) signer txs =
   let calls = List.filter (fun tx -> tx.T.op_type = T.CircleCall) txs in
   need "signed price samples missing" (List.length calls = 2);
   List.iter (fun tx ->
-    K.Tx_signature.check Historical tx |> ok;
+    K.Tx_signature.check Proof_request.signing tx |> ok;
     let fee = check tx |> ok in
-    let low = K.Tx_signature.sign Historical {tx with T.ou = Z.pred tx.ou}
+    let low = K.Tx_signature.sign Proof_request.signing {tx with T.ou = Z.pred tx.ou}
       (Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets signer)) in
-    K.Tx_signature.check Historical low |> ok;
+    K.Tx_signature.check Proof_request.signing low |> ok;
     need "signed call first price differs" (fee.required = tx.ou && fee.surcharge = Z.zero
       && check low = Error "verification fee is insufficient")) calls;
   tariff.priced
@@ -211,7 +211,7 @@ let history ?nodes file ~shared ~key ~address ~sign ~dir ~path ~rules ~store ~le
   let args = ["python3"; "-B"; script; binary; worker; path; voters; mode; Unix.realpath Sys.executable_name;
     prior; second.creator_addr] @ first_page @ middle_page @ [file] @ last_page in
   need "factory cold replay failed" (run (Lwt_process.exec ("python3", Array.of_list args)) = Unix.WEXITED 0);
-  Option.iter (fun (script, node, plain, pin, serve, config) ->
+  Option.iter (fun (script, node, plain, pin, stopped, serve, config) ->
     let invoke script args = need "shared node process failed"
       (run (Lwt_process.exec ("python3", Array.of_list ("python3" :: "-B" :: script :: args))) = Unix.WEXITED 0) in
     let home = Filename.dirname path in
@@ -231,7 +231,7 @@ let history ?nodes file ~shared ~key ~address ~sign ~dir ~path ~rules ~store ~le
     serve 11 pending [record];
     serve 11 source [record; second];
     invoke (Filename.concat (Filename.dirname script) "resume.py")
-      [node; worker; source; pending; config; voters; List.hd middle_page; Unix.realpath Sys.executable_name; path];
+      [node; worker; source; pending; config; voters; List.hd middle_page; Unix.realpath Sys.executable_name; path; stopped];
     let read path =
       let module F = N.Consensus_finality_journal in
       let at height = match F.read_committed_epoch_validated ~rules ~chain_id:chain

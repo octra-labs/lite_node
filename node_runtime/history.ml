@@ -152,10 +152,12 @@ let transactions_query params =
 
 let transaction_rows ~load_epoch ~limit target_epochs =
   target_epochs
-  |> List.concat_map (fun epoch ->
+  |> List.to_seq
+  |> Seq.concat_map (fun epoch ->
     load_epoch epoch
-    |> List.map (fun (hash, tx_json) -> epoch, hash, tx_json))
-  |> take limit
+    |> Seq.map (fun (hash, tx_json) -> epoch, hash, tx_json))
+  |> Seq.take (max 0 limit)
+  |> List.of_seq
 
 let transactions_list_result
     ~epoch_status

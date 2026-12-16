@@ -3,8 +3,8 @@
 
 open C_types
 
-let proposal_id_v3 (h : epoch_header) =
-  Octra_net.Hash_domain.hash_encoded "octra:epoch_proposal_id:v3" (fun buf ->
+let proposal_id_header (h : epoch_header) =
+  Octra_net.Hash_domain.hash_encoded "octra:proposal_id:header" (fun buf ->
     Octra_net.Oce1.put_u16 buf h.proto_version;
     Octra_net.Oce1.put_string buf h.chain_id;
     Octra_net.Oce1.put_u64 buf h.epoch_id;
@@ -16,8 +16,8 @@ let proposal_id_v3 (h : epoch_header) =
     Octra_net.Oce1.put_u64 buf h.txid_hi;
     Octra_net.Oce1.put_u64 buf (Int64.bits_of_float h.ts))
 
-let proposal_id_v4 (h : epoch_header) =
-  Octra_net.Hash_domain.hash_encoded "octra:epoch_proposal_id:v4" (fun buf ->
+let proposal_id_with_parent (h : epoch_header) =
+  Octra_net.Hash_domain.hash_encoded "octra:proposal_id:parent_header" (fun buf ->
     Octra_net.Oce1.put_u16 buf h.proto_version;
     Octra_net.Oce1.put_string buf h.chain_id;
     Octra_net.Oce1.put_u64 buf h.epoch_id;
@@ -33,13 +33,13 @@ let proposal_id_v4 (h : epoch_header) =
 let proposal_id (h : epoch_header) =
   match h.proto_version with
   | version when version = proto_version_parent_legacy ->
-    proposal_id_v3 h
+    proposal_id_header h
   | version when version = proto_version_current ->
-    proposal_id_v4 h
+    proposal_id_with_parent h
   | _ -> invalid_arg "unsupported epoch header protocol"
 
 let vote_sign_bytes (v : vote) =
-  Octra_net.Hash_domain.hash_encoded "octra:vote:v2" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:consensus:vote" (fun buf ->
     Octra_net.Oce1.put_string buf v.chain_id;
     Octra_net.Oce1.put_u64 buf v.epoch_id;
     Octra_net.Oce1.put_u32_int buf v.round;
@@ -47,7 +47,7 @@ let vote_sign_bytes (v : vote) =
     Octra_net.Oce1.put_hash32 buf v.proposal_id)
 
 let round_sync_sign_bytes (sync : C_codec.round_sync) =
-  Octra_net.Hash_domain.hash_encoded "octra:round_sync:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:round_sync" (fun buf ->
     Octra_net.Oce1.put_string buf sync.chain_id;
     Octra_net.Oce1.put_u64 buf sync.epoch_id;
     Octra_net.Oce1.put_u32_int buf sync.round;
@@ -60,9 +60,9 @@ let propose_sign_bytes (p : propose) =
   let domain =
     match p.header.proto_version with
     | version when version = proto_version_parent_legacy ->
-      "octra:propose:v3"
+      "octra:proposal:header"
     | version when version = proto_version_current ->
-      "octra:propose:v4"
+      "octra:proposal:parent_header"
     | _ -> invalid_arg "unsupported proposal protocol"
   in
   Octra_net.Hash_domain.hash_encoded domain (fun buf ->
@@ -72,7 +72,7 @@ let propose_sign_bytes (p : propose) =
     Octra_net.Oce1.put_option Octra_net.Oce1.put_u32_int buf p.valid_round;
     Octra_net.Oce1.put_hash32 buf pid)
 
-let canonical_parent_commit parent =
+let sorted_parent_commit parent =
   let certificate = parent.certificate in
   {
     parent with
@@ -88,44 +88,44 @@ let canonical_parent_commit parent =
 
 let parent_commit_hash parent =
   parent
-  |> canonical_parent_commit
+  |> sorted_parent_commit
   |> C_codec.encode_parent_commit
-  |> Octra_net.Hash_domain.hash "octra:parent_commit:v1"
+  |> Octra_net.Hash_domain.hash "octra:parent_commit"
 
 let parent_commit_hash_opt = function
   | None -> Octra_net.Hash_domain.nil_hash
   | Some parent -> parent_commit_hash parent
 
 let tx_list_hash (tx_hashes : string list) =
-  Octra_net.Hash_domain.hash_encoded "octra:tx_list_hash:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:tx_list_hash" (fun buf ->
     Octra_net.Oce1.put_list Octra_net.Oce1.put_hash32 buf tx_hashes)
 
 let receipt_root (receipts_json : string list) =
-  Octra_net.Hash_domain.hash_encoded "octra:preverify_receipt_root:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:preverify_receipt_root" (fun buf ->
     Octra_net.Oce1.put_list Octra_net.Oce1.put_string buf receipts_json)
 
 let proof_cert_sign_bytes ~chain_id (pc : proof_cert) =
-  Octra_net.Hash_domain.hash_encoded "octra:proof_cert:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:proof_cert" (fun buf ->
     Octra_net.Oce1.put_string buf chain_id;
     Octra_net.Oce1.put_hash32 buf pc.task_id;
     Octra_net.Oce1.put_bool buf pc.result)
 
 let proof_task_id ~tx_hash ~proof_kind ~inputs_hash =
-  Octra_net.Hash_domain.hash_encoded "octra:proof_task:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:proof_task" (fun buf ->
     Octra_net.Oce1.put_hash32 buf tx_hash;
     Octra_net.Oce1.put_u8 buf (proof_kind_to_u8 proof_kind);
     Octra_net.Oce1.put_hash32 buf inputs_hash)
 
 let proofqc_hash (qc : proof_qc) =
   let signers = List.map fst qc.certs |> List.sort String.compare in
-  Octra_net.Hash_domain.hash_encoded "octra:proof_qc_hash:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:proof_qc_hash" (fun buf ->
     Octra_net.Oce1.put_hash32 buf qc.task_id;
     Octra_net.Oce1.put_bool buf qc.result;
     Octra_net.Oce1.put_list Octra_net.Oce1.put_addr buf signers)
 
 let epoch_root_response_sign_bytes
     ~chain_id ~epoch_id ~state_root ~responder_addr ~responder_head_epoch =
-  Octra_net.Hash_domain.hash_encoded "octra:epoch_root_response:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:epoch_root_response" (fun buf ->
     Octra_net.Oce1.put_string buf chain_id;
     Octra_net.Oce1.put_u64 buf epoch_id;
     Octra_net.Oce1.put_option Octra_net.Oce1.put_hash32 buf state_root;
@@ -133,7 +133,7 @@ let epoch_root_response_sign_bytes
     Octra_net.Oce1.put_u64 buf responder_head_epoch)
 
 let bundle_response_sign_bytes (r : C_codec.bundle_response) =
-  Octra_net.Hash_domain.hash_encoded "octra:bundle_response:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:bundle_response" (fun buf ->
     Octra_net.Oce1.put_string buf r.chain_id;
     Octra_net.Oce1.put_u64 buf r.epoch_id;
     Octra_net.Oce1.put_hash32 buf r.proposal_id;
@@ -144,7 +144,7 @@ let bundle_response_sign_bytes (r : C_codec.bundle_response) =
 
 let catchup_range_response_sign_bytes
     ~chain_id ~request_id ~responder_addr ~from_epoch ~records_root =
-  Octra_net.Hash_domain.hash_encoded "octra:catchup_range_response:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:catchup_range_response" (fun buf ->
     Octra_net.Oce1.put_string buf chain_id;
     Octra_net.Oce1.put_string buf request_id;
     Octra_net.Oce1.put_addr buf responder_addr;
@@ -152,6 +152,10 @@ let catchup_range_response_sign_bytes
     Octra_net.Oce1.put_hash32 buf records_root)
 
 let catchup_complete_tag = "OCRFULL2"
+
+let range_request_digest ~address ~from_epoch ~max_epochs ~nonce phase =
+  Octra_net.Hash_domain.hash "octra:catchup_range_request_id"
+    (Printf.sprintf "%s:%Ld:%d:%f:%s" address from_epoch max_epochs nonce phase)
 
 let mark_complete_catchup_request request_id =
   if String.length request_id <> 32 then
@@ -184,7 +188,7 @@ let catchup_range_response_complete_sign_bytes
         buf
         response.error_code;
       Octra_net.Oce1.put_list
-        C_codec.encode_catchup_epoch_record_v2
+        C_codec.encode_catchup_epoch_record_full
         buf
         response.records;
       Octra_net.Oce1.put_option
@@ -193,7 +197,7 @@ let catchup_range_response_complete_sign_bytes
         response.next_epoch)
 
 let catchup_records_root (records : C_codec.catchup_epoch_record list) =
-  Octra_net.Hash_domain.hash_encoded "octra:catchup_records_root:v5" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:catchup_records:certified" (fun buf ->
     Octra_net.Oce1.put_list (fun b r ->
       Octra_net.Oce1.put_u64 b r.C_codec.epoch_id;
       Octra_net.Oce1.put_hash32 b r.prev_state_root;
@@ -217,8 +221,8 @@ let catchup_records_root (records : C_codec.catchup_epoch_record list) =
           (C_config.validator_set_hash finality.validator_set)
       | None -> invalid_arg "catchup finality is missing") buf records)
 
-let catchup_records_root_v1_wire (records : C_codec.catchup_epoch_record list) =
-  Octra_net.Hash_domain.hash_encoded "octra:catchup_records_root:v2" (fun buf ->
+let catchup_records_root_basic (records : C_codec.catchup_epoch_record list) =
+  Octra_net.Hash_domain.hash_encoded "octra:catchup_records:basic" (fun buf ->
     Octra_net.Oce1.put_list (fun b r ->
       Octra_net.Oce1.put_u64 b r.C_codec.epoch_id;
       Octra_net.Oce1.put_hash32 b r.prev_state_root;

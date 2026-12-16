@@ -449,6 +449,7 @@ let reward_summary epoch active =
     "parent_commit", `String "parent";
     "state_root", `String "state"; "tree_hash", `String "state";
     "fees_total", `String "0"; "fees_burned", `String "0";
+    "coins_burned", `String "0";
     "base_reward", `String "100"; "total_reward", `String "100";
     "proposer_reward", (if active then `Null else `String "70");
     "validator_reward_each", (if active then `Null else `String "15");

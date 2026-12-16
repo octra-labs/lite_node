@@ -23,11 +23,12 @@ let run ~timed ~directory ~store ~initial ~index ~(origin : Anchor.origin) ~trus
   let header = P.header call |> ok and id = Cert.request_id call.request in
   let terms = D.prepare_until ~expires_epoch:500L ~call ~target:D.escrow ~nonce:1L |> ok in
   let permission = D.authorize terms ~signature:(Octra_consensus.C_hash.sign_ed25519 ~priv_raw:key ~msg:(D.sign_bytes terms)) |> ok in
+  let signed tx = Octra_core.Tx_signature.sign (Network chain_id) tx (Base64.encode_exn key) in
   let tx op_type nonce amount ou message =
     let tx = Tx.{from = payer; to_ = D.escrow; amount; nonce; ou; timestamp = float_of_int (7 + nonce);
       signature = ""; public_key = Some (Base64.encode_exn call.caller_public_key); message = Some message;
       encrypted_data = None; op_type} in
-    Tx.sign_with_privkey tx (Base64.encode_exn key) in
+    signed tx in
   let fund = tx ComputeFund 1 (Z.of_int64 terms.amount) (Z.of_int 1_000_000) (D.encode_request ~header permission) in
   let parent = C.{certificate = certificate_of_finalize finalize; validator_set = validators} in
   let packet = if timed then Work_opening.make directory store ~index_hash:(fst W.opening_index) ~index ~initial parent else "prior" in
@@ -71,7 +72,7 @@ let run ~timed ~directory ~store ~initial ~index ~(origin : Anchor.origin) ~trus
     let raw = Bill.encode_request ~fuel:100000 [R.encode record] in
     let pay = tx ComputeSettle 2 Z.zero (Bill.fee raw) raw in
     let attempts = if not timed then [] else
-      let again nonce ou = Tx.sign_with_privkey {pay with nonce; ou; signature = ""} (Base64.encode_exn key) in
+      let again nonce ou = signed {pay with nonce; ou; signature = ""} in
       [again 3 (Z.succ pay.ou); again 4 (Z.succ initial)] in
     need "work fixed vector charge differs" (measured.steps = 378L && bill.charged = Z.of_int 756);
     pay, attempts, Z.of_int 756, bill.root in

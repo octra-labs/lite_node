@@ -68,7 +68,9 @@ let apply ?(rejections = []) ?(refused = []) ?fees dir ~commit rules store membe
     end;
     result)
 
-let deposit w = Pay.deposit ~fee:1300 ~timestamp:0.25 w (Pay.seed 'e') (Pay.seed 'i')
+let deposit w =
+  let tx = Pay.deposit ~fee:1300 ~timestamp:0.25 w (Pay.seed 'e') (Pay.seed 'i') in
+  K.Tx_signature.sign (Network A.chain) tx w.signing
 
 let sample rules store env =
   let a, b = Opening_cipher.owners () in
@@ -172,8 +174,8 @@ let check ~owners ~certify_members ~public_debit dir profile store members certi
     let account = run (S.get_account store b.address) |> Option.get in
     account.balance, account.nonce, Pvac_ffi.dec_value b.pk b.sk (cipher ()) in
   First_wallet.with_head head (fun () ->
-    let tx fee = K.Tx_signature.sign Historical {first_tx with nonce = 2; timestamp = 60.25; ou = z fee} a.signing in
-    let transfer = K.Tx_signature.sign Historical {first_tx with op_type = Standard; to_ = b.address;
+    let tx fee = K.Tx_signature.sign (Network A.chain) {first_tx with nonce = 2; timestamp = 60.25; ou = z fee} a.signing in
+    let transfer = K.Tx_signature.sign (Network A.chain) {first_tx with op_type = Standard; to_ = b.address;
       amount = z 37; nonce = 2; timestamp = 60.25; ou = z 1000; message = None; encrypted_data = None} a.signing in
     let module X = K.Epoch_exec in
     let typed items = run (K.State_preview.with_state ~rules ~base_store:store ~epoch_id:14
@@ -190,7 +192,7 @@ let check ~owners ~certify_members ~public_debit dir profile store members certi
           ~reward:(Some reward) ~preverify:(Some (K.Preverify_commit.create [])) ~backend ~env ~txs:items ~process_tx)) in
     let book = K.Fee_opening.read rules |> ok |> Option.get in
     let block = run (K.Fee_state.block store book ~parent:head) |> ok in
-    let switch = K.Tx_signature.sign Historical {transfer with op_type = KeySwitch; to_ = a.address; amount = Z.zero; ou = z 95}
+    let switch = K.Tx_signature.sign (Network A.chain) {transfer with op_type = KeySwitch; to_ = a.address; amount = Z.zero; ou = z 95}
       a.signing in
     need "three row table charged by the full table rule" (not (K.Fee_opening.full book)
       && K.Fee_state.threshold (Some block) switch = Ok (K.Transaction.ou_cost switch)
@@ -207,7 +209,7 @@ let check ~owners ~certify_members ~public_debit dir profile store members certi
       && applied.artifacts.confirmed = [member, 0] && applied.artifacts.rejected = []
       && Z.equal applied.artifacts.confirmed_fees transfer.ou);
     if not public_debit then begin
-      let later = K.Tx_signature.sign Historical {second with nonce = 2; timestamp = 60.25; ou = z 1310} b.signing in
+      let later = K.Tx_signature.sign (Network A.chain) {second with nonce = 2; timestamp = 60.25; ou = z 1310} b.signing in
       let receipts = prepare rules store 14 [later] |> K.Preverify_commit.receipts_of_strings |> ok in
       let hash = K.Transaction.hash later in
       need "deferred payment receipt missing" (List.map (fun r -> r.K.Preverify_receipt.tx_hash) receipts = [hash]);
@@ -263,7 +265,8 @@ let check ~owners ~certify_members ~public_debit dir profile store members certi
       ignore (Price_parent.quoted read head (`List [`String "encrypt"]) 1300 1);
       ignore (Price_parent.quoted read head (`List [`String "decrypt"]) 1100 1);
       let withdrawal = Pay.withdraw ~public:true ~fee:1101 ~timestamp:60.25 ~nonce:2 b ~opening:(cipher ()) ~balance:hidden 5L 'd' 'j' 'r' in
-      reject [K.Tx_signature.sign Historical {withdrawal with ou = z 1100} b.signing];
+      let withdrawal = K.Tx_signature.sign (Network A.chain) withdrawal b.signing in
+      reject [K.Tx_signature.sign (Network A.chain) {withdrawal with ou = z 1100} b.signing];
       let cert, wire, ((total, cash, pool, work), (balance, count, private_sum)) = branch [withdrawal] inspect in
       let leads = (C.leader_of members ~epoch_id:14L ~round:0).address = b.address in
       need "priced withdrawal balance differs" (count = nonce + 1 && private_sum = Int64.sub hidden 5L

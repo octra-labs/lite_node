@@ -11,6 +11,7 @@ from enum import Enum
 from pathlib import Path
 
 from validator_common import ValidatorError
+from validator_common import JOIN_EPOCH
 from validator_common import load_wallet
 from validator_common import parse_env
 from validator_common import private_mode
@@ -22,6 +23,7 @@ from validator_rpc import call
 from validator_rpc import transaction
 from validator_rpc import wait_transaction
 import validator_exit
+import entry_cost
 
 SOURCE = Path(__file__).resolve()
 ROOT = SOURCE.parents[2] if SOURCE.parents[1].name == "controls" else SOURCE.parents[3]
@@ -103,9 +105,17 @@ def node_status(url):
         raise ValidatorError("local node has no committed head")
     return head_epoch, state_root
 
-def require_join(values):
+def require_join(values, *, entry = True):
+    if values.get("OCTRA_CHAIN_ID") == "octra-mainnet":
+        import join_client
+        if JOIN_EPOCH in values:
+            raise ValidatorError("unexpected validator activation setting")
+        url = local_rpc(values)
+        if values.get("OCTRA_OPERATOR_RPC_URL") != url:
+            raise ValidatorError("mainnet enrollment requires the local RPC")
+        return join_client.confirm(values, lambda method, args: call(url, method, args), entry = entry)
     try:
-        activation_epoch = int(values["OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH"])
+        activation_epoch = int(values[JOIN_EPOCH])
     except (KeyError, TypeError, ValueError) as error:
         raise ValidatorError("invalid validator join activation epoch") from error
     if activation_epoch < 0:
@@ -399,9 +409,11 @@ def control_result(
         current = node_status(local_rpc(values))
         if current[0] != head[0] or (head[1] is not None and current[1] != head[1]):
             raise ValidatorError("enrollment head changed before preparation; nothing sent")
+    import join_client
     try:
         result = subprocess.run(
             command,
+            env = join_client.environment(values),
             cwd=ROOT,
             check=False,
             capture_output=True,
@@ -483,11 +495,58 @@ def resume_join_transaction(config, values, operation, args, *, enrollment, miss
     wait_confirmed(values, tx_hash, args)
     return True
 
+def mainnet_amount(terms, amount):
+    if amount is None:
+        raise ValidatorError("mainnet requires an explicit --amount in raw units")
+    if not isinstance(terms, list):
+        raise ValidatorError("missing validator set terms")
+    values = {}
+    for row in terms:
+        if not isinstance(row, list) or len(row) != 2:
+            raise ValidatorError("invalid validator set terms")
+        name, value = row
+        if not isinstance(name, str) or name in values or not isinstance(value, str):
+            raise ValidatorError("invalid validator set terms")
+        if not value.isascii() or not value.isdecimal() or len(value) > 64 or str(int(value)) != value:
+            raise ValidatorError("invalid validator set terms")
+        values[name] = int(value)
+    minimum = values.get("min_bond", 0)
+    if minimum <= 0:
+        raise ValidatorError("invalid validator set terms minimum")
+    if amount < minimum:
+        raise ValidatorError(f"validator bond must be at least {minimum} raw ({entry_cost.oct_text(minimum)})")
+    return values
+
+def pending_bond(prior, url, amount):
+    if prior is None or prior[1] is None or prior[2] is not None:
+        return None
+    saved = prior[1]
+    if saved["tx"]["amount"] != str(amount):
+        raise ValidatorError("saved bond amount differs. Check the previous request")
+    tx_hash = saved["tx_hash"]
+    result = transaction(url, tx_hash)
+    if result is None:
+        return None
+    if result.get("tx_hash") != tx_hash:
+        raise ValidatorError("saved bond hash differs")
+    if result["status"] == "confirmed":
+        raise ValidatorError("bond confirmed during the check. Read status before continuing")
+    return tx_hash if result["status"] in {"pending", "staging"} else None
+
 def submit_bond(config, values, wallet, wallet_path, amount, args):
-    if amount < MIN_BOND:
-        raise ValidatorError(f"validator bond must be at least {MIN_BOND}")
-    enrollment = committed_enrollment(values, wallet)
     url = local_rpc(values)
+    if values.get("OCTRA_CHAIN_ID") == "octra-mainnet":
+        row = call(url, "octra_validatorEnrollment", [])
+        enrollment = committed_enrollment(values, wallet, row)
+        if enrollment.state_root is None or enrollment.membership is None:
+            raise ValidatorError("missing committed validator membership")
+        terms = mainnet_amount(row.get("set_terms"), amount)
+    else:
+        if amount is None:
+            amount = MIN_BOND
+        if amount < MIN_BOND:
+            raise ValidatorError(f"validator bond must be at least {MIN_BOND}")
+        enrollment = committed_enrollment(values, wallet)
     prior = validator_exit.bond_attempt(values, wallet, url, enrollment.head_epoch)
     confirmed = prior[2] if prior is not None else None
     if enrollment.state is not EnrollmentState.ABSENT:
@@ -509,6 +568,19 @@ def submit_bond(config, values, wallet, wallet_path, amount, args):
     epoch = prior[0] if prior is not None and confirmed is None else enrollment.head_epoch
     if confirmed is not None and enrollment.head_epoch <= confirmed[1]:
         raise ValidatorError("new bond requires a later committed absent state")
+    if values.get("OCTRA_CHAIN_ID") == "octra-mainnet":
+        pending = pending_bond(prior, url, amount)
+        if pending is not None:
+            record_transaction(config, "bond", pending)
+            emit(event = "bond", status = "waiting", tx = pending, action = "nothing_submitted")
+            wait_confirmed(values, pending, args)
+            return pending
+        def read(name, params):
+            return call(url, name, params)
+        price = entry_cost.preview(values["OCTRA_CHAIN_ID"], read, wallet, enrollment, terms, amount)
+        emit(event = "bond_estimate", epoch = enrollment.head_epoch, **price)
+        if price["pulse_shortfall"]:
+            emit(event = "pulse_reserve_warning", shortfall = entry_cost.oct_text(price["pulse_shortfall"]))
     validator_exit.begin_bond(values, wallet, epoch)
     tx_hash = validator_exit.submit(
         values, wallet, "validator_bond", epoch, url,
@@ -519,7 +591,7 @@ def submit_bond(config, values, wallet, wallet_path, amount, args):
         renew = getattr(args, "renew", False) is True, amount = amount,
     )
     record_transaction(config, "bond", tx_hash)
-    emit(event="bond", status="submitted", tx=tx_hash, amount=amount)
+    emit(event = "bond", status = "submitted", tx = tx_hash, amount = amount, oct = entry_cost.oct_text(amount))
     wait_confirmed(values, tx_hash, args)
     return tx_hash
 
@@ -779,7 +851,7 @@ def parser():
             "withdraw",
         ],
     )
-    value.add_argument("--amount", type=int, default=MIN_BOND)
+    value.add_argument("--amount", type = int, help = "Mainnet bond in raw units (1 OCT = 1000000 raw). Repeat the original amount for bond recovery")
     value.add_argument("--config", default=str(DEFAULT_CONFIG))
     value.add_argument("--no-restart", action="store_true")
     value.add_argument("--no-wait", action="store_true")
@@ -816,12 +888,30 @@ def main():
     if restart:
         subprocess.run(["sh", str(ROOT / "controls/run.sh")], cwd=ROOT, check=True)
 
+def selected(args, values, state):
+    if values.get("OCTRA_CHAIN_ID") != "octra-mainnet":
+        set_validator_mode(args.config, values, state, False)
+        return not args.no_restart
+    if not state["active"] and not state["scheduled"]:
+        raise ValidatorError("validator is not active or scheduled")
+    emit(event = "selection", status = "active" if state["active"] else "scheduled",
+        activate_epoch = state["activate_epoch"])
+    return False
+
 def run_command(args, values, wallet, wallet_path):
     if args.command == "repair-pointer":
         tx_hash = validator_exit.repair_pointer(values, wallet, args.pointer)
         emit(event = "validator_pointer", status = "ready", tx = tx_hash, action = "nothing_submitted")
         return False
-    require_join(values)
+    mainnet = values.get("OCTRA_CHAIN_ID") == "octra-mainnet"
+    if mainnet and args.command in {"join", "activate", "bond", "ready"} and (
+        values.get("OCTRA_CONSENSUS_MODE") != "bft" or values.get("OCTRA_OPERATOR_ROLE") != "validator"
+    ):
+        raise ValidatorError("validator mode required before enrollment")
+    if mainnet and args.command in {"exit", "withdraw", "resume-duty"}:
+        require_join(values, entry = False)
+    else:
+        require_join(values)
     if args.command == "bond":
         submit_bond(
             args.config,
@@ -834,13 +924,7 @@ def run_command(args, values, wallet, wallet_path):
     elif args.command == "ready":
         submit_ready(args.config, values, wallet, wallet_path, args)
     elif args.command == "activate":
-        set_validator_mode(
-            args.config,
-            values,
-            membership(values, wallet),
-            False,
-        )
-        return not args.no_restart
+        return selected(args, values, membership(values, wallet))
     elif args.command == "exit":
         submit_self(
             args.config,
@@ -865,8 +949,12 @@ def run_command(args, values, wallet, wallet_path):
         state = membership(values, wallet)
         enrollment = committed_enrollment(values, wallet)
         step = join_step(state, enrollment)
-        if step is JoinStep.REFUSE:
+        if step is JoinStep.REFUSE or mainnet and enrollment.state is EnrollmentState.EXITING:
             raise ValidatorError("validator exit is already committed")
+        if values.get("OCTRA_CHAIN_ID") == "octra-mainnet" and args.amount is not None and (
+            enrollment.bond is not None and args.amount != enrollment.bond
+        ):
+            raise ValidatorError("committed bond amount differs. Join does not add funds")
         if step is JoinStep.SUBMIT_BOND:
             submit_bond(args.config, values, wallet, wallet_path, args.amount, args)
             enrollment = committed_enrollment(values, wallet)
@@ -882,13 +970,7 @@ def run_command(args, values, wallet, wallet_path):
                 emit(event="selection", status="pending")
                 return
         state = wait_active_commit(values, wallet, state, args)
-        set_validator_mode(
-            args.config,
-            values,
-            state,
-            False,
-        )
-        return not args.no_restart
+        return selected(args, values, state)
 
 if __name__ == "__main__":
     try:

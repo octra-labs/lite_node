@@ -42,7 +42,7 @@ let test_consensus_missing_header () =
     ~epoch_duration:10.
     ~elapsed:100.
     ~finalized_state:P.Missing_header
-  |> expect_plan "missing header" P.Clear_stale_trigger false 0.1
+  |> expect_plan "missing header" P.Clear_headerless_trigger false 0.1
 
 let test_consensus_ready () =
   P.plan
@@ -181,7 +181,7 @@ let test_action_order () =
   expect "queue action order"
     (List.rev !events = [
       "queue:9:missing";
-      "warn:BFT finalize trigger epoch = 7 deferred = canonical_bundle_missing";
+      "warn:BFT finalize trigger epoch = 7 deferred = cert_bundle_missing";
       "clear";
     ]);
   events := [];

@@ -18,7 +18,8 @@ module P = Circle_proposal
 let run = Lwt_main.run
 let ok = P.unwrap
 let require = P.expect
-let chain = "octra-mainnet"
+let chain = Opening_pair.chain
+let signing = K.Tx_signature.Network chain
 let circle = "oct" ^ String.make 44 '3'
 let call_name = "fhe_verify_range"
 let raw = N.Consensus_epoch_apply_guard.raw32_of_pre_root
@@ -52,10 +53,13 @@ let install ?later store owner path =
   run (S.save_circle_stable_storage store circle storage) |> ignore;
   run (K.Circle_deploy.allow_calls store (run (S.get_circle_info store circle) |> Option.get))
 
-let extra = ["circle"; "wasm_compute"; "proof_exec"]
+let extra allowed =
+  let names = ["circle"; "wasm_compute"; "proof_exec"] in
+  if allowed then "vm_bytes" :: names else names
 let funding = Z.of_int 40_000_000
-let wire ~allowed head =
-  let bytes = Opening_pair.table ~extra head in
+let wire ?(batch = false) ~allowed head =
+  let rows = extra allowed in
+  let bytes = Opening_pair.table ~extra:(if batch then "circle_batch" :: rows else rows) head in
   let module W = Octra_net.Oce1 in
   if allowed then bytes ^ W.encode (fun buf -> W.put_string buf "circle_calls") else bytes
 
@@ -67,7 +71,7 @@ let rules ~allowed dir =
     (digest (wire ~allowed:false old) = "94e1083d6a2104e1fe5f54f4a214134e6d9966b79ab505789cb240bc4b964950");
   let wire = wire ~allowed old in
   Reward_journal.journal_rules ~circle_calls:allowed ~height:10 ~anchor:old.state_root ~root_at ~timed:true
-    ~extra ~digest:(digest wire) false
+    ~extra:(extra allowed) ~digest:(digest wire) false
 
 let payment ?(nonce = 1) ?(stamp = 0.) key address index op_type amount ou to_ =
   let pub = Mirage_crypto_ec.Ed25519.pub_of_priv (key index) |> Mirage_crypto_ec.Ed25519.pub_to_octets in
@@ -75,7 +79,7 @@ let payment ?(nonce = 1) ?(stamp = 0.) key address index op_type amount ou to_ =
   let tx = Tx.{from = address index; to_; nonce; op_type; amount = Z.of_int amount;
     ou = Z.of_int ou; timestamp = stamp; signature = ""; public_key = Some (Base64.encode_exn pub);
     message = Some (if call then "[]" else ""); encrypted_data = if call then Some call_name else None} in
-  K.Tx_signature.sign Historical tx (Mirage_crypto_ec.Ed25519.priv_to_octets (key index) |> Base64.encode_exn)
+  K.Tx_signature.sign signing tx (Mirage_crypto_ec.Ed25519.priv_to_octets (key index) |> Base64.encode_exn)
 
 let receipt (prepared : V.prepared) =
   List.map (fun item -> K.Preverify_receipt.to_yojson item |> Yojson.Safe.to_string) prepared.preverify.receipts
@@ -111,7 +115,7 @@ let checked ?request hash = function
 
 let page ~key ~address ~dir ~rules ~store ~ledger ~head ~parent set stamp =
   let tx = payment key address 12 Tx.CircleCall 7 20_000_000 circle in
-  K.Tx_signature.check Historical tx |> ok;
+  K.Tx_signature.check signing tx |> ok;
   let shell, input = request ~dir rules store ledger set (Some parent) head stamp [tx] in
   let planned = run (V.prepare shell ~catch_exn:true input) |> ok in
   require "funded circle not confirmed" (List.map fst planned.execution.artifacts.confirmed = [tx]);
@@ -180,7 +184,7 @@ let check ~queued ~allowed ~key ~address ~members ~dir ~store ~origin ~certify =
     let check rule = Time.check_proposal ~rule ~kind:Fresh ~now:stamp ~previous ~entry:stamp in
     let selected = rule ~epoch_id:(Int64.of_int height) in
     require "payment did not use assigned clock" (Result.is_ok (check selected) && Result.is_error (check Uniform));
-    List.iter (fun tx -> K.Tx_signature.check Historical tx |> ok) txs;
+    List.iter (fun tx -> K.Tx_signature.check signing tx |> ok) txs;
     let shell, proposal = request ~dir graph store ledger members (Some parent) head stamp txs in
     let make () = run (V.prepare shell ~catch_exn:true proposal) |> ok in
     let planned = make () in
@@ -252,7 +256,7 @@ let check ~queued ~allowed ~key ~address ~members ~dir ~store ~origin ~certify =
     pair
   end in
   let next_pay = payment key address 1 Tx.Standard 9 1000 (address 3) in
-  List.iter (fun tx -> K.Tx_signature.check Historical tx |> ok) [next_pay; call];
+  List.iter (fun tx -> K.Tx_signature.check signing tx |> ok) [next_pay; call];
   if allowed then begin
     let checkpoint (head : Head.t) parent =
       let cold = Filename.concat dir "proof-parent" in

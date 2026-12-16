@@ -67,7 +67,7 @@
 
 (rule
  (target proof_points.img)
- (action (with-stdout-to %{target} (run %{exe:octra_pvac_worker.exe} --write-proof-points))))
+ (action (run %{exe:octra_pvac_worker.exe} --write-proof-points %{target})))
 
 (install
  (section bin)

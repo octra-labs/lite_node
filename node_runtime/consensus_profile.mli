@@ -9,6 +9,10 @@ val compat_wire_profile : int
 
 val compat_wire_rules_id : string
 
+val circle_update_hash : active:bool -> write_work:string -> max_ou:Z.t -> input_bytes:int -> string
+
+val circle_update_input : calls:Octra_core.Rule_graph.mode -> enhanced_update:bool -> string
+
 val standard_hash :
   ?policy:Octra_consensus.C_quorum_policy.t ->
   chain_id:string ->

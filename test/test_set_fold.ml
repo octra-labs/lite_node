@@ -449,7 +449,7 @@ let check_compaction () =
   in
   expect "fresh pulse retained" (member_count state = 5);
   let state = Fold.note_set cfg ~epoch:80L ~active:second state |> Result.get_ok in
-  expect "pulse retained at gap boundary" (member_count state = 5);
+  expect "pulse retained at gap edge" (member_count state = 5);
   let state = Fold.note_set cfg ~epoch:81L ~active:second state |> Result.get_ok in
   expect "expired pulse compacted" (member_count state = 4);
   let state = Fold.note_set cfg ~epoch:82L ~active:first state |> Result.get_ok in
@@ -661,6 +661,69 @@ let check_credit_capacity () =
   shape pruned;
   expect "new shadow at capacity begins at execution"
     (pulse_fields "octNew" pruned = (104L, 104L, 1))
+
+let check_shadow_final () =
+  let cfg = {Fold.participating with max_members = 4} in
+  let rows = List.init 13 (Printf.sprintf "octSeat%02d") in
+  let cap_mode = Fold.by_bond (fun () -> List.mapi (fun i address ->
+    address, Z.of_int (if i < 3 then 1 else 9)) rows) in
+  let initial = Fold.note_set cfg ~epoch:95L ~active:["octA"; "octB"; "octC"] Fold.empty
+    |> Result.get_ok in
+  let state = List.mapi (fun i address -> (if i = 0 then 95L else if i < 3 then 99L else 100L), address) rows
+    |> List.fold_left (fun state (epoch, address) ->
+      Fold.note_pulse ~cap_mode cfg ~epoch ~active:false ~address state |> Result.get_ok) initial in
+  expect "full shadow table before final" (member_count state = 16);
+  let step state = Fold.advance ~cap_mode cfg ~chain_id:"fold-test" ~start:101L ~at:101L
+    ~parent:(Some (parent 100L addresses)) state |> Result.get_ok in
+  let state, reason, changed = step state in
+  expect "protected shadows held the final" (changed && reason = None);
+  let members = Yojson.Safe.Util.(Fold.to_yojson state |> member "members" |> to_list
+    |> List.map (fun item -> member "address" item |> to_string)) in
+  expect "protected shadow order differs" (members = List.sort String.compare
+    (addresses @ List.filter ((<>) "octSeat02") rows));
+  expect "new signer mark missing" ((Fold.receipt ~address:"octD" state).marked = [100L]);
+  let again, reason, changed = step (reload state) in
+  expect "restored final applied twice" (not changed && reason = None && Fold.to_string again = Fold.to_string state)
+
+let check_shadow_order () =
+  let module V = Octra_core.Validator_entry in
+  let cfg = {Fold.participating with max_members = 4} in
+  let rows = List.init 16 (Printf.sprintf "octSeat%02d") in
+  let arrival = "octA" in
+  let registry = List.mapi (fun i address ->
+    V.{address; pubkey = String.make 32 (Char.chr (65 + i));
+      bond = (if address = arrival then Z.of_int 8 else Z.one);
+      bonded_epoch = 0L; ready_epoch = Some 0L; exit_epoch = None}) (arrival :: rows) in
+  let cap_mode = Fold.by_bond (fun () -> List.map (fun (e : V.entry) -> e.address, e.bond) registry) in
+  let pulse cap_mode epoch state address =
+    Fold.note_pulse ~cap_mode cfg ~epoch:(Int64.of_int epoch) ~active:false ~address state |> Result.get_ok in
+  let fill mode = List.fold_left (pulse mode 0) Fold.empty rows in
+  let rec refresh mode until n state =
+    if n > until then state else
+      refresh mode until (n + 1) (List.fold_left (pulse mode n) state rows) in
+  let initial = refresh cap_mode 64 1 (fill cap_mode) in
+  let guarded = pulse cap_mode 64 initial arrival in
+  expect "a new bond cannot displace a shadow on its last protected height"
+    (Fold.to_string guarded = Fold.to_string initial);
+  let mature = List.fold_left (pulse cap_mode 65) guarded rows in
+  let accepted = pulse cap_mode 65 mature arrival |> reload in
+  let kept = try Some (pulse_fields arrival accepted) with Not_found -> None in
+  expect "higher bond takes a seat when the span ends"
+    (member_count accepted = 16 && kept = Some (65L, 65L, 1));
+  let prior = pulse Fold.Prune 65 mature arrival in
+  expect "prior rules keep the old tie order" (Fold.to_string prior = Fold.to_string mature);
+  let rec run epoch state =
+    if epoch > 129 then state else
+      let state = List.fold_left (pulse cap_mode epoch) state rows in
+      run (epoch + 1) (pulse cap_mode epoch state arrival) in
+  let state = run 66 accepted |> reload in
+  let source_epoch = 129L in
+  let ready = List.filter (fun (e : V.entry) ->
+    Fold.allows cfg ~start:0L ~source:source_epoch ~address:e.address state) registry in
+  let limits = V.{min_bond = Z.one; max_validators = 4; activation_delay = 1L; unbonding_epochs = 8L} in
+  let elected = V.select_members limits ~source_epoch ready in
+  expect "the funded validator enters the selected set after its full span"
+    (List.length elected = 4 && List.exists (fun (m : V.member) -> m.address = arrival) elected)
 
 let check_delivery_pool () =
   let module Ready = Octra_core.Validator_ready_policy in
@@ -1267,6 +1330,8 @@ let () =
   check_entry_fees ();
   check_credit_timely ();
   check_credit_capacity ();
+  check_shadow_final ();
+  check_shadow_order ();
   check_delivery_pool ();
   check_appeal_quorum ();
   check_participation_profile ();

@@ -4,8 +4,8 @@
 module FB = Crypto.FheBalance
 module PR = Pvac_registry
 module PM = Pvac_migration
-module PT = Crypto.PrivateTransferV4
-module SC = Crypto.StealthClaimV5
+module PT = Crypto.StealthTransfer
+module SC = Crypto.StealthClaim
 module SA = Crypto.StealthAddress
 module T = Transaction
 module VW = Pvac_verify_worker
@@ -258,7 +258,7 @@ type key_switch_binding =
   | Key_switch_source_changed
   | Key_switch_artifact_invalid of failure
 
-let keyed_stealth_output_marker = "pvac_key_bound_output_v1"
+let keyed_stealth_output_marker = "keyed_output"
 
 let stealth_output_is_keyed (so : Ledger_types.stealth_output) =
   String.equal so.Ledger_types.amount_hash keyed_stealth_output_marker
@@ -294,8 +294,8 @@ type key_switch_payload = {
   aes_kat : string;
   owner_cipher : string option;
   owner_proof : string option;
-  old_bound_pubkey_b64 : string option;
-  old_bound_cipher : string option;
+  old_keyed_pubkey_b64 : string option;
+  old_keyed_cipher : string option;
   source_cipher_hash : string option;
   new_cipher : string option;
   old_zero_proof : string option;
@@ -519,10 +519,10 @@ let claim_gate claimer (so : Ledger_types.stealth_output) (claim : SC.t) =
     ~stored_claim_pub_hex:so.Ledger_types.claim_pub) then
     error "invalid_claim_secret" "claim ownership verification failed: you are not the intended recipient"
   else if String.length so.Ledger_types.amount_commitment = 0 then
-    error "no_amount_commitment" "stealth output has no stored amount_commitment (not a V5 output)"
+    error "no_amount_commitment" "stealth output has no stored amount_commitment"
   else if not (stealth_output_is_keyed so) then
     error "legacy_stealth_output"
-      "stealth output predates key-bound PVAC send verification; legacy output migration is required"
+      "stealth output requires migration before its send proof can be checked"
   else Ok ()
 
 let field = required_string_field
@@ -613,10 +613,10 @@ let parse_key_switch ~keyed field_policy raw =
       let* owner_cipher = owner "owner_cipher" in
       let* owner_proof = owner "owner_proof" in
       let* migration = parse_key_switch_migration field_policy json in
-      let* old_bound_pubkey_b64 =
+      let* old_keyed_pubkey_b64 =
         optional_string_field field_policy json "old_bound_pubkey"
       in
-      let* old_bound_cipher = optional_string_field field_policy json "old_bound_cipher" in
+      let* old_keyed_cipher = optional_string_field field_policy json "old_bound_cipher" in
       let* source_cipher_hash = optional_string_field field_policy json "source_cipher_hash" in
       let* new_cipher = optional_string_field field_policy json "new_cipher" in
       let* old_zero_proof = optional_string_field field_policy json "old_zero_proof" in
@@ -632,8 +632,8 @@ let parse_key_switch ~keyed field_policy raw =
         aes_kat;
         owner_cipher;
         owner_proof;
-        old_bound_pubkey_b64;
-        old_bound_cipher;
+        old_keyed_pubkey_b64;
+        old_keyed_cipher;
         source_cipher_hash;
         new_cipher;
         old_zero_proof;
@@ -711,17 +711,17 @@ let version field_policy json =
 let parse_stealth field_policy raw =
   match safe_json raw with
   | Error "missing" -> error "missing_encrypted_data" "encrypted_data required for stealth transfer"
-  | Error _ -> error "version_rejected" "only version 5 stealth transfers are accepted"
+  | Error _ -> error "version_rejected" "unsupported stealth transfer format"
   | Ok json ->
     begin
       match version field_policy json with
       | Error _ ->
-        error "version_rejected" "only version 5 stealth transfers are accepted"
+        error "version_rejected" "unsupported stealth transfer format"
       | Ok value when value <> 5 ->
-        error "version_rejected" "only version 5 stealth transfers are accepted"
+        error "version_rejected" "unsupported stealth transfer format"
       | Ok _ ->
         match PT.of_json json with
-        | Error e -> error "invalid_stealth_data" ("cannot parse V5 payload: " ^ e)
+        | Error e -> error "invalid_stealth_data" ("cannot parse stealth payload: " ^ e)
         | Ok ptd ->
           if String.length ptd.PT.claim_pub <> 64 then
             error "invalid_claim_pub" "claim_pub must be 64 hex characters"
@@ -732,17 +732,17 @@ let parse_stealth field_policy raw =
 let parse_claim field_policy raw =
   match safe_json raw with
   | Error "missing" -> error "missing_encrypted_data" "encrypted_data required for claim"
-  | Error _ -> error "version_rejected" "only version 5 (private) claim operations are accepted"
+  | Error _ -> error "version_rejected" "unsupported private claim format"
   | Ok json ->
     begin
       match version field_policy json with
       | Error _ ->
-        error "version_rejected" "only version 5 (private) claim operations are accepted"
+        error "version_rejected" "unsupported private claim format"
       | Ok value when value <> 5 ->
-        error "version_rejected" "only version 5 (private) claim operations are accepted"
+        error "version_rejected" "unsupported private claim format"
       | Ok _ ->
         match SC.of_json json with
-        | Error e -> error "invalid_claim_data" ("cannot parse V5 claim payload: " ^ e)
+        | Error e -> error "invalid_claim_data" ("cannot parse claim payload: " ^ e)
         | Ok claim -> Ok claim
     end
 
@@ -877,7 +877,7 @@ let load_pk_blob ~registered ledger addr tag op =
     Lwt.return
       (error tag
         (op ^ ": no pvac pubkey registered")
-        ~user_reason:(op ^ ": bound zero proof failed: no pvac pubkey registered"))
+        ~user_reason:(op ^ ": keyed zero proof failed: no pvac pubkey registered"))
   | Some blob -> Lwt.return (Ok blob)
 
 let load_pk_blob_plain ~registered ledger addr missing_tag missing_reason =
@@ -916,7 +916,7 @@ let encrypt_balance_plan
     | Error e ->
       error "bad_zero_proof"
         ("encrypt: " ^ e)
-        ~user_reason:("encrypt: bound zero proof failed: " ^ e)
+        ~user_reason:("encrypt: keyed zero proof failed: " ^ e)
     | Ok pk ->
       match FB.decode_cipher ~cap cipher with
       | Error e -> error "encrypt_balance_failed" e
@@ -962,7 +962,7 @@ let verify_encrypt ~keyed ?(math = false)
           (private_worker_error
              "bad_zero_proof"
              "encrypt: "
-             "encrypt: bound zero proof failed: "
+             "encrypt: keyed zero proof failed: "
              worker_failure)
       | Ok () ->
         encrypt_balance_plan
@@ -1039,7 +1039,7 @@ let decrypt_balance_plan
     | Error e ->
       error "bad_zero_proof"
         ("decrypt: " ^ e)
-        ~user_reason:("decrypt: bound zero proof failed: " ^ e)
+        ~user_reason:("decrypt: keyed zero proof failed: " ^ e)
     | Ok pk ->
       let save = function
         | Error e -> error "decrypt_cipher_failed" ("encrypted balance subtract failed: " ^ e)
@@ -1091,7 +1091,7 @@ let verify_decrypt ~keyed ?(math = false)
               (private_worker_error
                  "bad_zero_proof"
                  "decrypt: "
-                 "decrypt: bound zero proof failed: "
+                 "decrypt: keyed zero proof failed: "
                  worker_failure)
           | Ok () ->
             let* plan =
@@ -1287,7 +1287,7 @@ let verify_legacy_public_migration ~keyed ?(math = false) ~worker_priority ~stri
         ~commitment:amount_commitment
         ~blinding:amount_blinding
     | _ ->
-      Lwt.return_error (VW.Proof_rejected "new encrypted balance must be v3 key-bound")
+      Lwt.return_error (VW.Proof_rejected "new encrypted balance requires a proven cipher linked to its key")
     end
   | _ ->
     Lwt.return_error (VW.Proof_rejected
@@ -1311,14 +1311,14 @@ let verify_legacy_commitment_migration ~keyed ?(math = false) ~worker_priority ~
           ~commitment
       | _ ->
         Lwt.return_error (VW.Proof_rejected
-          "legacy commitment migration requires a v3 key-bound new cipher")
+          "commitment migration requires a proven new cipher linked to its key")
       end
   | _ ->
     Lwt.return_error (VW.Proof_rejected
       "legacy commitment migration requires new_cipher and new_zero_proof")
 
 let verify_legacy_zero_reset ~keyed ?(math = false) ~worker_priority ~strict new_pubkey payload =
-  match payload.old_bound_pubkey_b64, payload.old_bound_cipher, payload.old_zero_proof with
+  match payload.old_keyed_pubkey_b64, payload.old_keyed_cipher, payload.old_zero_proof with
   | Some _, _, _
   | _, Some _, _
   | _, _, Some _ ->
@@ -1340,7 +1340,7 @@ let verify_legacy_zero_reset ~keyed ?(math = false) ~worker_priority ~strict new
           ~blinding:amount_blinding
       | _ ->
         Lwt.return_error (VW.Proof_rejected
-          "legacy zero reset requires a v3 key-bound new cipher")
+          "zero reset requires a proven new cipher linked to its key")
       end
     | _ ->
       Lwt.return_error (VW.Proof_rejected
@@ -1387,8 +1387,8 @@ let verify_key_owner ~keyed ~math ~worker_priority ~address ~pubkey payload =
 
 let prepared_legacy_zero_reset ~cap payload =
   match
-    payload.old_bound_pubkey_b64,
-    payload.old_bound_cipher,
+    payload.old_keyed_pubkey_b64,
+    payload.old_keyed_cipher,
     payload.old_zero_proof
   with
   | Some _, _, _
@@ -1411,7 +1411,7 @@ let prepared_legacy_zero_reset ~cap payload =
         | _ ->
           error
             "key_switch_rejected"
-            "legacy zero reset requires a v3 key-bound new cipher"
+            "zero reset requires a proven new cipher linked to its key"
       end
     | _ ->
       error
@@ -1427,7 +1427,7 @@ let prepared_legacy_commitment ~cap payload =
       | _ ->
         error
           "key_switch_rejected"
-          "legacy commitment migration requires a v3 key-bound new cipher"
+          "commitment migration requires a proven new cipher linked to its key"
     end
   | Some _, Some _ ->
     error
@@ -1452,14 +1452,14 @@ let prepared_legacy_public ~cap payload =
       | _ ->
         error
           "key_switch_rejected"
-          "new encrypted balance must be v3 key-bound"
+          "new encrypted balance requires a proven cipher linked to its key"
     end
   | _ ->
     error
       "key_switch_rejected"
       "legacy public migration requires new_cipher, new_zero_proof, amount_commitment and amount_blinding"
 
-let prepared_bound_migration ~cap old_pk current_cipher payload =
+let prepared_keyed_migration ~cap old_pk current_cipher payload =
   match payload.source_cipher_hash with
   | None ->
     error
@@ -1496,8 +1496,8 @@ let prepared_bound_migration ~cap old_pk current_cipher payload =
 
 let prepared_historical_owner ~cap current_cipher payload =
   match
-    payload.old_bound_pubkey_b64,
-    payload.old_bound_cipher,
+    payload.old_keyed_pubkey_b64,
+    payload.old_keyed_cipher,
     payload.old_zero_proof
   with
   | Some _, _, _
@@ -1543,7 +1543,7 @@ let prepared_historical_owner ~cap current_cipher payload =
               | _ ->
                 error
                   "key_switch_rejected"
-                  "historical owner migration requires new cipher, new proof and history-bound amount commitment"
+                  "historical owner migration requires a new cipher, a new proof and an amount commitment from history"
           end
     end
 
@@ -1589,8 +1589,8 @@ let cipher_proof_id =
   "ledger_source:historical_strict:current_range64:shared_commitment:source_sha256:record_recovery:zero_record"
 
 let prepared_cipher_proof ~cap current_cipher payload =
-  if Option.is_some payload.old_bound_pubkey_b64
-     || Option.is_some payload.old_bound_cipher
+  if Option.is_some payload.old_keyed_pubkey_b64
+     || Option.is_some payload.old_keyed_cipher
      || Option.is_some payload.amount_blinding
      || Option.is_some payload.new_zero_proof then
     error "key_switch_rejected" "cipher migration has unexpected proof fields"
@@ -1755,7 +1755,7 @@ let verify_key_switch_plan ~registered ~keyed ?(math = false) ?(cipher_mode = Ru
                   Lwt.return
                     (error
                        "key_switch_rejected"
-                       "historical owner proof requires a key-bound balance and historical registered key")
+                       "historical owner proof requires a balance linked to its key and a historical registered key")
                 else
                   let* checked =
                     verify_historical_owner ~keyed ~math
@@ -1989,7 +1989,7 @@ let prepare_key_switch_plan_uncached ~registered ~keyed ~cipher_mode ~cap field_
                 then
                   error
                     "key_switch_rejected"
-                    "historical owner proof requires a key-bound balance and historical registered key"
+                    "historical owner proof requires a balance linked to its key and a historical registered key"
                 else
                   Result.map
                     (fun (new_cipher, _, _) -> Some new_cipher)
@@ -2010,7 +2010,7 @@ let prepare_key_switch_plan_uncached ~registered ~keyed ~cipher_mode ~cap field_
               error "key_switch_rejected" status.reason
             else
               Result.map Option.some
-                (prepared_bound_migration ~cap old_pk current_cipher payload)
+                (prepared_keyed_migration ~cap old_pk current_cipher payload)
           in
           Lwt.return
             (Result.map
@@ -2121,7 +2121,7 @@ let preverify_key_switch_artifact ~registered ~keyed ?(math = false) ?(cipher_mo
     Lwt.return
       (error
          "key_switch_artifact_rejected"
-         "legacy key switch requires history-bound verification")
+         "key switch requires verification against history")
   else
     let* snapshot_result = load_key_switch_snapshot ~registered ledger tx in
     match snapshot_result with
@@ -2668,7 +2668,7 @@ let claim_plan ~registered ~keyed ?(math = false)
                       Lwt.return
                         (error
                            "bad_zero_proof"
-                           ("bound zero proof verification failed: " ^ reason))
+                           ("keyed zero proof verification failed: " ^ reason))
                     | Error worker_failure ->
                       Lwt.return
                         (private_worker_error

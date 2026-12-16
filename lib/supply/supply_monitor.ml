@@ -60,7 +60,7 @@ let assert_conserved b =
     let sum = Z.add b.public b.enc in
     if Z.equal sum b.total then Ok () else Error (Not_conserved { sum; total = b.total })
 
-let reconcile_ledger b ~ledger_public =
+let check_against_ledger b ~ledger_public =
   if Z.equal b.public ledger_public then Ok ()
   else Error (Ledger_divergence { counter = b.public; ledger = ledger_public })
 

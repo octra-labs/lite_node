@@ -45,8 +45,18 @@ let table_rate backend env =
   | Ok rate -> rate
   | Error reason -> raise (Policy_unavailable reason)
 
-let circle_limit rate ~(ctx : ProgramVM.exec_ctx) (tx : Transaction.t) (call : Call_plan.direct_exec) = match rate with
-  | Octra_core.Resource_lanes.Signed _ -> Z.to_int (Octra_core.Resource_lanes.circle_reserve rate tx.ou)
+let circle_update backend env = match backend.Epoch_exec.rules with
+  | None -> false
+  | Some graph ->
+    begin match Rule_graph.circle_update graph ~epoch:env.Epoch_exec.epoch_id with
+    | Ok active -> active
+    | Error fault -> raise (Policy_unavailable (Rule_graph.fault_message fault))
+    end
+
+let circle_limit ~enhanced_update rate ~(ctx : ProgramVM.exec_ctx)
+    (tx : Transaction.t) (call : Call_plan.direct_exec) = match rate with
+  | Octra_core.Resource_lanes.Signed _ ->
+    Z.to_int (Octra_core.Resource_lanes.circle_reserve ~enhanced_update rate tx.ou)
   | Octra_core.Resource_lanes.Declared -> Octra_vm.Scalar_work.allowance ctx.scalar_work tx.ou call.effort_limit
 
 let scalar_mode fold env =
@@ -132,7 +142,7 @@ let paid_methods ~backend ~env ~block ~parent_commit ~program_trust =
           Error (Program_payment.Routing "Program factory execution required")
         | _ | exception Yojson.Json_error _ -> Error (Program_payment.Input "Program method arguments must be a list")
         end
-      | ProgramDeploy, _, _ -> Error (Program_payment.Routing "Program deployment execution required")
+      | (ProgramDeploy | ProgramUpgrade), _, _ -> Error (Program_payment.Routing "Program deployment execution required")
       | _ -> Error (Program_payment.Input "Program method required")))
   | _ -> Error "Program method parent differs"
 
@@ -159,14 +169,15 @@ let wasm_load_profile = function
   | Rule_graph.Prior -> Octra_core.Circle_wasm_host.Compute
   | Rule_graph.Active -> Octra_core.Circle_wasm_host.Manifest
 
-let meter ~slot rate prices (tx : Transaction.t) = match rate with
+let meter ~slot ~enhanced_update rate prices (tx : Transaction.t) = match rate with
   | Octra_core.Resource_lanes.Signed _ when Octra_core.Resource_lanes.check_call tx.op_type ->
     let price = match Octra_core.Fee_state.check_price prices with
       | Some price -> price
       | None -> raise (Policy_unavailable "PVAC check price unavailable") in
     let grant left =
       let module L = Octra_core.Resource_lanes in
-      Z.to_int (if tx.op_type = CircleCall then L.circle_reserve rate left else L.call_work rate {tx with ou = left}) in
+      Z.to_int (if tx.op_type = CircleCall then L.circle_reserve ~enhanced_update rate left
+        else L.call_work rate {tx with ou = left}) in
     Some (Octra_vm.Check_meter.create ~work:Octra_core.Resource_lanes.check_work ~price ~ou:tx.ou
       ~grant ~slot:(fun () -> slot Octra_core.Resource_lanes.Pvac))
   | _ -> None
@@ -258,9 +269,10 @@ let run ?source_create
     | Ok () -> ()
   in
   let rate = if tx.op_type = CircleCall then table_rate backend env
-    else if tx.op_type = ProgramDeploy || Octra_core.Resource_lanes.rated tx.op_type then call_rate backend env
+    else if Transaction.compiles_program tx.op_type || Octra_core.Resource_lanes.rated tx.op_type then call_rate backend env
     else Octra_core.Resource_lanes.Declared in
-  let checks = meter ~slot rate backend.prices tx in
+  let enhanced_update = tx.op_type = CircleCall && circle_update backend env in
+  let checks = meter ~slot ~enhanced_update rate backend.prices tx in
   let runtime =
     Vm.make_live_call_runtime
       {
@@ -278,7 +290,7 @@ let run ?source_create
           finish outcome (Ok (Epoch_exec.Confirmed tx.ou)));
       }
   in
-  let capacity = if tx.op_type <> ProgramDeploy then None else
+  let capacity = if not (Transaction.compiles_program tx.op_type) then None else
     match Rule_graph.deploy_capacity ?rules:backend.rules ~chain_id:env.chain_id env.epoch_id with
     | Ok value -> value | Error reason -> raise (Policy_unavailable reason) in
   let limit = lazy (Program_work.deployment_limit ?capacity ~rate (scalar_mode (rules_at backend env) env) tx) in
@@ -351,6 +363,8 @@ let run ?source_create
         | Error reason -> raise (Policy_unavailable reason)
         | Ok fold -> Vm.stage_program_record ~mode:fold.program_records
           ~journal:(Tx_effects.program effects) current package);
+      upgrade_state = (fun _ -> backend.store, Tx_effects.program effects, Lazy.force limit);
+      from_opening = Program_launch.from_opening backend.rules ~epoch:env.epoch_id;
       ensure_account = (fun address ->
         match Tx_effects.ensure_account effects address with
         | Ok () -> ()
@@ -367,7 +381,7 @@ let run ?source_create
             ~trusted:(Program_trust.keys program_trust)
             ~journal:(Tx_effects.program effects)
             ~ctx
-            ~limit:(circle_limit rate ~ctx current call)
+            ~limit:(circle_limit ~enhanced_update rate ~ctx current call)
             ~hfhe_strict:(backend.proof_mode = Rule_graph.Active)
             ~hfhe_mode
             ~update_policy:(circle_mode = Rule_graph.Active)
@@ -487,6 +501,7 @@ let run ?source_create
           | Transaction.LegacyUpgrade ->
             let fold = rules_at backend env in
             Vm.run_program_upgrade_tx ~slots:fold.slots
+              ~from_opening:deps.from_opening
               ~scalar_work:(scalar_mode fold env)
               ~metered:fold.registered
               ~records:fold.program_records
@@ -687,7 +702,7 @@ let process_tx ?source_create ?preverify ?save_receipt_raw ?(slot = fun _ -> tru
           tx
     end
   | Transaction.LegacyDeploy
-  | Transaction.ProgramDeploy
+  | Transaction.ProgramDeploy | Transaction.ProgramUpgrade
   | Transaction.LegacyCall
   | Transaction.ProgramExec
   | Transaction.MultiExec
@@ -704,21 +719,22 @@ let process_tx ?source_create ?preverify ?save_receipt_raw ?(slot = fun _ -> tru
       env
       tx
   | Transaction.CircleDeploy | Transaction.CircleProgramUpdate ->
-    let open Lwt.Syntax in
+    let ( let* ) = Octra_core.Exec_resource.bind in
     let fold = rules_at backend env in
-    let* admitted = Consensus_circle_code_check.admit
+    let* admitted = Consensus_circle_code_check.prepare ~fold
       ?at:(Option.map (fun graph -> graph, env.epoch_id) backend.rules)
       ~scalar_work:(scalar_mode fold env)
       ~resource_errors:(fold.proof_exec = Rule_graph.Active)
-      ~store:backend.store ~program_trust ~point_ops:(backend.proof_mode = Rule_graph.Active) tx in
+      ~backend ~point_ops:(backend.proof_mode = Rule_graph.Active) tx in
     begin match admitted with
     | Error error -> Lwt.return_error error
-    | Ok () ->
-      let* result = Epoch_exec.process_circle_operation_tx
+    | Ok compiled ->
+      let* result = Epoch_exec.process_circle_operation_tx ?compiled
         ~wasm_profile:(wasm_check_profile wasm_compute_mode)
         ~inspect_mode:fold.vm_bytes ~backend ~current_epoch:env.epoch_id tx in
       Lwt.return (Result.map (fun fee -> Epoch_exec.Confirmed fee) result)
     end
+  | Transaction.ProgramOwner | Transaction.CircleOwner -> Epoch_exec.process_owner_effect ~backend ~env tx
   | Transaction.ComputeFund | Transaction.ComputeReturn | Transaction.ComputeSettle ->
     Epoch_exec.process_compute_effect ~backend ~env tx
   | _ ->

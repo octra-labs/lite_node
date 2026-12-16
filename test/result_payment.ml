@@ -73,7 +73,7 @@ let seed ?(body = order_source) ?(keys = []) ?(nonce = fun _ -> 1) store key own
   run (S.commit_epoch_batch store "order opening");
   let tx = T.{from = owner; to_ = target; amount = Z.zero; nonce = 1; ou = Z.of_int 1000; timestamp = 8.;
     signature = ""; public_key = Some public; op_type = ProgramExec; message = Some "[false]"; encrypted_data = Some "place"} in
-  C.Tx_signature.sign Historical tx (Mirage_crypto_ec.Ed25519.priv_to_octets key |> Base64.encode_exn), prior
+  C.Tx_signature.sign (Network chain) tx (Mirage_crypto_ec.Ed25519.priv_to_octets key |> Base64.encode_exn), prior
 
 let opened dir work =
   let store = run (S.open_store dir) in
@@ -116,12 +116,12 @@ let apply ?(calls = orders) ?(supply = initial) members dir location enabled mix
     need "order bundle contents differ" (selected.txs = confirmed && selected.receipts_json = receipts);
     let row = match selected.rejections with [r] -> r | _ -> failwith "order receipt missing" in
     let tx = row.tx in
-    C.Tx_signature.check Historical tx |> ok;
+    C.Tx_signature.check (Network chain) tx |> ok;
     let before = Bool.to_int mixed in
     need "order receipt differs" (row.charged = enabled && row.reason = calls.refusal && row.error_type = "program_exec_failed"
       && row.position = before && tx.nonce = before + 1 && tx.ou = Z.of_int calls.fee && tx.message = Some calls.refused_args);
     need "order confirmations differ" (match confirmed with
-      | [good] -> mixed && C.Tx_signature.check Historical good = Ok () && good.from = tx.from && good.to_ = tx.to_
+      | [good] -> mixed && C.Tx_signature.check (Network chain) good = Ok () && good.from = tx.from && good.to_ = tx.to_
         && good.nonce = 1 && good.ou = Z.of_int calls.fee && good.message = Some calls.accepted_args
       | [] -> not mixed | _ -> false);
     let inputs = O.merge ~confirmed ~rejections:[row] |> ok in
@@ -180,9 +180,9 @@ let check_saved dir =
 let cold members dir enabled mixed = ignore (apply members dir "cold" enabled mixed)
 
 let circle_reply graph store ledger env key enabled (order : T.t) =
-  let tx = C.Tx_signature.sign Historical {order with op_type = CircleCall; signature = ""; message = Some "[]"}
+  let tx = C.Tx_signature.sign (Network chain) {order with op_type = CircleCall; signature = ""; message = Some "[]"}
     (Mirage_crypto_ec.Ed25519.priv_to_octets key |> Base64.encode_exn) in
-  C.Tx_signature.check Historical tx |> ok;
+  C.Tx_signature.check (Network chain) tx |> ok;
   let root = run (S.state_hash store) in
   let runtime = N.Consensus_circle_preverify.{store; ledger; rules = graph; program_trust = V.Program_trust.empty;
     env = (fun ~pre_state_root -> {env with C.Epoch_exec.prev_state_root = pre_state_root})} in
@@ -212,8 +212,8 @@ let later_image graph store (tx : T.t) legacy secret =
     let journal = V.Program_journal.create () in
     let target, created = V.Program.deploy ~journal store tx.from "CUSTOM" [||] bytes 37 in
     need "later order was not created" (created.success && target <> legacy && target <> tx.to_);
-    let current = C.Tx_signature.sign Historical {tx with to_ = target; signature = ""} secret in
-    C.Tx_signature.check Historical current |> ok;
+    let current = C.Tx_signature.sign (Network chain) {tx with to_ = target; signature = ""} secret in
+    C.Tx_signature.check (Network chain) current |> ok;
     if tx.op_type = T.LegacyCall then begin
       need "later address passed call check" (Result.is_error (N.Tx_view.bft_op_check ~at:(graph, 8L) ~bft_mode:true current));
       need "later address passed call selection" (N.Consensus_proposal.first_disabled_bft_tx ~rules:graph ~chain_id:chain
@@ -239,9 +239,9 @@ let check ~validators ~address ~key ~certify =
       let tx, legacy = match seeded with Some pair -> pair | None ->
         seed ~body:(if pair then Stored_pair.child_source else order_source) store (key 8) (address 8) in
       let relay = if pair then Some (Stored_pair.install store tx.from legacy) else None in
-      let tx = C.Tx_signature.sign Historical {tx with op_type = operation; signature = ""}
+      let tx = C.Tx_signature.sign (Network chain) {tx with op_type = operation; signature = ""}
         (Mirage_crypto_ec.Ed25519.priv_to_octets (key 8) |> Base64.encode_exn) in
-      C.Tx_signature.check Historical tx |> ok;
+      C.Tx_signature.check (Network chain) tx |> ok;
       let root = run (S.state_hash store) and ledger = L.create store in
       let anchor = parent_root root in
       let packet = opening ~indexed:stored validators store root enabled in
@@ -283,9 +283,9 @@ let check ~validators ~address ~key ~certify =
       let previous = Some parent in
       let propose inputs = run (A.proposed ~parent_root:anchor graph store ledger validators previous 8 8. root inputs) |> ok in
       let place target =
-        let signed = C.Tx_signature.sign Historical {tx with to_ = target; message = Some "[true]"; signature = ""}
+        let signed = C.Tx_signature.sign (Network chain) {tx with to_ = target; message = Some "[true]"; signature = ""}
           (Mirage_crypto_ec.Ed25519.priv_to_octets (key 8) |> Base64.encode_exn) in
-        C.Tx_signature.check Historical signed |> ok;
+        C.Tx_signature.check (Network chain) signed |> ok;
         signed, (propose [signed]).artifacts in
       let good, accepted = place tx.to_ in
       need "checked order not executed" (List.map fst accepted.confirmed = [good] && accepted.rejected = []
@@ -300,14 +300,14 @@ let check ~validators ~address ~key ~certify =
       else need "old image executed as Program" (old_result.confirmed = [] && match old_result.rejected with
         | [row] -> row.tx = old && row.reason = "target has no checked Program profile"
           && row.error_type = "program_exec_failed" && row.charged = enabled | _ -> false);
-      let good, tx = if not stored then good, tx else old, C.Tx_signature.sign Historical {tx with to_ = legacy; signature = ""}
+      let good, tx = if not stored then good, tx else old, C.Tx_signature.sign (Network chain) {tx with to_ = legacy; signature = ""}
         (Mirage_crypto_ec.Ed25519.priv_to_octets (key 8) |> Base64.encode_exn) in
       let good, tx = match relay with None -> good, tx | Some addr ->
-        let sign tx = C.Tx_signature.sign Historical {tx with T.to_ = addr; signature = ""}
+        let sign tx = C.Tx_signature.sign (Network chain) {tx with T.to_ = addr; signature = ""}
           (Mirage_crypto_ec.Ed25519.priv_to_octets (key 8) |> Base64.encode_exn) in
         sign good, sign tx in
       need "order preview changed stored balances" (run (S.state_hash store) = root);
-      let confirmed, tx = if mixed then [good], C.Tx_signature.sign Historical {tx with nonce = 2; signature = ""}
+      let confirmed, tx = if mixed then [good], C.Tx_signature.sign (Network chain) {tx with nonce = 2; signature = ""}
         (Mirage_crypto_ec.Ed25519.priv_to_octets (key 8) |> Base64.encode_exn) else [], tx in
       let submitted = confirmed @ [tx] in
       let first = propose submitted in
@@ -372,9 +372,9 @@ let local_profile ~validators ~key ~address =
     let active graph = N.Tx_view.bft_op_check ~at:(graph, 8L) ~bft_mode:true tx in
     need "local profile granted an unassigned call" (Result.is_error (active off));
     need "local profile blocked an assigned call" (active graph = Ok ());
-    let old = C.Tx_signature.sign Historical {tx with to_ = prior; op_type = T.LegacyCall; signature = ""}
+    let old = C.Tx_signature.sign (Network chain) {tx with to_ = prior; op_type = T.LegacyCall; signature = ""}
       (Mirage_crypto_ec.Ed25519.priv_to_octets (key 8) |> Base64.encode_exn) in
-    C.Tx_signature.check Historical old |> ok;
+    C.Tx_signature.check (Network chain) old |> ok;
     need "local profile supplied stored program rights" (List.for_all (fun rules ->
       not (C.Tx_envelope.permits_tx ?rules ~chain_id:chain ~epoch:8L old)) [None; Some off; Some graph]);
     need "local profile granted a call without a table" (not (C.Tx_envelope.permits_tx ~chain_id:chain ~epoch:8L tx))))

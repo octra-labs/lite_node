@@ -3,12 +3,21 @@
 
 set -eu
 
-if [ "$#" -eq 0 ]; then
+SYSTEMD=0
+JOIN=0
+if [ "${1:-}" = --join ]; then
+  shift
+  JOIN=1
+  TESTS=0
+elif [ "$#" -eq 1 ] && [ "$1" = --systemd ]; then
+  SYSTEMD=1
+  TESTS=0
+elif [ "$#" -eq 0 ]; then
   TESTS=0
 elif [ "$#" -eq 1 ] && [ "$1" = --tests ]; then
   TESTS=1
 else
-  printf 'status = refused reason = arguments usage = check.sh_[--tests]\n' >&2
+  printf 'status = refused reason = arguments usage = check.sh_[--tests|--systemd|--join]\n' >&2
   exit 2
 fi
 
@@ -82,6 +91,10 @@ for name in ("nodes.config", "octra_node.opam.locked", "test/cases/hfhe_range.bi
         refuse("file_missing", name)
 PY
 
+if [ "$JOIN" -eq 1 ]; then
+  exec python3 -IB "$ROOT/test/test_join_import.py" --check "$@"
+fi
+
 sh -n controls/check.sh
 sh -n controls/config_val.sh
 sh -n controls/enroll.sh
@@ -97,6 +110,13 @@ sh -n controls/stop.sh
 sh -n controls/proof_gate.sh
 sh -n controls/image_gate.sh
 
+if [ "$SYSTEMD" -eq 0 ]; then
+  node --check circle_runtime/wasm/circle_wasm_host.mjs
+else
+  python3 -IB test/test_join_import.py --empty
+  PYTHONDONTWRITEBYTECODE=1 python3 -IB controls/lib/join_prepare.py --help >/dev/null
+  PYTHONDONTWRITEBYTECODE=1 python3 -IB controls/lib/join_layout.py --help >/dev/null
+fi
 PYTHONDONTWRITEBYTECODE=1 python3 test/python_check.py
 
 if ! PYTHONDONTWRITEBYTECODE=1 python3 -c 'import nacl' >/dev/null 2>&1; then
@@ -108,11 +128,15 @@ PYTHONDONTWRITEBYTECODE=1 python3 controls/lib/surface.py "$ROOT"
 sh controls/print_style_gate.sh --layout
 sh controls/measure_gate.sh
 sh controls/fee_gate.sh
+PYTHONDONTWRITEBYTECODE=1 python3 controls/lib/circle_limit.py
+PYTHONDONTWRITEBYTECODE=1 python3 controls/lib/test_circle_limit.py
 PYTHONPATH="$ROOT/controls/lib" PYTHONDONTWRITEBYTECODE=1 python3 -c 'import sync_need, upgrade, validator_bundle, validator_config, validator_enroll, validator_guard, validator_process, validator_recover, validator_rejoin, validator_rpc, validator_status, validator_store'
 if [ "$TESTS" -eq 1 ]; then
+  python3 controls/lib/gc_build.py -- dune build --root . --profile release -j1 bin/octra_state_sync_client.exe
+  python3 -IB test/test_join_import.py --empty
   python3 controls/lib/gc_build.py -- dune exec --root . --profile release -j2 test/test_private_ledger.exe -- --prior-cipher || exit 1
   python3 controls/lib/gc_build.py -- dune build --root . --profile release --force -j2 \
-    @test/runtest-test_lock_rule @test/runtest-test_opening_registry @test/opening_bytes @test/tx_network_checks @test/circle_right
+    @test/runtest-test_lock_rule @test/runtest-test_opening_registry @test/opening_bytes @test/tx_network_checks @test/circle_right @test/circle_update_auth
   python3 controls/lib/gc_build.py -- dune build --root . --profile release --force -j2 @test/circle_checks
   python3 controls/lib/gc_build.py -- dune build --root . --profile release --force -j2 \
     @test/roster_switch @test/roster_cut
@@ -124,12 +148,14 @@ if [ "$TESTS" -eq 1 ]; then
   sh controls/image_gate.sh
   sh controls/proof_gate.sh
   python3 controls/lib/gc_build.py -- dune build --root . --force \
-    @test/session_checks @test/hfhe_checks @test/cipher_cost @test/token_checks \
+    @test/session_checks @test/proof_checks @test/cipher_cost @test/token_checks @test/owner_output \
     @test/paid_commit @test/preview_checkpoint @test/runtest-test_polc_cache @test/runtest-test_relief_path
+  python3 controls/lib/gc_build.py -- dune build --root . --profile release --cache=disabled -j1 --force @test/hfhe_checks
 fi
-if [ -f config/network.env ]; then
+if [ -e config/network.env ] || [ -L config/network.env ] ||
+  [ -e config/network.env.sha256 ] || [ -L config/network.env.sha256 ]; then
   PYTHONPATH="$ROOT/controls/lib" PYTHONDONTWRITEBYTECODE=1 python3 controls/lib/validator_bundle.py \
-    --network config/network.env
+    --mainnet --network config/network.env
 fi
 
 printf 'status = pass gate = validator_tools\n'

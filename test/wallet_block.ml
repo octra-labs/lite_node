@@ -24,7 +24,7 @@ let select graph ledger txs =
   let lookup who = Option.map (fun (a : C.Ledger_types.account) -> a.balance, a.nonce) (L.find_opt ledger who) in
   Fun.protect ~finally:(fun () -> Pool.remove_processed (List.map T.hash txs)) (fun () ->
     List.iter (fun tx ->
-      C.Tx_signature.check Historical tx |> A.ok;
+      C.Tx_signature.check (Network A.chain) tx |> A.ok;
       N.Tx_view.bft_op_check ~at:(graph, 8L) ~bft_mode:true tx |> Result.map_error snd |> A.ok;
       need "wallet call displaced another transaction" (Pool.add_smart ~lookup tx |> A.ok = [])) txs;
     let accept tx = C.Tx_envelope.permits_tx ~rules:graph ~chain_id:R.chain ~epoch:8L tx in
@@ -76,7 +76,7 @@ let check ~validators ~registry ~key ~address ~certify packed other =
       let graph = R.rules raw in
       need "test table did not open monetary keys" (C.Wallet_material.vm_keys graph ~epoch:8);
       let parent = certify [] 7. (fun _ -> true) None 7 validators anchor anchor [] in
-      let sign nonce message = C.Tx_signature.sign Historical
+      let sign nonce message = C.Tx_signature.sign (Network A.chain)
         {base with nonce; ou = Z.of_int calls.fee; message = Some message; signature = ""}
         (Mirage_crypto_ec.Ed25519.priv_to_octets (key 8) |> Base64.encode_exn) in
       let good = sign 1 calls.accepted_args and bad = sign 2 calls.refused_args in

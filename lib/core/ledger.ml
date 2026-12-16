@@ -366,8 +366,8 @@ let set_pvac_pubkey l addr pk_blob =
     ignore (add_account l addr Z.zero);
   let open Lwt.Syntax in
   let hash = Pvac_registry.full_key_hash pk_blob in
-  let* bound = Store_irmin.get_pvac_hash l.store addr in
-  if bound = Some hash then
+  let* registered_hash = Store_irmin.get_pvac_hash l.store addr in
+  if registered_hash = Some hash then
     Lwt.return_unit
   else
     Store_irmin.set_pvac_pubkey l.store addr pk_blob
@@ -401,6 +401,13 @@ let delete_pvac_pubkey l addr =
   Store_irmin.delete_pvac_pubkey l.store addr
 
 let op01_burn_authority = "oct7xCozDD9JEsbeVpo5C7HXp2BJbKqfmNUHmDDCCTtWcGb"
+
+let check_burn (tx : Transaction.t) =
+  if tx.from <> op01_burn_authority then Error "burn sender differs"
+  else if tx.from <> tx.to_ then Error "burn must target sender"
+  else if Z.sign tx.amount <= 0 || Z.gt tx.amount Denomination.max_supply then Error "invalid burn amount"
+  else if tx.message <> None || tx.encrypted_data <> None then Error "unexpected burn payload"
+  else Ok ()
 
 let op01_burn_meta_key = "op01_2026_burn_executed"
 

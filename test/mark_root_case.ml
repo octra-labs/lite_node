@@ -25,14 +25,18 @@ let profile active =
     require "historical work ignored" (P.compat_hash settings <> P.compat_hash env
       && P.peer_hash ~profile:other ~chain_id ~epoch:42 settings = P.compat_hash settings)) ["0"; "128"])
     ["OCTRA_FHE_MAX_PER_EPOCH"; "OCTRA_STEALTH_MAX_PER_EPOCH"];
-  require "prior profile changed" (N.Text.raw_to_hex (peer 42) = "cf3813dc7d75a9df5b696817677f7aafc94cbbb737cef9f9a64edb1b2d04006b"
+  require "prior profile changed" (N.Text.raw_to_hex (peer 42) = "4cdd751ed8ed2684c52f001c6a4c4c9cacc3306850f7f60a6ee69ff2f8871ed9"
     && apply ~chain_id ~epoch:42 = None);
   require "mark execution and peer differ" (List.for_all (fun epoch ->
     peer epoch = current && apply ~chain_id ~epoch = Some current) [43; 44]);
-  if active then require "earlier mark profile accepted"
-    (N.Text.raw_to_hex current <> "2b02ac9ce6576eb73b76a25ebd91921f576dd0b9288c77c774baf203fa4bf427")
+  if active then begin
+    require "earlier mark profile accepted"
+      (N.Text.raw_to_hex current <> "2b02ac9ce6576eb73b76a25ebd91921f576dd0b9288c77c774baf203fa4bf427");
+    require "assigned mark profile differs"
+      (N.Text.raw_to_hex current = "e50c999f0db74132bba865b751c2c8c458a35d75384b98158c9825fed64f191d")
+  end
   else require "assigned Circle profile differs"
-    (N.Text.raw_to_hex current = "efa420487789c3dc2e9f370adbca038b73336cdd9c51ee0111e49393826aedaf")
+    (N.Text.raw_to_hex current = "0ecd60a0ff3b1d51735fbbb21618285ed7d67dc7f20e5aa05726f3de9af8202e")
 
 let heights () =
   profile false; profile true;
@@ -67,9 +71,9 @@ let intake ~rules ~ledger ~point ~load ~current ~prior ~other =
   let history = ref true and visits = ref 0 in
   let read at = incr visits; if !history then Ok (Some (List.assoc at prior)) else Ok None in
   let state = load (fun () -> !tip) read in
-  let chain_id = C.Rule_graph.chain_id rules and height = point.C.Head_manifest.epoch_id in
+  let chain_id = C.Rule_graph.chain_id rules in
   let at () = Option.map (fun h -> h.C.Head_manifest.epoch_id) !tip in
-  let runtime = R.{swarm_ref = ref None; signing = (fun () -> C.Tx_signature.at ~chain_id ~epoch:(Int64.of_int (height + 1)));
+  let runtime = R.{swarm_ref = ref None; signing = (fun () -> C.Tx_signature.Network chain_id);
     duty = (fun () -> N.Duty_rules.read rules ~lifecycle:false (at ())); pin_duty = Test_workspace.no_duty_read;
     reward_state = (fun () -> incr calls;
       if !move && !calls = 2 then tip := Some {point with generation = point.generation + 1};

@@ -69,7 +69,7 @@ let roll ~store ~ledger ~(env : X.env) ~(context : W.context) ~policy ~key ~secu
       let tx = Tx.{from = who; to_ = who; amount = Z.zero; nonce = (L.find ledger who).nonce + 1;
         ou = z 1000; timestamp; signature = ""; public_key = Some public; op_type = ValidatorReady;
         encrypted_data = None; message = Some message} in
-      [Octra_core.Tx_signature.sign Historical tx (Base64.encode_exn (E.priv_to_octets key))] in
+      [Octra_core.Tx_signature.sign (Network env.chain_id) tx (Base64.encode_exn (E.priv_to_octets key))] in
     let backend = X.make_live_backend ~voting_set:(height, context.validators)
       ~reward_ready:context ~reward_policy:policy store ledger in
     let env = {env with epoch_id = height; epoch_ts = timestamp; prev_state_root = root} in

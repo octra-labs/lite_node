@@ -3,8 +3,8 @@
 
 module T = Transaction
 module A = Tx_archive
-module PT = Crypto.PrivateTransferV4
-module SC = Crypto.StealthClaimV5
+module PT = Crypto.StealthTransfer
+module SC = Crypto.StealthClaim
 module SA = Crypto.StealthAddress
 module V = Pvac_verify_worker
 module P = Pvac_verify_protocol

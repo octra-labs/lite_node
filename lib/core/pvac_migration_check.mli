@@ -1,7 +1,7 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-type classifier = Prior_v1 | Capped_v1 | Receipt_v1
+type classifier = Prior_class | Capped_class | Receipt_class
 
 type entry = {
   address : string;

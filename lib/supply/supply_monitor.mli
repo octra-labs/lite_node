@@ -28,7 +28,7 @@ val apply : buckets -> event -> (buckets, violation) result
 val replay : buckets -> event list -> (buckets, violation) result
 val mint_of : buckets -> event -> Z.t
 val assert_conserved : buckets -> (unit, violation) result
-val reconcile_ledger : buckets -> ledger_public:Z.t -> (unit, violation) result
+val check_against_ledger : buckets -> ledger_public:Z.t -> (unit, violation) result
 val check_against_audit : buckets -> audit_enc:Z.t -> tolerance:Z.t -> (unit, violation) result
 val violation_to_string : violation -> string
 val to_json : buckets -> Yojson.Safe.t

@@ -839,8 +839,8 @@ let asset_root path =
   let state = View.state_locator state_ref |> Result.get_ok in
   let slot = View.slot_locator slot_ref |> Result.get_ok in
   let other = View.state_locator (String.make 64 'b') |> Result.get_ok in
-  let canonical_path, path_key = C.path_key_of_raw_path "/record" |> Result.get_ok in
-  let raw = View.{field = "path"; value = canonical_path; canonical_path; path_key} in
+  let asset_path, path_key = C.path_key_of_raw_path "/record" |> Result.get_ok in
+  let raw = View.{field = "path"; value = asset_path; asset_path; path_key} in
   let page, page_key = C.path_key_of_raw_path "/page" |> Result.get_ok in
   let key_id = String.make 64 'f' in
   let info = C.{
@@ -851,8 +851,8 @@ let asset_root path =
     policy_hash = None; members_root = None; export_policy = None;
     limits = default_limits;
   } in
-  let meta epoch mode path_key canonical_path = C.{
-    path_key; canonical_path; content_type = "application/octet-stream";
+  let meta epoch mode path_key asset_path = C.{
+    path_key; asset_path; content_type = "application/octet-stream";
     encoding = "identity"; size_bytes = Int64.of_int epoch; blob_hash = zero_hash_hex;
     body_mode = Sealed_read; plaintext_hash = Some (Printf.sprintf "%064x" epoch);
     key_id = Some key_id; padding_class = Some (string_of_int epoch);
@@ -879,7 +879,7 @@ let asset_root path =
     ];
     values in
   let cases = [
-    "asset_ciphertext", "AssetCiphertext", raw.canonical_path;
+    "asset_ciphertext", "AssetCiphertext", raw.asset_path;
     "asset_ciphertext_by_resource_key", "AssetCiphertextByResourceKey", "record";
     "asset_ciphertext_by_slot_ref", "AssetCiphertextBySlotRef", slot_ref;
     "asset_ciphertext_by_state_ref", "AssetCiphertextByStateRef", state_ref;
@@ -909,7 +909,7 @@ let asset_root path =
       let* _ = S.save_circle_stable_storage store parent (values epoch) in
       let* () = Lwt_list.iter_s (fun (mode, (locator : View.locator)) ->
         let* () = S.save_circle_asset_meta store parent
-          (meta epoch mode locator.View.path_key locator.canonical_path) in
+          (meta epoch mode locator.View.path_key locator.asset_path) in
         S.save_circle_asset_ciphertext_b64 store parent locator.path_key
           (Base64.encode_exn ("cipher" ^ string_of_int epoch ^ locator.value)))
         [C.State_locator, state; C.Slot_locator, slot; C.State_locator, other; C.Path_locator, raw] in
@@ -931,7 +931,7 @@ let asset_root path =
     let read ?snapshot name epoch reveal =
       let current_epoch = epoch + 1 in
       let direct (locator : View.locator) = Read.asset_ciphertext ?snapshot store ~circle_id:parent
-        ~path_key:locator.View.path_key ~canonical_path:locator.canonical_path
+        ~path_key:locator.View.path_key ~asset_path:locator.asset_path
         ~current_epoch ~reveal_sensitive_fields:reveal in
       let result = match name with
         | "asset_ciphertext_by_resource_key" -> Read.asset_ciphertext_by_resource_key ?snapshot store
@@ -951,6 +951,49 @@ let asset_root path =
         | _ -> direct state in
       V.Program.run_s result in
     let query route params = Lwt_main.run ((List.assoc route routes) params store) in
+    let prior_path = "canonical_path" in
+    let probe () =
+      let root = V.Program.run_s (S.get_commit_hash store) in
+      let check route params path =
+        match query route params |> Result.get_ok with
+        | `Assoc fields ->
+          expect "asset reply exposes a superseded field" (not (List.mem_assoc prior_path fields));
+          expect "asset path or visibility differs" (List.assoc_opt "asset_path" fields = Option.map (fun p -> `String p) path)
+        | _ -> failwith "asset reply is not an object" in
+      List.iter (fun route -> check route (`List [`String parent; `String page]) (Some page))
+        ["circle_asset"; "octra_circleAsset"];
+      List.iter (fun (name, alias, key, path) ->
+        List.iter (fun route -> check route (signed first name key) (Some path))
+          ["circle_" ^ name ^ "_auth"; "octra_circle" ^ alias ^ "Auth"])
+        ["balance_cell", "BalanceCell", state_ref, state.asset_path;
+         "register_cell", "RegisterCell", state_ref, state.asset_path;
+         "state_descriptor", "StateDescriptor", state_ref, state.asset_path;
+         "state_policy", "StatePolicy", state_ref, state.asset_path;
+         "slot_policy", "SlotPolicy", slot_ref, slot.asset_path];
+      List.iter (fun (name, alias, key, path) ->
+        List.iter (fun route ->
+          check route (`List [`String parent; `String key]) path)
+          ["circle_" ^ name; "octra_circle" ^ alias];
+        List.iter (fun route -> check route (signed first name key) path)
+          ["circle_" ^ name ^ "_auth"; "octra_circle" ^ alias ^ "Auth"])
+        ["asset_ciphertext", "AssetCiphertext", raw.asset_path, Some raw.asset_path;
+         "asset_ciphertext_by_resource_key", "AssetCiphertextByResourceKey", "record", Some other.asset_path;
+         "asset_ciphertext_by_slot_ref", "AssetCiphertextBySlotRef", slot_ref, None;
+         "asset_ciphertext_by_state_ref", "AssetCiphertextByStateRef", state_ref, Some state.asset_path];
+      expect "asset label read changed head" (V.Program.run_s (S.get_commit_hash store) = root) in
+    let put_wire epoch =
+      V.Program.run_s (put epoch first);
+      List.iter (fun (mode, (loc : View.locator)) ->
+        V.Program.run_s (S.save_circle_asset_meta store parent
+          {(meta epoch mode loc.path_key loc.asset_path) with metadata_mode = C.Metadata_reveal}))
+        [C.Path_locator, raw; C.State_locator, state; C.State_locator, other] in
+    put_wire 79;
+    V.Program.run_s (S.commit_epoch_batch store "asset before opening");
+    probe ();
+    put_wire 80;
+    probe ();
+    V.Program.run_s (S.commit_epoch_batch store "asset at opening");
+    probe ();
     List.iter (fun privacy_class ->
       List.iter (fun resource_mode ->
         V.Program.run_s (put 50 first);
@@ -1006,7 +1049,7 @@ let asset_root path =
           expect "public asset saved RPC failed" (query route params = saved);
           List.iter (fun key -> expect "public opaque asset disclosed metadata"
             (field key saved = `Null))
-            ["path_key"; "canonical_path"; "plaintext_hash"; "key_id";
+            ["path_key"; prior_path; "asset_path"; "plaintext_hash"; "key_id";
              "delivery_key_id"; "state_descriptor"];
           V.Program.run_s (put 80 second);
           expect "public asset RPC read pending root" (query route params = saved);
@@ -1018,11 +1061,12 @@ let asset_root path =
       let params = `List [`String parent; `String page] in
       let saved = query route params in
       expect "plain asset saved RPC failed" (Result.is_ok saved);
+      expect "asset path differs" (field "asset_path" saved = `String page && field prior_path saved = `Null);
       V.Program.run_s (put 80 second);
       expect "plain asset RPC read pending root" (query route params = saved);
       expect "plain asset live control failed"
         (V.Program.run_s (Read.asset_plaintext store ~circle_id:parent
-          ~path_key:page_key ~canonical_path:page) <> saved);
+          ~path_key:page_key ~asset_path:page) <> saved);
       S.abort_epoch_batch store) ["circle_asset"; "octra_circleAsset"];
     List.iter (fun (name, _, key) ->
       V.Program.run_s (put 50 first);
@@ -1125,16 +1169,16 @@ let asset_root path =
     check_visible false;
     V.Program.run_s (put 50 first);
     V.Program.run_s (S.commit_epoch_batch store "asset plain guard seed");
-    let sealed = `List [`String parent; `String raw.canonical_path] in
+    let sealed = `List [`String parent; `String raw.asset_path] in
     expect "plain asset returned sealed body" (Result.is_error (query "circle_asset" sealed));
     changed_epoch 80;
     V.Program.run_s (S.save_circle_asset_meta store parent
-      {(meta 80 C.Path_locator raw.path_key raw.canonical_path) with body_mode = C.Public_resources});
+      {(meta 80 C.Path_locator raw.path_key raw.asset_path) with body_mode = C.Public_resources});
     V.Program.run_s (S.save_circle_asset_body_b64 store parent raw.path_key "pending plaintext");
     expect "plain asset guard used pending policy" (Result.is_error (query "circle_asset" sealed));
     expect "plain asset direct live guard failed"
       (Result.is_ok (V.Program.run_s (Read.asset_plaintext store ~circle_id:parent
-        ~path_key:raw.path_key ~canonical_path:raw.canonical_path)));
+        ~path_key:raw.path_key ~asset_path:raw.asset_path)));
     S.abort_epoch_batch store;
     List.iter (fun name ->
       let key = if name = "asset_ciphertext_by_slot_ref" then slot_ref else state_ref in
@@ -1148,7 +1192,7 @@ let asset_root path =
       expect "asset RPC accepted malformed locator"
         (Result.is_error (query route (signed first name "invalid"))))
       ["asset_ciphertext_by_slot_ref"; "asset_ciphertext_by_state_ref"; "balance_cell"; "register_cell"];
-    let normalized = match signed first "asset_ciphertext" raw.canonical_path with
+    let normalized = match signed first "asset_ciphertext" raw.asset_path with
       | `List (circle :: _ :: rest) -> `List (circle :: `String "/%72ecord//." :: rest)
       | _ -> assert false in
     expect "asset RPC changed normalized path signature"
@@ -1157,7 +1201,7 @@ let asset_root path =
       changed_epoch 50;
       List.iter (fun (mode, (locator : View.locator)) ->
         V.Program.run_s (S.save_circle_asset_meta store parent
-          {(meta 50 mode locator.path_key locator.canonical_path) with
+          {(meta 50 mode locator.path_key locator.asset_path) with
             metadata_mode; slot_ref = Some slot_ref;
             activate_after_epoch = Some 1L; expire_after_epoch = Some 70L}))
         [C.Path_locator, raw; C.Slot_locator, slot; C.State_locator, state];
@@ -1233,7 +1277,7 @@ let asset_root path =
     changed_epoch 50;
     List.iter (fun (mode, (locator : View.locator)) ->
       V.Program.run_s (S.save_circle_asset_meta store parent
-        {(meta 50 mode locator.path_key locator.canonical_path) with
+        {(meta 50 mode locator.path_key locator.asset_path) with
           activate_after_epoch = Some 52L; expire_after_epoch = Some 70L}))
       [C.Path_locator, raw; C.State_locator, state; C.Slot_locator, slot];
     commit ();
@@ -1253,7 +1297,7 @@ let asset_root path =
     let other_key = String.make 64 'e' in
     write (Octra_core.Circle_key_policy.revoked_key other_key) "true";
     V.Program.run_s (S.save_circle_asset_meta store parent
-      {(meta 50 C.State_locator state.path_key state.canonical_path) with key_id = Some other_key});
+      {(meta 50 C.State_locator state.path_key state.asset_path) with key_id = Some other_key});
     commit ();
     check_visible true;
     expect "asset delivery key priority changed"

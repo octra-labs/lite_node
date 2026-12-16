@@ -1,0 +1,27 @@
+[Unit]
+Description = Octra local head progress
+After = octra-node.service
+RequiresMountsFor = /var/lib/octra/data /opt/octra/start
+
+[Service]
+Type = oneshot
+ExecCondition = /usr/bin/systemctl is-active --quiet octra-node.service
+User = octra
+Group = octra
+UMask = 0077
+WorkingDirectory = /opt/octra/start
+ExecStartPre = /usr/bin/sha256sum --check --strict --quiet controls/systemd/start.sha256
+ExecStart = /usr/bin/python3 -IB /opt/octra/start/controls/lib/join_health.py /var/lib/octra/data
+ExecStartPre = /usr/bin/python3 -ISB /opt/octra/start/controls/check_start.py
+SyslogIdentifier = octra-progress
+TimeoutStartSec = 120s
+NoNewPrivileges = yes
+ProtectSystem = strict
+ProtectHome = yes
+ProtectKernelTunables = yes
+ProtectKernelModules = yes
+ProtectControlGroups = yes
+RestrictSUIDSGID = yes
+LockPersonality = yes
+RestrictAddressFamilies = AF_UNIX AF_INET AF_INET6 AF_NETLINK
+PrivateNetwork = yes

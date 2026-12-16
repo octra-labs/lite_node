@@ -3,8 +3,8 @@
 
 open Cipher_payment
 module SA = Octra_core.Crypto.StealthAddress
-module PT = Octra_core.Crypto.PrivateTransferV4
-module SC = Octra_core.Crypto.StealthClaimV5
+module PT = Octra_core.Crypto.StealthTransfer
+module SC = Octra_core.Crypto.StealthClaim
 module Row = Octra_core.Ledger_types
 
 let packet = "fyyFwbfvLBYqAYRGFlsCYP4Q52J4qPlslu0ZF0BL2hGE7v+39UnSEEPkkxjEVYAylV7lebXnfbJkcNYNYKh+QpY0xTw="

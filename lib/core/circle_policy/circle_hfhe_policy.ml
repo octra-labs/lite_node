@@ -21,7 +21,7 @@ type t = {
   pubkey_serde_mode : access_mode;
   verify_zero_mode : access_mode;
   verify_range_mode : access_mode;
-  verify_bound_mode : access_mode;
+  verify_amount_mode : access_mode;
   proof_receipt_signer_mode : access_mode;
   proof_receipt_class : Circle_hfhe_receipt_class.t;
   pk_allowlist : string list option;
@@ -42,7 +42,7 @@ type put_payload = {
   pubkey_serde_mode : access_mode option;
   verify_zero_mode : access_mode option;
   verify_range_mode : access_mode option;
-  verify_bound_mode : access_mode option;
+  verify_amount_mode : access_mode option;
   proof_receipt_signer_mode : access_mode option;
   proof_receipt_class : Circle_hfhe_receipt_class.t option;
   pk_allowlist : string list option;
@@ -63,13 +63,13 @@ let default : t = {
   pubkey_serde_mode = Owner_only;
   verify_zero_mode = Owner_only;
   verify_range_mode = Owner_only;
-  verify_bound_mode = Owner_only;
+  verify_amount_mode = Owner_only;
   proof_receipt_signer_mode = Caller_self;
   proof_receipt_class = Circle_hfhe_receipt_class.Detached;
   pk_allowlist = None;
   require_live_key_policy = true;
   require_receipt_transport_binding = false;
-  encrypt_proof = Circle_hfhe_proof.Bound_zero_v1;
+  encrypt_proof = Circle_hfhe_proof.Amount_zero;
   decrypt_proof = Circle_hfhe_proof.No_proof;
 }
 
@@ -117,7 +117,7 @@ let verify_zero_mode_key = key "verify_zero_mode"
 
 let verify_range_mode_key = key "verify_range_mode"
 
-let verify_keyed_mode_key = key "verify_bound_mode"
+let verify_keyed_mode_key = key "verify_amount_mode"
 
 let proof_receipt_signer_mode_key = key "proof_receipt_signer_mode"
 
@@ -145,7 +145,7 @@ let yojson_of_t (policy : t) =
     "pubkey_serde_mode", `String (string_of_access_mode policy.pubkey_serde_mode);
     "verify_zero_mode", `String (string_of_access_mode policy.verify_zero_mode);
     "verify_range_mode", `String (string_of_access_mode policy.verify_range_mode);
-    "verify_bound_mode", `String (string_of_access_mode policy.verify_bound_mode);
+    "verify_bound_mode", `String (string_of_access_mode policy.verify_amount_mode);
     "proof_receipt_signer_mode", `String (string_of_access_mode policy.proof_receipt_signer_mode);
     "proof_receipt_class", `String (Circle_hfhe_receipt_class.string_of_t policy.proof_receipt_class);
     "pk_allowlist",
@@ -224,7 +224,7 @@ let yojson_of_put_payload (payload : put_payload) =
     end;
     "verify_bound_mode",
     begin
-      match payload.verify_bound_mode with
+      match payload.verify_amount_mode with
       | Some value -> `String (string_of_access_mode value)
       | None -> `Null
     end;
@@ -315,7 +315,7 @@ let put_payload_of_yojson = function
       | Ok load_pk_mode_raw, Ok encrypt_mode_raw, Ok decrypt_mode_raw,
         Ok cipher_arithmetic_mode_raw, Ok commit_mode_raw, Ok pedersen_mode_raw,
         Ok cipher_serde_mode_raw, Ok pubkey_serde_mode_raw,
-        Ok verify_zero_mode_raw, Ok verify_range_mode_raw, Ok verify_bound_mode_raw, Ok proof_receipt_signer_mode_raw,
+        Ok verify_zero_mode_raw, Ok verify_range_mode_raw, Ok verify_amount_mode_raw, Ok proof_receipt_signer_mode_raw,
         Ok proof_receipt_class_raw, Ok pk_allowlist, Ok require_live_key_policy, Ok require_receipt_transport_binding,
         Ok encrypt_proof_raw, Ok decrypt_proof_raw ->
         let parse_mode = function
@@ -356,7 +356,7 @@ let put_payload_of_yojson = function
                 parse_mode pubkey_serde_mode_raw,
                 parse_mode verify_zero_mode_raw,
                 parse_mode verify_range_mode_raw,
-                parse_mode verify_bound_mode_raw,
+                parse_mode verify_amount_mode_raw,
                 parse_mode proof_receipt_signer_mode_raw,
                 parse_receipt_class proof_receipt_class_raw,
                 parse_proof encrypt_proof_raw,
@@ -364,7 +364,7 @@ let put_payload_of_yojson = function
           | Ok load_pk_mode, Ok encrypt_mode, Ok decrypt_mode,
             Ok cipher_arithmetic_mode, Ok commit_mode, Ok pedersen_mode,
             Ok cipher_serde_mode, Ok pubkey_serde_mode,
-            Ok verify_zero_mode, Ok verify_range_mode, Ok verify_bound_mode, Ok proof_receipt_signer_mode, Ok proof_receipt_class,
+            Ok verify_zero_mode, Ok verify_range_mode, Ok verify_amount_mode, Ok proof_receipt_signer_mode, Ok proof_receipt_class,
             Ok encrypt_proof, Ok decrypt_proof ->
             Ok {
               load_pk_mode;
@@ -377,7 +377,7 @@ let put_payload_of_yojson = function
               pubkey_serde_mode;
               verify_zero_mode;
               verify_range_mode;
-              verify_bound_mode;
+              verify_amount_mode;
               proof_receipt_signer_mode;
               proof_receipt_class;
               pk_allowlist;
@@ -437,7 +437,7 @@ let of_stored_values
     ~pubkey_serde_mode_raw
     ~verify_zero_mode_raw
     ~verify_range_mode_raw
-    ~verify_bound_mode_raw
+    ~verify_amount_mode_raw
     ~proof_receipt_signer_mode_raw
     ~proof_receipt_class_raw
     ~pk_allowlist_raw
@@ -445,7 +445,7 @@ let of_stored_values
     ~require_receipt_transport_binding_raw
     ~encrypt_proof_raw
     ~decrypt_proof_raw : t =
-  let parse_mode raw fallback =
+  let parse_mode raw default =
     match raw with
     | Some raw ->
       begin
@@ -453,7 +453,7 @@ let of_stored_values
         | Ok value -> value
         | Error _ -> Deny
       end
-    | None -> fallback
+    | None -> default
   in
   let parse_bool raw ~default ~invalid =
     match raw with
@@ -487,10 +487,10 @@ let of_stored_values
       ~invalid:true in
   let strict_receipt_proof =
     if require_receipt_transport_binding then
-      Circle_hfhe_proof.Bound_zero_receipt_v1
+      Circle_hfhe_proof.Amount_zero_receipt
     else
-      Circle_hfhe_proof.Bound_zero_v1 in
-  let parse_proof raw fallback =
+      Circle_hfhe_proof.Amount_zero in
+  let parse_proof raw default =
     match Circle_policy_value.string_value raw with
     | Some raw ->
       begin
@@ -499,7 +499,7 @@ let of_stored_values
         | Error _ -> strict_receipt_proof
       end
     | None ->
-      fallback
+      default
   in
   let parse_allowlist = function
     | None ->
@@ -534,7 +534,7 @@ let of_stored_values
     pubkey_serde_mode = parse_mode pubkey_serde_mode_raw default.pubkey_serde_mode;
     verify_zero_mode = parse_mode verify_zero_mode_raw default.verify_zero_mode;
     verify_range_mode = parse_mode verify_range_mode_raw default.verify_range_mode;
-    verify_bound_mode = parse_mode verify_bound_mode_raw default.verify_bound_mode;
+    verify_amount_mode = parse_mode verify_amount_mode_raw default.verify_amount_mode;
     proof_receipt_signer_mode =
       parse_mode proof_receipt_signer_mode_raw default.proof_receipt_signer_mode;
     proof_receipt_class =
@@ -546,13 +546,13 @@ let of_stored_values
             | Ok value -> value
             | Error _ ->
               if require_receipt_transport_binding then
-                Circle_hfhe_receipt_class.Transport_bound
+                Circle_hfhe_receipt_class.Transport_linked
               else
-                Circle_hfhe_receipt_class.Transport_bound
+                Circle_hfhe_receipt_class.Transport_linked
           end
         | None ->
           if require_receipt_transport_binding then
-            Circle_hfhe_receipt_class.Transport_bound
+            Circle_hfhe_receipt_class.Transport_linked
           else
             default.proof_receipt_class
       end;
@@ -578,7 +578,7 @@ let write_snapshot storage_tbl payload =
       Option.value ~default:default.pubkey_serde_mode payload.pubkey_serde_mode;
     verify_zero_mode = Option.value ~default:default.verify_zero_mode payload.verify_zero_mode;
     verify_range_mode = Option.value ~default:default.verify_range_mode payload.verify_range_mode;
-    verify_bound_mode = Option.value ~default:default.verify_bound_mode payload.verify_bound_mode;
+    verify_amount_mode = Option.value ~default:default.verify_amount_mode payload.verify_amount_mode;
     proof_receipt_signer_mode =
       Option.value ~default:default.proof_receipt_signer_mode payload.proof_receipt_signer_mode;
     proof_receipt_class =
@@ -636,7 +636,7 @@ let write_snapshot storage_tbl payload =
   Circle_policy_value.set_or_clear
     storage_tbl
     verify_keyed_mode_key
-    (if resolved.verify_bound_mode = default.verify_bound_mode then None else Some (string_of_access_mode resolved.verify_bound_mode));
+    (if resolved.verify_amount_mode = default.verify_amount_mode then None else Some (string_of_access_mode resolved.verify_amount_mode));
   Circle_policy_value.set_or_clear
     storage_tbl
     proof_receipt_signer_mode_key
@@ -733,5 +733,5 @@ let verify_zero_allowed (policy : t) ~owner ~caller ~active_relay =
 let verify_range_allowed (policy : t) ~owner ~caller ~active_relay =
   mode_allows policy.verify_range_mode ~owner ~caller ~subject:caller ~active_relay
 
-let verify_bound_allowed (policy : t) ~owner ~caller ~active_relay =
-  mode_allows policy.verify_bound_mode ~owner ~caller ~subject:caller ~active_relay
+let verify_amount_allowed (policy : t) ~owner ~caller ~active_relay =
+  mode_allows policy.verify_amount_mode ~owner ~caller ~subject:caller ~active_relay

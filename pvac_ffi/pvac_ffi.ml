@@ -76,7 +76,7 @@ let ct_square_seeded ?(math = false) key cipher seed =
 external ct_recrypt_seeded : pubkey -> evalkey -> cipher -> bytes -> cipher = "caml_pvac_ct_recrypt_seeded"
 
 external commit_ct : pubkey -> cipher -> bytes = "caml_pvac_commit_ct"
-external cipher_has_key_linked_material : cipher -> bool = "caml_pvac_cipher_has_key_bound_material"
+external cipher_has_key_linked_material : cipher -> bool = "caml_pvac_cipher_has_key_linked_material"
 external historical_source_shape : cipher -> bool = "caml_pvac_historical_source_shape"
 external cipher_base_layers : cipher -> int = "caml_pvac_cipher_base_layers"
 external cipher_shape : cipher -> cipher_shape = "caml_pvac_cipher_shape"
@@ -87,9 +87,10 @@ external pubkey_sampling : pubkey -> sampling = "caml_pvac_pubkey_sampling"
 external pubkey_image_size : pubkey -> int = "caml_pvac_pubkey_image_size"
 external cipher_mul_depth : cipher -> int = "caml_pvac_cipher_mul_depth"
 external cipher_is_wrapped_scalar : cipher -> bool = "caml_pvac_cipher_is_wrapped_scalar"
-external pubkey_is_key_bound_extension : pubkey -> pubkey -> bool = "caml_pvac_pubkey_is_key_bound_extension"
+external pubkey_is_key_linked_extension : pubkey -> pubkey -> bool = "caml_pvac_pubkey_is_key_linked_extension"
 external pubkey_powers_ok : pubkey -> bool = "caml_pvac_pubkey_powers_ok"
 external balance_key : pubkey -> bool = "caml_pvac_balance_key"
+external historical_key : pubkey -> bool = "caml_pvac_historical_key"
 external balance_key_size : unit -> int = "caml_pvac_balance_key_size"
 external wallet_key_wire : string -> bool = "caml_pvac_wallet_key_wire"
 external wallet_key_material : string -> bool = "caml_pvac_wallet_key_material"
@@ -97,7 +98,7 @@ external read_wallet_key : string -> pubkey option = "caml_pvac_read_wallet_key"
 external wallet_key_terms : unit -> bytes = "caml_pvac_wallet_key_terms"
 external pubkey_supports_alias_rejection : pubkey -> bool = "caml_pvac_pubkey_supports_alias_rejection"
 external has_historical_commitment : pubkey -> bool = "caml_pvac_has_historical_commitment"
-external cipher_is_key_bound_extension : cipher -> cipher -> bool = "caml_pvac_cipher_is_key_bound_extension"
+external cipher_is_key_linked_extension : cipher -> cipher -> bool = "caml_pvac_cipher_is_key_linked_extension"
 
 external make_zero_proof_raw : bool * bool -> pubkey -> seckey -> cipher -> zero_proof
   = "caml_pvac_make_zero_proof_math"
@@ -111,17 +112,17 @@ external verify_zero_raw : bool * bool -> pubkey -> cipher -> zero_proof -> bool
 let verify_zero ?(math = false) ~keyed key cipher proof =
   verify_zero_raw (math, keyed) key cipher proof
 
-external make_zero_proof_bound_raw : bool * bool -> pubkey -> seckey -> cipher -> int64 -> bytes -> zero_proof
-  = "caml_pvac_make_zero_proof_bound_bytecode" "caml_pvac_make_zero_proof_bound_math"
+external make_zero_proof_amount_raw : bool * bool -> pubkey -> seckey -> cipher -> int64 -> bytes -> zero_proof
+  = "caml_pvac_make_zero_proof_amount_bytecode" "caml_pvac_make_zero_proof_amount_math"
 
-let make_zero_proof_bound ?(math = false) ~keyed key secret cipher amount blind =
-  make_zero_proof_bound_raw (math, keyed) key secret cipher amount blind
+let make_zero_proof_amount ?(math = false) ~keyed key secret cipher amount blind =
+  make_zero_proof_amount_raw (math, keyed) key secret cipher amount blind
 
-external verify_zero_bound_raw : bool * bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
-  = "caml_pvac_verify_zero_bound_math"
+external verify_zero_amount_raw : bool * bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
+  = "caml_pvac_verify_zero_amount_math"
 
-let verify_zero_bound ?(math = false) ~keyed key cipher proof commitment =
-  verify_zero_bound_raw (math, keyed) key cipher proof commitment
+let verify_zero_amount ?(math = false) ~keyed key cipher proof commitment =
+  verify_zero_amount_raw (math, keyed) key cipher proof commitment
 
 external verify_zero_amount_prior_raw : bool * bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
   = "caml_pvac_verify_zero_amount_prior_math"
@@ -135,11 +136,11 @@ external make_key_balance_raw : bool * bool -> pubkey -> seckey -> cipher -> int
 let make_key_balance ?(math = false) ~keyed key secret cipher amount blind =
   make_key_balance_raw (math, keyed) key secret cipher (amount, blind)
 
-external verify_zero_bound_key_switch_raw : bool * bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
-  = "caml_pvac_verify_zero_bound_key_switch_math"
+external verify_zero_amount_key_switch_raw : bool * bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
+  = "caml_pvac_verify_zero_amount_key_switch_math"
 
-let verify_zero_bound_key_switch ?(math = false) ~keyed key cipher proof commitment =
-  verify_zero_bound_key_switch_raw (math, keyed) key cipher proof commitment
+let verify_zero_amount_key_switch ?(math = false) ~keyed key cipher proof commitment =
+  verify_zero_amount_key_switch_raw (math, keyed) key cipher proof commitment
 
 external verify_zero_amount_key_switch_prior_raw : bool * bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
   = "caml_pvac_verify_zero_amount_key_switch_prior_math"
@@ -147,17 +148,17 @@ external verify_zero_amount_key_switch_prior_raw : bool * bool -> pubkey -> ciph
 let verify_zero_amount_key_switch_prior ?(math = false) ~keyed key cipher proof commitment =
   verify_zero_amount_key_switch_prior_raw (math, keyed) key cipher proof commitment
 
-external make_zero_proof_bound_historical_migration_raw : bool * bool -> pubkey -> seckey -> cipher -> int64 -> bytes -> zero_proof
-  = "caml_pvac_make_zero_proof_bound_historical_migration_bytecode" "caml_pvac_make_zero_proof_bound_historical_migration_math"
+external make_zero_proof_amount_historical_migration_raw : bool * bool -> pubkey -> seckey -> cipher -> int64 -> bytes -> zero_proof
+  = "caml_pvac_make_zero_proof_amount_historical_migration_bytecode" "caml_pvac_make_zero_proof_amount_historical_migration_math"
 
-let make_zero_proof_bound_historical_migration ?(math = false) ~keyed key secret cipher amount blind =
-  make_zero_proof_bound_historical_migration_raw (math, keyed) key secret cipher amount blind
+let make_zero_proof_amount_historical_migration ?(math = false) ~keyed key secret cipher amount blind =
+  make_zero_proof_amount_historical_migration_raw (math, keyed) key secret cipher amount blind
 
-external verify_zero_bound_historical_migration_raw : bool * bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
-  = "caml_pvac_verify_zero_bound_historical_migration_math"
+external verify_zero_amount_historical_migration_raw : bool * bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
+  = "caml_pvac_verify_zero_amount_historical_migration_math"
 
-let verify_zero_bound_historical_migration ?(math = false) ~keyed key cipher proof commitment =
-  verify_zero_bound_historical_migration_raw (math, keyed) key cipher proof commitment
+let verify_zero_amount_historical_migration ?(math = false) ~keyed key cipher proof commitment =
+  verify_zero_amount_historical_migration_raw (math, keyed) key cipher proof commitment
 
 external verify_zero_amount_historical_prior_raw : bool * bool -> pubkey -> cipher -> zero_proof -> bytes -> bool
   = "caml_pvac_verify_zero_amount_historical_prior_math"
@@ -165,11 +166,11 @@ external verify_zero_amount_historical_prior_raw : bool * bool -> pubkey -> ciph
 let verify_zero_amount_historical_prior ?(math = false) ~keyed key cipher proof commitment =
   verify_zero_amount_historical_prior_raw (math, keyed) key cipher proof commitment
 
-external make_zero_proof_bound_range_raw : bool * bool -> pubkey -> seckey -> cipher -> int64 -> bytes -> zero_proof
-  = "caml_pvac_make_zero_proof_bound_range_bytecode" "caml_pvac_make_zero_proof_bound_range_math"
+external make_zero_proof_amount_range_raw : bool * bool -> pubkey -> seckey -> cipher -> int64 -> bytes -> zero_proof
+  = "caml_pvac_make_zero_proof_amount_range_bytecode" "caml_pvac_make_zero_proof_amount_range_math"
 
-let make_zero_proof_bound_range ?(math = false) ~keyed key secret cipher amount blind =
-  make_zero_proof_bound_range_raw (math, keyed) key secret cipher amount blind
+let make_zero_proof_amount_range ?(math = false) ~keyed key secret cipher amount blind =
+  make_zero_proof_amount_range_raw (math, keyed) key secret cipher amount blind
 
 external pedersen_commit_amount : int64 -> bytes -> bytes
   = "caml_pvac_pedersen_commit_amount"
@@ -205,11 +206,11 @@ external verify_range_any_raw : bool * bool -> pubkey -> cipher -> bytes -> bool
 let verify_range_any ?(math = false) ~keyed key cipher proof strict =
   verify_range_any_raw (math, keyed) key cipher proof strict
 
-external verify_range_bound_raw : bool * bool -> pubkey -> cipher -> bytes -> bytes -> bool
-  = "caml_pvac_verify_range_bound_math"
+external verify_range_amount_raw : bool * bool -> pubkey -> cipher -> bytes -> bytes -> bool
+  = "caml_pvac_verify_range_amount_math"
 
-let verify_range_bound ?(math = false) ~keyed key cipher proof commitment =
-  verify_range_bound_raw (math, keyed) key cipher proof commitment
+let verify_range_amount ?(math = false) ~keyed key cipher proof commitment =
+  verify_range_amount_raw (math, keyed) key cipher proof commitment
 
 external switch_matrix : string -> bool = "octra_switch_matrix"
 
@@ -220,7 +221,7 @@ let verify_owner_switch ~signer ~stored ~public ~receipt key cipher range =
   Zk_ffi.verify_owner_receipt ~public ~receipt &&
   switch_matrix public && cipher_is_wrapped_scalar cipher &&
   pubkey_supports_alias_rejection key && balance_key key && cipher_matches_key key cipher &&
-  verify_range_bound ~math:true ~keyed:true key cipher range (Bytes.of_string (String.sub public 64 32))
+  verify_range_amount ~math:true ~keyed:true key cipher range (Bytes.of_string (String.sub public 64 32))
 
 external verify_range_amount_prior_raw : bool * bool -> pubkey -> cipher -> bytes -> bytes -> bool
   = "caml_pvac_verify_range_amount_prior_math"
@@ -247,7 +248,7 @@ let deserialize_cipher ?(strict = true) ?(cap = true) bytes =
   | Ok cipher -> cipher
   | Error reason -> failwith reason
 external serialize_pubkey : pubkey -> bytes = "caml_pvac_serialize_pubkey"
-external serialize_pubkey_legacy_v2 : pubkey -> bytes = "caml_pvac_serialize_pubkey_legacy_v2"
+external serialize_pubkey_historical : pubkey -> bytes = "caml_pvac_serialize_pubkey_historical"
 external deserialize_pubkey_result : bytes -> (pubkey, string) result
   = "caml_pvac_deserialize_pubkey_result"
 
@@ -258,7 +259,7 @@ let deserialize_pubkey bytes =
 external serialize_seckey : seckey -> bytes = "caml_pvac_serialize_seckey"
 external deserialize_seckey : bytes -> seckey = "caml_pvac_deserialize_seckey"
 external serialize_zero_proof : zero_proof -> bytes = "caml_pvac_serialize_zero_proof"
-external serialize_bound_range_proof : zero_proof -> bytes = "caml_pvac_serialize_bound_range_proof"
+external serialize_amount_range_proof : zero_proof -> bytes = "caml_pvac_serialize_amount_range_proof"
 external deserialize_zero_proof : bytes -> zero_proof = "caml_pvac_deserialize_zero_proof"
 external serialize_range_proof : range_proof -> bytes = "caml_pvac_serialize_range_proof"
 external deserialize_range_proof : bytes -> range_proof = "caml_pvac_deserialize_range_proof"

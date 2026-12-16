@@ -904,8 +904,8 @@ let kl_divergence ~p ~q =
   if p <= 0.0 || p >= 1.0 || q <= 0.0 || q >= 1.0 then invalid_arg "kl_divergence"
   else (p *. log (p /. q)) +. ((1.0 -. p) *. log ((1.0 -. p) /. (1.0 -. q)))
 
-let committee_capture_bound ~committee_size ~adversarial_fraction ~capture_fraction =
-  if committee_size <= 0 then invalid_arg "committee_capture_bound"
+let committee_capture_maximum ~committee_size ~adversarial_fraction ~capture_fraction =
+  if committee_size <= 0 then invalid_arg "committee_capture_maximum"
   else if adversarial_fraction <= 0.0 then 0.0
   else if adversarial_fraction >= capture_fraction then 1.0
   else

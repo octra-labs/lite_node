@@ -2,6 +2,7 @@
 # Copyright (c) 2023-2026 Octra Labs <dev@octra.org>
 
 set -eu
+umask 077
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 

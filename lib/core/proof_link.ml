@@ -50,11 +50,15 @@ let spawn program =
     link
   with error -> List.iter (fun fd -> try F.close fd with _ -> ()) !descriptors; raise error
 
+let poll select reads writes =
+  try select reads writes [] 0.05 with
+  | Unix.Unix_error (Unix.EINTR, _, _) -> [], [], []
+
 let ready_step ~stop ~deadline link parser =
   try
     if Atomic.get stop || F.now () >= deadline || F.rss link.pid > reserve_mb then Unprepared
     else
-      let readable, _, _ = Unix.select [link.output] [] [] 0.05 in
+      let readable, _, _ = poll Unix.select [link.output] [] in
       if readable = [] then Waiting parser else
       let parser, frame = F.receive link.output parser in
       match frame with Some F.Ready -> Prepared | Some _ -> Unprepared | None -> Waiting parser
@@ -68,7 +72,7 @@ let ready ~stop link =
     | Unprepared -> false in
   loop (F.reader ())
 
-let run ~stop ~control ~deadline ~memory ~id link raw =
+let run ?(select = Unix.select) ?(keys = []) ~stop ~control ~deadline ~memory ~id link raw =
   let expected = P.hash_bytes raw in
   let rec loop parser sent started abort =
     let cancelled = Atomic.get stop || Atomic.get control = Cancel in
@@ -83,7 +87,7 @@ let run ~stop ~control ~deadline ~memory ~id link raw =
     | Some (time, result) when F.now () -. time >= 2. -> retire link; result
     | _ ->
       let writes = if abort = None && sent < String.length raw then [link.data] else [] in
-      let readable, writable, _ = Unix.select [link.output] writes [] 0.05 in
+      let readable, writable, _ = poll select [link.output] writes in
       let sent = if writable <> [] then
         sent + F.write_part link.data raw sent (min 65536 (String.length raw - sent))
         else sent in
@@ -105,7 +109,8 @@ let run ~stop ~control ~deadline ~memory ~id link raw =
         (match abort with Some (_, result) -> result | None -> retire link; Retry)
       | _ -> retire link; Retry in
   try
-    F.write link.input (F.command_bytes (F.Check (id, String.length raw, memory)));
+    F.write link.input (String.concat "" (List.map (fun digest -> F.command_bytes (F.Expect (id, digest))) keys
+      @ [F.command_bytes (F.Check (id, String.length raw, memory))]));
     loop (F.reader ()) 0 false None
   with _ ->
     retire link;

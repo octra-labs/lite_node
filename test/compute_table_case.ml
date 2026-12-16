@@ -4,7 +4,11 @@
 module G = Octra_core.Rule_graph
 module W = Octra_net.Oce1
 
-let rules ?(timed = false) ?(bytes = true) ?(extra = []) ?tx_domain ?deploy_capacity ?call_stamp ?(factory = false) ~chain_id ~root settle =
+let rules ?(timed = false) ?(bytes = true) ?(extra = []) ?tx_domain ?deploy_capacity ?call_stamp ?(factory = false)
+    ?stored_programs ?(circle_code = false) ~chain_id ~root settle =
+  let stored_programs = match stored_programs with
+    | None when factory -> Some ([], fun _ -> None)
+    | rows -> rows in
   let plan = G.{anchor_epoch = 7; anchor_state_root = root; activation_epoch = 8} in
   let root_at height = if height = 7 then G.Root root else G.Missing in
   let entries = G.startup_checks (G.create ~chain_id ~root_at)
@@ -23,15 +27,16 @@ let rules ?(timed = false) ?(bytes = true) ?(extra = []) ?tx_domain ?deploy_capa
     W.put_option W.put_u64 buf round_epoch;
     W.put_list (fun buf (name, rule) -> W.put_string buf name; W.put_bool buf (Option.is_some rule)) buf entries;
     Option.iter (fun stamp -> W.put_string buf "program_slots"; W.put_string buf stamp) call_stamp;
+    if circle_code then W.put_string buf "circle_code";
     Option.iter (fun n -> W.put_string buf "deploy_capacity"; W.put_u64 buf (Int64.of_int n)) deploy_capacity;
     Option.iter (fun _ -> W.put_string buf "program_calls") call_stamp;
-    if factory then (W.put_string buf "stored_programs"; W.put_string buf (G.program_directory []);
-      W.put_string buf "program_factory");
+    Option.iter (fun (rows, _) -> W.put_string buf "stored_programs"; W.put_string buf (G.program_directory rows)) stored_programs;
+    if factory then W.put_string buf "program_factory";
     Option.iter (fun _ -> W.put_string buf "program_xcalls") call_stamp;
     Option.iter (fun domain -> W.put_string buf "tx_domain"; W.put_string buf domain) tx_domain) in
   match G.open_table ?tx_domain ?deploy_capacity ?slot_stamp:call_stamp ~program_calls:(Option.is_some call_stamp)
     ~program_xcalls:(Option.is_some call_stamp) ~program_factory:factory
-    ?stored_programs:(if factory then Some ([], fun _ -> None) else None)
+    ?stored_programs ~circle_code
     ~chain_id ~table_hash ~root_at entries ~round_epoch with
   | Ok graph -> graph
   | Error reason -> failwith reason

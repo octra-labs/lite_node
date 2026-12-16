@@ -63,7 +63,7 @@ let finality (epoch : Epoch.epoch_header) hashes =
     chain_id;
     epoch_id;
     prev_state_root = Sync.hex_to_raw32 epoch.prev_state_root;
-    tx_list_hash = Octra_net.Hash_domain.hash "octra:tx_list:v1"
+    tx_list_hash = Octra_net.Hash_domain.hash "octra:tx_list"
       (String.concat "" hashes);
     receipt_root = H.receipt_root [];
     proposed_state_root = Sync.hex_to_raw32 epoch.state_root;

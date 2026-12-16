@@ -23,7 +23,7 @@ Theorem key_cost_covers : forall volume,
 Proof.
   intros volume positive. unfold key_cost.
   pose proof (Z.div_mod (volume + 63) 64 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (volume + 63) 64 ltac:(lia)). lia.
+  pose proof (Z_mod_lt (volume + 63) 64 ltac:(lia)). lia.
 Qed.
 
 Theorem key_volume_limit : forall volumes budget,
@@ -46,7 +46,7 @@ Theorem transfer_covers : forall volume,
 Proof.
   intros volume positive. unfold transfer_cost.
   pose proof (Z.div_mod (volume + 15) 16 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (volume + 15) 16 ltac:(lia)). lia.
+  pose proof (Z_mod_lt (volume + 15) 16 ltac:(lia)). lia.
 Qed.
 
 Theorem transfer_limit : forall volumes budget,

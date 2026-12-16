@@ -83,7 +83,7 @@ let of_op = function
   | Transaction.ValidatorWithdraw
   | Transaction.ValidatorEvidence
   | Transaction.ComputeReturn
-  | Transaction.Op01Burn -> Standard
+  | Transaction.Op01Burn | Transaction.Burn -> Standard
   | Transaction.ComputeFund
   | Transaction.ComputeSettle
   | Transaction.LegacyDeploy
@@ -91,7 +91,7 @@ let of_op = function
   | Transaction.ProgramExec
   | Transaction.MultiExec
   | Transaction.LegacyUpgrade -> Program
-  | Transaction.ProgramDeploy -> Program_deploy
+  | Transaction.ProgramDeploy | Transaction.ProgramUpgrade -> Program_deploy
   | Transaction.CircleCall -> Circle_compute
   | Transaction.CircleAssetPut
   | Transaction.CircleAssetPutEncrypted
@@ -115,6 +115,8 @@ let of_op = function
   | Transaction.CircleKeyGrant
   | Transaction.CircleKeyExtend
   | Transaction.CircleKeyRevoke
+  | Transaction.ProgramOwner
+  | Transaction.CircleOwner
   | Transaction.CircleKeyErase
   | Transaction.CircleOutboxOpen
   | Transaction.CircleRelayClaim
@@ -130,7 +132,7 @@ let rated op = direct_program op || op = Transaction.MultiExec
 let check_call op = rated op || op = Transaction.CircleCall
 
 let vm_op = function
-  | Transaction.LegacyDeploy | Transaction.ProgramDeploy | Transaction.LegacyCall | Transaction.ProgramExec
+  | Transaction.LegacyDeploy | Transaction.ProgramDeploy | Transaction.ProgramUpgrade | Transaction.LegacyCall | Transaction.ProgramExec
   | Transaction.MultiExec | Transaction.LegacyUpgrade -> true
   | _ -> false
 
@@ -184,6 +186,14 @@ let default_budget = function
     max_proof = 32;
   }
 
+let circle_update_max_ou = Z.of_int 154_000_000
+
+let circle_code_limit = Z.to_int (default_budget Circle_compute).max_ou
+
+let circle_budget ~enhanced_update =
+  let budget = default_budget Circle_compute in
+  if enhanced_update then {budget with max_ou = circle_update_max_ou} else budget
+
 let preverify_required_queue_limit = 128
 
 let preverify_speculative_queue_limit =
@@ -221,9 +231,23 @@ let proposal_ou ?private_work tx =
   | Some ou -> ou
   | None -> Transaction.ou_cost tx
 
+let circle_source_write (tx : _ Transaction.body) = match tx.op_type, tx.message with
+  | (Transaction.CircleDeploy | Transaction.CircleProgramUpdate), Some raw ->
+    begin match Json_tree.read raw with
+    | `Assoc fields ->
+      begin match List.assoc_opt "code_b64" fields with
+      | Some (`String encoded) -> Circles.source_package_header encoded
+      | _ -> false
+      end
+    | _ -> false
+    | exception (Yojson.Json_error _ | Yojson.End_of_input | Yojson.End_of_object | Yojson.End_of_array) -> false
+    end
+  | _ -> false
+
 let compute_ou ?private_work tx =
   match of_op tx.Transaction.op_type with
   | Program | Circle_compute -> tx.ou
+  | Circle_metadata when circle_source_write tx -> Z.max tx.ou (proposal_ou ?private_work tx)
   | _ -> proposal_ou ?private_work tx
 
 let cost ?private_work tx = {
@@ -235,11 +259,14 @@ let cost ?private_work tx = {
 
 let vm_floor = Rule_graph.vm_floor
 
-let block_budget calls lane =
-  let cap = default_budget lane in
+let circle_slots work =
+  Z.to_int (Z.min (Z.of_int 20) (Z.div work (Z.of_int vm_floor)))
+
+let block_budget ?(enhanced_update = false) calls lane =
+  let cap = if lane = Circle_compute then circle_budget ~enhanced_update else default_budget lane in
   match calls, lane with
   | Rule_graph.Active, Circle_compute ->
-    let slots = Z.to_int (Z.div cap.max_ou (Z.of_int vm_floor)) in
+    let slots = circle_slots cap.max_ou in
     {cap with max_txs = slots; max_proof = slots}
   | _ -> cap
 
@@ -263,10 +290,12 @@ let program_max = (default_budget Program).max_ou
 
 let deploy_max = (default_budget Program_deploy).max_ou
 
-let granted lane ou = Z.min (default_budget lane).max_ou (Z.max (Z.of_int vm_floor) (Z.mul work_rate ou))
+let granted ?(enhanced_update = false) lane ou =
+  let cap = if lane = Circle_compute then circle_budget ~enhanced_update else default_budget lane in
+  Z.min cap.max_ou (Z.max (Z.of_int vm_floor) (Z.mul work_rate ou))
 
-let circle_reserve rate ou = match rate with
-  | Signed _ -> granted Circle_compute ou
+let circle_reserve ?(enhanced_update = false) rate ou = match rate with
+  | Signed _ -> granted ~enhanced_update Circle_compute ou
   | Declared -> vm_reserve ou
 
 let source_fields = function
@@ -287,8 +316,10 @@ let call_work rate (tx : Transaction.t) = match rate, tx.op_type with
   | Signed _, op when rated op -> granted Program tx.ou
   | _ -> vm_reserve tx.ou
 
-let rate_terms lane = function
-  | Signed _ -> ["work_per_raw", Z.to_string work_rate; "work_cap", Z.to_string (default_budget lane).max_ou]
+let rate_terms ?(enhanced_update = false) lane = function
+  | Signed _ ->
+    let cap = if lane = Circle_compute then circle_budget ~enhanced_update else default_budget lane in
+    ["work_per_raw", Z.to_string work_rate; "work_cap", Z.to_string cap.max_ou]
   | Declared -> ["work_per_raw", "1"]
 
 let deploy_grant rate ~ou ~minimum = match rate with
@@ -296,30 +327,30 @@ let deploy_grant rate ~ou ~minimum = match rate with
   | _ -> None
 
 let deploy_work rate (tx : Transaction.t) = match tx.op_type with
-  | Transaction.ProgramDeploy -> deploy_grant rate ~ou:tx.ou ~minimum:(Transaction.ou_cost tx)
+  | op when Transaction.compiles_program op -> deploy_grant rate ~ou:tx.ou ~minimum:(Transaction.ou_cost tx)
   | _ -> None
 
 let deploy_fits = function
   | Signed { capacity = Some capacity } -> Z.leq (Z.of_int capacity) deploy_max
   | _ -> true
 
-let work ?private_work ?(rate = Declared) tx =
+let work ?private_work ?(rate = Declared) ?(enhanced_update = false) tx =
   let declared = cost ?private_work tx in
   let ou = match of_op tx.Transaction.op_type with
     | Program -> call_work rate tx
     | Program_deploy -> Option.value (deploy_work rate tx) ~default:(vm_reserve declared.ou)
-    | Circle_compute -> circle_reserve rate declared.ou
+    | Circle_compute -> circle_reserve ~enhanced_update rate declared.ou
     | Standard | Circle_metadata | Circle_assets | Pvac | Fhe -> Z.max Z.zero declared.ou in
   {declared with ou}
 
-let circle_work ~rate txs =
+let circle_work ?(enhanced_update = false) ~rate txs =
   let rec take left = function
     | [] -> Ok ()
     | tx :: rest when tx.Transaction.op_type = Transaction.CircleCall ->
-      let left = Z.sub left (circle_reserve rate tx.ou) in
+      let left = Z.sub left (circle_reserve ~enhanced_update rate tx.ou) in
       if Z.sign left < 0 then Error "circle work exceeds block budget" else take left rest
     | _ :: rest -> take left rest in
-  take (default_budget Circle_compute).max_ou txs
+  take (circle_budget ~enhanced_update).max_ou txs
 
 let add a b = {
   txs = a.txs + b.txs;
@@ -338,9 +369,9 @@ let over b u =
 let within b u =
   over b u = None
 
-let circle_check ~rate tx =
+let circle_check ?(enhanced_update = false) ~rate tx =
   if tx.Transaction.op_type <> Transaction.CircleCall then Ok ()
-  else match over (default_budget Circle_compute) (work ~rate tx) with
+  else match over (circle_budget ~enhanced_update) (work ~rate ~enhanced_update tx) with
     | None -> Ok ()
     | Some reason -> Error ("circle resource limit: " ^ reason)
 
@@ -358,14 +389,14 @@ let queue_after rules ~chain_id head =
     if height < 0L || height >= Int64.of_int max_int then None else Some (Int64.succ height)) in
   queue_mode rules ~chain_id next
 
-let queue_check ~mode ~rate tx =
+let queue_check ?(enhanced_update = false) ~mode ~rate tx =
   match mode, of_op tx.Transaction.op_type with
   | Rule_graph.Active, ((Program | Program_deploy | Circle_metadata) as lane) ->
-    begin match over (default_budget lane) (work ~rate tx) with
+    begin match over (default_budget lane) (work ~rate ~enhanced_update tx) with
     | None -> Ok ()
     | Some reason -> Error (to_string lane ^ " resource limit: " ^ reason)
     end
-  | _ -> circle_check ~rate tx
+  | _ -> circle_check ~enhanced_update ~rate tx
 
 let admit b u tx =
   let next = add u (cost tx) in

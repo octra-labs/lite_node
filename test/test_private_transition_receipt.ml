@@ -134,12 +134,12 @@ let expect_cipher_error name image =
     (name ^ " balance decode")
 
 let cipher_wire_case () =
-  expect_cipher_error "v1 slot limit" (wire_cipher 1 max_int 63);
-  expect_cipher_error "v2 slot limit" (wire_cipher 2 max_int 63);
-  expect_cipher_error "v3 slot limit" (wire_cipher 3 max_int 63);
-  expect_cipher_error "v4 slot limit" (wire_cipher 4 max_int 63);
-  expect_cipher_error "v4 public slot limit" (wire_cipher 4 9 63);
-  expect_cipher_error "v5 slot limit" (wire_cipher 5 9 63);
+  expect_cipher_error "base wire slot limit" (wire_cipher 1 max_int 63);
+  expect_cipher_error "committed wire slot limit" (wire_cipher 2 max_int 63);
+  expect_cipher_error "keyed wire slot limit" (wire_cipher 3 max_int 63);
+  expect_cipher_error "public wire slot limit" (wire_cipher 4 max_int 63);
+  expect_cipher_error "public wire nine slot limit" (wire_cipher 4 9 63);
+  expect_cipher_error "profiled wire slot limit" (wire_cipher 5 9 63);
   let prior_public = wire_cipher 4 9 63 in
   begin
     match P.deserialize_cipher_prior_result prior_public with
@@ -180,7 +180,7 @@ let cipher_wire_case () =
   begin
     match P.deserialize_cipher_result (wire_cipher 4 8 30) with
     | Error _ -> ()
-    | Ok _ -> fail "truncated v4 cipher accepted"
+    | Ok _ -> fail "truncated public wire cipher accepted"
   end;
   begin
     try
@@ -204,9 +204,9 @@ let cipher_wire_case () =
   let wide = P.enc_values_seeded pk sk wide_values (bytes '\019') in
   let wide_image = P.serialize_cipher wide in
   let wide_decoded = P.deserialize_cipher wide_image in
-  expect ((P.cipher_shape wide_decoded).slots = 9) "v3 wide wire shape";
-  expect (P.serialize_cipher wide_decoded = wide_image) "v3 wide wire bytes";
-  expect (P.dec_values pk sk wide_decoded = wide_values) "v3 wide wire values"
+  expect ((P.cipher_shape wide_decoded).slots = 9) "wide wire shape";
+  expect (P.serialize_cipher wide_decoded = wide_image) "wide wire bytes";
+  expect (P.dec_values pk sk wide_decoded = wide_values) "wide wire values"
 
 let image_skip_layers image count offset =
   let rec fold index offset =
@@ -486,14 +486,14 @@ let amount_link_case () =
   let check name cancel proof_image =
     let cipher = P.deserialize_cipher (amount_image source amount cancel) in
     let proof = amount_proof proof_image in
-    expect (not (P.verify_zero_bound ~keyed:false pk cipher proof commitment)) name
+    expect (not (P.verify_zero_amount ~keyed:false pk cipher proof commitment)) name
   in
   check "empty edge amount link" false empty_amount_proof;
   check "cancelled edge amount link" true cancelled_amount_proof;
   let duplicate = P.ct_sub pk source source |> fun cipher -> amount_cipher cipher amount in
   let duplicate_proof = amount_proof duplicate_layer_amount_proof in
   expect
-    (not (P.verify_zero_bound ~keyed:false pk duplicate duplicate_proof commitment))
+    (not (P.verify_zero_amount ~keyed:false pk duplicate duplicate_proof commitment))
     "duplicate layer amount link";
   let cipher = P.deserialize_cipher (amount_image source amount false) in
   let proof = amount_proof empty_amount_proof in
@@ -532,7 +532,7 @@ let zero_proof pk sk cipher amount blind =
   | Some (saved, proof) when saved = key -> proof
   | _ ->
     let proof =
-      P.make_zero_proof_bound ~keyed:false pk sk cipher amount blind
+      P.make_zero_proof_amount ~keyed:false pk sk cipher amount blind
       |> FB.encode_zero_proof
     in
     zero_proof_cache := Some (key, proof);
@@ -638,7 +638,7 @@ let legacy_replay ~epoch:_ ~address:_ ~cipher:_ =
     reason = "unused";
   }
 
-let setup name =
+let setup ?(owner = addr) name =
   let path =
     Filename.concat
       "runtime_data/private_transition_receipt"
@@ -656,14 +656,14 @@ let setup name =
     P.keygen_from_seed (P.default_params ()) (bytes '\001')
   in
   begin
-    match Octra_core.Ledger.add_account ledger addr (Z.of_int 1_000_000) with
+    match Octra_core.Ledger.add_account ledger owner (Z.of_int 1_000_000) with
     | Ok () -> ()
     | Error e -> fail e
   end;
   Lwt_main.run
     (Octra_core.Ledger.set_pvac_pubkey
        ledger
-       addr
+       owner
        (P.serialize_pubkey pk |> Bytes.to_string));
   Lwt_main.run (Octra_core.Ledger.flush_dirty_lwt ledger);
   path, store, ledger, pk, sk
@@ -727,7 +727,7 @@ let switch_rule () =
     let key = P.serialize_pubkey pk |> Bytes.to_string |> Base64.encode_exn in
     let blind = Octra_core.Pvac_registry.owner_blinding addr in
     let cipher = P.enc_value_seeded pk sk 0L (bytes '\002') in
-    let proof = P.make_zero_proof_bound ~keyed:true pk sk cipher 0L blind in
+    let proof = P.make_zero_proof_amount ~keyed:true pk sk cipher 0L blind in
     let owner = [
       "owner_cipher", `String (FB.encode_cipher cipher);
       "owner_proof", `String (FB.encode_zero_proof proof)] in
@@ -814,13 +814,13 @@ let switch_rule () =
       "migration_mode", `String "verified_zero_reset"]))} in
     List.iter (fun (cipher_mode, active) ->
       expect (PL.key_switch_requests_legacy_audit ~cipher_mode
-        ~field_policy:PL.Unique_fields zero = active) "zero history rule boundary";
+        ~field_policy:PL.Unique_fields zero = active) "zero history rule edge";
       if active then begin
         let pool = Pool.create ~registered:(fun () -> false) ~keyed:(fun () -> false) ~field_policy:(fun () -> PL.Unique_fields)
           ~strict:(fun () -> true) ~math:(fun () -> false)
           ~cipher_mode:(fun () -> cipher_mode) ledger in
         expect (Pool.admit pool zero = Octra_core.Preverify_availability.Unmanaged)
-          "zero history pool boundary"
+          "zero history pool edge"
       end) [G.Prior, false; G.Active, true];
     let reused = ref false in
     let prepared = Lwt_main.run (Pool.await pool transaction) in
@@ -904,9 +904,9 @@ let receipt_lwt ledger transaction transition_hash =
     | Error e -> fail e
   in
   match
-    R.for_tx_bound
-      ~input_hash:(W.bound_input_hash transaction state)
-      ~output_hash:(W.bound_output_hash transaction state "ok")
+    R.for_tx_state
+      ~input_hash:(W.state_input_hash transaction state)
+      ~output_hash:(W.state_output_hash transaction state "ok")
       ~state
       ~ok:true
       ~reason:""
@@ -931,7 +931,7 @@ let env =
     ready_max_lag = 0;
   }
 
-let process_lwt ?(math = false) ?(artifacts = []) ?(keys = [])
+let process_lwt ?(env = env) ?(math = false) ?(artifacts = []) ?(keys = [])
     ?(before = fun () -> Lwt.return_unit)
     ?(field_policy = PL.Unique_fields)
     ?(result_policy = Octra_core.Private_result_policy.Recoverable)
@@ -973,10 +973,10 @@ let process_lwt ?(math = false) ?(artifacts = []) ?(keys = [])
     ~env
     transaction
 
-let process ?math ?artifacts ?keys ?field_policy ?result_policy
+let process ?env ?math ?artifacts ?keys ?field_policy ?result_policy
     proof_mode store ledger transaction receipt =
   Lwt_main.run
-    (process_lwt ?math ?artifacts ?keys ?field_policy ?result_policy
+    (process_lwt ?env ?math ?artifacts ?keys ?field_policy ?result_policy
        proof_mode store ledger transaction receipt)
 
 let batch_case () =
@@ -1142,7 +1142,7 @@ let migration_retry () =
     clear_case path) (fun () ->
     let worker = VW.worker_path () |> Option.get in
     let next_pk, next_sk = P.keygen_from_seed (P.default_params ()) (bytes '\071') in
-    let old_key = P.serialize_pubkey_legacy_v2 pk |> Bytes.to_string in
+    let old_key = P.serialize_pubkey_historical pk |> Bytes.to_string in
     Lwt_main.run (L.set_pvac_pubkey ledger addr old_key);
     List.iter (fun (mode, amount) ->
       let source = P.enc_value_seeded pk sk amount (bytes '\072') |> FB.encode_cipher in
@@ -1153,7 +1153,7 @@ let migration_retry () =
       let blind = bytes '\074' in
       let b64 value = Base64.encode_exn (Bytes.to_string value) in
       let commitment = b64 (P.pedersen_commit_amount amount blind) in
-      let proof = P.make_zero_proof_bound ~keyed:false next_pk next_sk next amount blind |> FB.encode_zero_proof in
+      let proof = P.make_zero_proof_amount ~keyed:false next_pk next_sk next amount blind |> FB.encode_zero_proof in
       let payload proof = Yojson.Safe.to_string (`Assoc [
         "new_pubkey", `String (b64 (P.serialize_pubkey next_pk));
         "aes_kat", `String (FB.aes_kat_hex ());
@@ -1210,7 +1210,7 @@ let switch_reuse () =
       let blind = bytes '\052' in
       let b64 value = Base64.encode_exn (Bytes.to_string value) in
       let proof pk sk cipher =
-        P.make_zero_proof_bound ~keyed:false pk sk cipher amount blind |> FB.encode_zero_proof
+        P.make_zero_proof_amount ~keyed:false pk sk cipher amount blind |> FB.encode_zero_proof
       in
       let source_bytes = FB.encode_cipher source in
       let payload = Yojson.Safe.to_string (`Assoc [
@@ -1400,7 +1400,7 @@ let reuse_case op =
           let fields = if op = T.StealthOp then
             let current = P.enc_value_seeded pk sk 20L (bytes '\004') in
             let remaining = P.ct_sub pk current delta in
-            let range ct blind = P.make_zero_proof_bound_range ~keyed:false pk sk ct 10L blind
+            let range ct blind = P.make_zero_proof_amount_range ~keyed:false pk sk ct 10L blind
               |> FB.encode_keyed_range_proof in
             ["delta_cipher", `String cipher; "commitment", `String commitment;
              "range_proof_delta", `String (range delta (bytes '\007'));
@@ -1429,7 +1429,7 @@ let reuse_case op =
           let current = P.enc_value_seeded pk sk 20L (bytes '\004') in
           let remaining = P.ct_sub pk current delta in
           let range =
-            P.make_zero_proof_bound_range ~keyed:false pk sk remaining 10L (bytes '\007')
+            P.make_zero_proof_amount_range ~keyed:false pk sk remaining 10L (bytes '\007')
             |> FB.encode_keyed_range_proof
           in
           let fields =
@@ -1659,8 +1659,8 @@ let mismatch_case () =
           "mismatch cipher"
       | None -> fail "mismatch account missing")
 
-let forged_case () =
-  let path, store, ledger, pk, sk = setup "forged" in
+let altered_case () =
+  let path, store, ledger, pk, sk = setup "altered" in
   Fun.protect
     ~finally:(fun () ->
       Lwt_main.run (Octra_core.Store_irmin.close store);
@@ -1692,14 +1692,25 @@ let forged_case () =
             receipt
         with
         | Error ("bad_zero_proof", _) -> ()
-        | Error (tag, _) -> fail ("unexpected forged result: " ^ tag)
-        | Ok _ -> fail "forged proof accepted"
+        | Error (tag, _) -> fail ("unexpected altered result: " ^ tag)
+        | Ok _ -> fail "altered proof accepted"
       end;
       match Octra_core.Ledger.find_opt ledger addr with
       | Some account ->
-        expect (account.Octra_core.Ledger_types.nonce = 0) "forged nonce";
-        expect (account.encrypted_balance = None) "forged cipher"
-      | None -> fail "forged account missing")
+        expect (account.Octra_core.Ledger_types.nonce = 0) "altered nonce";
+        expect (account.encrypted_balance = None) "altered cipher"
+      | None -> fail "altered account missing")
+
+let signing_wallet seed =
+  let module Ed = Mirage_crypto_ec.Ed25519 in
+  let secret = Bytes.to_string (bytes seed) in
+  let public = Ed.priv_of_octets secret |> Result.get_ok |> Ed.pub_of_priv
+    |> Ed.pub_to_octets |> Base64.encode_exn in
+  Octra_core.Crypto.Address.address_from_pubkey public, public, Base64.encode_exn secret
+
+let signed_self env (address, public, key) item =
+  Octra_core.Tx_signature.sign (Network env.E.chain_id)
+    {item with T.from = address; to_ = address; public_key = Some public; signature = ""} key
 
 let preview_usage () =
   let module Core = Octra_core in
@@ -1708,13 +1719,15 @@ let preview_usage () =
   let module Gate = Core.Preverify_commit in
   let module Apply = Core.Private_transition in
   let module Work = Core.Exec_resource in
-  let path, store, ledger, pk, sk = setup "preview_usage" in
+  let alice = signing_wallet '\073' and bob = signing_wallet '\072' in
+  let owner, _, _ = alice in
+  let env = {env with E.proposer_addr = owner; validator_addrs = [owner]} in
+  let path, store, ledger, pk, sk = setup ~owner "preview_usage" in
   Fun.protect ~finally:(fun () -> Lwt_main.run (S.close store); clear_case path) (fun () ->
-    let first = tx (payload pk sk false) in
-    let second = {(tx (Yojson.Safe.to_string (`Assoc [
+    let first = signed_self env alice (tx (payload pk sk false)) in
+    let second = signed_self env bob {(tx (Yojson.Safe.to_string (`Assoc [
       "new_pubkey", `String (Base64.encode_exn (Bytes.to_string (P.serialize_pubkey pk)));
       "aes_kat", `String (FB.aes_kat_hex ())]))) with
-      T.from = "oct" ^ String.make 44 '2'; to_ = "oct" ^ String.make 44 '2';
       amount = Z.zero; op_type = T.KeySwitch} in
     expect (L.add_account ledger second.from (Z.of_int 1000) = Ok ()) "preview usage account";
     Lwt_main.run (L.flush_dirty_lwt ledger);
@@ -1784,14 +1797,16 @@ let preview_shell () =
   let module Work = Core.Exec_resource in
   let module Shell = Octra_node_runtime.Consensus_proposal_preview_shell in
   let module Reward = Octra_node_runtime.Consensus_reward_attribution in
-  let path, store, ledger, pk, _ = setup "preview_shell" in
+  let alice = signing_wallet '\073' and bob = signing_wallet '\072' in
+  let owner, _, _ = alice in
+  let env = {env with E.proposer_addr = owner; validator_addrs = [owner]} in
+  let path, store, ledger, pk, _ = setup ~owner "preview_shell" in
   Fun.protect ~finally:(fun () -> Lwt_main.run (S.close store); clear_case path) (fun () ->
     let data = Yojson.Safe.to_string (`Assoc [
       "new_pubkey", `String (Base64.encode_exn (Bytes.to_string (P.serialize_pubkey pk)));
       "aes_kat", `String (FB.aes_kat_hex ())]) in
-    let first = {(tx data) with T.amount = Z.zero; op_type = T.KeySwitch} in
-    let second = {first with T.from = "oct" ^ String.make 44 '2';
-      to_ = "oct" ^ String.make 44 '2'} in
+    let switch wallet = signed_self env wallet {(tx data) with T.amount = Z.zero; op_type = T.KeySwitch} in
+    let first = switch alice and second = switch bob in
     expect (T.consensus_order [first; second] = [first; second]) "shell input order";
     expect (L.add_account ledger second.from (Z.of_int 1000) = Ok ()) "shell account";
     Lwt_main.run (L.flush_dirty_lwt ledger);
@@ -1884,14 +1899,10 @@ let account_retry () =
       "new_pubkey", `String (Base64.encode_exn (Bytes.to_string (P.serialize_pubkey pk)));
       "aes_kat", `String (FB.aes_kat_hex ())]) in
     let signed seed =
-      let secret = Bytes.to_string (bytes seed) in
-      let public = Mirage_crypto_ec.Ed25519.priv_of_octets secret |> Result.get_ok
-        |> Mirage_crypto_ec.Ed25519.pub_of_priv |> Mirage_crypto_ec.Ed25519.pub_to_octets
-        |> Base64.encode_exn in
-      let address = Octra_core.Crypto.Address.address_from_pubkey public in
+      let address, public, secret = signing_wallet seed in
       let item = T.sign_with_privkey {(tx payload) with T.from = address; to_ = address;
         amount = Z.zero; op_type = T.KeySwitch; public_key = Some public; signature = ""}
-        (Base64.encode_exn secret) in
+        secret in
       expect (T.verify item public) "retry transaction signature";
       expect (L.add_account ledger address (Z.of_int 1000) = Ok ()) "retry account";
       item in
@@ -2126,7 +2137,7 @@ let circle_reject_case () =
   match Lwt_main.run (VW.classified_result ~keyed:false request) with
   | Error (VW.Proof_rejected _) -> ()
   | Error failure -> fail (VW.verification_failure_message failure)
-  | Ok () -> fail "forged circle proof accepted"
+  | Ok () -> fail "altered circle proof accepted"
 
 let validator_keys =
   ["octA"; "octB"; "octC"; "octD"]
@@ -2152,13 +2163,13 @@ let sign address value =
   in
   Mirage_crypto_ec.Ed25519.sign ~key:private_key value
 
-let finalized transaction receipt =
-  let receipt_json = R.canonical receipt in
+let finalized ~chain_id transaction receipt =
+  let receipt_json = R.receipt_text receipt in
   let tx_hashes = [T.hash transaction] in
   let header =
     C.{
       proto_version = proto_version_current;
-      chain_id = "octra-transition-recovery";
+      chain_id;
       epoch_id = 1L;
       prev_state_root = String.make 32 '\x11';
       tx_list_hash = CE.tx_list_hash_for_header tx_hashes;
@@ -2236,8 +2247,11 @@ let recovered_bundle result =
   | None -> fail "journal recovery bundle missing"
 
 let recovery_case () =
-  let path, store, ledger, pk, sk = setup "recovery" in
-  let transaction = tx (payload pk sk true) in
+  let wallet = signing_wallet '\071' in
+  let owner, _, _ = wallet in
+  let env = {env with E.chain_id = "octra-transition-recovery"} in
+  let path, store, ledger, pk, sk = setup ~owner "recovery" in
+  let transaction = signed_self env wallet (tx (payload pk sk true)) in
   let plan =
     match
       Lwt_main.run
@@ -2253,7 +2267,7 @@ let recovery_case () =
     PL.hash_prepared (PL.Prepared_encrypt plan)
   in
   let receipt = receipt ledger transaction transition_hash in
-  let finalize, bundle = finalized transaction receipt in
+  let finalize, bundle = finalized ~chain_id:env.chain_id transaction receipt in
   J.persist_certificate path ~validator_set finalize;
   J.persist_bundle path finalize bundle;
   Lwt_main.run (Octra_core.Store_irmin.close store);
@@ -2267,7 +2281,7 @@ let recovery_case () =
     (fun () ->
       let recovered =
         J.read_validated
-          ~chain_id:"octra-transition-recovery"
+          ~chain_id:env.chain_id
           ~validator_set
           path
         |> recovered_bundle
@@ -2287,9 +2301,10 @@ let recovery_case () =
         | _ -> fail "journal transaction count"
       in
       let recovered_ledger = Octra_core.Ledger.create reopened in
+      expect (recovered_tx = transaction && recovered_receipt = receipt) "journal payment differs";
       begin
         match
-          process
+          process ~env
             Octra_core.Rule_graph.Active
             reopened
             recovered_ledger
@@ -2321,7 +2336,7 @@ let recovery_case () =
       expect
         (Lwt_main.run (Octra_core.Ledger.hash recovered_ledger) = post_root)
         "duplicate recovery changed root";
-      match Octra_core.Ledger.find_opt recovered_ledger addr with
+      match Octra_core.Ledger.find_opt recovered_ledger owner with
       | Some account ->
         expect (account.Octra_core.Ledger_types.nonce = 1) "recovered nonce";
         expect
@@ -2408,7 +2423,7 @@ let () =
     preview_shell ();
     account_retry ();
     prior_receipt_case ();
-    forged_case ();
+    altered_case ();
     valid_case ();
     mismatch_case ();
     worker_retry_case ();

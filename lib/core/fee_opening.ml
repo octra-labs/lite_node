@@ -144,7 +144,7 @@ let previous book (series : F.series) ~height =
   if height <> book.start then series
   else Option.value ~default:series (List.find_opt (fun (parent : F.series) -> parent.lane = series.lane) book.carried)
 
-let find book op = List.find_opt (fun (tariff : F.tariff) -> List.mem_assoc op tariff.floors) book.tariffs
+let find book op = List.find_opt (fun tariff -> Option.is_some (F.floor tariff op)) book.tariffs
 
 let quoted pick book op = match find book op with
   | None -> Error "operation has no price"
@@ -188,7 +188,13 @@ let call_rate ?rules ~chain_id epoch =
 
 let gate_terms ?rules ~chain_id epoch =
   let* calls, private_work = G.receipt_terms ?rules ~chain_id epoch in
-  Result.map (fun rate -> calls, private_work, rate) (call_rate ?rules ~chain_id epoch)
+  let* rate = call_rate ?rules ~chain_id epoch in
+  let* table = G.table_at ?rules ~chain_id epoch in
+  let* enhanced_update = match table with
+    | None -> Ok false
+    | Some graph -> G.circle_update graph ~epoch:(Int64.to_int epoch)
+      |> Result.map_error G.fault_message in
+  Ok (calls, private_work, rate, enhanced_update)
 
 let priced pick ?book point (tx : Transaction.t) = Result.bind (started ?book point) (function
   | Some book when full book && not (signed book tx.op_type) -> pick book tx.op_type
@@ -212,7 +218,7 @@ let assigned ?book point op = match started ?book point with
   | Error _ -> true
 
 let metered book op = Option.is_some book.work &&
-  (L.direct_program op || op = Transaction.ProgramDeploy)
+  (L.direct_program op || Transaction.compiles_program op)
 
 let payable book ops = match List.find_opt (fun op -> full book && not (metered book op || signed book op)) ops with
   | None -> Ok ()

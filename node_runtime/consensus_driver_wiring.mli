@@ -93,12 +93,12 @@ type node_standard_adapter_runtime = {
 type standard_adapters = {
   layera_diag_live : unit -> bool;
   layera_env : unit -> string option;
-  layera_fallback_addr : string;
+  layera_local_addr : string;
   layera_meta : string -> string;
   public_key_for_tx : Octra_core.Transaction.t -> string option;
   verify_address_pubkey : addr:string -> pubkey:string -> bool;
   verify_tx_signature : signing:Octra_core.Tx_signature.t -> Octra_core.Transaction.t -> pubkey:string -> bool;
-  validator_pubkeys_fallback : int64 -> (string * string) list;
+  validator_default : int64 -> (string * string) list;
   prev_eic_root : unit -> string;
   next_txid : unit -> int64;
   read_prev_ledger_root : unit -> string option Lwt.t;
@@ -140,7 +140,7 @@ type deps = {
   proposal_limits : Consensus_proposal.limits;
   layera_diag_live : unit -> bool;
   layera_env : unit -> string option;
-  layera_fallback_addr : string;
+  layera_local_addr : string;
   layera_meta : string -> string;
   read_local_root_raw : unit -> string Lwt.t;
   read_local_ledger_root_raw : unit -> string Lwt.t;
@@ -164,7 +164,7 @@ type deps = {
   public_key_for_tx : Transaction.t -> string option;
   verify_address_pubkey : addr:string -> pubkey:string -> bool;
   verify_tx_signature : signing:Octra_core.Tx_signature.t -> Transaction.t -> pubkey:string -> bool;
-  validator_pubkeys_fallback : int64 -> (string * string) list;
+  validator_default : int64 -> (string * string) list;
   proposal_preview :
     ?catch_exn:bool ->
     Consensus_proposal.build_preview_request ->

@@ -305,6 +305,7 @@ let deps ?(active = false) ?(observer = false) ?queued events =
   let head = ref 10 in
   S.{
     catchup_active = (fun () -> !catchup_active);
+    set_target = ignore;
     set_catchup_active = (fun active ->
       catchup_active := active;
       add events (Printf.sprintf "active:%b" active));
@@ -550,6 +551,30 @@ let test_finish_stashed_arrival () =
       let arrival = proof 12L in
       F.handle shell ~validator_set:arrival.validator_set arrival.finalize);
   } in
+  let module Relay = Octra_node_runtime.Submit_relay in
+  let finalized = Octra_node_runtime.Consensus_finality_state.create () in
+  let linked = ref true and isolated = ref false in
+  let available () = Relay.following ~recovery:false ~quarantine:!isolated ~head:(Some !head)
+    ~finalized:(Octra_node_runtime.Consensus_finality_state.latest finalized)
+    ~queued:(Q.furthest queue) ~linked:(fun () -> !linked) in
+  assert_true "observer served before live finality" (not (available ()));
+  let observer = {shell with observer_mode = true;
+    store_finalized = (Octra_node_runtime.Consensus_finality_state.callbacks finalized).store_finalized_with_set;
+    run_catchup_to_target = (fun () ~target_epoch ~reason ->
+      assert_true "not an in-order observer finalize" (target_epoch = 11L && reason = "observer_finality");
+      state.set_catchup_active true;
+      assert_true "ordinary observer apply blocked RPC" (available ());
+      ignore (Q.queue queue ~target_epoch:12L ~reason:"later");
+      assert_true "lagging observer accepted RPC" (not (available ()));
+      Q.clear_all queue;
+      state.set_catchup_active false;
+      Lwt.return_unit)} in
+  let incoming = proof 11L in
+  run (F.handle observer ~validator_set:incoming.validator_set incoming.finalize);
+  linked := false;
+  assert_true "observer without voter accepted RPC" (not (available ()));
+  linked := true; isolated := true;
+  assert_true "observer in quarantine accepted RPC" (not (available ()));
   let state = { state with
     committed_head_epoch = shell.committed_head_epoch;
     take_queued_after = (fun ~head ->
@@ -1516,7 +1541,7 @@ let probe_reset_case label seed change error expected =
   let state = ahead_state head streak quarantine in
   seed_ahead state streak quarantine seed;
   let changed = change head state |> trace_probe (fun value -> trace := value :: !trace) in
-  let escaped = try run (Health.run ~stale_retries:0 ahead_config changed); None
+  let escaped = try run (Health.run ~moved_retries:0 ahead_config changed); None
     with actual -> Some actual in
   assert_true (label ^ " exception routing differs") (escaped = error);
   assert_true (label ^ " reset path differs") (List.rev !trace = expected);
@@ -3801,6 +3826,17 @@ let test_node_queue_refs () =
       }
   in
   assert_true "adapter inactive" (not (deps.catchup_active ()));
+  let available () = Octra_node_runtime.Submit_relay.following ~recovery:false ~quarantine:false
+    ~head:(Some 10) ~finalized:10 ~queued:(Octra_node_runtime.Consensus_catchup_queue.furthest queue)
+    ~linked:(fun () -> true) in
+  assert_true "observer not available before soft catchup" (available ());
+  let checked = ref false in
+  let run_one ~target_epoch:_ ~reason:_ ~finish_success ~fail_catchup:_ =
+    checked := not (available ());
+    finish_success (unproved "test") in
+  run (S.run deps ~run_one ~target_epoch:12L ~reason:"lagging");
+  assert_true "observer accepted during soft catchup" !checked;
+  assert_true "observer not available after soft catchup" (available ());
   deps.set_catchup_active true;
   assert_true "adapter active" !active;
   assert_true "queue target label"
@@ -4041,7 +4077,7 @@ let test_response_payload_integrity () =
       | _ -> failwith "transaction json shape"
   in
   let oversized_record = record_with_transaction oversized in
-  assert_true "finalized payload ignores admission cap"
+  assert_true "finalized payload ignores acceptance cap"
     (S.response_payload_valid [oversized_record])
 
 let tests = [

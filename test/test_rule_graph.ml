@@ -861,7 +861,7 @@ let () =
        ~cadence:4L
        ~delay:8L
      = None)
-    "validator snapshot started before evidence boundary";
+    "validator snapshot started before evidence edge";
   require
     (Octra_core.Validator_policy.snapshot_at
        validator_policy
@@ -869,7 +869,7 @@ let () =
        ~cadence:4L
        ~delay:8L
      = Some 100L)
-    "validator snapshot missed activation boundary";
+    "validator snapshot missed activation edge";
   require
     (Octra_core.Validator_policy.snapshot_at
        validator_policy

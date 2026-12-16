@@ -53,7 +53,7 @@ let validate ?rules ?policy ~chain_id (parent : C_types.parent_commit) =
   let* () = Octra_core.Opening_successor.parent rules parent in
   if parent.certificate.chain_id <> chain_id then Error "parent certificate chain differs" else
   match Parent.validate ?policy (expected_of_parent parent) parent with
-  | Parent.Valid -> Ok (Parent.canonical parent)
+  | Parent.Valid -> Ok (Parent.sorted_commit parent)
   | Parent.Invalid reason -> Error ("invalid parent commit: " ^ reason)
 
 let validate_final ?rules ?policy ~chain_id validator_set final =

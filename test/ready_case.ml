@@ -71,7 +71,7 @@ let ready ?claims epoch nonce (address, public, key) =
   let tx = T.{from = address; to_ = address; public_key = Some (Base64.encode_exn public); amount = Z.zero; nonce;
     ou = signed; timestamp = float_of_int epoch; signature = ""; op_type = ValidatorReady; message = Some message;
     encrypted_data = None} in
-  T.sign_with_privkey tx (Base64.encode_exn (E.priv_to_octets key))
+  K.Tx_signature.sign (Network chain_id) tx (Base64.encode_exn (E.priv_to_octets key))
 
 let env epoch = X.{chain_id; epoch_id = epoch; proposer_addr = proposer; validator_addrs = members;
   validator_pubkeys = List.map (fun (address, public, _) -> address, public) validators;

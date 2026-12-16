@@ -66,7 +66,7 @@ let commit dir head = child (fun () ->
         reward_proposer_public_key = None;
         reward_members = [{reward_address = "octFROM"; reward_public_key = None;
           reward_weight = Z.one}]};
-      epoch_receipts_json = []; commit_id = "commit-sync"; prev_generation = 0;
+      coins_burned = Z.zero; epoch_receipts_json = []; commit_id = "commit-sync"; prev_generation = 0;
       prior_epoch = 0;
       planned_txid_hi = head.txid_hi; epoch_index_hash; epoch_index_root;
       progress = Commit.commit_progress ();

@@ -169,6 +169,18 @@ let run bft epoch =
           (Result.is_ok reply = (table_mode = Rule.Prior)))
         [Rule.Prior; Rule.Active; Rule.Prior])
 
+let test_circle_slots () =
+  let module Lane = Core.Resource_lanes in
+  check "circle slot cap grows with work"
+    (Lane.circle_slots (Z.of_int 1_000_000) = 1
+      && Lane.circle_slots (Z.of_int 20_000_000) = 20
+      && Lane.circle_slots (Z.of_int 200_000_000) = 20);
+  let prior = Lane.block_budget Rule.Prior Lane.Circle_compute in
+  let active = Lane.block_budget Rule.Active Lane.Circle_compute in
+  check "prior circle slots changed" (prior.max_txs = 1 && prior.max_proof = 1);
+  check "active circle slots changed" (active.max_txs = 20 && active.max_proof = 20)
+
 let () =
+  test_circle_slots ();
   List.iter (fun bft -> List.iter (run bft) [100; 99; 101]) [true; false];
   print_endline "status = pass test = table_route"

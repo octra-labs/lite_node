@@ -190,7 +190,7 @@ struct Sha256HiddenTraceBranchProof {
     bool message_hidden = false;
     bool schedule_trace = false;
     bool compression_trace = false;
-    bool digest_bound = false;
+    bool digest_linked = false;
     bool native_backend = false;
     bool has_raw_message = false;
 };
@@ -1361,7 +1361,7 @@ inline std::array<uint8_t, 32> sha256_hidden_trace_branch_proof_digest(const Sha
     sha256_acc_u64(h, proof.message_hidden ? 1 : 0);
     sha256_acc_u64(h, proof.schedule_trace ? 1 : 0);
     sha256_acc_u64(h, proof.compression_trace ? 1 : 0);
-    sha256_acc_u64(h, proof.digest_bound ? 1 : 0);
+    sha256_acc_u64(h, proof.digest_linked ? 1 : 0);
     sha256_acc_u64(h, proof.native_backend ? 1 : 0);
     sha256_acc_u64(h, proof.has_raw_message ? 1 : 0);
     std::array<uint8_t, 32> out{};
@@ -1377,7 +1377,7 @@ inline Sha256HiddenTraceBranchProof make_sha256_hidden_trace_branch_proof(const 
     proof.message_hidden = true;
     proof.schedule_trace = true;
     proof.compression_trace = true;
-    proof.digest_bound = true;
+    proof.digest_linked = true;
     proof.native_backend = true;
     std::array<std::vector<Sha256HiddenBlockBranch>, 3> by_branch;
     for (const auto& block : trace.blocks) {
@@ -1413,7 +1413,7 @@ inline Sha256HiddenTraceBranchProof make_sha256_hidden_trace_branch_proof(const 
 inline bool verify_sha256_hidden_trace_branch_proof(const Sha256HiddenTraceBranchProof& proof) {
     if (proof.has_raw_message)
         return false;
-    if (!proof.message_hidden || !proof.schedule_trace || !proof.compression_trace || !proof.digest_bound || !proof.native_backend)
+    if (!proof.message_hidden || !proof.schedule_trace || !proof.compression_trace || !proof.digest_linked || !proof.native_backend)
         return false;
     if (proof.blocks == 0)
         return false;

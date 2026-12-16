@@ -42,6 +42,11 @@ val body :
 val certified : ?rules:Octra_core.Rule_graph.t -> header:Octra_consensus.C_types.epoch_header ->
   string list * string list * string list -> (Transaction.request list, string) result
 
+val certified_with :
+  body:(header:Octra_consensus.C_types.epoch_header -> string list * string list * string list -> (accepted, string) result) ->
+  ?rules:Octra_core.Rule_graph.t -> header:Octra_consensus.C_types.epoch_header ->
+  string list * string list * string list -> (Transaction.request list, string) result
+
 val finalized :
   ?rules:Octra_core.Rule_graph.t ->
   header:Octra_consensus.C_types.epoch_header ->

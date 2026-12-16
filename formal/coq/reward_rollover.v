@@ -66,7 +66,7 @@ Theorem whole_periods slots width :
 Proof.
   intros H cut. unfold cut.
   pose proof (Z.div_mod slots width ltac:(lia)).
-  pose proof (Z.mod_pos_bound slots width ltac:(lia)).
+  pose proof (Z_mod_lt slots width ltac:(lia)).
   assert (0 < slots / width) by (apply Z.div_str_pos; lia).
   nia.
 Qed.
@@ -78,7 +78,7 @@ Theorem work_index origin period width slot span stamp :
 Proof.
   intros H. set (index := period * width + slot).
   pose proof (Z.div_mod (stamp - origin) span ltac:(lia)).
-  pose proof (Z.mod_pos_bound (stamp - origin) span H).
+  pose proof (Z_mod_lt (stamp - origin) span (Z.lt_gt _ _ H)).
   split; intro G.
   - apply Z.le_ngt. intro N.
     assert (((stamp - origin) / span + 1) * span <= index * span)
@@ -313,7 +313,7 @@ Proof.
   - cbn [settle concat]. rewrite sum_append. destruct (in_group a ws) eqn:E.
     + set (due := credit + sum_by (personal a) ws).
       pose proof (Z.div_mod due scale ltac:(lia)) as D.
-      specialize (IH (due mod scale) (Z.mod_pos_bound due scale ltac:(lia))).
+      specialize (IH (due mod scale) (Z_mod_lt due scale ltac:(lia))).
       destruct (settle a scale (due mod scale) rest) as [paid final].
       unfold due in *. nia.
     + rewrite (absent_personal a ws E), Z.add_0_l. apply IH. exact C.

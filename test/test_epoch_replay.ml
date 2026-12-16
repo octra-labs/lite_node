@@ -40,9 +40,9 @@ let proof tx =
     pvac_key_hash = zero_hash;
     transition_hash = Some zero_hash;
   } in
-  R.get (Receipt.for_tx_bound
-    ~input_hash:(W.bound_input_hash tx state)
-    ~output_hash:(W.bound_output_hash tx state "ok")
+  R.get (Receipt.for_tx_state
+    ~input_hash:(W.state_input_hash tx state)
+    ~output_hash:(W.state_output_hash tx state "ok")
     ~state ~ok:true ~reason:"" tx)
 
 let rejection = O.{ position = 1; tx = rejected; error_type = "balance"; reason = "not funded"; charged = false }

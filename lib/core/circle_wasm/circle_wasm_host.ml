@@ -131,12 +131,17 @@ let decode_b64_field name = function
 
 let read_process_json ?(optional = false) ?check ?call payload =
   Circle_wasm_hfhe_backend.ensure_registered ();
+  let active_update = match payload with
+    | `Assoc fields -> List.assoc_opt "meter_guest_writes" fields = Some (`Bool true)
+      && List.assoc_opt "is_view" fields = Some (`Bool false)
+      && List.assoc_opt "execution_profile" fields = Some (`String "standard")
+    | _ -> false in
   let isolated = match payload with
     | `Assoc fields -> List.assoc_opt "stable_errors" fields = Some (`Bool true)
       && (Option.is_some call || List.assoc_opt "execution_profile" fields = Some (`String "standard"))
     | _ -> false in
   let* native = if isolated || Option.is_some check then
-    Circle_wasm_worker.run_checked ~optional ~check ?call:(Option.map (fun call raw ->
+    Circle_wasm_worker.run_checked ~optional ~active_update ~check ?call:(Option.map (fun call raw ->
       let* response = call (Yojson.Safe.from_string raw) in
       Lwt.return (Yojson.Safe.to_string response)) call) (Yojson.Safe.to_string payload)
   else match call with
@@ -145,7 +150,9 @@ let read_process_json ?(optional = false) ?check ?call payload =
         Circle_wasm_native.run_json_classified ~optional:true body) ()
     | None ->
       let body = Yojson.Safe.to_string payload in
-      Exec_resource.detach (fun () -> Circle_wasm_native.run_json_classified body) ()
+      Exec_resource.detach (fun () -> Circle_wasm_native.run_json_classified
+        ~input_limit:(if active_update then Circle_wasm_native.max_update_input_bytes
+          else Circle_wasm_native.max_input_bytes) body) ()
     | Some call ->
       let body = Yojson.Safe.to_string payload in
       Circle_wasm_native.run_call (fun raw ->
@@ -670,7 +677,7 @@ let input_receipt_bytes =
   |> Yojson.Safe.to_string
   |> String.length
 
-let rec execute_profile ~check
+let rec execute_profile ~enhanced_update ~host_name ~check
     ~table_mode
     ~code_mode
     ~memory_bytes
@@ -703,6 +710,7 @@ let rec execute_profile ~check
     ~is_view
     ~update_policy =
   let code_key = code_cache_key code_b64 in
+  let active_update = enhanced_update && execution_profile = Standard && not is_view in
   let payload ~code ~storage ~storage_key ~hfhe_mode =
     let fields = [
       "action", `String "execute";
@@ -740,6 +748,7 @@ let rec execute_profile ~check
       "is_view", `Bool is_view;
       "update_policy", `Bool update_policy;
     ] in
+    let fields = if active_update then ("meter_guest_writes", `Bool true) :: fields else fields in
     let fields = match memory_bytes with
       | None -> fields | Some bytes -> ("memory_bytes", `Int bytes) :: fields in
     let fields = match guest_bytes with
@@ -747,6 +756,9 @@ let rec execute_profile ~check
     let fields = match check with
       | None -> fields
       | Some (work, _) -> ("check_work", `Int work) :: fields in
+    let fields = match host_name with
+      | None -> fields
+      | Some (wire, host) -> ("host_name", `List [`String wire; `String host]) :: fields in
     let fields = if keyed then ("proof_key", `Bool true) :: fields else fields in
     `Assoc (table_fields ~code_mode table_mode (inspect_fields inspect_mode (match proof_mode with
       | Rule_graph.Prior -> fields
@@ -767,6 +779,8 @@ let rec execute_profile ~check
             | _ :: _, Some key -> `String key | _ -> `Null)
           ~hfhe_mode:Circle_hfhe_transcript.Capture in
         let limit = match call with
+          | None when active_update ->
+            Circle_wasm_native.max_update_input_bytes
           | None -> Circle_wasm_native.max_input_bytes
           | Some _ -> Circle_wasm_native.max_call_input_bytes in
         match Json_tree.measure ~limit:(limit - input_receipt_bytes + 2) full with
@@ -853,9 +867,9 @@ let rec execute_profile ~check
       ~allow_cache_only:initial_allow_cache_only
       ~allow_code_cache_only:initial_allow_code_cache_only
   in
-  decode_execution ~storage_tbl json_result
+  decode_execution ?host_name ~storage_tbl json_result
 
-and decode_execution ~storage_tbl json_result =
+and decode_execution ?host_name ~storage_tbl json_result =
   match json_result with
   | Ok (`Assoc ["check_receipt_mismatch", `Bool true]) -> Lwt.fail Check_receipt_mismatch
   | Error e ->
@@ -863,7 +877,7 @@ and decode_execution ~storage_tbl json_result =
   | Ok (`Assoc fields) when List.mem_assoc "check_refusal" fields ->
     (match List.assoc_opt "check_refusal" fields, List.assoc_opt "hfhe_receipt_entries" fields with
     | Some (`String reason), Some raw ->
-      (match Circle_hfhe_transcript.entries_of_json raw with
+      (match Circle_hfhe_transcript.entries_of_json ?host_name raw with
       | Ok entries -> Lwt.return_error (Refused (reason, entries))
       | Error why -> Lwt.return_error (Unavailable why))
     | _ -> Lwt.return_error (Unavailable "circle check refusal differs"))
@@ -893,6 +907,8 @@ and decode_execution ~storage_tbl json_result =
             begin
               let storage_decode_result =
                 match storage_json with
+                | `Null when not success ->
+                  Ok storage_tbl
                 | `Null ->
                   Ok (Hashtbl.copy storage_tbl)
                 | _ ->
@@ -912,7 +928,7 @@ and decode_execution ~storage_tbl json_result =
                 | Some value -> value
                 | None -> `Null
               in
-              let transcript = Circle_hfhe_transcript.entries_of_json hfhe_transcript_json in
+              let transcript = Circle_hfhe_transcript.entries_of_json ?host_name hfhe_transcript_json in
               match
                 storage_decode_result,
                 decode_events events_json,
@@ -994,7 +1010,7 @@ type replay_step = {
   guest : int;
 }
 
-let execute_with_profile = execute_profile ~check:None
+let execute_with_profile = execute_profile ~enhanced_update:false ~check:None
 
 let replay_compute ~code_mode ~table_mode ~code_b64 ~cache_key ~root ~entries ~bytes ~scope ~caller ~address steps =
   let refused reason = Lwt.return_error (Rejected reason) in
@@ -1053,7 +1069,7 @@ let replay_compute ~code_mode ~table_mode ~code_b64 ~cache_key ~root ~entries ~b
           decode [] replies
         | Ok _ -> Lwt.return_error (Unavailable "compute replay response differs")
 
-let execute_checked ~check
+let execute_checked ~enhanced_update ~host_name ~check
     ~table_mode
     ~inspect_mode
     ~proof_mode
@@ -1079,7 +1095,7 @@ let execute_checked ~check
     ~fuel_limit
     ~is_view
     ~update_policy =
-  execute_profile ~check
+  execute_profile ~enhanced_update ~host_name ~check
     ~table_mode
     ~code_mode:table_mode
     ~memory_bytes:None
@@ -1112,7 +1128,7 @@ let execute_checked ~check
     ~is_view
     ~update_policy
 
-let execute = execute_checked ~check:None
+let execute = execute_checked ~enhanced_update:false ~host_name:None ~check:None
 
 let execute_compute_with_storage_inner
     ~table_mode
@@ -1140,7 +1156,7 @@ let execute_compute_with_storage_inner
     ~hfhe_mode
     ~public_reads
     ~fuel_limit =
-  Lwt.map plain (execute_with_profile
+  Lwt.map plain (execute_with_profile ~host_name:None
     ~table_mode
     ~code_mode
     ~memory_bytes

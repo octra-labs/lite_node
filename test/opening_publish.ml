@@ -474,7 +474,7 @@ let check ?(wal = false) ~nonempty pack (sample : H.t) voters keys =
         let different = Bytes.of_string saved in
         Bytes.set different (Bytes.length different - 1) (Char.chr (Char.code (Bytes.get different (Bytes.length different - 1)) lxor 1));
         put (Bytes.to_string different);
-        Fun.protect ~finally:(fun () -> put saved) (fun () -> rejected "epoch transaction boundary cannot be read: Failure(\"txlog: checksum mismatch\")")
+        Fun.protect ~finally:(fun () -> put saved) (fun () -> rejected "epoch transaction end cannot be read: Failure(\"txlog: checksum mismatch\")")
       end else begin
         let put digest = db ~rules dir (fun d -> K.Chaindata_index.set_meta_direct d.index K.Stopped_cursor.key digest) in
         put (sha "different opening");

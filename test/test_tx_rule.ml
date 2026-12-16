@@ -2,12 +2,14 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 module Tx = Octra_core.Transaction
+module Signature = Octra_core.Tx_signature
 module Outcome = Octra_core.Tx_outcome
 module Bundle = Octra_node_runtime.Consensus_bundle_validation
 module Proposal = Octra_node_runtime.Consensus_proposal
 module Types = Octra_consensus.C_types
 
 let expect label value = if not value then failwith label
+let network = "octra-devnet-9871-cluster"
 let envelope_epoch =
   (Option.get (Octra_core.Rule_graph.tx_envelope_activation_for_chain
     "octra-devnet-9871-cluster")).activation_epoch
@@ -15,7 +17,7 @@ let envelope_height = Int64.of_int envelope_epoch
 let epochs = [envelope_epoch - 1; envelope_epoch; envelope_epoch + 1]
 let heights = List.map Int64.of_int epochs
 
-let signed () =
+let signed ?(chain_id = network) () =
   let secret, public = Mirage_crypto_ec.Ed25519.generate () in
   let secret = Mirage_crypto_ec.Ed25519.priv_to_octets secret |> Base64.encode_exn in
   let public = Mirage_crypto_ec.Ed25519.pub_to_octets public |> Base64.encode_exn in
@@ -24,7 +26,7 @@ let signed () =
     amount = Z.one; nonce = 1; ou = Z.of_int 10_000; timestamp = 1.;
     signature = ""; public_key = Some public; message = None;
     op_type = Standard; encrypted_data = None} in
-  Tx.sign_with_privkey tx secret, secret
+  Signature.sign (Network chain_id) tx secret, secret
 
 let alias tx =
   let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" in
@@ -58,6 +60,19 @@ let certificate header =
   validator_set, Types.{chain_id = header.chain_id; epoch_id = header.epoch_id;
     commit_round = 0; header; proposal_id; precommits; parent_commit = None}
 
+let choose_inputs (header : Types.epoch_header) txs receipts =
+  let module Source = Octra_node_runtime.Consensus_epoch_apply_source in
+  let module Graph = Octra_core.Rule_graph in
+  let plan = Graph.tx_envelope_activation_for_chain header.chain_id |> Option.get in
+  let rules = Graph.create ~chain_id:header.chain_id ~root_at:(fun _ -> Graph.Root plan.anchor_state_root) in
+  let deps = Source.{rules;
+    find_finalized = (fun _ -> None); cached_bundle = (fun _ -> None);
+    receipt_root_matches = (fun _ _ -> true); header_has_empty_bundle = (fun _ -> false);
+    staging_txs = (fun () -> [])} in
+  Result.is_ok (Source.choose deps Source.{epoch_id = Int64.to_int header.epoch_id;
+    override_ordered_txs = Some txs; override_receipts_json = Some receipts;
+    consensus_mode = true})
+
 let check_route route ~epoch ~trusted txs receipts =
   let txs = Tx.consensus_order txs in
   let header = header epoch txs receipts in
@@ -70,8 +85,9 @@ let check_route route ~epoch ~trusted txs receipts =
   | 1 -> Result.is_ok (Bundle.finalized ~header response)
   | 4 ->
     let module Replay = Octra_node_runtime.Consensus_replay in
-    (try ignore (Replay.build_plan ~parent_commit:None ~header ~commit_round:0 ~receipts_json:receipts ~txs); true
-      with Failure _ -> false)
+    (match Replay.build_plan ~parent_commit:None ~header ~commit_round:0 ~receipts_json:receipts ~txs with
+     | plan -> choose_inputs plan.header plan.txs plan.receipts_json
+     | exception Failure _ -> false)
   | 5 | 6 ->
     let module Journal = Octra_node_runtime.Consensus_finality_journal in
     let validator_set, finalize = certificate header in
@@ -86,7 +102,8 @@ let check_route route ~epoch ~trusted txs receipts =
         else ignore (Journal.stage base ~chain_id:header.chain_id ~validator_set ~bundle finalize);
         true
       with Failure reason ->
-        if epoch < envelope_height then failwith ("historical journal input: " ^ reason);
+        if epoch < envelope_height && reason <> "transaction network signature is invalid" then
+          failwith ("historical journal input: " ^ reason);
         false in
       if not accepted then expect "refused bundle does not alter journal" (saved () = before);
       accepted)
@@ -102,6 +119,7 @@ let check_route route ~epoch ~trusted txs receipts =
       store_proposer = (fun _ -> touched ()); persist_finality_bundle = (fun _ _ -> touched ());
       chaos_after_finality_log = (fun () -> ());
       cached_bundle_data = (fun _ -> Some (hashes, List.map (fun tx -> Tx.Exact tx) txs, receipts));
+      checked_bundle_data = (fun ~rules:_ _ -> None); check_bundle = Octra_node_runtime.Consensus_finality_journal.validate_bundle;
       header_has_empty_bundle = (fun _ -> false); store_empty_bundle = (fun _ -> touched ());
       query_bundle = (fun _ ~validate:_ -> Lwt.return_none);
       store_accepted_bundle = (fun ~proposal_id:_ _ -> touched ());
@@ -114,19 +132,7 @@ let check_route route ~epoch ~trusted txs receipts =
       with Failure _ -> false in
     if not accepted then expect "cached invalid bundle precedes writes" (!writes = 0);
     accepted
-  | 3 ->
-    let module Source = Octra_node_runtime.Consensus_epoch_apply_source in
-    let module Graph = Octra_core.Rule_graph in
-    let plan = Graph.tx_envelope_activation_for_chain header.chain_id |> Option.get in
-    let rules = Graph.create ~chain_id:header.chain_id
-      ~root_at:(fun _ -> Graph.Root plan.anchor_state_root) in
-    let deps = Source.{rules;
-      find_finalized = (fun _ -> None); cached_bundle = (fun _ -> None);
-      receipt_root_matches = (fun _ _ -> true); header_has_empty_bundle = (fun _ -> false);
-      staging_txs = (fun () -> [])} in
-    Result.is_ok (Source.choose deps Source.{epoch_id = Int64.to_int epoch;
-      override_ordered_txs = Some txs; override_receipts_json = Some receipts;
-      consensus_mode = true})
+  | 3 -> choose_inputs header txs receipts
   | _ ->
     let deps = Proposal.{public_key_for_tx = (fun _ -> Some trusted);
       verify_address_pubkey = (fun ~addr ~pubkey -> Octra_core.Crypto.Address.verify_address_pubkey addr pubkey);
@@ -137,12 +143,12 @@ let check_route route ~epoch ~trusted txs receipts =
 let test_route route =
   let tx, secret = signed () in
   let trusted = Option.get tx.public_key in
-  let duplicate = Tx.sign_with_privkey {tx with ou = Z.of_int 20_000} secret in
+  let duplicate = Signature.sign (Network network) {tx with ou = Z.of_int 20_000} secret in
   let changed = [alias tx; {tx with public_key = None}; {tx with public_key = Some "ignored"}] in
   List.iter (fun epoch ->
     expect "ordinary signed input accepted" (check_route route ~epoch ~trusted [tx] []);
     List.iter (fun input ->
-      let expected = epoch < envelope_height in
+      let expected = epoch < envelope_height && input.Tx.public_key = Some trusted in
       expect "envelope activation on confirmed input"
         (check_route route ~epoch ~trusted [input] [] = expected);
       let rejections = Outcome.build ~inputs:[input]
@@ -306,11 +312,11 @@ let test_balance_inputs () =
     ~money_profile_hash:(String.make 64 'd') ~encrypt ~decrypt |> Result.get_ok in
   let enc = assign "892b411db11e03aed6eafc1d231beee530333e08f72ef32cb709d26c4ad2eb31" true false in
   let dec = assign "165e760b61fc7afc112cb0b38fa1471b9bae607dcce80bb0d607577d453badfc" false true in
-  let sample, key = signed () in
+  let sample, key = signed ~chain_id () in
   List.iter (fun (rules, allowed) ->
     List.iter (fun epoch ->
       List.iter (fun op ->
-        let input = Tx.sign_with_privkey {sample with op_type = op} key in
+        let input = Signature.sign (Signature.of_graph rules) {sample with op_type = op} key in
         let yes = epoch >= 43 && Some op = allowed in
         let at = Int64.of_int epoch in
         let wanted = if yes then Ok () else Error "private transfers not active" in
@@ -328,7 +334,7 @@ let test_balance_inputs () =
         end)
         [Tx.EncryptOp; Tx.DecryptOp; Tx.StealthOp; Tx.ClaimOp; Tx.KeySwitch; Tx.RecryptOp; Tx.PrivateOp])
       [42; 43; 44]) [table, None; enc, Some Tx.EncryptOp; dec, Some Tx.DecryptOp];
-  let input = Tx.sign_with_privkey {sample with op_type = Tx.EncryptOp} key in
+  let input = Signature.sign (Signature.of_graph enc) {sample with op_type = Tx.EncryptOp} key in
   expect "private permission skipped duplicate nonce"
     (E.check_epoch ~rules:enc ~chain_id ~epoch:43L [input; input] = Error "duplicate sender nonce");
   expect "private permission ignored signing key"
@@ -375,7 +381,7 @@ let test_compute_source () =
   let plan = Graph.vm_bytes_activation_for_chain chain_id |> Option.get in
   let rules = Graph.create ~chain_id ~root_at:(fun _ -> Graph.Root plan.anchor_state_root) in
   let tx, secret = signed () in
-  let txs = tx :: List.mapi (fun i op_type -> Tx.sign_with_privkey
+  let txs = tx :: List.mapi (fun i op_type -> Signature.sign (Network chain_id)
     {tx with op_type; nonce = i + 2} secret) [Tx.ComputeFund; Tx.ComputeReturn; Tx.ComputeSettle] in
   let settlement = List.find (fun item -> item.Tx.op_type = Tx.ComputeSettle) txs in
   List.iter (fun epoch -> List.iter (fun route ->
@@ -535,7 +541,7 @@ let test_eviction_extra () =
       (Result.is_ok (Update.of_string message) = persistent);
     let tx = {original with Tx.to_ = original.from; amount = Z.zero; ou = Z.of_int 1_000;
       op_type = Tx.ValidatorSetUpdate; message = Some message} in
-    let signing = Octra_core.Tx_signature.at ~chain_id ~epoch:height in
+    let signing = Octra_core.Tx_signature.Network chain_id in
     let tx = Octra_core.Tx_signature.sign signing tx secret in
     let hash = Tx.hash tx in
     expect "eviction message signature is invalid"

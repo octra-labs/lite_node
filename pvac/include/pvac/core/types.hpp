@@ -41,10 +41,10 @@ namespace Dom {
     inline constexpr const char* CIRCUIT_PRF_CHALLENGE = "pvac.v6.circuit_prf.challenge";
     inline constexpr const char* CIRCUIT_PRF_ROUND = "pvac.v6.circuit_prf.mimc.round";
     inline constexpr const char* PRF_R_ALPHA = "pvac.v6.prf.r.alpha";
-    inline constexpr const char* CIRCUIT_PRF_KEY_V7 = "pvac.v7.circuit_prf.key";
-    inline constexpr const char* CIRCUIT_PRF_BLIND_V7 = "pvac.v7.circuit_prf.blind";
-    inline constexpr const char* CIRCUIT_PRF_CHALLENGE_V7 = "pvac.v7.circuit_prf.challenge";
-    inline constexpr const char* CIRCUIT_PRF_ROUND_V7 = "pvac.v7.circuit_prf.mimc.round";
+    inline constexpr const char* CIRCUIT_PRF_KEY_X5 = "pvac.v7.circuit_prf.key";
+    inline constexpr const char* CIRCUIT_PRF_BLIND_X5 = "pvac.v7.circuit_prf.blind";
+    inline constexpr const char* CIRCUIT_PRF_CHALLENGE_X5 = "pvac.v7.circuit_prf.challenge";
+    inline constexpr const char* CIRCUIT_PRF_ROUND_X5 = "pvac.v7.circuit_prf.mimc.round";
 }
 
 struct Params {
@@ -106,13 +106,13 @@ enum class RRule : uint8_t {
 };
 
 enum class CircuitPrfProfile : uint8_t {
-    MIMC_X3_V6 = 1,
-    MIMC_X5_V7 = 2
+    MIMC_X3 = 1,
+    MIMC_X5 = 2
 };
 
 inline bool valid_circuit_prf_profile(CircuitPrfProfile profile) {
-    return profile == CircuitPrfProfile::MIMC_X3_V6 ||
-        profile == CircuitPrfProfile::MIMC_X5_V7;
+    return profile == CircuitPrfProfile::MIMC_X3 ||
+        profile == CircuitPrfProfile::MIMC_X5;
 }
 
 struct Layer {
@@ -154,7 +154,7 @@ struct PubKey {
     Fp omega_B;
     std::vector<Fp> powg_B;
     std::array<uint8_t, 32> circuit_prf_key_commit = {};
-    CircuitPrfProfile circuit_prf_profile = CircuitPrfProfile::MIMC_X3_V6;
+    CircuitPrfProfile circuit_prf_profile = CircuitPrfProfile::MIMC_X3;
 };
 
 inline bool is_valid_cipher_shape(const Cipher& cipher) {
@@ -274,8 +274,8 @@ struct SecKey {
     std::array<uint64_t, 4> prf_k;
     Fp circuit_prf_key = {0, 0};
     std::array<uint8_t, 32> circuit_prf_key_blind = {};
-    Fp circuit_prf_key_v6 = {0, 0};
-    std::array<uint8_t, 32> circuit_prf_key_blind_v6 = {};
+    Fp circuit_prf_key_x3 = {0, 0};
+    std::array<uint8_t, 32> circuit_prf_key_blind_x3 = {};
     std::vector<uint64_t> lpn_s_bits;
 };
 

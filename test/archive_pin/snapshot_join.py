@@ -27,7 +27,7 @@ def scan_report(first, through, donor, receiver, address):
             print("event = member_read method =", method, "record =", record, flush = True)
 
 def follow(target, env, peers, release, payment, nodes, group, wait_for, *, certificate):
-    start, node, worker, store, verify = release
+    start, node, worker, store, verify, package, pins = release
     address = wallet(target, 7)
     if address != payment[2]:
         raise ValueError("receiver is not the funded operator")
@@ -57,7 +57,7 @@ def follow(target, env, peers, release, payment, nodes, group, wait_for, *, cert
         return True
     wait_for(nodes, agreed, "receiver did not confirm the snapshot successor")
     print("event = receiver_advanced floor =", floor, "successor =", floor + 1, flush = True)
-    tx = roster_funds.bond(verify, nodes[0][0], address)
+    tx = roster_funds.bond(verify, nodes[0][0], address, package, pins)
     def funded():
         rows = rpc(nodes[0][0], "octra_transactionsByAddress", [address])["transactions"]
         if not any(row["hash"] == tx[0] for row in rows):

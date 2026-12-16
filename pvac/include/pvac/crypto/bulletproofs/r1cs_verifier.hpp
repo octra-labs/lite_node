@@ -157,7 +157,7 @@ inline bool ipp_verify_with_y(
         auto s = ipp_verification_scalars(challenges, transcript.ops);
         auto s_inv = batch_sc_inv(s, transcript.ops);
         scalars.resize(2 * n);
-        generator_run<8>(0, n, [&](size_t first, size_t end) {
+        lane_run<8>(0, n, [&](size_t first, size_t end) {
             for (size_t i = first; i < end; ++i) {
                 const auto g = transcript.ops.mul(proof.a, s[i]);
                 const auto h = transcript.ops.mul(transcript.ops.mul(proof.b, s_inv[i]), y_inv_n[i]);
@@ -324,7 +324,7 @@ inline bool r1cs_verify(
         pt.reserve(5);
         g_terms.resize(N);
         h_terms.resize(N);
-        generator_run<8>(0, N, [&](size_t first, size_t end) {
+        lane_run<8>(0, N, [&](size_t first, size_t end) {
             for (size_t i = first; i < end; ++i) {
                 g_terms[i] = transcript.ops.mul(xc, transcript.ops.mul(y_inv_n[i], wR[i]));
                 h_terms[i] = sc_sub(transcript.ops.mul(y_inv_n[i],

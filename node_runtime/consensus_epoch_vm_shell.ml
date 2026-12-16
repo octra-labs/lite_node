@@ -183,6 +183,8 @@ type vm_tx_deps = {
     Transaction.t ->
     (Program_package.admitted * int, string) result Lwt.t;
   program_record : Transaction.t -> Program_package.admitted -> (unit, string) result;
+  upgrade_state : Transaction.t -> Octra_core.Store_irmin.t * Program_journal.t * int;
+  from_opening : string -> bool;
   ensure_account : string -> unit;
   circle_exec :
     Transaction.t ->
@@ -865,23 +867,20 @@ let run_program_source_tx ~slots ~scalar_work ~metered (runtime : call_runtime) 
       end
     end
 
-let run_program_upgrade_tx ~slots ?(scalar_work = false) ?(metered = false) ?(records = Octra_core.Rule_graph.Prior)
+let run_program_upgrade_tx ~slots ~from_opening ?(scalar_work = false) ?(metered = false) ?(records = Octra_core.Rule_graph.Prior)
     (runtime : call_runtime) ~trusted_program_keys
     ~program_journal ~store (tx : Transaction.t) =
   runtime.with_debited_fee tx.ou (fun () ->
     if records = Octra_core.Rule_graph.Active && Program_upgrade.is_source tx then
       run_program_source_tx ~slots ~scalar_work ~metered runtime ~program_journal ~store tx
-    else if scalar_work && not (Option.fold ~none:false
-      ~some:(fun encoded -> Z.leq (Octra_vm.Scalar_work.load (String.length encoded)) tx.ou)
-      tx.encrypted_data) then
-      runtime.reject_after_fee tx.ou "program_upgrade_rejected" "program upgrade work refused"
+    else if from_opening tx.to_ then
+      runtime.reject_after_fee tx.ou "program_upgrade_rejected" Octra_core.Program_message.stopped
+    else if scalar_work then
+      runtime.reject_after_fee tx.ou "program_upgrade_rejected" "ProgramUpgrade is required"
     else
     match Program_upgrade.parse tx with
     | Error error ->
       runtime.reject_after_fee tx.ou "program_upgrade_rejected" error
-    | Ok payload when scalar_work && Program.creation_work true
-        (Octra_vm.Scalar_work.allowance true tx.ou 10_000_000) payload.bytecode_raw [] = None ->
-      runtime.reject_after_fee tx.ou "program_upgrade_rejected" "program upgrade work refused"
     | Ok payload ->
       begin
         match
@@ -1050,7 +1049,7 @@ let run_program_deploy_tx (deps : vm_tx_deps) tx =
             runtime.reject_after_fee tx.ou "constructor_failed" reason)
 
 let deployment_spent active (tx : Transaction.t) =
-  if not active || tx.op_type <> Transaction.ProgramDeploy then 0
+  if not active || not (Transaction.compiles_program tx.op_type) then 0
   else match Option.bind tx.encrypted_data Program_package.scalar_cost with
     | Some cost when Z.fits_int cost -> Z.to_int cost
     | _ -> max_int
@@ -1063,7 +1062,8 @@ let prepare_deployment ~rules ~epoch ~store ~journal ~scalar ~limit ~ordinary (t
      | Prior -> prior ()
      | Active ->
        Lwt.return (Result.map (fun (checked : Program_link_input.checked) -> checked.package, Z.to_int checked.spent)
-         (Program_link_input.check_signed ~rules:graph ~epoch ~store ~journal ~scalar ~limit:(Z.of_int limit) tx)))
+         (Program_link_input.check_signed ~upgrade:(tx.op_type = Transaction.ProgramUpgrade)
+            ~rules:graph ~epoch ~store ~journal ~scalar ~limit:(Z.of_int limit) tx)))
   | _ -> prior ()
 
 let prepare_program_package ?capacity ?rate ?(slots = false) ?(scalar_work = false) ?(metered = false)
@@ -1335,6 +1335,9 @@ let make_live_vm_tx_deps ~rules ~receipt_at ?capacity ?(source_create = fun () -
          | Octra_core.Rule_graph.Prior -> false
          | Octra_core.Rule_graph.Active -> true) tx) tx);
     program_record = stage_program_record ~mode:records ~journal:args.program_journal;
+    upgrade_state = (fun tx -> args.store, args.program_journal,
+      limit (args.ctx_for_hash (Transaction.hash tx)).scalar_work tx);
+    from_opening = Program_launch.from_opening rules ~epoch:args.epoch;
     ensure_account = args.ensure_account;
     circle_exec = (fun tx ~ctx call ->
       let ctx = { ctx with ProgramVM.node_id = tx.to_ } in
@@ -1385,6 +1388,40 @@ let make_live_vm_tx_deps ~rules ~receipt_at ?capacity ?(source_create = fun () -
     now = (match receipt_at with Some (_, now) -> (fun () -> now) | None -> args.now);
   }
 
+let run_package_upgrade (deps : vm_tx_deps) (tx : Transaction.t) =
+  let ( let* ) = Octra_core.Exec_resource.bind in
+  let runtime = deps.runtime in
+  let reject = runtime.reject_after_fee tx.ou "program_upgrade_rejected" in
+  let ctx = runtime.make_ctx (Transaction.hash tx) in
+  if not ctx.scalar_work then deps.reject_malformed "ProgramUpgrade is not active"
+  else runtime.with_debited_fee tx.ou (fun () ->
+    if deps.from_opening tx.to_ then reject Octra_core.Program_message.stopped
+    else if not (Z.equal tx.amount Z.zero) then reject "program upgrade value must be zero"
+    else match Option.to_result ~none:"program upgrade payload missing" tx.message
+        |> Fun.flip Result.bind Octra_core.Program_message.expected with
+    | Error reason -> reject reason
+    | Ok expected_code_hash ->
+      let store, journal, limit = deps.upgrade_state tx in
+      let address = tx.to_ and caller = tx.from in
+      match Program.upgrade_owner ~journal store ~address ~caller ~expected_code_hash with
+      | Error reason -> reject reason
+      | Ok _ ->
+        let* prepared = deps.program_prepare tx in
+        match prepared with
+        | Error reason -> reject reason
+        | Ok (package, spent) ->
+          let raw = package.envelope in
+          if spent < 0 || spent > limit ||
+              Program.creation_work ctx.scalar_work (limit - spent) raw [] = None then
+            reject "program upgrade work refused"
+          else match Program.upgrade ~journal ~admitted:package ~ctx store ~address ~caller
+              ~expected_code_hash ~bytecode_raw:raw with
+          | Error reason -> reject reason
+          | Ok _ ->
+            match deps.program_record tx package with
+            | Error reason -> reject reason
+            | Ok () -> runtime.commit_effects (); runtime.confirm ())
+
 let run_vm_tx (deps : vm_tx_deps) tx =
   match tx.Transaction.op_type with
   | Transaction.LegacyDeploy when
@@ -1394,6 +1431,7 @@ let run_vm_tx (deps : vm_tx_deps) tx =
         "ProgramDeploy is required for new programs")
   | Transaction.ProgramDeploy ->
     run_program_deploy_tx deps tx
+  | Transaction.ProgramUpgrade -> run_package_upgrade deps tx
   | Transaction.LegacyDeploy ->
     run_deploy_tx_runtime
       ~trusted_program_keys:deps.trusted_program_keys

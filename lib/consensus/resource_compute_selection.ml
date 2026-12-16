@@ -74,15 +74,15 @@ let hash32 value =
 let signature64 value =
   String.length value = 64
 
-let bounded_non_empty limit value =
+let limited_non_empty limit value =
   let length = String.length value in
   length > 0 && length <= limit
 
 let commitment_is_well_formed (commitment : commitment) =
-  bounded_non_empty max_chain_id_bytes commitment.chain_id
+  limited_non_empty max_chain_id_bytes commitment.chain_id
   && hash32 commitment.offer_id
   && commitment.commit_epoch >= 0L
-  && bounded_non_empty max_node_id_bytes commitment.node_id
+  && limited_non_empty max_node_id_bytes commitment.node_id
   && hash32 commitment.graph_root
   && hash32 commitment.model_root
   && hash32 commitment.program_root
@@ -91,13 +91,13 @@ let commitment_is_well_formed (commitment : commitment) =
   && signature64 commitment.signature
 
 let reveal_is_well_formed (reveal : reveal) =
-  bounded_non_empty max_chain_id_bytes reveal.chain_id
+  limited_non_empty max_chain_id_bytes reveal.chain_id
   && hash32 reveal.offer_id
   && reveal.commit_epoch >= 0L
   && reveal.reveal_epoch >= 0L
-  && bounded_non_empty max_node_id_bytes reveal.node_id
+  && limited_non_empty max_node_id_bytes reveal.node_id
   && hash32 reveal.graph_root
-  && bounded_non_empty max_nonce_bytes reveal.nonce
+  && limited_non_empty max_nonce_bytes reveal.nonce
   && hash32 reveal.model_root
   && hash32 reveal.program_root
   && hash32 reveal.executor_root
@@ -138,7 +138,7 @@ let reveal_id (commitment : commitment) (reveal : reveal) =
 
 let challenge ~chain_id ~source_epoch ~finality_hash =
   if
-    not (bounded_non_empty max_chain_id_bytes chain_id)
+    not (limited_non_empty max_chain_id_bytes chain_id)
     || source_epoch < 0L
     || not (hash32 finality_hash)
   then
@@ -374,7 +374,7 @@ let select
     || committee_size > max_committee_size
     || minimum_delay <= 0L
     || target_epoch <= 0L
-    || not (bounded_non_empty max_chain_id_bytes chain_id)
+    || not (limited_non_empty max_chain_id_bytes chain_id)
     || not (hash32 offer_id)
     || not (hash32 challenge)
     || List.length commitments > max_entries

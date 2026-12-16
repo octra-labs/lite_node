@@ -8,6 +8,11 @@ module Head = Octra_core.Head_manifest
 
 let read_regular = Octra_core.Regular_input.read
 
+let read_hosts path =
+  let raw = read_regular "Circle host names" Octra_core.Opening_rules.table_limit path in
+  match Octra_core.Circle_host_names.read raw with
+  | Ok names -> names | Error why -> invalid_arg why
+
 let read_head source expected =
   if String.length expected <> 64 || not (String.for_all
       (function '0'..'9' | 'a'..'f' -> true | _ -> false) expected) then
@@ -202,11 +207,13 @@ let () =
           (fun () -> S.close store)) in
       ignore (read_head dir digest);
       print_endline (Yojson.Safe.to_string report)
-    | [_; ("--program-origin" | "--circle-origin" as operation); dir; digest] ->
+    | [_; ("--program-origin" | "--circle-origin" as operation); dir; digest]
+    | [_; ("--circle-origin" as operation); dir; digest; _] ->
       let head = read_head dir digest in
       let path, commit, root = head_source dir head in
       let limit = Octra_bootstrap.State_sync_manifest.manifest_limit in
-      let produce = if operation = "--circle-origin" then Octra_core.Circle_origin.produce
+      let hosts = if Array.length Sys.argv = 5 then Some (read_hosts Sys.argv.(4)) else None in
+      let produce = if operation = "--circle-origin" then Octra_core.Circle_origin.produce ?hosts
         else Octra_core.Program_origin.produce in
       let result = Lwt_main.run (let* store = S.open_store ~readonly:true path in
         Lwt.finalize (fun () -> produce store ~limit ~epoch:head.epoch_id ~commit ~root)
@@ -215,6 +222,7 @@ let () =
       ignore (read_head dir digest);
       print_string encoded
     | [_; ("--check-circle-origin" | "--check-program-origin" as operation); dir; digest; file]
+    | [_; ("--check-circle-origin" as operation); dir; digest; file; _]
     | [_; ("--check-program-directory" as operation); dir; digest; file; _] ->
       let head = read_head dir digest in
       let limit = Octra_bootstrap.State_sync_manifest.manifest_limit in
@@ -222,8 +230,9 @@ let () =
       let encoded = read_regular (if circle then "circle origin" else "program origin") limit file in
       let root = match Octra_core.Head_record.checked_ledger_root head with Ok root -> root | Error why -> invalid_arg why in
       let epoch = head.epoch_id in
+      let hosts = if circle && Array.length Sys.argv = 6 then Some (read_hosts Sys.argv.(5)) else None in
       let names = if circle then Result.map Octra_core.Circle_origin.addresses
-          (Octra_core.Circle_origin.images ~limit ~epoch ~root encoded)
+          (Octra_core.Circle_origin.images ?hosts ~limit ~epoch ~root encoded)
         else Octra_core.Program_origin.verify ~limit ~epoch ~root encoded in
       (match names with
        | Error why -> failwith why
@@ -267,7 +276,7 @@ let () =
         ^ " | --check-parent <offline_data> <head_sha256> <historical_set_hash> | --program-inventory <offline_data> <head_sha256>"
         ^ " | --program-storage <offline_data> <head_sha256> <address> <record_root>"
         ^ " | --program-origin <offline_data> <head_sha256> | --check-program-origin <head_dir> <head_sha256> <proof>"
-        ^ " | --circle-origin <offline_data> <head_sha256> | --check-circle-origin <head_dir> <head_sha256> <proof>"
+        ^ " | --circle-origin <offline_data> <head_sha256> [host_names] | --check-circle-origin <head_dir> <head_sha256> <proof> [host_names]"
         ^ " | --check-program-directory <head_dir> <head_sha256> <proof> <directory_hash>"
         ^ " | --check-frame <offline_data> <opening> <sha256>"
         ^ " | --check-opening <old_data> <funded_irmin> <record> <record_sha256> <profile> <chain> <amounts> <amounts_sha256>"

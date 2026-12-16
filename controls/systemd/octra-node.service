@@ -1,0 +1,41 @@
+[Unit]
+Description = Octra node
+Wants = network-online.target
+After = network-online.target
+RequiresMountsFor = /var/lib/octra/data /var/lib/octra/release /opt/octra/start
+AssertPathExists = /var/lib/octra/data/HEAD.json
+AssertPathExists = /var/lib/octra/data/wallet.json
+AssertPathExists = /var/lib/octra/release/verified_rules.json
+AssertPathExists = /var/lib/octra/release/pins.json
+StartLimitIntervalSec = 15min
+StartLimitBurst = 12
+
+[Service]
+Type = exec
+User = octra
+Group = octra
+UMask = 0077
+WorkingDirectory = /opt/octra/start
+ExecStartPre = /usr/bin/sha256sum --check --strict --quiet controls/systemd/start.sha256
+ExecStartPre = /usr/bin/python3 -ISB /opt/octra/start/controls/check_start.py
+SyslogIdentifier = octra-node
+ExecStart = /bin/sh /opt/octra/start/controls/start.sh /var/lib/octra/release
+NoNewPrivileges = yes
+ProtectSystem = strict
+ProtectHome = yes
+ProtectKernelTunables = yes
+ProtectKernelModules = yes
+ProtectControlGroups = yes
+RestrictSUIDSGID = yes
+LockPersonality = yes
+RestrictAddressFamilies = AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths = /var/lib/octra/data
+KillMode = mixed
+TimeoutStopSec = 30min
+Restart = on-failure
+RestartPreventExitStatus = 78
+RestartSec = 10s
+LimitNOFILE = 1048576
+
+[Install]
+WantedBy = multi-user.target

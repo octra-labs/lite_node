@@ -271,6 +271,7 @@ let backend store =
   E.make_live_backend ~fold store (Octra_core.Ledger.create store)
 
 let check_restore () = Test_workspace.with_dir "duty_marks" (fun dir ->
+  let update ~backend = E.update_ready_fold ~backend ~registry:Octra_core.Validator_registry.empty in
   with_store (Filename.concat dir "source") (fun store ->
     run (S.set_meta store "last_epoch" "98");
     let root = run (S.get_head_hash store) |> Option.get
@@ -285,7 +286,7 @@ let check_restore () = Test_workspace.with_dir "duty_marks" (fun dir ->
     run (S.set_meta store F.meta_key (F.to_string state));
     run (S.set_meta store "last_epoch" "99");
     run (S.commit_epoch_batch store "marks state");
-    let apply store evidence = run (E.update_ready_fold ~backend:(backend store) ~env
+    let apply store evidence = run (update ~backend:(backend store) ~env
       ~head_epoch:99L ~address evidence) |> ok in
     let expected = apply store (F.Marks [claim]) |> Option.get |> F.to_string in
     let prior = record ~marks:false F.empty commit in
@@ -294,14 +295,14 @@ let check_restore () = Test_workspace.with_dir "duty_marks" (fun dir ->
       ~proposal_id:commit.certificate.proposal_id address} in
     expect "transition lost commit evidence" (Option.is_some (apply store legacy));
     expect "transition accepted mark without saved round" (Result.is_error
-      (run (E.update_ready_fold ~backend:(backend store) ~env ~head_epoch:99L
+      (run (update ~backend:(backend store) ~env ~head_epoch:99L
         ~address (F.Marks [claim]))));
     expect "expired transition evidence accepted" (Result.is_error
-      (run (E.update_ready_fold ~backend:(backend store) ~env:{env with epoch_id = 115}
+      (run (update ~backend:(backend store) ~env:{env with epoch_id = 115}
         ~head_epoch:114L ~address legacy)));
     run (S.set_meta store F.meta_key (F.to_string state));
     expect "mark with final round retained commit proof"
-      (Result.is_error (run (E.update_ready_fold ~backend:(backend store) ~env
+      (Result.is_error (run (update ~backend:(backend store) ~env
         ~head_epoch:99L ~address (F.Commit F.{commit; vote = vote ~epoch:98L
           ~proposal_id:commit.certificate.proposal_id address}))));
     let commit_hash = run (S.get_commit_hash store) |> Option.get in
@@ -320,7 +321,7 @@ let check_restore () = Test_workspace.with_dir "duty_marks" (fun dir ->
         run (S.remove_path restored ["compute"; "roots";
           string_of_int (98 mod Octra_core.Compute_input.window)]);
         expect "missing historic state accepted" (Result.is_error
-          (run (E.update_ready_fold ~backend:(backend restored) ~env ~head_epoch:99L
+          (run (update ~backend:(backend restored) ~env ~head_epoch:99L
             ~address (F.Marks [claim]))))))
       [Octra_core.Ledger_image.Flat; Octra_core.Ledger_image.Shared];
     expect "replayed state roots differ" (match !roots with

@@ -196,8 +196,11 @@ let test_epoch_fee () =
     let permission = permission 1L call in
     let tx = Octra_core.Transaction.{from = address payer; to_ = Funding.escrow;
       amount = Z.of_int 10_000; nonce = 1; ou = Z.of_int 250; timestamp = 420.;
-      signature = "test"; public_key = None; message = None; encrypted_data = None;
+      signature = ""; public_key = Some (Base64.encode_exn (public payer));
+      message = None; encrypted_data = None;
       op_type = Standard} in
+    let tx = Octra_core.Tx_signature.sign (Network chain_id) tx
+      (Base64.encode_exn (Ed.priv_to_octets payer)) in
     let env = Epoch.{chain_id; epoch_id = 42; epoch_ts = 420.;
       proposer_addr = address coordinator; validator_addrs = []; validator_pubkeys = [];
       prev_state_root = ""; ready_state_root_at = None; ready_max_lag = 0} in
@@ -749,7 +752,8 @@ let test_epoch_transfer () =
       nonce = 1; ou = Z.of_int 10_000; timestamp = 420.; signature = "";
       public_key = Some (Base64.encode_exn (public payer)); encrypted_data = None;
       message = Some (Funding.encode_request ~header (permission 1L call)); op_type = ComputeFund} in
-    let sign tx = Tx.sign_with_privkey tx (Base64.encode_exn (Ed.priv_to_octets payer)) in
+    let mode = Octra_core.Tx_signature.Network chain_id in
+    let sign tx = Octra_core.Tx_signature.sign mode tx (Base64.encode_exn (Ed.priv_to_octets payer)) in
     let tx = sign tx |> Tx.to_yojson |> Octra_core.Tx_payload.decode_admit |> get in
     expect "compute reserve fee changed" (Tx.ou_cost tx = Z.of_int 10_000);
     expect "compute return fee changed" (Tx.ou_cost {tx with op_type = ComputeReturn} = Z.of_int 1000);
@@ -757,7 +761,7 @@ let test_epoch_transfer () =
       (Octra_core.Tx_payload.message_limit Octra_core.Tx_payload.standard tx = 8192);
     expect "compute return size changed"
       (Octra_core.Tx_payload.message_limit Octra_core.Tx_payload.standard {tx with op_type = ComputeReturn} = 64);
-    expect "compute transaction signature" (Tx.verify tx (Option.get tx.public_key));
+    expect "compute transaction signature" (Octra_core.Tx_signature.check mode tx = Ok ());
     expect "compute accepted before activation"
       (Octra_core.Tx_envelope.check_epoch ~chain_id ~epoch:(Int64.of_int (epoch - 1)) [tx]
         = Error "compute transfers not active");

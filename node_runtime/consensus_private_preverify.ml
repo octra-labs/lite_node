@@ -57,7 +57,7 @@ let create ~registered ~keyed ~field_policy ~strict ~math ~result_policy ledger 
                | Private_ledger.Private_prepared _ ->
                  Pool.Verification_ready artifact
                | Private_ledger.Private_source_changed ->
-                 Pool.Verification_stale
+                 Pool.Verification_source_changed
                | Private_ledger.Private_artifact_invalid rejection ->
                  Pool.Verification_rejected
                    (artifact,

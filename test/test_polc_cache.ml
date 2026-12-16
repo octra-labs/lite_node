@@ -51,7 +51,7 @@ let state_txs members locked =
       signature = ""; public_key = Some (Base64.encode_exn donor.pubkey);
       message = None; op_type = Standard; encrypted_data = None} in
     {tx with signature = Base64.encode_exn (sign donor.address
-      (Octra_core.Transaction.serialize_for_signing tx))})
+      (Octra_core.Tx_signature.bytes (Network chain) tx))})
 
 let state_value ?finalize epoch members txs =
   let module Core = Octra_core in
@@ -99,7 +99,7 @@ let state_value ?finalize epoch members txs =
           member.C.address, Base64.encode_exn member.pubkey) members.validators)
         ~prev_state_root:(raw_root root) ~ready_state_root_at:(fun _ -> Lwt.return_none) ~ready_max_lag:0 in
       List.iter (fun tx -> get (Core.Tx_signature.check
-        (Core.Tx_signature.at ~chain_id:chain ~epoch) tx)) txs;
+        (Core.Tx_signature.Network chain) tx)) txs;
       let reward = get (N.Consensus_reward_attribution.of_parent_commit parent) in
       let preverify = Core.Preverify_commit.create [] in
       let trust = Octra_vm.Program_trust.empty in

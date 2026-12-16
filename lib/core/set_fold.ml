@@ -90,7 +90,11 @@ type exclusion =
   | Pulse_short of { first : int64; last : int64 }
   | Marks_short of { low : int64; high : int64; signed : int; required : int }
 
-type cap_mode = Reject | Prune
+type bonds = Z.t String_map.t Lazy.t
+type cap_mode = Reject | Prune | By_bond of bonds
+
+let by_bond entries =
+  By_bond (lazy (String_map.of_seq (List.to_seq (entries ()))))
 
 type final_step =
   | Final_applied of t
@@ -278,32 +282,57 @@ let rec remove_oldest count table = function
   | (address, _) :: rest ->
     remove_oldest (count - 1) (String_map.remove address table) rest
 
-let prune_table cfg ~epoch table =
+let prune_table ?bonds cfg ~epoch ~prior table =
+  let in_span member = match member.phase with
+    | Shadow (Some pulse) -> pulse.first <= epoch && Int64.sub epoch pulse.first <= cfg.rejoin_span
+    | Shadow None | Live _ -> false in
   let table =
     String_map.map
       (fun member ->
         { member with marks = prune_marks cfg epoch member.marks })
       table
-    |> String_map.filter (fun _ member -> retain_member cfg ~epoch member)
+    |> String_map.filter (fun _ member ->
+      retain_member cfg ~epoch member || Option.is_some bonds && in_span member)
   in
   let overflow = String_map.cardinal table - member_cap cfg in
   if overflow <= 0 then Ok table
   else
-    table
-    |> String_map.bindings
-    |> List.filter (fun (_, member) ->
-      match member.phase with
-      | Live _ -> false
-      | Shadow _ -> true)
-    |> List.sort compare_shadow
-    |> remove_oldest overflow table
+    let prior = lazy (table_of_members prior) in
+    let protected address member =
+      Option.is_some bonds && in_span member &&
+      match String_map.find_opt address (Lazy.force prior), member.phase with
+      | Some {phase = Shadow (Some previous); _}, Shadow (Some pulse) ->
+        previous.first = pulse.first
+      | _ -> false in
+    let compare left right = match bonds with
+      | None -> compare_shadow left right
+      | Some bonds ->
+        let amount address = Option.value ~default:Z.zero (String_map.find_opt address (Lazy.force bonds)) in
+        let age member = match member.phase with
+          | Shadow (Some pulse) -> pulse.first
+          | _ -> Option.value ~default:epoch (shadow_epoch member) in
+        let la, lm = left and ra, rm = right in
+        let stake = Z.compare (amount la) (amount ra) in
+        if stake <> 0 then stake else
+        let recent = Int64.compare (age rm) (age lm) in
+        if recent <> 0 then recent else String.compare ra la in
+    let shadows = String_map.bindings table
+      |> List.filter (fun (_, member) -> match member.phase with Shadow _ -> true | Live _ -> false)
+      |> List.sort compare in
+    let ordered = match bonds with
+      | None -> shadows
+      | Some _ ->
+        let last, first = List.partition (fun (address, member) -> protected address member) shadows in
+        first @ last in
+    remove_oldest overflow table ordered
 
-let limit_table cfg ~cap_mode ~epoch table =
+let limit_table cfg ~cap_mode ~epoch ~prior table =
   match cap_mode with
   | Reject when String_map.cardinal table > member_cap cfg ->
     Error "validator duty state exceeds member limit"
   | Reject -> Ok table
-  | Prune -> prune_table cfg ~epoch table
+  | Prune -> prune_table cfg ~epoch ~prior table
+  | By_bond bonds -> prune_table ~bonds cfg ~epoch ~prior table
 
 let sync cfg ~epoch ~active state =
   let active = List.sort_uniq String.compare active in
@@ -444,7 +473,7 @@ let note_final_step ~cap_mode cfg ~at ~active ~(final : final) ~signers state =
             signers
         in
         begin
-          match limit_table cfg ~cap_mode ~epoch:at table with
+          match limit_table cfg ~cap_mode ~epoch:at ~prior:state.members table with
           | Error error -> Final_held (state, error)
           | Ok table ->
             let state = {
@@ -514,7 +543,7 @@ let note_pulse ?(cap_mode = Reject) ?credit cfg ~epoch ~active ~address state =
           marks = prune_marks cfg epoch member.marks;
         } in
         let table = String_map.add address member table in
-        limit_table cfg ~cap_mode ~epoch table
+        limit_table cfg ~cap_mode ~epoch ~prior:state.members table
         |> Result.map (fun table ->
           { state with members = String_map.bindings table |> List.map snd })
     end
@@ -702,7 +731,7 @@ let apply_proof ?rules ?(cap_mode = Reject) cfg ~chain_id ~epoch ~active ~addres
     in
     let marks = add_mark cfg proof.vote.epoch_id member.marks in
     let table = String_map.add address { member with marks } table in
-    limit_table cfg ~cap_mode ~epoch table
+    limit_table cfg ~cap_mode ~epoch ~prior:state.members table
     |> Result.map (fun table ->
       { state with members = String_map.bindings table |> List.map snd })
 
@@ -762,7 +791,7 @@ let apply_mark_claims ?(cap_mode = Reject) cfg ~chain_id ~epoch ~active ~address
     let marks = List.fold_left (fun marks (claim : mark_claim) ->
       add_mark cfg claim.epoch marks) member.marks claims in
     let table = String_map.add address {member with marks} table in
-    limit_table cfg ~cap_mode ~epoch table |> Result.map (fun table ->
+    limit_table cfg ~cap_mode ~epoch ~prior:state.members table |> Result.map (fun table ->
       {state with members = String_map.bindings table |> List.map snd}))
 
 let encode_marks claims =

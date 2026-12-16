@@ -435,7 +435,7 @@ let node_fork_repair_runtime (runtime : node_fork_repair_runtime) =
           match Octra_core.Head_manifest.load_result runtime.data_dir with
           | Octra_core.Head_manifest.Present head
             when head.txid_hi <> entry.txid_hi ->
-            Error "finality entry txid boundary mismatch"
+            Error "finality entry txid_hi mismatch"
           | Octra_core.Head_manifest.Missing -> Error "HEAD is missing"
           | Octra_core.Head_manifest.Corrupt reason -> Error reason
           | Octra_core.Head_manifest.Present _

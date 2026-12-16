@@ -194,8 +194,9 @@ let validate_runtime_storage_delta ~proof_mode before_tbl after_tbl =
       Ok ()
   in
   let keys () =
-    List.of_seq (Hashtbl.to_seq_keys before_tbl)
-    @ List.of_seq (Hashtbl.to_seq_keys after_tbl)
+    List.rev_append
+      (List.of_seq (Hashtbl.to_seq_keys before_tbl))
+      (List.of_seq (Hashtbl.to_seq_keys after_tbl))
     |> List.sort_uniq String.compare
   in
   let rec walk = function

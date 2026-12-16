@@ -87,7 +87,8 @@ class BondTests(unittest.TestCase):
 
     def reply(self, method, params):
         if method == "octra_runtimeVersion":
-            return {"chain_id": self.runtime_chain, "validator": self.wallet["address"]}
+            return {"chain_id": self.runtime_chain, "validator": self.wallet["address"], "profile_epoch": self.state["head"],
+                "tx_signing": {"mode": "opening", "domain": inc.CHAIN}}
         if method == "octra_validatorEnrollment":
             return {"chain_id": inc.CHAIN, "address": self.wallet["address"],
                 "consensus_pubkey": self.wallet["pub"], "identity": "self_reported",
@@ -117,7 +118,7 @@ class BondTests(unittest.TestCase):
             record = json.loads(path.read_text())
             self.assertEqual(record["stage"], "sent")
             self.assertEqual(record["tx"], params[0])
-            digest = subprocess.check_output([str(HASH), "--signed"],
+            digest = subprocess.check_output([str(HASH), "--signed", inc.CHAIN, inc.CHAIN],
                 input = json.dumps(params[0]).encode(), timeout = 10).decode().strip()
             self.assertEqual(digest, record["tx_hash"])
             self.sent.append(params[0])
@@ -308,9 +309,9 @@ class BondTests(unittest.TestCase):
             {"to_": self.wallet["address"]}, {"ou": "1001"}):
             altered = {**record, "tx": {**record["tx"], **change}}
             with self.subTest(change = change), self.assertRaises(ValidatorError):
-                payment(altered, self.wallet, inc.CHAIN, 1000000)
+                payment(altered, self.wallet, self.values, 1000000)
         with self.assertRaises(ValidatorError):
-            payment(record, self.wallet, "another-network", 1000000)
+            payment(record, self.wallet, {**self.values, "OCTRA_CHAIN_ID": "another-network"}, 1000000)
         record["tx_hash"] = "0" * 64
         write_private_json(path, record)
         self.assertIn("hash differs", self.run_cli().stderr)
@@ -322,6 +323,34 @@ class BondTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("another enrollment", result.stderr)
         self.assertEqual(self.sent, [])
+
+    def test_payment_frame(self):
+        current = inc.view(self.values, self.wallet)
+        record = inc.prepare(self.values, self.wallet, self.wallet_path, 1000000, current)
+        self.assertEqual(payment(record, self.wallet, self.values, 1000000), record["tx"])
+        key = SigningKey(base64.b64decode(self.wallet["priv"]))
+        def encode(*parts):
+            return b"".join(len(p).to_bytes(4, "big") + p for p in parts)
+        def sign(tx, transform):
+            data = json.dumps(tx).encode()
+            body = subprocess.check_output([HASH, "--signing"], input = data).rstrip(b"\n")
+            signature = base64.b64encode(key.sign(transform(body)).signature).decode()
+            tx = {**tx, "signature": signature}
+            digest = subprocess.check_output([HASH, "--hash"], input = json.dumps(tx).encode()).decode().strip()
+            return {**record, "tx": tx, "tx_hash": digest}
+        chain = inc.CHAIN.encode()
+        for name, form in [("bare", lambda body: body),
+            ("chain", lambda body: encode(b"octra:transaction:network", b"other", body)),
+            ("domain", lambda body: encode(b"octra:transaction:scope", chain, b"other", body))]:
+            altered = sign(record["tx"], form)
+            with self.subTest(case = name), self.assertRaisesRegex(ValidatorError, "verification refused"):
+                payment(altered, self.wallet, self.values, 1000000)
+        proof = json.loads(record["tx"]["message"])
+        proof["proof"] = base64.b64encode(bytes(64)).decode()
+        tx = {**record["tx"], "message": json.dumps(proof, separators = (",", ":"))}
+        altered = sign(tx, lambda body: encode(b"octra:transaction:network", chain, body))
+        with self.assertRaisesRegex(ValidatorError, "network proof is invalid"):
+            payment(altered, self.wallet, self.values, 1000000)
 
 if __name__ == "__main__":
     unittest.main()

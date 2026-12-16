@@ -16,7 +16,7 @@ let valid_public_key = function
   | None -> true
   | Some value -> String.length value = 32
 
-let canonical source =
+let sorted_source source =
   {
     source with
     reward_members =
@@ -27,7 +27,7 @@ let canonical source =
   }
 
 let validate source =
-  let source = canonical source in
+  let source = sorted_source source in
   let addresses =
     List.map (fun member -> member.reward_address) source.reward_members
   in
@@ -120,10 +120,10 @@ let decode_from cursor =
   } in
   match validate source with
   | Error error -> failwith error
-  | Ok canonical_source ->
-    if source <> canonical_source then
-      failwith "reward source is not canonical";
-    canonical_source
+  | Ok checked_source ->
+    if source <> checked_source then
+      failwith "reward source is not sorted";
+    checked_source
 
 let public_key_json = function
   | None -> `Null

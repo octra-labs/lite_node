@@ -8,7 +8,8 @@ let () =
   match Array.to_list Sys.argv with
   | [_; target] ->
     let inputs = List.init 65 (fun i ->
-      Pay.deposit ~fee:5001 ~timestamp:0.001 (Pay.batch_wallet i)
-        (Pay.seed (Char.chr (32 + i))) (Pay.seed (Char.chr (128 + i))) |> Tx.to_yojson) in
+      let wallet = Pay.batch_wallet i in
+      Pay.deposit ~fee:5001 ~timestamp:0.001 wallet (Pay.seed (Char.chr (32 + i)))
+        (Pay.seed (Char.chr (128 + i))) |> Pay.signed_for (Network "octra-mainnet") wallet |> Tx.to_yojson) in
     Yojson.Safe.to_file target (`List inputs)
   | _ -> failwith "payment input path required"

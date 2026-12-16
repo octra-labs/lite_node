@@ -44,7 +44,34 @@ let invalid_index dir =
     expect "index cut accepted malformed location" refused;
     expect "index cut changed data after refusal" (snapshot index = before))
 
+let larger_map dir =
+  Unix.mkdir dir 0o755;
+  let old_size = 64 * 1024 * 1024 * 1024 in
+  let previous = Lmdb.Env.create Lmdb.Rw ~max_maps:13 ~map_size:old_size dir in
+  expect "prior index size differs" ((Lmdb.Env.info previous).map_size = old_size);
+  Lmdb.Env.close previous;
+  let index = Index.open_index dir in
+  expect "index mapping did not increase"
+    ((Lmdb.Env.info index.env).map_size >= Index.map_size_default);
+  Index.begin_write index;
+  Index.buffer_meta index "map_size_case" "readable";
+  Index.commit_write index;
+  Index.close index;
+  let check reader_lock =
+    let index = Index.open_index ~readonly:true ~reader_lock dir in
+    Fun.protect ~finally:(fun () -> Index.close index) (fun () ->
+      expect "index reader did not see the committed row"
+        (Index.get_meta index "map_size_case" = Some "readable")) in
+  check false;
+  let child = Unix.create_process Sys.executable_name
+    [|Sys.executable_name; "--index-reader"; dir|]
+    Unix.stdin Unix.stdout Unix.stderr in
+  let _, status = Unix.waitpid [] child in
+  expect "child index reader did not complete" (status = Unix.WEXITED 0)
+
 let run root =
+  larger_map (Filename.concat root "larger_map");
+  Printf.printf "case = larger_map status = pass\n%!";
   invalid_index (Filename.concat root "invalid");
   Printf.printf "case = invalid_index status = pass\n%!";
   let path = Filename.concat root "metadata" in
@@ -71,4 +98,10 @@ let run root =
       (Index.txid_loc_present index 0L && not (Index.txid_loc_present index 1L)));
   Printf.printf "case = index_atomic status = pass\n%!"
 
-let () = Test_workspace.with_dir "index_cut" run
+let () = match Array.to_list Sys.argv with
+  | [_; "--index-reader"; dir] ->
+    let index = Index.open_index ~readonly:true ~reader_lock:true dir in
+    Fun.protect ~finally:(fun () -> Index.close index) (fun () ->
+      expect "child index row differs" (Index.get_meta index "map_size_case" = Some "readable"))
+  | [_] -> Test_workspace.with_dir "index_cut" run
+  | _ -> failwith "unexpected index test arguments"

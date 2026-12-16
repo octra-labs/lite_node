@@ -8,6 +8,15 @@ exception Unavailable of resource
 exception Exhausted of string * resource
 exception Window_expired of string
 
+let local_failure = function
+  | Out_of_memory | Stack_overflow | Lwt.Canceled | Unavailable _ | Exhausted _ | Window_expired _ -> true
+  | _ -> false
+
+let typed_failure = function
+  | Out_of_memory -> Unavailable Memory
+  | Stack_overflow -> Unavailable Stack
+  | error -> error
+
 type slice = {hash : string; limit : float option; clock : unit -> float; running : unit -> bool;
   mutable used : float; mutable expired : bool}
 
@@ -112,7 +121,7 @@ let work_in slice action =
       check slice in
     match action () with
     | value -> charge (); value
-    | exception ((Out_of_memory | Stack_overflow | Unavailable _ | Window_expired _) as error) -> raise error
+    | exception error when local_failure error -> raise error
     | exception error -> charge (); raise error
 
 let work action = work_in (Lwt.get active_slice) action

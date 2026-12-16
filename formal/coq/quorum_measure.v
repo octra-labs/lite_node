@@ -463,7 +463,7 @@ Proof.
     rewrite IH by exact good. rewrite Z.min_glb_iff.
     assert (bond_iff : n <= bond / unit <-> n * unit <= bond).
     { pose proof (Z.div_mod bond unit ltac:(lia)).
-      pose proof (Z.mod_pos_bound bond unit positive). split; intro; nia. }
+      pose proof (Z_mod_lt bond unit (Z.lt_gt _ _ positive)). split; intro; nia. }
     rewrite bond_iff. split.
     + intros [[upper fit] others]. split; [assumption|constructor; assumption].
     + intros [upper all]. inversion all; subst. cbn in *. tauto.

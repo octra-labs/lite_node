@@ -167,6 +167,7 @@ def require_prepare(binary, *, exit_intent = False):
         raise ValidatorError("control binary lacks safe preparation; update first")
 
 def verify_payment(values, saved):
+    import join_client
     binary = Path(values["OCTRA_OPERATOR_CONTROL_BINARY"])
     if sha256_file(binary) != values["OCTRA_OPERATOR_CONTROL_BINARY_HASH"]:
         raise ValidatorError("validator control binary hash mismatch")
@@ -174,6 +175,7 @@ def verify_payment(values, saved):
         result = subprocess.run(
             [str(binary), "--check-payment", "--chain-id", values["OCTRA_CHAIN_ID"],
              "--rpc", values["OCTRA_OPERATOR_RPC_URL"]],
+            env = join_client.environment(values),
             input = json.dumps(saved["tx"], allow_nan = False, separators = (",", ":")),
             capture_output = True, text = True, timeout = 15,
         )

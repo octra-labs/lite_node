@@ -61,6 +61,7 @@ type t = {
   mutable relayed_record_unchanged : int;
   mutable relayed_record_rejected : int;
   mutable membership : validator_keys option;
+  mutable submit_peer : string;
   mutable planned : validator_keys;
   mutable credit_view : string;
   mutable on_message : (P2p_conn.t -> P2p_frame.frame -> unit Lwt.t);
@@ -115,6 +116,7 @@ let create ?local config =
     membership =
       if config.allowed_pubkeys = [] then None
       else Some (validator_keys config.allowed_pubkeys);
+    submit_peer = "";
     planned = validator_keys [];
     credit_view = P2p_credit.view config.allowed_pubkeys [];
     on_message = (fun _ _ -> Lwt.return_unit);
@@ -315,6 +317,11 @@ let role_count t role =
 
 let validator_count t = role_count t Validator
 
+let voter_link t conn = Option.is_some t.membership && P2p_conn.is_connected conn
+  && peer_role t conn.P2p_conn.peer_id = Validator
+
+let has_voter t = Hashtbl.to_seq_values t.peers |> Seq.exists (voter_link t)
+
 let observer_count t = role_count t Observer
 
 let has_role_capacity t role =
@@ -324,7 +331,7 @@ let has_role_capacity t role =
     ~observer_count:(observer_count t)
     role
 
-let has_inbound_capacity t =
+let has_peer_room t =
   has_role_capacity t Validator
   || (local_accepts_observers t && has_role_capacity t Observer)
 
@@ -577,6 +584,18 @@ let send_to t ~peer_id (frame : P2p_frame.frame) =
     Lwt.map ignore (publish ~caller:"direct" conn frame)
   | _ -> Lwt.return_unit
 
+let announce_to_voters t hashes =
+  let peers = connected_peers t |> List.filter (voter_link t)
+    |> List.sort (fun a b -> String.compare a.P2p_conn.peer_id b.P2p_conn.peer_id) in
+  match peers with
+  | [] -> Lwt.return_false
+  | first :: _ ->
+    let peer = List.find_opt (fun c -> String.compare c.P2p_conn.peer_id t.submit_peer > 0) peers
+      |> Option.value ~default:first in
+    t.submit_peer <- peer.peer_id;
+    let frame = P2p_frame.{msg_type = msg_tx_gossip; payload = P2p_tx_gossip.encode (Inv hashes)} in
+    publish ~caller:"submit_relay" peer frame
+
 let make_my_hello t =
   let best_epoch = wire_epoch t in
   let consensus_config_hash = config_hash_at t best_epoch in
@@ -782,7 +801,7 @@ let dial ?(lookup = resolve) t host port = track t (fun () ->
             ~direction:P2p_conn.Outbound in
           if identity_is_banned t peer_id then begin
             err_node t.config.node_addr
-              "event = outbound_peer_rejected peer = %s reason = identity_banned"
+              "event = out_peer_rejected peer = %s reason = identity_banned"
               peer_id;
             let* () = P2p_conn.close conn in
             Lwt.return_none
@@ -979,7 +998,7 @@ let accept ?(clock = P2p_conn.monotonic_seconds) t fd addr =
     match P2p_peer_guard.admit_conn ~known t.peer_guard ~now:started ~key with
     | P2p_peer_guard.Drop _ as verdict -> verdict
     | Accept ->
-      if not (has_inbound_capacity t) then Drop "peer_capacity"
+      if not (has_peer_room t) then Drop "peer_capacity"
       else if not (P2p_accept.room ~grant ~host:key ~net t.accepting) then Drop "handshake_capacity"
       else Accept in
   if verdict <> P2p_peer_guard.Accept then begin
@@ -1029,7 +1048,7 @@ let accept ?(clock = P2p_conn.monotonic_seconds) t fd addr =
             ~direction:P2p_conn.Inbound in
           if identity_is_banned t peer_id then begin
             err_node t.config.node_addr
-              "event = inbound_peer_rejected peer = %s reason = identity_banned"
+              "event = in_peer_rejected peer = %s reason = identity_banned"
               peer_id;
             let* () = P2p_conn.close conn in
             Lwt.return_unit

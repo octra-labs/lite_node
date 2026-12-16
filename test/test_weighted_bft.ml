@@ -143,7 +143,7 @@ let rec choose count values =
 let test_live_activation () =
   let activation = quorum_activation () in
   let before = Int64.of_int (activation.activation_epoch - 1) in
-  let boundary = Int64.of_int activation.activation_epoch in
+  let edge_epoch = Int64.of_int activation.activation_epoch in
   let addresses = List.map (fun v -> v.C_types.address) live_validator_set.validators in
   let heavy = List.hd addresses in
   expect "legacy heavy signer retained before activation"
@@ -164,7 +164,7 @@ let test_live_activation () =
   let effective =
     C_types.validator_set_for_epoch
       ~chain_id:devnet_chain_id
-      ~epoch_id:boundary
+      ~epoch_id:edge_epoch
       live_validator_set
   in
   expect "live cap"
@@ -177,14 +177,14 @@ let test_live_activation () =
     (not
        (C_types.has_quorum_at
           ~chain_id:devnet_chain_id
-          ~epoch_id:boundary
+          ~epoch_id:edge_epoch
           live_validator_set
           [heavy]));
   let without_heavy = List.tl addresses in
   expect "six remaining validators reach quorum"
     (C_types.has_quorum_at
        ~chain_id:devnet_chain_id
-       ~epoch_id:boundary
+       ~epoch_id:edge_epoch
        live_validator_set
        without_heavy);
   List.iter
@@ -192,7 +192,7 @@ let test_live_activation () =
       expect "every n-f signer set reaches quorum"
         (C_types.has_quorum_at
            ~chain_id:devnet_chain_id
-           ~epoch_id:boundary
+           ~epoch_id:edge_epoch
            live_validator_set
            signers))
     (choose effective.quorum addresses);
@@ -202,7 +202,7 @@ let test_live_activation () =
         (not
            (C_types.has_quorum_at
               ~chain_id:devnet_chain_id
-              ~epoch_id:boundary
+              ~epoch_id:edge_epoch
               live_validator_set
               signers)))
     (choose (effective.quorum - 1) addresses);
@@ -216,14 +216,14 @@ let test_live_activation () =
     (not
        (C_types.round_skip_reached_at
           ~chain_id:devnet_chain_id
-          ~epoch_id:boundary
+          ~epoch_id:edge_epoch
           effective
           ~signer_count:2
           ~signed_weight:top_two_weight));
   expect "f+1 validators can skip a round"
     (C_types.round_skip_reached_at
        ~chain_id:devnet_chain_id
-       ~epoch_id:boundary
+       ~epoch_id:edge_epoch
        effective
        ~signer_count:3
        ~signed_weight:Z.(add top_two_weight (of_int 1_000_000)));
@@ -276,12 +276,12 @@ let test_live_activation () =
   expect "legacy single-signer certificate retained before activation"
     (validate live_validator_set before [heavy] = C_qc.Valid);
   expect "single-signer certificate rejected at activation"
-    (validate live_validator_set boundary [heavy] = C_qc.Invalid "quorum");
+    (validate live_validator_set edge_epoch [heavy] = C_qc.Invalid "quorum");
   expect "raw validator set derives the activation policy for qc"
-    (validate live_validator_set boundary (List.tl (List.tl addresses))
+    (validate live_validator_set edge_epoch (List.tl (List.tl addresses))
      = C_qc.Valid);
   expect "effective validator set remains accepted at activation"
-    (validate effective boundary (List.tl (List.tl addresses)) = C_qc.Valid);
+    (validate effective edge_epoch (List.tl (List.tl addresses)) = C_qc.Valid);
   let votes = C_engine.create_vote_set () in
   let proposal_id = String.make 32 '\x31' in
   let add address =
@@ -289,7 +289,7 @@ let test_live_activation () =
       votes
       C_types.{
         chain_id = devnet_chain_id;
-        epoch_id = boundary;
+        epoch_id = edge_epoch;
         round = 0;
         vote_type = Precommit;
         proposal_id;
@@ -308,18 +308,18 @@ let test_live_activation () =
         expect "engine reached dual quorum" (result = `QuorumOf proposal_id))
     lowest_five
 
-let test_catchup_activation_boundary () =
+let test_catchup_activation_edge () =
   let activation = quorum_activation () in
-  let boundary = Int64.of_int activation.activation_epoch in
-  let before = Int64.pred boundary in
+  let edge_epoch = Int64.of_int activation.activation_epoch in
+  let before = Int64.pred edge_epoch in
   let from_epoch = Int64.pred before in
   let records = [
     catchup_record from_epoch;
     catchup_record before;
-    catchup_record boundary;
+    catchup_record edge_epoch;
   ] in
   expect "catchup agreement follows last proved epoch"
-    (C_driver.catchup_agreement_epoch ~from_epoch records = boundary);
+    (C_driver.catchup_agreement_epoch ~from_epoch records = edge_epoch);
   let responders =
     live_validator_set.validators
     |> List.tl
@@ -341,7 +341,7 @@ let test_catchup_activation_boundary () =
   let transport =
     C_types.validator_set_for_epoch
       ~chain_id:devnet_chain_id
-      ~epoch_id:boundary
+      ~epoch_id:edge_epoch
       live_validator_set
   in
   let transport_weight =
@@ -351,14 +351,14 @@ let test_catchup_activation_boundary () =
   in
   expect "catchup follows proved activation"
     (Octra_consensus.C_measure.meets
-       (C_types.space ~chain_id:devnet_chain_id ~epoch_id:boundary transport)
+       (C_types.space ~chain_id:devnet_chain_id ~epoch_id:edge_epoch transport)
        Octra_consensus.C_measure.Source
        ~seats:(List.length responders)
        ~weight:transport_weight);
   let effective =
     C_types.validator_set_for_epoch
       ~chain_id:devnet_chain_id
-      ~epoch_id:boundary
+      ~epoch_id:edge_epoch
       live_validator_set
   in
   let effective_weight =
@@ -369,7 +369,7 @@ let test_catchup_activation_boundary () =
   expect "proved activation enables responder agreement"
     (C_types.round_skip_reached_at
        ~chain_id:devnet_chain_id
-       ~epoch_id:boundary
+       ~epoch_id:edge_epoch
        effective
        ~signer_count:(List.length responders)
        ~signed_weight:effective_weight)
@@ -457,7 +457,7 @@ let test_small_distributions () =
       (distributions count [])
   done
 
-let test_activation_rewind_boundary () =
+let test_activation_rewind_edge () =
   let chain_id = "octra-devnet-9871-cluster" in
   expect "rewind below activation allowed"
     (C_quorum_policy.rewind_allowed
@@ -908,7 +908,7 @@ let test_weight_shape () =
     expect ("malformed set accepted: " ^ name) (Result.is_error (check_weight set)))
     (weight_faults ());
   let heavy = weight_set (List.map Z.of_int [20; 4; 3; 2; 1; 1; 1]) in
-  expect "forged shape accepted"
+  expect "altered shape accepted"
     (check_weight {heavy with total_weight = Z.of_int 1000; quorum_weight = Z.one}
       = Error "validator set shape differs");
   expect "undeclared non-unit weights accepted"
@@ -1198,17 +1198,17 @@ let test_driver_eviction () =
       ~on_finalized:(fun ~validator_set:_ _ -> Lwt.return_unit) ()); false
     with Invalid_argument _ -> true in
   expect "ordinary heavy startup entered driver" (refused None);
-  expect "forged startup resolver entered driver" (refused (Some (fun _ -> Ok source)))
+  expect "altered startup resolver entered driver" (refused (Some (fun _ -> Ok source)))
 
 let test_driver_eviction_refusal () =
   let source = weight_set (List.map Z.of_int [3; 3; 2; 1; 1]) in
   let exact = eviction_plan source in
   let witness = Option.get exact.eviction in
   let changed_source = weight_set (List.map Z.of_int [3; 3; 1; 1; 1]) in
-  let forged = eviction_plan changed_source in
+  let altered = eviction_plan changed_source in
   let cases = [
     "ordinary heavy", {exact with eviction = None};
-    "source", forged;
+    "source", altered;
     "source weight", {exact with eviction = Some {witness with source = changed_source}};
     "target weight", {exact with validator_set = weight_set (List.map Z.of_int [3; 3; 1; 1])};
     "offender", {exact with eviction = Some {witness with offenders = ["seat-3"]}};
@@ -1289,10 +1289,10 @@ let () =
   test_nil_weights ();
   test_threshold ();
   test_live_activation ();
-  test_catchup_activation_boundary ();
+  test_catchup_activation_edge ();
   test_genesis_quorum ();
   test_small_distributions ();
-  test_activation_rewind_boundary ();
+  test_activation_rewind_edge ();
   test_qc ();
   test_vote_collection ();
   test_leader ();

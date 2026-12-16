@@ -43,7 +43,7 @@ Proof.
   intros amount owned pos present. unfold earned.
   set (n := Z.of_nat (length owned)).
   assert (size : 0 < n) by (unfold n; destruct owned; simpl; lia || congruence).
-  pose proof (Z.mod_pos_bound amount n size) as rem.
+  pose proof (Z_mod_lt amount n (Z.lt_gt _ _ size)) as rem.
   pose proof (Z.div_mod amount n ltac:(lia)) as split.
   pose proof (part_sum owned (amount / n) (Z.to_nat (amount mod n))
     (Z.div_pos amount n pos size)) as paid.
@@ -55,7 +55,7 @@ Theorem whole_charge : forall amount n,
 Proof.
   intros amount n pos size. unfold earned. rewrite repeat_length.
   assert (nz : 0 < Z.of_nat n) by lia.
-  pose proof (Z.mod_pos_bound amount (Z.of_nat n) nz) as rem.
+  pose proof (Z_mod_lt amount (Z.of_nat n) (Z.lt_gt _ _ nz)) as rem.
   pose proof (Z.div_mod amount (Z.of_nat n) ltac:(lia)) as split.
   rewrite full_sum by lia. rewrite Z2Nat.id by lia. nia.
 Qed.

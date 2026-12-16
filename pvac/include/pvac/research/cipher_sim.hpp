@@ -24,7 +24,7 @@ struct Config {
     std::vector<size_t> layer_edges;
     bool wrapper = false;
     bool rcomless = true;
-    bool lpn_v2 = true;
+    bool lpn_prf = true;
     bool delta_v2 = true;
     bool pc_blind = true;
 };
@@ -61,7 +61,7 @@ inline Gate admit(const Config& cfg, bool full) {
         return reject("full_path");
     if (!cfg.rcomless)
         return reject("rcom_binding");
-    if (!cfg.lpn_v2)
+    if (!cfg.lpn_prf)
         return reject("mask_profile");
     if (cfg.slots > 1 && !cfg.delta_v2)
         return reject("slot_delta_profile");

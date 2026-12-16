@@ -53,7 +53,7 @@ let put_string buffer value =
 
 let bond_message ~chain_id ~address ~amount ~nonce ~pubkey =
   let buffer = Buffer.create 192 in
-  put_string buffer "octra:validator_bond:v1";
+  put_string buffer "octra:validator_bond";
   put_string buffer chain_id;
   put_string buffer address;
   put_string buffer (Z.to_string amount);
@@ -157,7 +157,7 @@ let validate_slashes records =
   in
   loop records
 
-let canonical (entries : Validator_entry.entry list) =
+let sort_entries (entries : Validator_entry.entry list) =
   List.sort
     (fun (left : Validator_entry.entry)
          (right : Validator_entry.entry) ->
@@ -166,7 +166,7 @@ let canonical (entries : Validator_entry.entry list) =
         right.Validator_entry.address)
     entries
 
-let canonical_slashes records =
+let sort_slashes records =
   List.sort
     (fun left right -> String.compare left.id right.id)
     records
@@ -204,7 +204,7 @@ let replace (entry : Validator_entry.entry) (registry : t) =
                   current.Validator_entry.address
                   entry.Validator_entry.address))
            registry.entries
-      |> canonical;
+      |> sort_entries;
     slashes = registry.slashes;
   }
 
@@ -376,7 +376,7 @@ let apply_slash ?(retain_rewards = false) ?(retain_offenders = []) ~current_epoc
                    current.Validator_entry.address
                    evidence.offender))
             registry.entries;
-        slashes = canonical_slashes (record :: retained);
+        slashes = sort_slashes (record :: retained);
       } in
       begin
         match validate next with
@@ -523,9 +523,9 @@ let entry_of_yojson = function
           | _, _, _, Error error, _
           | _, _, _, _, Error error -> Error error
         end
-      | _ -> Error "invalid validator registry candidate"
+      | _ -> Error "invalid validator registry entry"
     end
-  | _ -> Error "validator registry candidate must be object"
+  | _ -> Error "validator registry entry must be object"
 
 let slash_of_yojson = function
   | `Assoc fields ->
@@ -568,9 +568,9 @@ let to_yojson registry =
   `Assoc [
     "standard", `String Validator_policy.standard_name;
     "candidates",
-      `List (List.map entry_to_yojson (canonical registry.entries));
+      `List (List.map entry_to_yojson (sort_entries registry.entries));
     "slashes",
-      `List (List.map slash_to_yojson (canonical_slashes registry.slashes));
+      `List (List.map slash_to_yojson (sort_slashes registry.slashes));
   ]
 
 let of_yojson = function
@@ -613,8 +613,8 @@ let of_yojson = function
           | _, (Error _ as error) -> error
           | Ok entries, Ok slashes ->
             let registry = {
-              entries = canonical entries;
-              slashes = canonical_slashes slashes;
+              entries = sort_entries entries;
+              slashes = sort_slashes slashes;
             } in
             begin
               match validate registry with

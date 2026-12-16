@@ -104,7 +104,7 @@ Program ConsensusCounter {
 
 let release_private_key = String.make 32 '\042'
 
-let release_key =
+let release_key () =
   match Mirage_crypto_ec.Ed25519.priv_of_octets release_private_key with
   | Error _ -> fail "release private key invalid"
   | Ok private_key ->
@@ -115,7 +115,8 @@ let release_key =
           (Mirage_crypto_ec.Ed25519.pub_of_priv private_key);
     }
 
-let program_trust =
+let historical_trust () =
+  let release_key = release_key () in
   match
     Program_trust.of_env (fun name ->
       if String.equal name "OCTRA_PROGRAM_RELEASE_KEYS" then
@@ -133,7 +134,7 @@ let compile ?xcalls source =
     | Some specs -> Octra_vm.Oct_compile.compile_program_with_xcalls source specs in
   let compiled =
     Octra_vm.Oct_compile.attest_program
-      ~key_id:release_key.id
+      ~key_id:(release_key ()).id
       ~private_key:release_private_key
       compiled
   in
@@ -182,7 +183,7 @@ let tx ~owner ~target ~nonce ~op_type ~payload ~message =
     encrypted_data = payload;
   }
 
-let process ?(env = env) ?preverify ?save_receipt_raw backend transaction =
+let process ?(env = env) ?(program_trust = Program_trust.empty) ?preverify ?save_receipt_raw backend transaction =
   Lwt_main.run
     (Transition.process_tx
        ?preverify
@@ -201,16 +202,16 @@ let vault_code () =
   Fun.protect ~finally:(fun () -> close_in channel)
     (fun () -> really_input_string channel (in_channel_length channel))
 
-let capture_call ~ledger ~store ~backend ~env transaction =
+let capture_call ?save_receipt_raw ~ledger ~store ~backend ~env transaction =
   let snapshot = Lwt_main.run (Octra_core.Ledger.hash ledger)
     |> Octra_core.Preverify_worker.state_hash in
   Octra_core.Ledger.begin_journal ledger |> Result.get_ok;
   let saved = Store.save_batch store |> Result.get_ok in
   let result, binding = Fun.protect
     ~finally:(fun () -> Octra_core.Tx_savepoint.restore ledger store saved)
-    (fun () -> Lwt_main.run (Transition.capture_circle
+    (fun () -> Lwt_main.run (Transition.capture_circle ?save_receipt_raw
       ~circle_mode:Octra_core.Rule_graph.Active ~wasm_compute_mode:Octra_core.Rule_graph.Active
-      ~backend ~env ~program_trust ~object_cost:false transaction)) in
+      ~backend ~env ~program_trust:Program_trust.empty ~object_cost:false transaction)) in
   snapshot, result, binding
 
 let expect_confirmed label = function
@@ -221,8 +222,9 @@ let expect_confirmed label = function
   | Error (_, reason) ->
     fail (label ^ ": " ^ reason)
 
-let expect_rejected label = function
+let expect_rejected ?reason label = function
   | Ok (Epoch_exec.Rejected_after_fee rejected) ->
+    Option.iter (fun expected -> expect (label ^ " reason") (rejected.reason = expected)) reason;
     expect (label ^ " fee") (Z.equal rejected.fee (Z.of_int 10));
     expect
       (label ^ " type")
@@ -238,17 +240,17 @@ let expect_circle_program_rejected label = function
   | Ok _ ->
     fail (label ^ " accepted invalid Circle Program")
 
-let view store address owner method_name =
+let view ?(trusted = []) store address owner method_name =
   Program.execute_view_call
-    ~trusted:(Program_trust.keys program_trust)
+    ~trusted
     store
     address
     method_name
     []
     owner
 
-let view_int store address owner method_name =
-  match (view store address owner method_name).return_value with
+let view_int ?trusted store address owner method_name =
+  match (view ?trusted store address owner method_name).return_value with
   | Some (ProgramVM.VInt value) -> value
   | _ -> fail (method_name ^ " did not return an integer")
 
@@ -262,208 +264,101 @@ type result = {
 
 let run_sequence label =
   with_store label (fun store ->
-    let owner = "oct11111111111111111111111111111111111111111111" in
-    let attacker = "oct22222222222222222222222222222222222222222222" in
-    let raw, encoded = compile source_first in
-    let upgraded_raw, upgraded_encoded = compile source_next in
-    let legacy_upgrade =
-      match Octra_vm.Program_envelope.decode upgraded_raw with
-      | Ok envelope -> Base64.encode_exn envelope.code
-      | Error _ -> fail "compiled program envelope invalid"
-    in
-    let program = Program.addr_from_code raw owner 1 in
-    let ledger = Octra_core.Ledger.create store in
-    begin
-      match Octra_core.Ledger.add_account ledger owner (Z.of_int 1_000) with
-      | Ok () -> ()
-      | Error error -> fail error
-    end;
-    begin
-      match Octra_core.Ledger.add_account ledger attacker (Z.of_int 100) with
-      | Ok () -> ()
-      | Error error -> fail error
-    end;
-    Lwt_main.run (Octra_core.Ledger.flush_dirty_lwt ledger);
-    let backend = Epoch_exec.make_live_backend store ledger in
-    Lwt_main.run (backend.begin_batch Octra_core.Rule_graph.Prior);
+    let module L = Octra_core.Ledger in
+    let module S = Octra_core.Tx_signature in
+    let run = Lwt_main.run in
+    let owner = Circle_proposal.identity 1 and stranger = Circle_proposal.identity 2 in
+    let signing = S.for_domain ~chain_id:env.chain_id ~domain:env.chain_id in
+    let package body = Program_package.compile ~main:"main.aml" ~sources:[{path = "main.aml"; body}]
+      |> Result.map_error Program_package.error_message |> function Ok p -> p | Error why -> fail why in
+    let first = package source_first and next = package source_next in
+    let sha raw = Digestif.SHA256.(digest_string raw |> to_hex) in
+    let program = Program.addr_from_code first.envelope owner.address 1 in
+    let fee = Z.of_int 2_000_000 and ledger = L.create store in
+    List.iter (fun (who, balance) -> L.add_account ledger who (Z.of_int balance) |> Result.get_ok)
+      [owner.address, 20_000_000; stranger.address, 4_000_000];
+    run (L.flush_dirty_lwt ledger);
+    let fold epoch = Epoch_exec.prior_fold epoch |> Result.map (fun ctx ->
+      {ctx with Epoch_exec.scalar_work = Some true; program_records = Active}) in
+    let backend = Epoch_exec.make_live_backend ~fold store ledger in
+    run (backend.begin_batch Octra_core.Rule_graph.Prior);
     let receipts = ref [] in
-    let apply transaction =
-      process
-        ~save_receipt_raw:(fun ~tx_hash ~json ->
-          receipts := (tx_hash, json) :: !receipts)
-        backend
-        transaction
-    in
-    expect_confirmed "deploy"
-      (apply
-         (tx
-            ~owner
-            ~target:program
-            ~nonce:1
-            ~op_type:Transaction.LegacyDeploy
-            ~payload:(Some encoded)
-            ~message:(Some "[]")));
-    let sink_tx =
-      tx
-        ~owner
-        ~target:program
-        ~nonce:2
-        ~op_type:Transaction.ProgramExec
-        ~payload:(Some "inc")
-        ~message:(Some "[]")
-    in
-    let sink_failed =
-      Lwt_main.run
-        (Lwt.catch
-           (fun () ->
-             let open Lwt.Syntax in
-             let* _ =
-               Octra_core.Tx_savepoint.run
-                 ~ledger
-                 ~store
-                 (fun () ->
-                   Transition.process_tx
-                     ~save_receipt_raw:(fun ~tx_hash:_ ~json:_ ->
-                       failwith "receipt sink failed")
-                     ~backend
-                     ~env
-                     ~circle_mode:Octra_core.Rule_graph.Prior
-                     ~wasm_compute_mode:Octra_core.Rule_graph.Active
-                     ~program_trust
-                     ~object_cost:false
-                     sink_tx)
-             in
-             Lwt.return_false)
-           (fun _ -> Lwt.return_true))
-    in
-    expect "receipt sink failure propagated" sink_failed;
-    expect "receipt sink failure rolled back state"
-      (Z.equal (view_int store program owner "count") Z.zero);
-    let account_after_sink =
-      Option.get (Octra_core.Ledger.find_opt ledger owner)
-    in
-    expect "receipt sink failure rolled back balance"
-      (Z.equal account_after_sink.balance (Z.of_int 990));
-    expect "receipt sink failure rolled back nonce"
-      (account_after_sink.nonce = 1);
-    expect_confirmed "program call"
-      (apply sink_tx);
-    expect "counter committed"
-      (Z.equal (view_int store program owner "count") Z.one);
-    let old_code_hash =
-      match Lwt_main.run (Store.get_program_info store program) with
-      | Some (_, code_hash, _, _) -> code_hash
-      | None -> fail "program metadata missing"
-    in
-    expect_rejected "non-owner program upgrade"
-      (apply
-         (tx
-            ~owner:attacker
-            ~target:program
-            ~nonce:1
-            ~op_type:Transaction.LegacyUpgrade
-            ~payload:(Some upgraded_encoded)
-            ~message:
-              (Some
-                 (Octra_vm.Program_upgrade.message
-                    ~expected_code_hash:old_code_hash))));
-    expect_confirmed "program upgrade"
-      (apply
-         (tx
-            ~owner
-            ~target:program
-            ~nonce:3
-            ~op_type:Transaction.LegacyUpgrade
-            ~payload:(Some upgraded_encoded)
-            ~message:
-              (Some
-                 (Octra_vm.Program_upgrade.message
-                    ~expected_code_hash:old_code_hash))));
-    expect "upgrade preserves storage"
-      (Z.equal (view_int store program owner "count") Z.one);
-    let upgraded_code_hash =
-      match Lwt_main.run (Store.get_program_info store program) with
-      | Some (_, code_hash, _, stored_owner) ->
-        expect "upgrade preserves owner" (String.equal stored_owner owner);
-        code_hash
-      | None -> fail "upgraded program metadata missing"
-    in
-    expect "upgrade changes code hash"
-      (not (String.equal old_code_hash upgraded_code_hash));
-    expect_rejected "hash_mismatch program upgrade"
-      (apply
-         (tx
-            ~owner
-            ~target:program
-            ~nonce:4
-            ~op_type:Transaction.LegacyUpgrade
-            ~payload:(Some upgraded_encoded)
-            ~message:
-              (Some
-                 (Octra_vm.Program_upgrade.message
-                    ~expected_code_hash:old_code_hash))));
-    expect_rejected "legacy program upgrade"
-      (apply
-         (tx
-            ~owner
-            ~target:program
-            ~nonce:5
-            ~op_type:Transaction.LegacyUpgrade
-            ~payload:(Some legacy_upgrade)
-            ~message:
-              (Some
-                 (Octra_vm.Program_upgrade.message
-                    ~expected_code_hash:upgraded_code_hash))));
-    expect_confirmed "upgraded program call"
-      (apply
-         (tx
-            ~owner
-            ~target:program
-            ~nonce:6
-            ~op_type:Transaction.ProgramExec
-            ~payload:(Some "inc")
-            ~message:(Some "[]")));
-    expect "upgraded code executes with preserved storage"
-      (Z.equal (view_int store program owner "count") (Z.of_int 3));
-    begin
-      match
-        apply
-          (tx
-             ~owner
-             ~target:program
-             ~nonce:7
-             ~op_type:Transaction.ProgramExec
-             ~payload:(Some "missing")
-             ~message:(Some "[]"))
-      with
-      | Ok (Epoch_exec.Rejected_after_fee rejected) ->
-        expect "rejected fee" (Z.equal rejected.fee (Z.of_int 10));
-        expect "rejected type"
-          (String.equal rejected.error_type "program_exec_failed")
-      | Ok (Epoch_exec.Confirmed _) -> fail "missing method confirmed"
-      | Error (_, reason) -> fail ("missing method did not persist fee: " ^ reason)
-    end;
-    expect "failed call storage rollback"
-      (Z.equal (view_int store program owner "count") (Z.of_int 3));
-    Lwt_main.run (Octra_core.Ledger.flush_dirty_lwt ledger);
-    let account =
-      match Octra_core.Ledger.find_opt ledger owner with
-      | Some value -> value
-      | None -> fail "owner account missing"
-    in
-    let root =
-      match Lwt_main.run (Store.get_batch_tree_hash store) with
-      | Some value -> value
-      | None -> fail "batch root missing"
-    in
+    let save ~tx_hash ~json = receipts := (tx_hash, json) :: !receipts in
+    let apply ?(sink = save) signed =
+      Transition.process_tx ~backend ~env ~circle_mode:Octra_core.Rule_graph.Prior
+        ~wasm_compute_mode:Octra_core.Rule_graph.Active ~program_trust:Program_trust.empty
+        ~object_cost:false ~save_receipt_raw:sink signed in
+    let signed (who : Circle_proposal.identity) nonce op_type payload message =
+      let unsigned = tx ~owner:who.address ~target:program ~nonce ~op_type
+        ~payload:(Some payload) ~message:(Some message) in
+      let key = Mirage_crypto_ec.Ed25519.priv_to_octets who.secret |> Base64.encode_exn in
+      let wire = S.sign signing {unsigned with ou = fee; public_key = Some (Base64.encode_exn who.public)} key in
+      S.check signing wire |> Result.get_ok;
+      wire in
+    let confirmed signed = match run (apply signed) with
+      | Ok (Epoch_exec.Confirmed charged) -> expect "confirmed fee" (Z.equal charged fee)
+      | Ok (Epoch_exec.Rejected_after_fee r) -> fail r.reason
+      | Error (kind, why) -> fail (kind ^ ": " ^ why) in
+    let account (who : Circle_proposal.identity) = let a = L.find ledger who.address in a.balance, a.nonce in
+    let count () = let r = Program.execute_view_call ~trusted:[] store program "count" [] owner.address in
+      match r.success, r.return_value with
+      | true, Some (ProgramVM.VInt n) -> n
+      | _ -> fail "count did not return an integer" in
+    let installed (p : Program_package.compiled) source =
+      let meta = Option.get (run (Store.get_program_meta store program)) in
+      let record = run (Octra_vm.Program_record.read ~store ~address:program ~code_hash:(sha p.envelope) ())
+        |> Result.get_ok |> Option.get in
+      expect "installed owner, hash, source mode or image differs"
+        (record.source = source && meta.owner = owner.address && meta.code_hash = sha p.envelope && meta.check = "source"
+         && run (Store.load_bytecode store program) = Some (Base64.encode_exn p.envelope)) in
+    let state () = Option.get (run (Store.get_tree_hash_at_path store ["contracts"; program])),
+      L.find_opt ledger program, count () in
+    let rejected signed kind why =
+      let before = state () and funds = account owner and other = account stranger in
+      (match run (apply signed) with
+       | Ok (Epoch_exec.Rejected_after_fee r) ->
+         expect ("refusal: " ^ r.reason) (r.error_type = kind && r.reason = why && Z.equal r.fee fee)
+       | _ -> fail ("missing paid refusal: " ^ why));
+      let after (who : Circle_proposal.identity) (balance, nonce) =
+        if who.address = signed.Transaction.from then Z.sub balance fee, nonce + 1 else balance, nonce in
+      expect "refusal changed Program" (state () = before);
+      expect "refusal account delta differs"
+        (account owner = after owner funds && account stranger = after stranger other) in
+    let header (p : Program_package.compiled) =
+      Yojson.Safe.to_string (`Assoc ["expected_code_hash", `String (sha p.envelope)]) in
+    let upgrade who n payload pin = signed who n Transaction.ProgramUpgrade payload (header pin) in
+    let call n name = signed owner n Transaction.ProgramExec name "[]" in
+    confirmed (signed owner 1 Transaction.ProgramDeploy (Base64.encode_exn first.package) "[]");
+    installed first source_first;
+    expect "constructor state" (Z.equal (count ()) Z.zero);
+    let sink_tx = call 2 "inc" in
+    let before = state () in
+    (match run (Octra_core.Tx_savepoint.run ~ledger ~store (fun () ->
+       apply ~sink:(fun ~tx_hash:_ ~json:_ -> failwith "receipt sink failed") sink_tx)) with
+     | exception Failure why when why = "receipt sink failed" -> ()
+     | _ -> fail "receipt sink failure did not propagate");
+    expect "receipt sink failure retained state" (state () = before);
+    expect "receipt sink failure retained debit" (account owner = (Z.of_int 18_000_000, 1));
+    confirmed sink_tx;
+    expect "counter committed" (Z.equal (count ()) Z.one);
+    let replacement = Base64.encode_exn next.package in
+    rejected (upgrade stranger 1 replacement first) "program_upgrade_rejected" "only the program owner can upgrade";
+    confirmed (upgrade owner 3 replacement first);
+    installed next source_next;
+    expect "upgrade did not preserve counter or change hash"
+      (Z.equal (count ()) Z.one && sha first.envelope <> sha next.envelope);
+    rejected (upgrade owner 4 replacement first) "program_upgrade_rejected" "program upgrade code hash mismatch";
+    rejected (upgrade owner 5 (Base64.encode_exn next.envelope) next)
+      "program_upgrade_rejected" "Program compilation work exceeds limit";
+    confirmed (call 6 "inc");
+    expect "upgraded code executes with preserved storage" (Z.equal (count ()) (Z.of_int 3));
+    rejected (call 7 "missing") "program_exec_failed" "method not found";
+    expect "non-owner fee or nonce differs" (account stranger = (Z.of_int 2_000_000, 1));
+    run (L.flush_dirty_lwt ledger);
+    let balance, nonce = account owner in
+    let root = Option.get (run (Store.get_batch_tree_hash store)) in
     Store.abort_epoch_batch store;
-    {
-      root;
-      balance = account.balance;
-      nonce = account.nonce;
-      program;
-      receipts = List.rev !receipts;
-    })
+    {root; balance; nonce; program; receipts = List.rev !receipts})
 
 let test_deterministic_transition () =
   let left = run_sequence "left" in
@@ -483,7 +378,7 @@ let test_deterministic_transition () =
         (Yojson.Safe.Util.member "ts" json = `Float env.epoch_ts))
     left.receipts;
   expect "fee persisted on execution failure"
-    (Z.equal left.balance (Z.of_int 930));
+    (Z.equal left.balance (Z.of_int 6_000_000));
   expect "nonce persisted on execution failure" (left.nonce = 7)
 
 let compile_package ?(compiler = Program_package.Protocol) source =
@@ -494,6 +389,16 @@ let compile_package ?(compiler = Program_package.Protocol) source =
   with
   | Ok package -> package
   | Error error -> fail (Program_package.error_message error)
+
+let source_for_fold (backend : Epoch_exec.backend) epoch source =
+  let fold = match backend.fold epoch with Ok f -> f | Error why -> fail why in
+  let compiler = Program_package.compiler_mode ~preview:fold.fhe_work fold.program_mode in
+  match Program_package.compile_source_fields ~compiler ~slots:fold.slots
+    ~view:false ~metered:fold.registered ~loops:(fold.proof_exec = Active)
+    ~point_ops:(backend.proof_mode = Active) ~main:"main.aml"
+    ~sources:[Program_package.{path = "main.aml"; body = source}] with
+  | Ok package -> package
+  | Error why -> fail (Program_package.error_message why)
 
 let run_source_deploy ?submitted ?(refused = false) ?(epoch = 17) label =
   with_store label (fun store ->
@@ -624,7 +529,7 @@ let test_resource_abort () =
         ignore (Lwt_main.run (Octra_core.Tx_savepoint.run ~ledger ~store (fun () ->
           Transition.process_tx ~backend ~env
             ~circle_mode:Octra_core.Rule_graph.Prior
-            ~wasm_compute_mode:Octra_core.Rule_graph.Active ~program_trust ~object_cost:false
+            ~wasm_compute_mode:Octra_core.Rule_graph.Active ~program_trust:Program_trust.empty ~object_cost:false
             ~save_receipt_raw:(fun ~tx_hash ~json -> receipts := (tx_hash, json) :: !receipts)
             transaction)));
         None
@@ -643,6 +548,8 @@ let test_resource_abort () =
       expect "resource failure deployed program" (Lwt_main.run (Store.load_bytecode store target) = None);
       Store.abort_epoch_batch store))
     [Stack_overflow; Out_of_memory; Lwt.Canceled; Octra_core.Exec_resource.Unavailable Host;
+     Octra_core.Exec_resource.Exhausted ("request", Memory); Octra_core.Exec_resource.Exhausted ("request", Stack);
+     Octra_core.Exec_resource.Window_expired "request";
      Octra_circle_runtime.Circle_exec.Execution_unavailable "test backend unavailable"]
 
 let test_write_abort ?(phase = "") () =
@@ -668,7 +575,7 @@ let test_write_abort ?(phase = "") () =
         Octra_core.Tx_savepoint.run ~ledger ~store (fun () ->
           Transition.process_tx ~backend ~env
             ~circle_mode:Octra_core.Rule_graph.Prior
-            ~wasm_compute_mode:Octra_core.Rule_graph.Active ~program_trust ~object_cost:false
+            ~wasm_compute_mode:Octra_core.Rule_graph.Active ~program_trust:Program_trust.empty ~object_cost:false
             ~save_receipt_raw transaction)
       in
       let previous = List.map (fun name -> name, Sys.getenv_opt name)
@@ -739,7 +646,7 @@ let test_commit_abort () =
       let receipts = ref [] in
       let execute () = Octra_core.Tx_savepoint.run ~ledger ~store (fun () ->
         Transition.process_tx ~backend ~env ~circle_mode:Octra_core.Rule_graph.Prior
-          ~wasm_compute_mode:Octra_core.Rule_graph.Active ~program_trust ~object_cost:false
+          ~wasm_compute_mode:Octra_core.Rule_graph.Active ~program_trust:Program_trust.empty ~object_cost:false
           ~save_receipt_raw:(fun ~tx_hash ~json -> receipts := (tx_hash, json) :: !receipts) transaction) in
       let previous = List.map (fun name -> name, Sys.getenv_opt name) ["OCTRA_CHAOS_FAIL_AT"; "OCTRA_CHAOS_FAIL_KIND"] in
       let found = Fun.protect
@@ -812,8 +719,6 @@ type circle_result = {
 let run_circle_program_check label =
   with_store label (fun store ->
     let owner = "oct11111111111111111111111111111111111111111111" in
-    let raw, encoded = compile source_first in
-    let tampered = Base64.encode_exn (tamper raw) in
     let ledger = Octra_core.Ledger.create store in
     begin
       match Octra_core.Ledger.add_account ledger owner (Z.of_int 1_000) with
@@ -823,6 +728,8 @@ let run_circle_program_check label =
     Lwt_main.run (Octra_core.Ledger.flush_dirty_lwt ledger);
     let backend = Epoch_exec.make_live_backend store ledger in
     Lwt_main.run (backend.begin_batch Octra_core.Rule_graph.Prior);
+    let first = source_for_fold backend env.epoch_id source_first in
+    let next = source_for_fold backend env.epoch_id source_next in
     let deploy_payload code_b64 = {
       Circles.runtime = Circles.Octb;
       privacy_class = Circles.Public;
@@ -854,8 +761,21 @@ let run_circle_program_check label =
                 (Circles.yojson_of_deploy_payload payload)))
     in
     let invalid_target, invalid_deploy =
-      deploy_tx 1 (deploy_payload tampered)
+      deploy_tx 1 (deploy_payload (Base64.encode_exn (tamper first.package)))
     in
+    let signed, encoded = compile source_first in
+    expect "signed binary control is not valid for its own key"
+      (Result.is_ok (Octra_vm.Code_check.decode_program ~trusted:[release_key ()] signed));
+    let binaries = [Base64.encode_exn first.envelope; encoded] in
+    let reject_binary transaction =
+      expect "fresh Circle accepted a binary or returned a different refusal"
+        (process backend transaction = Error ("circle_program_invalid", "Circle source package required"))
+    in
+    List.iter (fun code ->
+      let address, order = deploy_tx 1 (deploy_payload code) in
+      reject_binary order;
+      expect "refused binary created a Circle" (not (Lwt_main.run (Store.circle_exists store address))))
+      binaries;
     expect_circle_program_rejected
       "tampered Circle deploy"
       (process backend invalid_deploy);
@@ -872,11 +792,11 @@ let run_circle_program_check label =
       "tampered Circle deploy consumed nonce"
       (account_after_reject.nonce = 0);
     let circle_id, valid_deploy =
-      deploy_tx 1 (deploy_payload encoded)
+      deploy_tx 1 (deploy_payload (Base64.encode_exn first.package))
     in
-    expect_confirmed "signed Circle deploy" (process backend valid_deploy);
+    expect_confirmed "source Circle deploy" (process backend valid_deploy);
     expect
-      "signed Circle deploy missing"
+      "source Circle deploy missing"
       (Lwt_main.run (Store.circle_exists store circle_id));
     let update_message code_b64 =
       Some
@@ -891,8 +811,11 @@ let run_circle_program_check label =
         ~nonce:2
         ~op_type:Transaction.CircleProgramUpdate
         ~payload:None
-        ~message:(update_message tampered)
+        ~message:(update_message (Base64.encode_exn (tamper next.package)))
     in
+    List.iter (fun code ->
+      reject_binary {invalid_update with message = update_message code})
+      binaries;
     expect_circle_program_rejected
       "tampered Circle update"
       (process backend invalid_update);
@@ -902,7 +825,7 @@ let run_circle_program_check label =
     in
     expect
       "tampered Circle update changed code"
-      (stored_after_reject = Some encoded);
+      (stored_after_reject = Some (Base64.encode_exn first.envelope));
     let account_after_update_reject =
       Option.get (Octra_core.Ledger.find_opt ledger owner)
     in
@@ -919,16 +842,16 @@ let run_circle_program_check label =
         ~nonce:2
         ~op_type:Transaction.CircleProgramUpdate
         ~payload:None
-        ~message:(update_message encoded)
+        ~message:(update_message (Base64.encode_exn next.package))
     in
-    expect_confirmed "signed Circle update" (process backend valid_update);
+    expect_confirmed "source Circle update" (process backend valid_update);
     let stored_after_update =
       Lwt_main.run
         (Store.get_circle_program_code_b64 store circle_id)
     in
     expect
-      "signed Circle update code mismatch"
-      (stored_after_update = Some encoded);
+      "source Circle update code mismatch"
+      (first.envelope <> next.envelope && stored_after_update = Some (Base64.encode_exn next.envelope));
     let account =
       Option.get (Octra_core.Ledger.find_opt ledger owner)
     in
@@ -996,55 +919,109 @@ Program FheJournal {
 |} ^ String.concat "\n" steps ^ {|
     return 7
   }
+}
+|}
+
+let fhe_caller = {|
+Program FheRelay {
+  state { counter: int }
+  constructor() { self.counter = 0 }
+  view fn count(): int { return self.counter }
   fn relay(child: address, key: address, data: bytes, destination: address): int {
     self.counter = 9
     require(transfer(destination, 1), "transfer refused")
-    return call(child, "grow", [key, data, destination])
+    return to_int(call(child, "grow", key, data, destination))
   }
 }
 |}
 
 let test_fhe_journal () =
+  let module N = Octra_node_runtime in
   let module L = Octra_core.Ledger in
   let module R = Octra_core.Rule_graph in
   let pk, sk = Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (Bytes.make 32 '\001') in
   let cipher = Pvac_ffi.enc_value_seeded pk sk 1L (Bytes.make 32 '\002') in
   let data = Pvac_ffi.serialize_cipher cipher |> Bytes.to_string |> Base64.encode_exn in
-  let raw, encoded = compile ~xcalls:[{
-    Octra_vm.Oct_compile.method_name = "grow";
-    inputs = [Octra_vm.Program_type_flow.Addr; Bytes; Addr];
-    output = Octra_vm.Program_type_flow.Int;
-    capabilities = [Octra_vm.Program_type_flow.Storage_write; Transfer; Fhe];
-  }] fhe_source in
-  let run label route epoch = with_store label (fun store ->
-    let owner = "oct11111111111111111111111111111111111111111111" in
+  let run ?(opening = false) label route epoch = with_store label (fun store ->
+    let key, public, owner = Source_case.identity 151 in
     let destination = "oct7xCozDD9JEsbeVpo5C7HXp2BJbKqfmNUHmDDCCTtWcGb" in
     let plan = R.{anchor_epoch = 10; anchor_state_root = "root"; activation_epoch = 20} in
     let fhe_work = R.activation_mode ~root_at:(fun _ -> R.Root "root") (Some plan) ~epoch
       |> Result.get_ok in
-    let fold epoch = Epoch_exec.prior_fold epoch
-      |> Result.map (fun ctx -> {ctx with Epoch_exec.fhe_work}) in
+    let chain_id = "octra-mainnet" in
+    let get = function Ok v -> v | Error why -> fail why in
+    let initial = 1_000_000 in
     let ledger = L.create store in
     List.iter (fun (address, balance) ->
       match L.add_account ledger address (Z.of_int balance) with
-      | Ok () -> () | Error reason -> fail reason) [owner, 1000; destination, 100];
+      | Ok () -> () | Error reason -> fail reason) [owner, initial; destination, 100];
     Lwt_main.run (L.set_pvac_pubkey ledger owner (Pvac_ffi.serialize_pubkey pk |> Bytes.to_string));
     Lwt_main.run (L.flush_dirty_lwt ledger);
-    let backend = Epoch_exec.make_live_backend ~fold store ledger in
+    Lwt_main.run (Store.set_meta store "last_epoch" "10");
+    let head = Price_payment.anchor store in
+    let members = Octra_consensus.C_types.make_weighted_validator_set
+      (List.map (fun (member, _) -> member, Z.one) Snapshot_votes.keys) |> get in
+    let profile = Octra_core.Reward_profile.encode (Snapshot_votes.terms members) in
+    let rules = Table_program.packet ~rules:["fhe_work"; "program_records"; "tx_network"]
+      ~stamp:Octra_vm.Source_stamp.id ~tags:Table_link.tags ~domain:"test.journal" ~deploy:true store head profile
+      |> Price_lock.rules in
+    let epoch = head.epoch_id + 1 in
+    let fold = N.Set_rule.execution rules ~chain_id ~epoch |> get in
+    let policy = fold epoch |> get in
+    expect "journal deployment requires the checked rule" (policy.fhe_work = R.Active);
+    let book = Octra_core.Fee_opening.read rules |> get |> Option.get in
+    let fees = Lwt_main.run (Octra_core.Fee_state.block store book ~parent:head) |> get in
+    let env = {env with Epoch_exec.chain_id; epoch_id = epoch; prev_state_root = Opening_payment.raw head.state_root} in
+    let signing = Octra_core.Tx_signature.assigned (Some rules) ~chain_id ~epoch:(Int64.of_int epoch) |> get in
+    let sign (order : Transaction.t) fee = Octra_core.Tx_signature.sign signing
+      {order with public_key = Some public; ou = Z.of_int fee} key in
+    let backend = {(Epoch_exec.make_live_backend ~rules ~fold store ledger) with
+      prices = Some fees; proof_mode = policy.standard_mode; math = policy.math} in
     Lwt_main.run (backend.begin_batch R.Prior);
     let receipts = ref [] in
-    let apply = process ~env:{env with epoch_id = epoch}
-      ~save_receipt_raw:(fun ~tx_hash ~json -> receipts := (tx_hash, json) :: !receipts) backend in
-    let deploy nonce =
+    let apply = process ~env
+      ~save_receipt_raw:(fun ~tx_hash ~json -> receipts := (tx_hash, json) :: !receipts) in
+    let priced order fee =
+      let verify amount = Source_case.bundle ~rules ~fees ledger env [sign order amount] in
+      begin match verify (fee - 1) with
+      | Error (N.Consensus_proposal.Underpriced_transaction {provided; required; _}) ->
+        expect "journal price refusal differs" (provided = Z.of_int (fee - 1) && required = Z.of_int fee)
+      | Error why -> N.Consensus_proposal.log_reject ~epoch_id:(Int64.of_int epoch) why;
+        fail "journal short order did not reach pricing"
+      | Ok _ -> fail "journal short order was admitted"
+      end;
+      let signed = sign order fee in
+      begin match Source_case.bundle ~rules ~fees ledger env [signed] with
+      | Ok _ -> ()
+      | Error why -> N.Consensus_proposal.log_reject ~epoch_id:(Int64.of_int epoch) why;
+        fail "journal priced order was not admitted"
+      end;
+      signed in
+    let deploy nonce raw encoded =
       let address = Program.addr_from_code raw owner nonce in
-      expect_confirmed "FHE program deployment"
-        (apply (tx ~owner ~target:address ~nonce ~op_type:Transaction.LegacyDeploy
-          ~payload:(Some encoded) ~message:(Some "[]")));
+      let fee = 200_000 + 1_000 * ((String.length encoded + 1_023) / 1_024) in
+      let order = tx ~owner ~target:address ~nonce ~op_type:Transaction.ProgramDeploy
+        ~payload:(Some encoded) ~message:(Some "[]") in
+      begin match apply backend (priced order fee) with
+      | Ok (Epoch_exec.Confirmed charged) -> expect "journal deploy fee differs" (Z.equal charged (Z.of_int fee))
+      | Ok (Epoch_exec.Rejected_after_fee err) -> fail ("journal source deployment: " ^ err.reason)
+      | Error (_, reason) -> fail ("journal source deployment: " ^ reason)
+      end;
       begin match L.credit ledger address (Z.of_int 100) with
       | Ok () -> () | Error reason -> fail reason end;
-      address in
-    let inner = deploy 1 in
-    let outer = deploy 2 in
+      address, fee in
+    let leaf = source_for_fold backend epoch fhe_source in
+    let encoded = Base64.encode_exn leaf.package in
+    let inner, first_fee = deploy 1 leaf.envelope encoded in
+    let compiler = Program_package.compiler_mode ~preview:policy.fhe_work policy.program_mode in
+    let lookup addr = match Program.load_encoded store addr with
+      | Some ("source", image) -> Ok image | _ -> Error "source target absent" in
+    let request = `Assoc ["address", `String inner; "method", `String "grow";
+      "target_package", `String encoded; "source", `String fhe_caller] in
+    let linked = N.Program_link_input.build ~sites:true ~compiler ~lookup ~limit:(Z.of_int 5_000_000)
+      (Yojson.Safe.to_string request) |> get in
+    let image = Yojson.Safe.Util.(member "caller_image" linked |> to_string) |> Base64.decode_exn in
+    let outer, second_fee = deploy 2 image (Base64.encode_exn (Yojson.Safe.to_string linked)) in
     let args = [`String owner; `String data; `String destination] in
     let transaction = match route with
       | Direct -> tx ~owner ~target:inner ~nonce:3 ~op_type:Transaction.ProgramExec
@@ -1056,26 +1033,65 @@ let test_fhe_journal () =
           "params", `List params; "amount", `String "0"] in
         tx ~owner ~target:inner ~nonce:3 ~op_type:Transaction.MultiExec ~payload:None
           ~message:(Some (Yojson.Safe.to_string (`List [call "inc" []; call "grow" args]))) in
-    begin match apply transaction with
+    let fee = if route = Batch then 3_000 else 1_000 in
+    let execution = if opening then backend else
+      let component = Compute_table_case.rules ~chain_id ~root:head.state_root ~call_stamp:Octra_vm.Source_stamp.id
+        ~tx_domain:"test.journal" ~deploy_capacity:5_000_000
+        ~extra:["program_source"; "tx_envelope"; "proof_exec"; "scalar_work"; "program_result";
+          "program_records"; "fhe_work"; "circle"; "wasm_compute"] false in
+      let selected = N.Set_rule.execution component ~chain_id ~epoch |> get in
+      let fold height = selected height |> Result.map (fun row ->
+        {row with Epoch_exec.fhe_work; proof_exec = R.Prior}) in
+      {(Epoch_exec.make_live_backend ~rules:component ~fold store ledger) with
+        proof_mode = policy.standard_mode; math = policy.math} in
+    let signed = priced transaction fee in
+    begin match apply execution signed with
     | Ok (Epoch_exec.Rejected_after_fee rejected) when fhe_work = R.Active ->
-      expect "FHE refusal lost fee" (Z.equal rejected.fee (Z.of_int 10))
-    | Ok (Epoch_exec.Confirmed _) when fhe_work = R.Prior -> ()
+      expect "FHE refusal lost fee" (Z.equal rejected.fee (Z.of_int fee));
+      let kind, reason = if route = Batch then "multi_exec_failed", "call 1 failed: execution reverted"
+        else "program_exec_failed", "execution reverted" in
+      expect "journal refusal was not a guest rollback" (rejected.error_type = kind && rejected.reason = reason)
+    | Ok (Epoch_exec.Confirmed charged) when fhe_work = R.Prior ->
+      expect "FHE success fee differs" (Z.equal charged (Z.of_int fee))
+    | Ok (Epoch_exec.Rejected_after_fee err) -> fail ("FHE call refused: " ^ err.reason)
     | Error (_, reason) -> fail ("FHE transition error: " ^ reason)
     | _ -> fail "FHE journal outcome differs from selected rule"
     end;
+    let hash = Transaction.hash signed in
+    begin match List.filter_map (fun (id, raw) -> if id = hash then Some raw else None) !receipts with
+    | [raw] ->
+      let receipt = Yojson.Safe.from_string raw in
+      let field name = Yojson.Safe.Util.member name receipt in
+      let method_name = match route with Direct -> "grow" | Nested -> "relay" | Batch -> "multi_exec" in
+      expect "journal receipt differs from execution" (field "success" = `Bool (fhe_work = R.Prior)
+        && field "epoch" = `Int epoch && field "method" = `String method_name)
+    | _ -> fail "journal expected one receipt for the signed call"
+    end;
     let balance address = (Option.get (L.find_opt ledger address)).L.balance in
     expect "FHE failure fee or nonce changed"
-      (Z.equal (balance owner) (Z.of_int 970) && (Option.get (L.find_opt ledger owner)).nonce = 3);
+      (Z.equal (balance owner) (Z.of_int (initial - first_fee - second_fee - fee))
+       && (Option.get (L.find_opt ledger owner)).nonce = 3);
+    let count address =
+      let ctx = {ProgramVM.default_ctx with slots = policy.slots; program_xcalls = true} in
+      let result = Program.execute_view_call ~ctx store address "count" [] owner in
+      match result.return_value with
+      | Some (ProgramVM.VInt value) when result.success -> value
+      | _ -> fail ("journal counter unreadable: " ^ Option.value result.error ~default:"missing value") in
     if fhe_work = R.Active then begin
       expect "FHE failure kept transfer" (Z.equal (balance destination) (Z.of_int 100));
       List.iter (fun address ->
         expect "FHE failure kept program debit" (Z.equal (balance address) (Z.of_int 100));
-        expect "FHE failure kept storage write" (Z.equal (view_int store address owner "count") Z.zero))
+        expect "FHE failure kept storage write" (Z.equal (count address) Z.zero))
         [inner; outer]
-    end else
-      expect "historical FHE call did not write" (Z.equal (view_int store inner owner "count") (Z.of_int 7));
+    end else begin
+      let nested = route = Nested in
+      expect "historical FHE call did not write" (count inner = Z.of_int 7 && count outer = Z.of_int (if nested then 9 else 0));
+      expect "journal successful transfers differ" (balance inner = Z.of_int 99
+        && balance outer = Z.of_int (if nested then 99 else 100)
+        && balance destination = Z.of_int (if nested then 102 else 101))
+    end;
     Lwt_main.run (L.flush_dirty_lwt ledger);
-    let root = Lwt_main.run (Store.get_batch_tree_hash store) in
+    let root = Option.get (Lwt_main.run (Store.get_batch_tree_hash store)) in
     let result = root, List.rev !receipts in
     Store.abort_epoch_batch store;
     result) in
@@ -1083,7 +1099,10 @@ let test_fhe_journal () =
     ignore (run ("fhe_prior_" ^ string_of_int index) route 19);
     let first = run ("fhe_active_a_" ^ string_of_int index) route 20 in
     let second = run ("fhe_active_b_" ^ string_of_int index) route 20 in
-    expect "FHE failed replay root or receipt mismatch" (first = second)) [Direct; Nested; Batch]
+    expect "FHE failed replay root or receipt mismatch" (first = second);
+    let current = run ~opening:true ("fhe_table_a_" ^ string_of_int index) route 20 in
+    let repeat = run ~opening:true ("fhe_table_b_" ^ string_of_int index) route 20 in
+    expect "FHE table replay root or receipt mismatch" (current = repeat)) [Direct; Nested; Batch]
 
 let test_circle_work () =
   let module L = Octra_core.Ledger in
@@ -1103,7 +1122,6 @@ Program CircleWork {
   }
 }
 |} in
-  let _, encoded = compile source in
   let pk, sk = Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (Bytes.make 32 '\003') in
   let cipher = Pvac_ffi.enc_value_seeded pk sk 1L (Bytes.make 32 '\004') in
   let data = Pvac_ffi.serialize_cipher cipher |> Bytes.to_string |> Base64.encode_exn in
@@ -1118,6 +1136,7 @@ Program CircleWork {
       |> Result.map (fun ctx -> {ctx with Epoch_exec.fhe_work}) in
     let backend = Epoch_exec.make_live_backend ~fold store ledger in
     Lwt_main.run (backend.begin_batch R.Prior);
+    let encoded = Base64.encode_exn (source_for_fold backend env.epoch_id source).package in
     let payload = Circles.{runtime = Octb; privacy_class = Public;
       browser_mode = Native_sealed; resource_mode = Public_resources;
       code_b64 = Some encoded; policy_hash = None; members_root = None;
@@ -1126,7 +1145,7 @@ Program CircleWork {
     let receipts = ref [] in
     let apply transaction = Lwt_main.run
       (Transition.process_tx ~backend ~env ~circle_mode:R.Active
-        ~wasm_compute_mode:R.Active ~program_trust ~object_cost:false
+        ~wasm_compute_mode:R.Active ~program_trust:Program_trust.empty ~object_cost:false
         ~save_receipt_raw:(fun ~tx_hash ~json -> receipts := (tx_hash, json) :: !receipts)
         transaction) in
     expect_confirmed "Circle work deploy"
@@ -1164,13 +1183,12 @@ Program CircleWork {
   expect "Circle work replay root or receipt changed" (first = second)
 
 let test_policy_abort () =
-  let raw, encoded = compile source_first in
   let package = compile_package source_first in
-  List.iter (fun (label, op_type, raw, encoded) ->
+  List.iter (fun (label, op_type, payload) ->
   with_store label (fun store ->
     let module L = Octra_core.Ledger in
     let owner = "oct11111111111111111111111111111111111111111111" in
-    let target = Program.addr_from_code raw owner 1 in
+    let target = Program.addr_from_code package.envelope owner 1 in
     let ledger = L.create store in
     begin match L.add_account ledger owner (Z.of_int 1_000) with
     | Ok () -> () | Error reason -> fail reason end;
@@ -1185,11 +1203,11 @@ let test_policy_abort () =
         "method", `String "inc"; "params", `List []; "amount", `String "0"]])
       else "[]" in
     let transaction = tx ~owner ~target ~nonce:1 ~op_type
-      ~payload:(Some encoded) ~message:(Some message) in
+      ~payload ~message:(Some message) in
     let aborted = try
       ignore (Lwt_main.run (Octra_core.Tx_savepoint.run ~ledger ~store (fun () ->
         Transition.process_tx ~backend ~env ~circle_mode:Octra_core.Rule_graph.Prior
-          ~wasm_compute_mode:Octra_core.Rule_graph.Active ~program_trust ~object_cost:false
+          ~wasm_compute_mode:Octra_core.Rule_graph.Active ~program_trust:Program_trust.empty ~object_cost:false
           ~save_receipt_raw:(fun ~tx_hash ~json -> receipts := (tx_hash, json) :: !receipts)
           transaction)));
       false
@@ -1202,11 +1220,12 @@ let test_policy_abort () =
     expect "policy failure changed root" (root = Lwt_main.run (Store.get_batch_tree_hash store));
     expect "policy failure deployed program" (Lwt_main.run (Store.load_bytecode store target) = None);
     Store.abort_epoch_batch store))
-    ["policy_legacy", Transaction.LegacyDeploy, raw, encoded;
-     "policy_source", Transaction.ProgramDeploy, package.envelope, Base64.encode_exn package.package;
-     "policy_batch", Transaction.MultiExec, raw, encoded]
+    ["policy_legacy", Transaction.LegacyDeploy, Some (Base64.encode_exn package.envelope);
+     "policy_source", Transaction.ProgramDeploy, Some (Base64.encode_exn package.package);
+     "policy_batch", Transaction.MultiExec, None]
 
 let test_spawn_budget () =
+  let program_trust = historical_trust () in
   let module VM = Octra_vm.Program_vm in
   let module R = Octra_core.Rule_graph in
   let module Journal = Octra_vm.Program_journal in
@@ -1255,10 +1274,161 @@ let test_spawn_budget () =
        R.Prior, true, 7, 10_000, true; R.Prior, true, 8, 10_000, false;
        R.Prior, true, 0, 1, false])
 
-let test_circle_calls () =
+let payment_methods = {|
+Program CirclePayments {
+  state { counter: int }
+  event Paid(to: address, amount: int)
+
+  constructor() { self.counter = 0 }
+
+  fn init() { self.counter = 0 }
+
+  payable fn pay(to: address, amount: int, refuse: bool): int {
+    self.counter = self.counter + 1
+    require(transfer(to, amount), "payout refused")
+    emit Paid(to, amount)
+    require(refuse == false, "pay refused")
+    return self.counter
+  }
+|}
+
+let test_source_payment () = with_store "source_payment" (fun store ->
   let module R = Octra_core.Rule_graph in
   let module L = Octra_core.Ledger in
-  let module T = Octra_vm.Program_type_flow in
+  let owner = "oct11111111111111111111111111111111111111111111" in
+  let receiver = "oct7xCozDD9JEsbeVpo5C7HXp2BJbKqfmNUHmDDCCTtWcGb" in
+  let ledger = L.create store in
+  List.iter (fun (address, balance) -> L.add_account ledger address (Z.of_int balance)
+    |> Result.get_ok) [owner, 1_000; receiver, 100];
+  Lwt_main.run (L.flush_dirty_lwt ledger);
+  let fold epoch = Epoch_exec.prior_fold epoch
+    |> Result.map (fun rules -> {rules with Epoch_exec.proof_exec = R.Active}) in
+  let backend = Epoch_exec.make_live_backend ~fold store ledger in
+  Lwt_main.run (backend.begin_batch R.Prior);
+  let source = payment_methods ^ {|
+  fn visit(parent: address): int {
+    self.counter += 1
+    return self.counter
+  }
+  view fn count(): int { return self.counter }
+}
+|} in
+  let compiled = source_for_fold backend env.epoch_id source in
+  let payload = Circles.{runtime = Octb; privacy_class = Public;
+    browser_mode = Native_sealed; resource_mode = Public_resources;
+    code_b64 = Some (Base64.encode_exn compiled.package); policy_hash = None;
+    members_root = None; export_policy = None; limits = default_limits} in
+  let target = Circles.circle_id_of_deploy ~deployer:owner ~nonce:1 payload in
+  let message = Yojson.Safe.to_string (Circles.yojson_of_deploy_payload payload) in
+  expect_confirmed "source payment deploy" (process backend (tx ~owner ~target ~nonce:1
+    ~op_type:Transaction.CircleDeploy ~payload:None ~message:(Some message)));
+  let call nonce name args amount =
+    let transaction = tx ~owner ~target ~nonce ~op_type:Transaction.CircleCall
+      ~payload:(Some name) ~message:(Some (Yojson.Safe.to_string (`List args))) in
+    process backend {transaction with amount = Z.of_int amount} in
+  expect_confirmed "source payment init" (call 2 "init" [] 0);
+  let pay nonce amount refuse = call nonce "pay" [`String receiver; `Int amount; `Bool refuse] amount in
+  let account address = Option.get (L.find_opt ledger address) in
+  let check ~nonce ~received ~counter =
+    let signer = account owner in
+    expect "source payment signer differs" (signer.nonce = nonce
+      && Z.equal signer.balance (Z.of_int (1_000 - nonce * 10 - received)));
+    expect "source payment receiver differs" (Z.equal (account receiver).balance (Z.of_int (100 + received)));
+    expect "source payment Circle kept funds" (Z.equal (account target).balance Z.zero);
+    let result = Lwt_main.run (Octra_circle_runtime.Circle_exec.execute_view_call
+      ~ctx:{ProgramVM.default_ctx with proof_exec = R.Active; current_epoch = env.epoch_id}
+      store target "count" [] owner) in
+    expect "source payment counter differs"
+      (result.success && result.return_value = Some (ProgramVM.VInt (Z.of_int counter))) in
+  expect_confirmed "source payment transfer" (pay 3 17 false);
+  check ~nonce:3 ~received:17 ~counter:1;
+  begin match pay 4 7 true with
+  | Ok (Epoch_exec.Rejected_after_fee refusal) ->
+    expect "source payment refusal differs" (refusal.error_type = "circle_call_failed"
+      && refusal.reason = "execution reverted [pay refused]");
+    expect "source payment refusal fee differs" (Z.equal refusal.fee (Z.of_int 10))
+  | _ -> fail "source payment refusal was not settled"
+  end;
+  check ~nonce:4 ~received:17 ~counter:1;
+  let parent_payload = {payload with runtime = Circles.Wasm;
+    code_b64 = Some (Base64.encode_exn (vault_code ()))} in
+  let parent = Circles.circle_id_of_deploy ~deployer:owner ~nonce:5 parent_payload in
+  let parent_order nonce op_type payload message =
+    process backend (tx ~owner ~target:parent ~nonce ~op_type ~payload ~message:(Some message)) in
+  expect_confirmed "Wasm parent deploy" (parent_order 5 Transaction.CircleDeploy None
+    (Yojson.Safe.to_string (Circles.yojson_of_deploy_payload parent_payload)));
+  let visits () =
+    let rows = Lwt_main.run (Store.load_circle_stable_storage store parent) |> Result.get_ok in
+    Hashtbl.find_opt rows "visits" in
+  let probe nonce refuse = parent_order nonce Transaction.CircleCall (Some "probe")
+    (Yojson.Safe.to_string (`List [`String target; `Bool refuse])) in
+  expect "Wasm parent already visited" (visits () = None);
+  expect_confirmed "Wasm parent called source Circle" (probe 6 false);
+  check ~nonce:6 ~received:17 ~counter:2;
+  expect "Wasm parent writes differ" (visits () = Some "2");
+  begin match probe 7 true with
+  | Ok (Epoch_exec.Rejected_after_fee r) ->
+    expect "Wasm parent refusal differs" (r.error_type = "circle_call_failed"
+      && r.reason = "wasm export returned 82" && Z.equal r.fee (Z.of_int 10))
+  | _ -> fail "Wasm parent refusal was not settled"
+  end;
+  check ~nonce:7 ~received:17 ~counter:2;
+  expect "Wasm parent retained refused write" (visits () = Some "2");
+  Store.abort_epoch_batch store)
+
+let with_payment_cut epoch run =
+  let module U = Yojson.Safe.Util in
+  let commit, root = match epoch with
+    | 1_662_999 -> "7e3bd7f32fef97ea600ceb58f12c951ef5442ff9144e9779dcf0398f9386f8f0b7300c5216bee9c16b8f7d72b8ab6066bbd63214fb0194300aed1fc84f8e8889", "556335965323f65be43002c44a399e50744d4b934223da5d107e516d12bdf66ed7241578cb957d2db796d90c60147b2ebaff2a4cfbcc3a1ff5c6c07db88ae9ab"
+    | 1_663_000 -> "d66ef05afb16e15f7cdfa5a37f8140f23f2b86fad7d607abd5869d56dd8a05edecbd6eb81b59665d0839acb2dacd5f50d9ddf063daa70cd254307593e0373de5", "fbd97f718362b7f2433b66e4fa587dc5ac775bd0d41d064e7a467603da34647823e38aa70bfc0ac2b01e640ba163252d4ba51a4b8fe134f946aba002a78afe6d"
+    | _ -> fail "unknown CirclePayments cut" in
+  let vector = Filename.concat (Filename.dirname Sys.executable_name) "circle_payments_cut.json" in
+  let input = open_in_bin vector in
+  let raw = Fun.protect ~finally:(fun () -> close_in input)
+    (fun () -> really_input_string input (in_channel_length input)) in
+  expect "CirclePayments cut SHA differs" (Circles.sha256_hex raw = "7e7c9e4ce9d1b4babe426f09faf54314685bc169bc5ee5409f62772e33582055");
+  let files = Yojson.Safe.from_string raw |> U.member "files" in
+  let base = Filename.concat (Sys.getcwd ()) "runtime_data/consensus_vm_transition" in
+  make_dir base;
+  let rec reserve n =
+    let cut = Filename.concat base (Printf.sprintf "circle_payments_%d_%d" (Unix.getpid ()) n) in
+    try Unix.mkdir cut 0o700; cut with
+    | Unix.Unix_error (Unix.EEXIST, _, _) when n < 64 -> reserve (n + 1) in
+  let cut = reserve 0 in
+  Fun.protect ~finally:(fun () -> remove_tree cut) (fun () ->
+    Unix.mkdir (Filename.concat cut "index") 0o700;
+    List.iter (fun path ->
+      let name = Printf.sprintf "%d/irmin_store/%s" epoch path in
+      let row = U.member name files in
+      let data = Octra_node_runtime.Text.hex_to_string (U.to_string (U.member "hex" row)) in
+      expect "CirclePayments compact file differs"
+        (Circles.sha256_hex data = U.to_string (U.member "sha256" row));
+      let output = open_out_gen [Open_binary; Open_wronly; Open_excl; Open_creat] 0o600
+        (Filename.concat cut path) in
+      Fun.protect ~finally:(fun () -> close_out output) (fun () -> output_string output data))
+      ["index/lock"; "index/log"; "store.0.suffix"; "store.branches"; "store.control"; "store.dict"];
+    let with_open readonly use =
+      let store = Lwt_main.run (Store.open_store ~readonly cut) in
+      let result = try
+        expect "CirclePayments commit differs" (Lwt_main.run (Store.get_commit_hash store) = Some commit);
+        expect "CirclePayments tree differs" (Lwt_main.run (Store.state_hash store) = root);
+        Ok (use store)
+      with error -> Error (error, Printexc.get_raw_backtrace ()) in
+      let closed = try Lwt_main.run (Store.close store); Ok () with error -> Error error in
+      match result, closed with
+      | Ok value, Ok () -> value
+      | Error (error, trace), Ok () -> Printexc.raise_with_backtrace error trace
+      | Ok _, Error error -> raise error
+      | Error (error, _), Error closing -> fail (Printf.sprintf "cut run = %s close = %s"
+          (Printexc.to_string error) (Printexc.to_string closing)) in
+    with_open true (fun _ -> ());
+    with_open false run)
+
+let test_circle_calls () =
+  let program_trust = historical_trust () in
+  let view = view ~trusted:(Program_trust.keys program_trust) in
+  let module R = Octra_core.Rule_graph in
+  let module L = Octra_core.Ledger in
   let module D = Octra_core.Circle_deploy in
   let ctx = Octra_circle_runtime.Circle_exec.with_circle_spawn
     {ProgramVM.default_ctx with proof_exec = R.Prior; tx_hash = String.make 64 'a'}
@@ -1312,91 +1482,11 @@ let test_circle_calls () =
   expect "circle write omitted encoded bytes"
     (Z.equal (J.write_effort binary)
       (Z.add (J.storage_effort binary) (Z.cdiv extra (Z.of_int 16))));
-  let source = {|
-Program CirclePayments {
-  state { counter: int }
-  event Paid(to: address, amount: int)
-
-  constructor() { self.counter = 0 }
-
-  fn init() { self.counter = 0 }
-
-  payable fn pay(to: address, amount: int, refuse: bool): int {
-    self.counter = self.counter + 1
-    require(transfer(to, amount), "payout refused")
-    emit Paid(to, amount)
-    require(refuse == false, "pay refused")
-    return self.counter
-  }
-
-  fn relay(next: address, to: address, amount: int, refuse: bool): int {
-    self.counter = self.counter + 1
-    let paid = call(next, "pay", [to, amount, false])
-    require(refuse == false, "relay refused")
-    return paid
-  }
-
-  fn bounce(next: address, back: address, steps: int): int {
-    self.counter = self.counter + 1
-    if steps > 0 {
-      let visited = call(next, "bounce", [back, next, steps - 1])
-    }
-    return self.counter
-  }
-
+  let fresh_source = payment_methods ^ {|
   view fn count(): int { return self.counter }
-
-  fn visit(target: address): int {
-    self.counter += 1
-    return to_int(call(target, "visit", []))
-  }
-
-  fn credit_of(who: address): int {
-    return self.counter
-  }
-
-  fn vault_read(target: address, who: address): int {
-    return to_int(call(target, "credit_of", [who]))
-  }
-
-  fn repeat(next: address, more: bool): int {
-    let value = call(next, "count", [])
-    if more {
-      let second = call(next, "count", [])
-      let third = call(next, "count", [])
-      let fourth = call(next, "count", [])
-    }
-    return 1
-  }
-
-  fn chain(large: address, small: address, more: bool): int {
-    let first = call(large, "count", [])
-    let second = call(small, "count", [])
-    let third = call(small, "count", [])
-    if more {
-      let fourth = call(small, "count", [])
-    }
-    return 1
-  }
 }
 |} in
-  let raw, encoded = compile ~xcalls:([
-    {Octra_vm.Oct_compile.method_name = "pay";
-     inputs = [T.Addr; T.Int; T.Bool]; output = T.Int;
-     capabilities = [T.Storage_read; T.Storage_write; T.Transfer]};
-    {Octra_vm.Oct_compile.method_name = "bounce";
-     inputs = [T.Addr; T.Addr; T.Int]; output = T.Int;
-     capabilities = [T.Storage_read; T.Storage_write]};
-    {Octra_vm.Oct_compile.method_name = "visit";
-     inputs = []; output = T.Int;
-     capabilities = [T.Storage_read; T.Storage_write]};
-    {Octra_vm.Oct_compile.method_name = "credit_of";
-     inputs = [T.Addr]; output = T.Int; capabilities = [T.Storage_read]};
-  ] @ List.init 8 (fun _ ->
-    {Octra_vm.Oct_compile.method_name = "count";
-     inputs = []; output = T.Int;
-     capabilities = [T.Storage_read]})) source in
-  let run epoch = with_store ("circle_calls_" ^ string_of_int epoch) (fun store ->
+  let run epoch = with_payment_cut epoch (fun store ->
     let owner = "oct11111111111111111111111111111111111111111111" in
     let receiver = "oct7xCozDD9JEsbeVpo5C7HXp2BJbKqfmNUHmDDCCTtWcGb" in
     let mode = R.proof_exec_at ~chain_id:"octra-devnet-9871-cluster" ~epoch in
@@ -1405,45 +1495,41 @@ Program CirclePayments {
     let fold epoch = Epoch_exec.prior_fold epoch
       |> Result.map (fun ctx -> {ctx with Epoch_exec.proof_exec = !selected}) in
     let ledger = L.create store in
-    List.iter (fun (address, balance) ->
-      match L.add_account ledger address (Z.of_int balance) with
-      | Ok () -> ()
-      | Error error -> fail error) [owner, 100_000_000; receiver, 100];
-    Lwt_main.run (L.flush_dirty_lwt ledger);
     let backend = Epoch_exec.make_live_backend ~fold store ledger in
     Lwt_main.run (backend.begin_batch R.Prior);
     let receipts = ref [] in
-    let apply = process ~env:{env with epoch_id = epoch}
-      ~save_receipt_raw:(fun ~tx_hash ~json -> receipts := (tx_hash, json) :: !receipts)
-      backend in
-    let nonce = ref 0 in
+    let program = false, "octCAQ8BWLhacNFT1QoSq2CAAxkAMoT78kaSDsu3C2fdM7v" in
+    let circle = true, "octALJqbZV3ETT4nsCod6vwqjiApTA8RjXTjYX2CFcgkpV9" in
+    let second = true, "octCdRFyUCC7Qz4SgrUGmb7S1D4tA9hD3BsiU9uhojm47tf" in
+    let apply ?trust transaction =
+      let trust = match trust, transaction.Transaction.op_type with
+        | Some trust, _ -> trust
+        | None, (Transaction.ProgramExec | Transaction.CircleCall | Transaction.MultiExec)
+          when List.mem transaction.to_ [snd program; snd circle; snd second] -> program_trust
+        | None, _ -> Program_trust.empty in
+      process ~program_trust:trust ~env:{env with epoch_id = epoch}
+        ~save_receipt_raw:(fun ~tx_hash ~json -> receipts := (tx_hash, json) :: !receipts)
+        backend transaction in
+    let signer = Option.get (L.find_opt ledger owner) in
+    expect "payer at historical cut" (signer.nonce = 5 && Z.equal signer.balance (Z.of_int 99_999_950));
+    let nonce = ref signer.nonce in
     let next () = incr nonce; !nonce in
-    let deploy circle =
+    let encoded () = Base64.encode_exn (source_for_fold backend epoch fresh_source).package in
+    let deploy_fresh () =
       let nonce = next () in
-      let address, operation, payload, message = if circle then
-        let payload = Circles.{runtime = Octb; privacy_class = Public;
-          browser_mode = Native_sealed; resource_mode = Public_resources;
-          code_b64 = Some encoded; policy_hash = None; members_root = None;
-          export_policy = None; limits = default_limits} in
-        Circles.circle_id_of_deploy ~deployer:owner ~nonce payload,
-        Transaction.CircleDeploy, None,
-        Some (Yojson.Safe.to_string (Circles.yojson_of_deploy_payload payload))
-      else Program.addr_from_code raw owner nonce,
-        Transaction.LegacyDeploy, Some encoded, Some "[]" in
-      expect_confirmed "circle calls deploy"
-        (apply (tx ~owner ~target:address ~nonce ~op_type:operation ~payload ~message));
-      if circle then
-        expect_confirmed "circle calls init"
-          (apply (tx ~owner ~target:address ~nonce:(next ())
-            ~op_type:Transaction.CircleCall ~payload:(Some "init") ~message:(Some "[]")));
-      begin match L.credit ledger address (Z.of_int 1000) with
-      | Ok () -> ()
-      | Error error -> fail error
-      end;
-      circle, address in
-    let program = deploy false in
-    let circle = deploy true in
-    let second = deploy true in
+      let payload = Circles.{runtime = Octb; privacy_class = Public; browser_mode = Native_sealed;
+        resource_mode = Public_resources; code_b64 = Some (encoded ()); policy_hash = None;
+        members_root = None; export_policy = None; limits = default_limits} in
+      let address = Circles.circle_id_of_deploy ~deployer:owner ~nonce payload in
+      let send = apply ~trust:Program_trust.empty in
+      expect_confirmed "fresh Circle deploy" (send (tx ~owner ~target:address ~nonce
+        ~op_type:Transaction.CircleDeploy ~payload:None
+        ~message:(Some (Yojson.Safe.to_string (Circles.yojson_of_deploy_payload payload)))));
+      expect_confirmed "fresh Circle init" (send (tx ~owner ~target:address ~nonce:(next ())
+        ~op_type:Transaction.CircleCall ~payload:(Some "init") ~message:(Some "[]")));
+      L.credit ledger address (Z.of_int 1000) |> Result.get_ok;
+      true, address in
+    let update_target = ref None in
     if active then begin
       let address = snd second in
       let info = Option.get (Lwt_main.run (Store.get_circle_info store address)) in
@@ -1561,11 +1647,11 @@ Program CirclePayments {
       match receipt.return_value with
       | Some (ProgramVM.VInt value) -> value
       | _ -> fail "wasm credit type differs" in
-    let wasm_call ?(fee = 10) method_name params value =
+    let wasm_call ?(trust = Program_trust.empty) ?(fee = 10) method_name params value =
       let transaction = tx ~owner ~target:wasm ~nonce:(next ())
         ~op_type:Transaction.CircleCall ~payload:(Some method_name)
         ~message:(Some (Yojson.Safe.to_string (`List params))) in
-      apply {transaction with amount = Z.of_int value; ou = Z.of_int fee} in
+      apply ~trust {transaction with amount = Z.of_int value; ou = Z.of_int fee} in
     let funded = balance owner in
     let deposit = wasm_call "deposit" [] 100 in
     if active then begin
@@ -1591,16 +1677,16 @@ Program CirclePayments {
       expect_confirmed "wasm nested self read"
         (wasm_call "read" [`String wasm; `String owner] 0);
       expect_confirmed "wasm program read"
-        (wasm_call "read" [`String (snd program); `String owner] 0);
+        (wasm_call ~trust:program_trust "read" [`String (snd program); `String owner] 0);
       call program "vault_read" [`String wasm; `String owner] true;
       let visits () =
         let storage = Lwt_main.run (Store.load_circle_stable_storage store wasm) |> Result.get_ok in
         Hashtbl.find_opt storage "visits" in
       List.iter (fun target ->
-        expect_confirmed "wasm reentry" (wasm_call "probe" [`String (snd target); `Bool false] 0);
+        expect_confirmed "wasm reentry" (wasm_call ~trust:program_trust "probe" [`String (snd target); `Bool false] 0);
         let saved = visits () in
         let count_before = count target in
-        begin match wasm_call "probe" [`String (snd target); `Bool true] 0 with
+        begin match wasm_call ~trust:program_trust "probe" [`String (snd target); `Bool true] 0 with
         | Ok (Epoch_exec.Rejected_after_fee _) -> ()
         | _ -> fail "wasm parent refusal accepted"
         end;
@@ -1895,7 +1981,8 @@ Program CirclePayments {
     end;
     if active then begin
       selected := R.Prior;
-      let legacy = deploy true in
+      let legacy = deploy_fresh () in
+      update_target := Some legacy;
       selected := R.Active;
       let address = snd legacy in
       let before = balance address in
@@ -1904,27 +1991,76 @@ Program CirclePayments {
         Lwt_main.run (Octra_core.Circle_deploy.calls_enabled store info) in
       let spawn hash expected =
         let module C = Octra_circle_runtime.Circle_exec in
-        let payload = Circles.{runtime = Octb; privacy_class = Public;
-          browser_mode = Native_sealed; resource_mode = Public_resources;
-          code_b64 = Some encoded; policy_hash = None; members_root = None;
-          export_policy = None; limits = default_limits} in
-        let payload_json = Yojson.Safe.to_string (Circles.yojson_of_deploy_payload payload) in
-        let source = D.Spawn {parent = address; caller = owner; tx_hash = hash;
-          spawn_nonce = 0; owner_mode = Circles.Spawn_owner_caller; payload_json} in
-        let child = D.circle_id_of_source source payload in
-        let result = C.failed_call_result "" in
-        let storage = Lwt_main.run (Store.load_circle_stable_storage store address) |> Result.get_ok in
-        let result = {result with C.calls = true; caller = owner; tx_hash = hash;
-          receipt = {result.receipt with success = true; error = None};
-          storage_tbl = storage; baseline_storage_tbl = Hashtbl.copy storage;
-          spawns = [Octra_core.Circle_wasm_host.{circle_id = child; spawn_nonce = 0;
-            owner_mode = Circles.Spawn_owner_caller; payload_json}]} in
-        expect "child commit failed"
-          (Lwt_main.run (C.commit_call_result ~at:None ~table_mode:!selected
-            ~proof_mode:R.Active store address result) = Ok ());
+        let parent = Option.get (Lwt_main.run (Store.get_circle_info store address)) in
+        expect "unexpected parent permission" (Lwt_main.run (D.calls_enabled store parent) = expected);
+        let prepare (payload : Circles.deploy_payload) =
+          let payload_json = Yojson.Safe.to_string (Circles.yojson_of_deploy_payload payload) in
+          let source = D.Spawn {parent = address; caller = owner; tx_hash = hash;
+            spawn_nonce = 0; owner_mode = Circles.Spawn_owner_caller; payload_json} in
+          let child = D.circle_id_of_source source payload in
+          let storage = Lwt_main.run (Store.load_circle_stable_storage store address) |> Result.get_ok in
+          let result = C.failed_call_result "" in
+          let result = {result with C.calls = true; caller = owner; tx_hash = hash;
+            receipt = {result.receipt with success = true; error = None};
+            storage_tbl = storage; baseline_storage_tbl = Hashtbl.copy storage;
+            spawns = [Octra_core.Circle_wasm_host.{circle_id = child; spawn_nonce = 0;
+              owner_mode = Circles.Spawn_owner_caller; payload_json}]} in
+          expect "spawn child already exists" (not (Lwt_main.run (Store.circle_exists store child)));
+          child, (fun () -> Lwt_main.run (C.commit_call_result ~at:None ~table_mode:!selected
+            ~proof_mode:R.Active store address result)) in
+        let ledger_state () = L.get_total_supply ledger, L.active_count ledger,
+          (L.fold (fun a state all -> (a, state) :: all) ledger [] |> List.sort compare) in
+        let reject code =
+          let child, commit = prepare {wasm_payload with runtime = Circles.Octb; code_b64 = Some code} in
+          let tree = Option.get (Lwt_main.run (Store.get_batch_tree_hash store)) in
+          let accounts = ledger_state () in
+          expect "nonempty OCTB spawn refusal differs"
+            (commit () = Error "verified Circle source package required");
+          expect "refused OCTB child exists" (not (Lwt_main.run (Store.circle_exists store child)));
+          expect "refused OCTB spawn changed parent or tree"
+            (Lwt_main.run (Store.get_batch_tree_hash store) = Some tree &&
+             Lwt_main.run (Store.get_circle_info store address) = Some parent);
+          expect "refused OCTB spawn changed accounts" (ledger_state () = accounts) in
+        reject (Option.get (Lwt_main.run (Store.get_circle_program_code_b64 store (snd circle))));
+        reject (encoded ());
+        let child, commit = prepare wasm_payload in
+        begin match commit () with Ok () -> () | Error why -> fail ("Wasm child commit: " ^ why) end;
         let info = Option.get (Lwt_main.run (Store.get_circle_info store child)) in
-        expect "child acquired different call permission"
-          (Lwt_main.run (D.calls_enabled store info) = expected) in
+        expect "spawned Wasm image differs"
+          (info.runtime = Circles.Wasm && info.owner = owner && info.code_hash = Circles.sha256_hex wasm_raw
+           && info.code_hash <> parent.code_hash
+           && Lwt_main.run (Store.get_circle_program_code_b64 store child) = wasm_payload.code_b64);
+        expect "child permission did not follow parent"
+          (Lwt_main.run (D.calls_enabled store info) = expected &&
+           Lwt_main.run (Store.read store ["circles"; child; "call_code"]) =
+             (if expected then Some info.code_hash else None));
+        let credit () =
+          let r = Lwt_main.run (C.execute_view_call
+            ~ctx:{ProgramVM.default_ctx with proof_exec = mode; current_epoch = epoch}
+            store child "credit_of" [`String owner] owner) in
+          expect "child credit view failed" r.success;
+          match r.return_value with Some (ProgramVM.VInt z) -> z | _ -> fail "child credit type" in
+        expect "new child has credit" (Z.equal (credit ()) Z.zero);
+        let funds () = Option.fold ~none:Z.zero ~some:(fun a -> a.L.balance) (L.find_opt ledger child) in
+        let paid = balance owner and funded = funds () and before_parent = balance address in
+        let tx = tx ~owner ~target:child ~nonce:(next ()) ~op_type:Transaction.CircleCall
+          ~payload:(Some "deposit") ~message:(Some "[]") in
+        let amount = Z.of_int 3 in
+        let outcome = apply ~trust:Program_trust.empty {tx with amount} in
+        begin match expected, outcome with
+        | true, _ -> expect_confirmed "authorized Wasm child deposit" outcome
+        | false, Ok (Epoch_exec.Rejected_after_fee r) ->
+          expect ("child deposit refused: " ^ r.reason)
+            (r.error_type = "circle_call_failed" && Z.equal r.fee tx.ou &&
+             r.reason = "wasm export trapped: unsupported circle host method: call_value")
+        | false, _ -> fail "unauthorized Wasm child deposit was not settled as a refusal"
+        end;
+        let credited = if expected then amount else Z.zero in
+        expect "child deposit effects differ"
+          (Z.equal (credit ()) credited && Z.equal (funds ()) (Z.add funded credited) &&
+           (Option.get (L.find_opt ledger owner)).nonce = tx.nonce &&
+           Z.equal (balance owner) (Z.sub (Z.sub paid tx.ou) credited) &&
+           Z.equal (balance address) before_parent) in
       expect "old circle authorized by activation" (not (enabled ()));
       spawn "before" false;
       call program "repeat" [`String address; `Bool false] false;
@@ -1933,13 +2069,13 @@ Program CirclePayments {
       let update sender = tx ~owner:sender ~target:address
         ~nonce:(if sender = owner then next () else 1)
         ~op_type:Transaction.CircleProgramUpdate ~payload:None
-        ~message:(Some (Yojson.Safe.to_string (`Assoc ["code_b64", `String encoded]))) in
-      begin match apply (update receiver) with
+        ~message:(Some (Yojson.Safe.to_string (`Assoc ["code_b64", `String (encoded ())]))) in
+      begin match apply ~trust:Program_trust.empty (update receiver) with
       | Ok (Epoch_exec.Confirmed _) -> fail "nonowner enabled circle payouts"
       | _ -> ()
       end;
       expect "failed update authorized code" (not (enabled ()));
-      expect_confirmed "owner enabled circle payouts" (apply (update owner));
+      expect_confirmed "owner enabled circle payouts" (apply ~trust:Program_trust.empty (update owner));
       expect "owner update did not authorize code" (enabled ());
       spawn "after" true;
       call program "repeat" [`String address; `Bool false] true;
@@ -2021,23 +2157,41 @@ Program CirclePayments {
       expect_confirmed "multi shallow journal copy" (multi 6);
       ignore (Lwt_main.run (Store.save_circle_stable_storage store address saved))
     end;
-    if active then List.iter (fun (phase, kind) ->
+    if not active then List.iter (fun phase ->
+      let account () = Option.get (L.find_opt ledger owner) in
+      let before = account () and saved = !receipts in
+      let transaction = tx ~owner ~target:(snd circle) ~nonce:(before.nonce + 1)
+        ~op_type:Transaction.CircleAssetPut ~payload:(Some (Base64.encode_exn "old"))
+        ~message:(Some "{\"path\":\"asset.txt\",\"content_type\":\"text/plain\"}") in
+      let vars = List.map (fun name -> name, Sys.getenv_opt name) ["OCTRA_CHAOS_FAIL_AT"; "OCTRA_CHAOS_FAIL_KIND"] in
+      let result = Fun.protect ~finally:(fun () -> List.iter (fun (k, v) -> Unix.putenv k (Option.value ~default:"" v)) vars)
+        (fun () -> Unix.putenv "OCTRA_CHAOS_FAIL_AT" phase; Unix.putenv "OCTRA_CHAOS_FAIL_KIND" "memory"; apply transaction) in
+      expect "prior Circle read refusal changed" (result = Error ("malformed_transaction_exception", Printexc.to_string Out_of_memory));
+      expect "prior Circle read charged sender" ((account ()).balance = before.balance && (account ()).nonce = before.nonce && !receipts = saved))
+      ["circle_write_body"; "circle_write_payload"];
+    if active then List.iter (fun (phase, kind, octb) ->
+      let fresh = Option.get !update_target in
+      let tracked = [program; circle; second; fresh; true, wasm] in
+      let fresh_tree () = List.map (fun addr -> Option.get (Lwt_main.run
+        (Store.get_tree_hash_at_path store ["circles"; addr]))) [snd fresh; wasm] in
+      let saved_fresh = fresh_tree () in
       let saved = List.map count [program; circle; second] in
       let accounts = List.map (fun address -> address, Option.get (L.find_opt ledger address))
-        [owner; receiver; snd program; snd circle; snd second] in
+        (owner :: receiver :: List.map snd tracked) in
       let root = Lwt_main.run (Store.get_batch_tree_hash store) in
       let sequence = next () in
       let target, operation, payload, message =
         if phase = "circle_payload" || phase = "circle_prepare" then
-          let data = Circles.{runtime = Octb; privacy_class = Public;
-            browser_mode = Native_sealed; resource_mode = Public_resources;
-            code_b64 = Some encoded; policy_hash = None; members_root = None;
-            export_policy = None; limits = default_limits} in
+          let data = if octb then {wasm_payload with Circles.runtime = Octb; code_b64 = Some (encoded ())}
+            else wasm_payload in
           Circles.circle_id_of_deploy ~deployer:owner ~nonce:sequence data,
           Transaction.CircleDeploy, None, Circles.yojson_of_deploy_payload data
+        else if phase = "circle_write_body" || phase = "circle_write_payload" then
+          snd fresh, Transaction.CircleAssetPut, Some (Base64.encode_exn "circle"),
+          `Assoc ["path", `String "asset.txt"; "content_type", `String "text/plain"]
         else if phase = "circle_update" then
-          snd circle, Transaction.CircleProgramUpdate, None,
-          `Assoc ["code_b64", `String encoded]
+          (if octb then snd fresh else wasm), Transaction.CircleProgramUpdate, None,
+          `Assoc ["code_b64", `String (if octb then encoded () else Option.get wasm_payload.code_b64)]
         else snd circle, Transaction.CircleCall, Some "relay",
           `List [`String (snd second); `String receiver; `Int 5; `Bool false] in
       let transaction = tx ~owner ~target ~nonce:sequence
@@ -2045,6 +2199,7 @@ Program CirclePayments {
       let saved_env = List.map (fun name -> name, Sys.getenv_opt name)
         ["OCTRA_CHAOS_FAIL_AT"; "OCTRA_CHAOS_FAIL_KIND"] in
       let written = ref [] in
+      let program_trust = if operation = Transaction.CircleCall then program_trust else Program_trust.empty in
       let execute () = Octra_core.Tx_savepoint.run ~ledger ~store (fun () ->
         Transition.process_tx ~backend ~env:{env with epoch_id = epoch}
           ~circle_mode:R.Prior ~wasm_compute_mode:R.Active ~program_trust ~object_cost:false
@@ -2057,11 +2212,14 @@ Program CirclePayments {
           Unix.putenv "OCTRA_CHAOS_FAIL_AT" phase;
           Unix.putenv "OCTRA_CHAOS_FAIL_KIND" kind;
           try ignore (Lwt_main.run (execute ())); false with
-          | Octra_core.Exec_resource.Unavailable _ -> kind <> "cancel"
+          | Octra_core.Exec_resource.Unavailable Memory -> kind = "memory"
+          | Octra_core.Exec_resource.Unavailable Stack -> kind = "stack"
+          | Octra_core.Exec_resource.Unavailable Host -> kind = "host"
           | Lwt.Canceled -> kind = "cancel") in
       expect "circle commit fault did not escape" refused;
       expect "circle commit fault published receipt" (!written = []);
       expect "circle commit fault kept state" (saved = List.map count [program; circle; second]);
+      expect "circle commit fault changed source Circle" (fresh_tree () = saved_fresh);
       expect "circle commit fault kept store" (root = Lwt_main.run (Store.get_batch_tree_hash store));
       List.iter (fun (address, before) ->
         let after = Option.get (L.find_opt ledger address) in
@@ -2071,8 +2229,10 @@ Program CirclePayments {
       expect "circle commit repeat receipt"
         (List.length !written = if operation = Transaction.CircleCall then 1 else 0))
       (List.concat_map (fun phase ->
-         List.map (fun kind -> phase, kind) ["host"; "memory"; "stack"; "cancel"])
-         ["circle_payload"; "circle_prepare"; "circle_update";
+         List.concat_map (fun kind ->
+           (phase, kind, false) :: (if phase = "circle_prepare" || phase = "circle_update"
+             then [phase, kind, true] else [])) ["host"; "memory"; "stack"; "cancel"])
+         ["circle_payload"; "circle_prepare"; "circle_update"; "circle_write_body"; "circle_write_payload";
           "vm_commit_after_program"; "vm_commit_after_value"]);
     Lwt_main.run (L.flush_dirty_lwt ledger);
     let result = Lwt_main.run (Store.get_batch_tree_hash store), List.rev !receipts in
@@ -2082,6 +2242,7 @@ Program CirclePayments {
   expect "circle execution differs across replay" (run 1_663_000 = run 1_663_000)
 
 let test_wasm_pairs ?(keyed = false) () =
+  let program_trust = Program_trust.empty in
   let module R = Octra_core.Rule_graph in
   let module L = Octra_core.Ledger in
   let module H = Octra_core.Circle_hfhe_policy in
@@ -2270,7 +2431,76 @@ let test_wasm_pairs ?(keyed = false) () =
   ignore (run false 1_662_999);
   expect "pair execution differs across replay" (run false 1_663_000 = run true 1_663_000)
 
+let test_hfhe_refusal_receipts () =
+  let program_trust = Program_trust.empty in
+  let module K = Octra_core in
+  let module L = K.Ledger in
+  let module W = K.Preverify_worker in
+  let module G = K.Rule_graph in
+  let run = Lwt_main.run in
+  let chain_id = "octra-devnet-9871-cluster" in
+  let epoch = (Option.get (G.program_result_activation_for_chain chain_id)).activation_epoch in
+  let env = {env with chain_id; epoch_id = epoch} in
+  let blinding n = Base64.encode_exn (String.make n 'b') in
+  List.iter (fun (value, blind, reason) -> with_store "hfhe_receipt" (fun store ->
+    let reason = "wasm export trapped: " ^ reason in
+    let owner = (Circle_proposal.identity 1).address and target = (Circle_proposal.identity 8).address in
+    let wire = K.Circle_wasm_codec.encode_request ~method_name:"fhe_pedersen" [`Int value; `String blind]
+      |> Result.get_ok in
+    ignore (Circle_proposal.install store owner target Circles.Wasm (Circle_proposal.host_code ~request:wire ()));
+    let ledger = L.create store in
+    let balance = Z.of_int 40_000_000 and fee = Z.of_int 20_000_000 in
+    L.add_account ledger owner balance |> Result.get_ok;
+    run (L.flush_dirty_lwt ledger);
+    let fold epoch = Epoch_exec.prior_fold epoch |> Result.map (fun f -> {f with Epoch_exec.proof_exec = G.Active}) in
+    let backend = Epoch_exec.make_live_backend ~fold store ledger in
+    run (backend.begin_batch G.Prior);
+    let transaction = {(tx ~owner ~target ~nonce:1 ~op_type:Transaction.CircleCall
+      ~payload:(Some "fhe_pedersen") ~message:(Some "[]")) with ou = fee} in
+    let hash = Transaction.hash transaction in
+    let state () = let account = L.find ledger owner in
+      account.balance, account.nonce, run (Store.get_tree_hash_at_path store ["circles"; target]) in
+    let before = state () in
+    let check_result = function
+      | Ok (Epoch_exec.Rejected_after_fee r) ->
+        expect ("HFHE refusal: " ^ r.reason) (r.reason = reason && r.error_type = "circle_call_failed" && r.fee = fee)
+      | Error (kind, why) -> fail (kind ^ ": " ^ why)
+      | Ok _ -> fail "HFHE refusal confirmed" in
+    let save dest ~tx_hash ~json =
+      expect "HFHE receipt published twice or for another transaction" (!dest = None && tx_hash = hash);
+      dest := Some json in
+    let captured = ref None and applied = ref None in
+    let snapshot, result, binding = capture_call ~save_receipt_raw:(save captured) ~ledger ~store ~backend ~env transaction in
+    check_result result;
+    let circle = Octra_node_runtime.Consensus_circle_preverify.circle_state snapshot (Option.get binding) in
+    let entry = match circle.transcript with
+      | [e] when e.method_name = "fhe_pedersen" && e.result = None -> e
+      | _ -> fail "HFHE refusal transcript differs" in
+    let consume circle =
+      let receipt = K.Preverify_receipt.make_circle ~tx_hash:hash ~circle
+        ~input_hash:(W.circle_input_hash transaction circle) ~output_hash:(W.circle_output_hash transaction circle "ok")
+        ~ok:true ~reason:"" ~cost:(K.Resource_lanes.cost transaction) |> Result.get_ok in
+      let preverify = K.Preverify_commit.create [receipt] in
+      run (K.Tx_savepoint.run ~ledger ~store (fun () ->
+        Transition.process_tx ~preverify ~backend ~env ~circle_mode:G.Active ~wasm_compute_mode:G.Active
+          ~program_trust ~object_cost:false ~save_receipt_raw:(save applied) transaction)) in
+    let bad = {entry with response_hash = String.make 64 '0'} in
+    expect "HFHE capture escaped savepoint" (state () = before);
+    (match consume {circle with transcript = [bad]} with
+    | exception Octra_vm.Direct_exec.Receipt_mismatch id when id = hash -> ()
+    | _ -> fail "changed HFHE refusal hash accepted");
+    expect "changed transcript altered state or published a receipt" (state () = before && !applied = None);
+    check_result (consume circle);
+    let raw = Option.get !captured in
+    expect "HFHE receipt bytes or persisted reason differ" (!applied = Some raw &&
+      Yojson.Safe.Util.member "error" (Yojson.Safe.from_string raw) = `String reason);
+    let _, _, prior_tree = before in
+    expect "HFHE refusal account or Circle delta differs" (state () = (Z.sub balance fee, 1, prior_tree));
+    Store.abort_epoch_batch store))
+    [-1, blinding 32, "invalid amount"; 1, blinding 31, "blinding_b64 must decode to 32 bytes"]
+
 let test_wasm_reply () =
+  let program_trust = Program_trust.empty in
   let module R = Octra_core.Rule_graph in
   let module L = Octra_core.Ledger in
   let module H = Octra_core.Circle_hfhe_policy in
@@ -2422,13 +2652,16 @@ let test_wasm_refusal () =
     (W.plain (decode (T.entries_json [entry]) "abc") = Error (W.Rejected short));
   expect "refusal message differs" (W.error_message (W.Refused (short, [entry])) = short)
 
+let no_target_lookup _ = fail "unexpected call target lookup"
+
 let test_wasm_text () =
   let module W = Octra_circle_runtime.Wasm_call in
   let target = "oct11111111111111111111111111111111111111111111" in
   let check reason expected =
     let ctx = {ProgramVM.default_ctx with proof_exec = Octra_core.Rule_graph.Active;
       call_async = (fun _ _ _ _ _ -> Lwt.return (Error reason))} in
-    let result = Lwt_main.run (W.dispatch ~ctx ~depth:0 ~address:target ~value:Z.zero
+    let result = Lwt_main.run (W.dispatch ~enhanced_update:false ~wasm_target:no_target_lookup
+      ~ctx ~depth:0 ~address:target ~value:Z.zero
       ~storage:(Hashtbl.create 0) ~events:(ref []) (`Assoc [
         "id", `Int 1; "fuel", `Int 20_000_000; "events", `Int 0;
         "method", `String "program_call"; "storage_pairs", `List [];
@@ -2478,7 +2711,8 @@ let test_wasm_response () =
     let ctx = {ProgramVM.default_ctx with proof_exec = Octra_core.Rule_graph.Active;
       call_async = (fun _ _ _ _ _ -> Lwt.return (Ok ProgramVM.{
         return_value = VString (String.make length 'f'); effort_used = 0; events = []}))} in
-    let result = Lwt_main.run (W.dispatch ~ctx ~depth:0 ~address:target ~value:Z.zero
+    let result = Lwt_main.run (W.dispatch ~enhanced_update:false ~wasm_target:no_target_lookup
+      ~ctx ~depth:0 ~address:target ~value:Z.zero
       ~storage:(Hashtbl.create 0) ~events:(ref []) (`Assoc [
         "id", `Int 1; "fuel", `Int 20_000_000; "events", `Int 0;
         "method", `String "program_call"; "storage_pairs", `List [];
@@ -2522,6 +2756,9 @@ let test_wasm_response () =
   Gc.full_major ()
 
 let test_vm_bytes () =
+  let program_trust = historical_trust () in
+  let process = process ~program_trust in
+  let view_int = view_int ~trusted:(Program_trust.keys program_trust) in
   let module R = Octra_core.Rule_graph in
   let module B = Octra_vm.Byte_work in
   let module Shell = Octra_node_runtime.Consensus_epoch_vm_shell in
@@ -2588,9 +2825,13 @@ program ByteWork {
       {ctx with Epoch_exec.proof_exec = R.Active; standard_mode = R.Active;
         vm_bytes = mode}) in
     let owner = "oct11111111111111111111111111111111111111111111" in
+    if circle then Lwt_main.run (Transition_parent.restore store "byte_work_parent.json"
+      "467d96df61ad861c822096aceca72a97bc0adc37ce3012c5d98909a13c7db5a24dcc953b624612eb432aacf674c9bfd623afdec8e23033ef0ac4be1e8585a890");
     let ledger = Octra_core.Ledger.create store in
-    Octra_core.Ledger.add_account ledger owner (Z.of_int 100_000_000) |> Result.get_ok;
-    Lwt_main.run (Octra_core.Ledger.flush_dirty_lwt ledger);
+    if not circle then begin
+      Octra_core.Ledger.add_account ledger owner (Z.of_int 100_000_000) |> Result.get_ok;
+      Lwt_main.run (Octra_core.Ledger.flush_dirty_lwt ledger)
+    end;
     let backend = Epoch_exec.make_live_backend ~fold store ledger in
     Lwt_main.run (backend.begin_batch R.Prior);
     let receipts = ref [] in
@@ -2607,8 +2848,13 @@ program ByteWork {
         (Circles.yojson_of_deploy_payload deploy))
     else Program.addr_from_code raw owner 1, Transaction.LegacyDeploy,
       Some encoded, Some "[]" in
-    expect_confirmed "byte deploy"
-      (apply (tx ~owner ~target:address ~nonce:1 ~op_type:operation ~payload ~message));
+    let install = tx ~owner ~target:address ~nonce:1 ~op_type:operation ~payload ~message in
+    if circle then begin
+      let account = Option.get (Octra_core.Ledger.find_opt ledger owner) in
+      expect "byte parent payment differs" (account.nonce = 1 && account.balance = Z.of_int 99_999_990);
+      expect "byte parent deployment differs" (Transaction.hash install =
+        "0246dc2f574ce49cae0dbc473c9bf430acde934a664a286148d8182647994ac3")
+    end else expect_confirmed "byte deploy" (apply install);
     let op_type = if circle then Transaction.CircleCall else Transaction.ProgramExec in
     let call nonce n = apply (tx ~owner ~target:address ~nonce ~op_type
       ~payload:(Some "grow") ~message:(Some (Printf.sprintf "[%d]" n))) in
@@ -2772,15 +3018,16 @@ let test_scalar_epoch () =
     (Octra_core.Rule_graph.scalar_work_activation_for_chain chain_id) in
   let run label epoch fee = with_store label (fun store ->
     let owner = "oct11111111111111111111111111111111111111111" in
-    let raw, encoded = compile source_first in
-    let target = Program.addr_from_code raw owner 1 in
+    let package = compile_package source_first in
+    let target = Program.addr_from_code package.envelope owner 1 in
     let ledger = Octra_core.Ledger.create store in
     ignore (Octra_core.Ledger.add_account ledger owner (Z.of_int 10_000_000) |> Result.get_ok);
     Lwt_main.run (Octra_core.Ledger.flush_dirty_lwt ledger);
     let backend = Epoch_exec.make_live_backend store ledger in
     Lwt_main.run (backend.begin_batch Octra_core.Rule_graph.Prior);
-    expect_confirmed "historical deploy" (process backend (tx ~owner ~target ~nonce:1
-      ~op_type:Transaction.LegacyDeploy ~payload:(Some encoded) ~message:(Some "[]")));
+    expect_confirmed "scalar setup" (process backend (tx ~owner ~target ~nonce:1
+      ~op_type:Transaction.ProgramDeploy ~payload:(Some (Base64.encode_exn package.package))
+      ~message:(Some "[]")));
     let receipts = ref [] in
     let transaction = { (tx ~owner ~target ~nonce:2 ~op_type:Transaction.ProgramExec
       ~payload:(Some "inc") ~message:(Some "[]")) with ou = Z.of_int fee } in
@@ -2816,46 +3063,50 @@ let test_scalar_epoch () =
   expect "paid scalar value changed" (Z.equal value Z.one)
 
 let test_scalar_routes () =
+  let program_trust = Program_trust.empty in
+  let process = process ~program_trust in
   let broken name = Array.exists (String.equal name) Sys.argv in
   with_store "scalar_routes" (fun store ->
     let owner = "oct11111111111111111111111111111111111111111" in
-    let _, encoded = compile source_first in
+    let package = compile_package source_first in
+    let encoded = Base64.encode_exn package.package in
     let legacy = Octra_vm.Bytecode.encode
       [|ProgramVM.LDI (0, ProgramVM.VInt (Z.shift_left Z.one 230_000)); ProgramVM.STOP|]
       |> Base64.encode_exn in
-    let circle code =
+    let circle ou code =
       let payload = Circles.{runtime = Octb; privacy_class = Public;
         browser_mode = Native_sealed; resource_mode = Public_resources;
         code_b64 = Some code; policy_hash = None; members_root = None;
         export_policy = None; limits = default_limits} in
       { (tx ~owner ~target:owner ~nonce:1 ~op_type:Transaction.CircleDeploy ~payload:None
         ~message:(Some (Yojson.Safe.to_string (Circles.yojson_of_deploy_payload payload))))
-        with ou = Z.of_int 10_000_000 } in
-    let admit active code = Lwt_main.run (Circle_code.admit ~scalar_work:active
-      ~store ~program_trust ~point_ops:true (circle code)) in
-    expect "historical Circle refused" (Result.is_ok (admit false legacy));
-    expect "Circle scalar gate bypassed" (Result.is_error (admit (not (broken "circle")) legacy));
-    expect "priced Circle refused" (Result.is_ok (admit true encoded));
-    let sources = Octra_vm.Program_record.{main = "main.aml"; compiler = "protocol";
-      loops = false; files = [Program_package.{path = "main.aml";
-        body = source_first ^ String.make 60_000 ' '}]} in
-    let _, compiled = Octra_vm.Program_record.compile ~metered:true sources |> Result.get_ok in
-    let compiled = Octra_vm.Oct_compile.emit_program compiled
-      |> Octra_vm.Oct_compile.attest_program ~key_id:release_key.id ~private_key:release_private_key in
-    let raw = Option.get compiled.program_envelope in
-    let encoded = Base64.encode_exn raw in
-    let target = Program.addr_from_code raw owner 1 in
+        with ou } in
+    let admit active ou code = Lwt_main.run (Circle_code.admit ~scalar_work:active
+      ~store ~program_trust ~point_ops:true (circle ou code)) in
+    let cost = Z.add (Option.get (Program_package.scalar_cost encoded))
+      (Option.get (Octra_vm.Code_check.scalar_cost package.envelope)) in
+    expect "raw Circle deploy accepted" (Result.is_error (admit false cost legacy));
+    expect "unmetered package refused" (Result.is_ok (admit false (Z.pred cost) encoded));
+    expect "Circle scalar gate bypassed" (Result.is_error (admit (not (broken "circle")) (Z.pred cost) encoded));
+    expect "priced Circle refused" (Result.is_ok (admit true cost encoded));
+    let body = source_first ^ String.make 60_000 ' ' in
+    let package = compile_package body in
+    let sources = Octra_vm.Program_record.{main = "main.aml"; compiler = "package";
+      loops = false; files = [Program_package.{path = "main.aml"; body}]} in
+    let target = Program.addr_from_code package.envelope owner 1 in
     let ledger = Octra_core.Ledger.create store in
     ignore (Octra_core.Ledger.add_account ledger owner (Z.of_int 10_000_000) |> Result.get_ok);
     Lwt_main.run (Octra_core.Ledger.flush_dirty_lwt ledger);
+    let setup = Epoch_exec.make_live_backend store ledger in
+    Lwt_main.run (setup.begin_batch Octra_core.Rule_graph.Prior);
+    expect_confirmed "source setup" (process setup (tx ~owner ~target ~nonce:1
+      ~op_type:Transaction.ProgramDeploy ~payload:(Some (Base64.encode_exn package.package))
+      ~message:(Some "[]")));
     let fold epoch = Epoch_exec.prior_fold epoch |> Result.map (fun fold ->
       {fold with Epoch_exec.program_records = Octra_core.Rule_graph.Active}) in
     let backend = Epoch_exec.make_live_backend ~fold store ledger in
-    Lwt_main.run (backend.begin_batch Octra_core.Rule_graph.Prior);
-    expect_confirmed "source setup" (process backend (tx ~owner ~target ~nonce:1
-      ~op_type:Transaction.LegacyDeploy ~payload:(Some encoded) ~message:(Some "[]")));
     let message = Octra_vm.Program_upgrade.source_message
-      ~expected_code_hash:Digestif.SHA256.(digest_string raw |> to_hex) in
+      ~expected_code_hash:Digestif.SHA256.(digest_string package.envelope |> to_hex) in
     let transaction = { (tx ~owner ~target ~nonce:2 ~op_type:Transaction.LegacyUpgrade
       ~payload:(Some (Base64.encode_exn (Octra_vm.Program_record.encode_sources sources)))
       ~message:(Some message)) with ou = Z.of_int 210_000 } in
@@ -2865,6 +3116,10 @@ let test_scalar_routes () =
       ~some:(fun (plan : Octra_core.Rule_graph.activation) -> plan.activation_epoch) plan in
     let epoch_id = at - if broken "source" then 1 else 0 in
     let result = process ~env:{env with chain_id; epoch_id} backend transaction in
+    if broken "source" then
+      expect "pre-activation source publication did not confirm" (match result with
+        | Ok (Epoch_exec.Confirmed fee) -> Z.equal fee transaction.ou
+        | _ -> false);
     (match plan with
     | None -> expect "inactive source work changed" (match result with
       | Ok (Epoch_exec.Confirmed fee) -> Z.equal fee transaction.ou
@@ -2878,6 +3133,7 @@ let test_scalar_routes () =
     Store.abort_epoch_batch store)
 
 let test_early_binding () =
+  let program_trust = Program_trust.empty in
   let module R = Octra_core.Rule_graph in
   let module L = Octra_core.Ledger in
   let module W = Octra_core.Preverify_worker in
@@ -2953,6 +3209,33 @@ let test_early_binding () =
   run start
 
 let () =
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--fhe-journal" then begin
+    test_fhe_journal ();
+    print_endline "status = pass test = fhe_journal";
+    exit 0
+  end;
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--source-replay" then begin
+    test_source_payment ();
+    test_source_deploy_parity ();
+    test_program_switch ();
+    test_circle_check ();
+    test_resource_abort ();
+    test_write_abort ();
+    test_commit_abort ();
+    test_circle_work ();
+    print_endline "status = pass test = source_replay";
+    exit 0
+  end;
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--policy-read" then begin
+    test_policy_abort ();
+    print_endline "status = pass test = policy_read";
+    exit 0
+  end;
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--upgrade-owners" then begin
+    test_deterministic_transition ();
+    print_endline "status = pass test = upgrade_owners";
+    exit 0
+  end;
   if Array.length Sys.argv = 2 && List.mem Sys.argv.(1) ["--scalar"; "circle"; "source"] then begin
     test_scalar_epoch ();
     test_scalar_routes ();
@@ -2964,6 +3247,11 @@ let () =
     test_resource_abort ();
     test_vm_bytes ();
     print_endline "status = pass test = vm_bytes";
+    exit 0
+  end;
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--hfhe-refusals" then begin
+    test_hfhe_refusal_receipts ();
+    print_endline "status = pass test = hfhe_refusal_receipts";
     exit 0
   end;
   if Array.length Sys.argv = 2 && Sys.argv.(1) = "--keys" then begin
@@ -2989,6 +3277,7 @@ let () =
     test_wasm_response ();
     print_endline "status = pass test = wasm_response"
   end else begin
+  test_source_payment ();
   test_circle_calls ();
   if Array.length Sys.argv = 2 && Sys.argv.(1) = "--circle" then
     print_endline "status = pass test = circle_calls"
@@ -2997,6 +3286,7 @@ let () =
   test_wasm_pairs ();
   test_wasm_pairs ~keyed:true ();
   test_wasm_refusal ();
+  test_hfhe_refusal_receipts ();
   test_early_binding ();
   test_wasm_reply ();
   test_wasm_text ();

@@ -191,7 +191,7 @@ let test_restore () = Test_workspace.with_dir "stake-sync" (fun root ->
       end;
       let bad = C.{final with precommits = List.map (fun (vote : C.vote) ->
         {vote with signature = String.make 64 '\000'}) final.precommits} in
-      check "forged certificate accepted" (Result.is_error (Anchor.verify ~policy ~validator_set:trusted
+      check "altered certificate accepted" (Result.is_error (Anchor.verify ~policy ~validator_set:trusted
         cp (Anchor.make ~steps ~finalize:bad ~validator_set:effective |> Anchor.encode)));
       if epoch = 20L then begin
         let light = finality epoch state index_root (List.tl keys) in
@@ -361,7 +361,7 @@ let test_seat_checkpoint () =
     (Result.is_error (Checkpoint.verify_quorum ~validator_set:encoded body (List.tl signatures)));
   let broken = List.map (fun (item : Checkpoint.signature) ->
     {item with signature = Base64.encode_exn (String.make 64 '\000')}) signatures in
-  check "checkpoint accepted forged signatures"
+  check "checkpoint accepted altered signatures"
     (Result.is_error (Checkpoint.verify_quorum ~validator_set:encoded body broken))
 
 let test_sync_shape () =
@@ -652,9 +652,9 @@ let test_eviction_keep ?(archive = false) () = Test_workspace.with_dir "eviction
         finalize; validator_set; bundle = None})} in
       check label (Result.is_error (run (Chain.keep_relief bad next first))) in
     refuse_source next parent "retention trusted the target as source";
-    let forged = {parent with C.precommits = List.map (fun (vote : C.vote) ->
+    let altered = {parent with C.precommits = List.map (fun (vote : C.vote) ->
       {vote with signature = String.make 64 '\000'}) parent.precommits} in
-    refuse_source current forged "retention accepted forged source QC";
+    refuse_source current altered "retention accepted altered source QC";
     check "retention accepted a different target"
       (Result.is_error (run (Chain.keep_relief deps current first)));
     check "retention accepted another epoch"

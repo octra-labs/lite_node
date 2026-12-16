@@ -187,7 +187,7 @@ sys.stdin.buffer.read(1)
         device = base64.b64decode(identity("device", path, self.data), validate = True)
         self.assertNotEqual(pub, device)
         pin = sha256(b"test opening").digest()
-        binding = sha256(b"octra:opening:session:v1\x00" + pin + (11).to_bytes(8, "big") + pub + origin).digest()
+        binding = sha256(b"octra:opening:signer_session\x00" + pin + (11).to_bytes(8, "big") + pub + origin).digest()
         request = binding + os.urandom(32)
         msg = lambda challenge: sha256(b"octra:opening:first-use\x00" + challenge + origin).digest()
         def session(first):
@@ -320,7 +320,7 @@ sys.stdin.buffer.read(1)
         with self.assertRaisesRegex(ValueError, "resume requires matching recorded votes"), reopen():
             self.fail("empty signer resumed")
         row = choice(0, Step.PREVOTE, bytes(32))
-        before = sha256(b"octra:opening:session:v1\x00" + pin + (11).to_bytes(8, "big") + pub + origin).digest()
+        before = sha256(b"octra:opening:signer_session\x00" + pin + (11).to_bytes(8, "big") + pub + origin).digest()
         with opening_session(path, self.data, self.root, pin.hex(), first = True) as (confirm, issue, _):
             confirm(before + os.urandom(32))
             original = issue(0, Step.PREVOTE, bytes(32))
@@ -349,7 +349,7 @@ sys.stdin.buffer.read(1)
             self.assertEqual(saved, path.read_bytes())
         digest = sha256(origin + row).digest()
         slot = b"resume".ljust(37, bytes(1))
-        binding = sha256(b"octra:opening:session:v1\x00" + pin + (11).to_bytes(8, "big") + pub + digest).digest()
+        binding = sha256(b"octra:opening:signer_session\x00" + pin + (11).to_bytes(8, "big") + pub + digest).digest()
         request = binding + os.urandom(32)
         with patch("signer_birth.opening", return_value = (pin, 11, digest)), reopen() as (confirm, issue, _):
             with self.assertRaisesRegex(ValueError, "resume challenge not confirmed"):

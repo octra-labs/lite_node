@@ -246,7 +246,7 @@ let verify ?(receipts = []) rules members prior height before cert txs =
     validator_set_hash = Octra_consensus.C_config.validator_set_hash members; proposal_id = H.proposal_id header} in
   require "opening payment certificate differs" (Parent.validate ?policy:(G.table_quorum rules) expected cert = Parent.Valid);
   let signing = if Option.is_some (G.signing_plan rules) then Octra_core.Tx_signature.assigned (Some rules) ~chain_id:chain ~epoch |> ok
-    else Octra_core.Tx_signature.at ~chain_id:chain ~epoch in
+    else Octra_core.Tx_signature.Network chain in
   List.iter (fun tx -> Octra_core.Tx_signature.check signing tx |> ok) txs;
   let hashes = List.map (fun tx -> raw (Tx.hash tx)) txs in
   let prev = Option.fold ~none:0L ~some:(fun (p : C.parent_commit) -> p.certificate.header.txid_hi) prior in

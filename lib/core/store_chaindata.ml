@@ -453,7 +453,7 @@ let save_tx t ~hash ~epoch_id ~from_addr ~to_addr ~tx_json
     t.next_txid <- Int64.succ t.next_txid
 
 let refusal_price op_type (limits : Transaction.limits) charged =
-  if not (Resource_lanes.direct_program op_type || op_type = Transaction.ProgramDeploy)
+  if not (Resource_lanes.direct_program op_type || Transaction.compiles_program op_type)
      || Z.sign charged < 0 || Z.gt charged limits.max_fee || Z.sign limits.vm_budget < 0
   then invalid_arg "invalid rejected Program price";
   ("op_type", `String (Transaction.op_type_to_string op_type)) ::
@@ -1183,7 +1183,11 @@ let receipt_charge raw =
   match Yojson.Safe.from_string raw with
   | `Assoc fields ->
     (match List.assoc_opt "fee_charged_raw" fields, List.assoc_opt "fee_limit_raw" fields with
-     | Some (`String fee), Some (`String _) -> ["fee_charged_raw", `String fee]
+     | Some (`String fee), Some (`String _) ->
+       let amount = match List.assoc_opt "burned_raw" fields with
+         | Some (`String raw) -> ["burned_raw", `String raw]
+         | _ -> [] in
+       ("fee_charged_raw", `String fee) :: amount
      | _ -> [])
   | _ -> []
   | exception Yojson.Json_error _ -> []
@@ -1437,7 +1441,7 @@ let compute_txs_by_addr_rows_status_profile t addr ~limit ~offset =
 let compute_txs_by_addr_rows_status t addr ~limit ~offset =
   fst (compute_txs_by_addr_rows_status_profile t addr ~limit ~offset)
 
-let bounded_txs_by_addr_rows_status_profile t addr ~limit ~offset =
+let limited_txs_by_addr_rows_status_profile t addr ~limit ~offset =
   let t0 = Unix.gettimeofday () in
   let indexed_total = Chaindata_index.addr_tx_count t.index addr in
   let remaining = max 0 (indexed_total - offset) in
@@ -1495,7 +1499,7 @@ let txs_by_addr_rows_status ?(profile_tag = "") t addr ~limit ~offset =
   let use_cache = limit <= 100 in
   if not use_cache then
     let (status, profile) =
-      bounded_txs_by_addr_rows_status_profile t addr ~limit ~offset
+      limited_txs_by_addr_rows_status_profile t addr ~limit ~offset
     in
     emit_history_profile
       ~tag:profile_tag
@@ -1532,7 +1536,7 @@ let txs_by_addr_rows_status ?(profile_tag = "") t addr ~limit ~offset =
         status
     | None ->
         let (status, profile) =
-          bounded_txs_by_addr_rows_status_profile t addr ~limit ~offset
+          limited_txs_by_addr_rows_status_profile t addr ~limit ~offset
         in
         if not status.incomplete then
           capped_replace t.addr_rows_page_cache key status;
@@ -1917,20 +1921,16 @@ let txs_by_epoch_rows t epoch_id ~limit ~offset =
 
 let txs_by_epoch_full t epoch_id =
   match Chaindata_index.get_epoch t.index epoch_id with
-  | None -> []
+  | None -> Seq.empty
   | Some epoch_json ->
     (match Epochlog.epoch_of_json epoch_json with
-     | None -> []
+     | None -> Seq.empty
      | Some h ->
-       let results = ref [] in
-       for i = 0 to h.Epochlog.tx_count - 1 do
+       Seq.init (max 0 h.Epochlog.tx_count) Fun.id
+       |> Seq.filter_map (fun i ->
          let txid = Int64.add h.Epochlog.start_txid (Int64.of_int i) in
-         (match read_tx_at_txid t txid with
-          | Some (hash, _epoch_id, tx_json) ->
-            results := (hash, tx_json) :: !results
-          | None -> ())
-       done;
-       List.rev !results)
+         read_tx_at_txid t txid
+         |> Option.map (fun (hash, _, tx_json) -> hash, tx_json)))
 
 let txs_by_address t addr ~limit ~offset =
   let limit = max 0 limit in
@@ -2029,6 +2029,7 @@ let get_epoch_summary t epoch_id =
          "tree_hash", sr;
          "fees_total", j |> member "fees_total";
          "fees_burned", j |> member "fees_burned";
+         "coins_burned", (match member "coins_burned" j with `Null -> `String "0" | x -> x);
          "base_reward", j |> member "base_reward";
          "total_reward", j |> member "total_reward";
          "proposer_reward", j |> member "proposer_reward";
@@ -2101,7 +2102,7 @@ let epoch_txid_hi (header : Epochlog.epoch_header) =
       Ok (Int64.add header.start_txid delta)
 
 let empty_prefix_end t epoch_id txid_hi =
-  let missing = Error "epoch transaction boundary is missing" in
+  let missing = Error "epoch transaction end is missing" in
   let start = 0, Txlog.header_size and next = Int64.succ txid_hi in
   if t.index.batch <> None || t.tx_writes <> Pending [] then missing else
   let ( let* ) = Result.bind in
@@ -2115,7 +2116,7 @@ let empty_prefix_end t epoch_id txid_hi =
   | Some (0, offset, len) when t.next_txid > next && offset = Txlog.header_size && len >= 8 && len <= max_txlog_record_len ->
     begin try
       let first, _ = Txlog.read_location ~dir:t.txlog.dir ~seg_id:0 ~offset ~len in
-      if first > epoch_id then Ok start else Error "first transaction precedes empty boundary"
+      if first > epoch_id then Ok start else Error "first transaction precedes empty prefix end"
     with Unix.Unix_error _ | Failure _ | End_of_file -> Error "first transaction is unreadable"
     end
   | _ -> missing
@@ -2126,7 +2127,7 @@ let received_txlog_end t epoch_id tx_count txid_hi =
   | Ok (Some stop) when tx_count = 0 && epoch_id > stop.head.epoch_id && txid_hi = stop.head.txid_hi
     && Chaindata_index.get_epoch t.index stop.head.epoch_id = None -> empty_prefix_end t epoch_id txid_hi
   | Ok None when txid_hi = -1L && tx_count = 0 -> Ok (0, Txlog.header_size)
-  | Ok _ -> Error "epoch transaction boundary is missing"
+  | Ok _ -> Error "epoch transaction end is missing"
 
 let txlog_end t epoch_id tx_count txid_hi =
   match history_floor t with
@@ -2134,21 +2135,21 @@ let txlog_end t epoch_id tx_count txid_hi =
   | Ok (Some floor) when txid_hi < History_floor.next_txid floor ->
     if tx_count = 0 && epoch_id > History_floor.epoch floor && txid_hi = History_floor.txid_hi floor then
       empty_prefix_end t epoch_id txid_hi
-    else Error "epoch transaction boundary precedes history floor"
+    else Error "epoch transaction end precedes history floor"
   | Ok None when txid_hi < 0L -> received_txlog_end t epoch_id tx_count txid_hi
   | Ok floor ->
     match Chaindata_index.get_txid_loc_raw t.index txid_hi with
     | None when floor = None -> received_txlog_end t epoch_id tx_count txid_hi
-    | None -> Error "epoch transaction boundary is missing"
+    | None -> Error "epoch transaction end is missing"
     | Some (segment, offset, length)
       when segment < 0
            || offset < Txlog.header_size
            || length < 8
            || length > max_txlog_record_len ->
-        Error "epoch transaction boundary is invalid"
+        Error "epoch transaction end is invalid"
     | Some (segment, offset, length) ->
         if offset > max_int - 4 - length then
-          Error "epoch transaction boundary overflows"
+          Error "epoch transaction end overflows"
         else
           try
             let stored_epoch, _ =
@@ -2156,11 +2157,11 @@ let txlog_end t epoch_id tx_count txid_hi =
             in
             if stored_epoch > epoch_id
                || (tx_count > 0 && stored_epoch <> epoch_id) then
-              Error "epoch transaction boundary points to another epoch"
+              Error "epoch transaction end points to another epoch"
             else
               Ok (segment, offset + 4 + length)
           with exn ->
-            Error ("epoch transaction boundary cannot be read: " ^ Printexc.to_string exn)
+            Error ("epoch transaction end cannot be read: " ^ Printexc.to_string exn)
 
 let epoch_position t epoch_id =
   match checked_epoch_header t epoch_id with
@@ -2186,7 +2187,7 @@ let epoch_position t epoch_id =
                     index_root;
                   }
               | Error reason, _, _ -> Error reason
-              | _, None, _ -> Error "epoch log boundary is missing"
+              | _, None, _ -> Error "epoch log end is missing"
               | _, _, _ -> Error "epoch index commitment is incomplete"
             end
       end

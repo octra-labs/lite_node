@@ -2,6 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 type t = {
+  mutable active_target : int64 option;
   mutable queued_target : int64 option;
   mutable queued_reason : string;
   mutable queued_gap_active : bool;
@@ -21,6 +22,7 @@ type snapshot = {
 let default_reason = "coalesced"
 
 let create () = {
+  active_target = None;
   queued_target = None;
   queued_reason = default_reason;
   queued_gap_active = false;
@@ -34,6 +36,12 @@ let snapshot t = {
 
 let target t =
   t.queued_target
+
+let set_active_target t target = t.active_target <- target
+
+let furthest t = match t.queued_target, t.active_target with
+  | Some a, Some b -> Some (Int64.max a b)
+  | None, v | v, None -> v
 
 let gap_active t =
   t.queued_gap_active

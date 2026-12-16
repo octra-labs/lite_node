@@ -18,11 +18,11 @@ let proof_of_raw raw =
     let conflict =
       Octra_consensus.C_evidence.decode_vote_conflict raw
     in
-    let canonical =
+    let encoded =
       Octra_consensus.C_evidence.encode_vote_conflict conflict
     in
-    if String.equal canonical raw then Ok { conflict }
-    else Error "validator evidence is not canonical"
+    if String.equal encoded raw then Ok { conflict }
+    else Error "validator evidence encoding differs"
   with _ ->
     Error "invalid validator evidence"
 
@@ -37,7 +37,7 @@ let proof_of_message = function
         | `Assoc ["evidence", `String encoded] ->
           let decoded = Base64.decode_exn encoded in
           if not (String.equal (Base64.encode_exn decoded) encoded) then
-            Error "validator evidence base64 is not canonical"
+            Error "validator evidence base64 encoding differs"
           else
             proof_of_raw decoded
         | _ ->

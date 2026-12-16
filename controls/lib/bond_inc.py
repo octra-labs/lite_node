@@ -85,12 +85,12 @@ def prepare(values, wallet, wallet_path, amount, current):
             "tx": prepared["tx"], "tx_hash": prepared["tx_hash"], "stamp": stamps[0]}
     except (ValueError, KeyError, TypeError) as error:
         raise ValidatorError("invalid prepared bond transaction; nothing submitted") from error
-    tx = payment(record, wallet, CHAIN, amount)
+    tx = payment(record, wallet, values, amount)
     if tx["nonce"] != current["nonce"] + 1 or abs(time.time() - tx["timestamp"]) > 60:
         raise ValidatorError("prepared bond nonce or timestamp differs; nothing submitted")
     return record
 
-def identity(record, wallet, current, amount):
+def identity(record, wallet, values, current, amount):
     expected = {"chain": CHAIN, "address": wallet["address"], "pubkey": wallet["pub"],
         "amount": amount, "bonded": current["bonded"], "ready": current["ready"]}
     if any(type(record.get(key)) is not type(value) or record[key] != value
@@ -100,7 +100,7 @@ def identity(record, wallet, current, amount):
         or record.get("stage") not in {"prepared", "sent", "accepted"}
     ):
         raise ValidatorError("saved increase differs; inspect before requesting another increase")
-    return payment(record, wallet, CHAIN, amount)
+    return payment(record, wallet, values, amount)
 
 def increase(values, wallet, wallet_path, amount, *, new = False, retry = False):
     current = view(values, wallet)
@@ -110,7 +110,7 @@ def increase(values, wallet, wallet_path, amount, *, new = False, retry = False)
     if record is None and any(root.glob("bond-increase-*.json")):
         raise ValidatorError("saved increase missing; restore control records")
     if record is not None:
-        identity(record, wallet, current, record.get("amount") if new else amount)
+        identity(record, wallet, values, current, record.get("amount") if new else amount)
         observed = transaction(local_rpc(values), record["tx_hash"])
         state = receipt(observed, record, current["head"]) if observed is not None else None
         if state == "confirmed":
@@ -140,7 +140,7 @@ def increase(values, wallet, wallet_path, amount, *, new = False, retry = False)
             save(archive, record)
         save(path, prepared)
         record = prepared
-    tx = identity(record, wallet, current, amount)
+    tx = identity(record, wallet, values, current, amount)
     fresh = view(values, wallet)
     available(fresh, amount)
     if any(fresh[key] != current[key] for key in ("bond", "bonded", "ready", "nonce")) or (

@@ -3,7 +3,7 @@
 
 module P = Pvac_verify_protocol
 
-let consensus_id = "circle_receipt:verify_apply:retry_tx:amount_link_v1"
+let consensus_id = "circle_receipt:verify_apply:retry_tx:amount_link"
 
 type cell =
   | Balance of Circle_balance_cell.write_request
@@ -80,12 +80,18 @@ let proof_fields_of_json = function
   | `Assoc _ -> Error "circle cell payload has duplicate fields"
   | _ -> Error "circle cell payload must be an object"
 
-let transaction_json tx =
+let transaction_json ~resource_errors read tx =
   match tx.Transaction.message with
   | None -> Error "circle cell requires message payload"
   | Some raw ->
-    try Ok (Yojson.Safe.from_string raw)
-    with _ -> Error "circle cell payload is invalid json"
+    try
+      let depth = if resource_errors then Octra_net.Json_depth.check raw else Ok () in
+      match depth with
+      | Error _ -> Error "circle cell payload is invalid json"
+      | Ok () -> Ok (read raw)
+    with
+    | error when resource_errors && Exec_resource.local_failure error -> raise (Exec_resource.typed_failure error)
+    | _ -> Error "circle cell payload is invalid json"
 
 let resolve_cell tx json =
   match tx.Transaction.op_type with
@@ -130,12 +136,12 @@ let balance_amount_commitment = function
   | Register _ -> None
 
 let receipt_required = function
-  | Circle_hfhe_proof.Zero_receipt_v1
-  | Range_receipt_v1
-  | Bound_zero_receipt_v1 -> true
+  | Circle_hfhe_proof.Zero_receipt
+  | Range_receipt
+  | Amount_zero_receipt -> true
   | No_proof
-  | Range_v1
-  | Bound_zero_v1 -> false
+  | Range_proof
+  | Amount_zero -> false
 
 let relay_mode = function
   | Circle_hfhe_policy.Active_relay
@@ -232,7 +238,7 @@ let proof_plan cell kind fields =
       Error "proof fields require a circle hfhe proof policy"
     else
       Ok (P.Circle_none, "", "", "")
-  | Zero_receipt_v1 ->
+  | Zero_receipt ->
     begin
       match cell, fields.zero_proof, fields.range_proof, fields.proof_receipt with
       | Balance _, _, _, _ ->
@@ -241,16 +247,16 @@ let proof_plan cell kind fields =
         Ok (P.Circle_zero, proof, "", "")
       | _ -> Error "zero proof and proof receipt are required"
     end
-  | Bound_zero_v1
-  | Bound_zero_receipt_v1 ->
+  | Amount_zero
+  | Amount_zero_receipt ->
     begin
       match fields.zero_proof, fields.range_proof, amount with
       | Some proof, None, Some commitment ->
         Ok (P.Circle_keyed_zero, proof, commitment, commitment)
       | _ -> Error "zero proof and amount commitment are required"
     end
-  | Range_v1
-  | Range_receipt_v1 ->
+  | Range_proof
+  | Range_receipt ->
     begin
       match fields.zero_proof, fields.range_proof, amount with
       | None, Some proof, Some commitment ->
@@ -296,9 +302,9 @@ let transition_hash tx cell policy_hash key_state kind ciphertext_hash
     ]
   |> sha256
 
-let prepare ~store ~ledger ~current_epoch tx =
+let prepare ~resource_errors ~store ~ledger ~current_epoch tx =
   let open Lwt.Syntax in
-  match transaction_json tx with
+  match transaction_json ~resource_errors (fun raw -> Yojson.Safe.from_string raw) tx with
   | Error error -> Lwt.return_error error
   | Ok json ->
     begin

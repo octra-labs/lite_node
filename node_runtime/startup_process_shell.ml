@@ -39,15 +39,15 @@ let parse_float ~default raw =
   | Some value -> value
   | None -> default
 
-let int_env env name fallback =
+let int_env env name default =
   match env name with
-  | Some raw -> parse_int ~default:fallback raw
-  | None -> fallback
+  | Some raw -> parse_int ~default:default raw
+  | None -> default
 
-let string_env env name fallback =
+let string_env env name default =
   match env name with
   | Some raw -> raw
-  | None -> fallback
+  | None -> default
 
 let csv_env env name =
   match env name with
@@ -138,9 +138,10 @@ let restricted_input row =
     "OCTRA_STEALTH_MAX_PER_EPOCH"; "OCTRA_STEALTH_MAX_DEFER"; "OCTRA_STEALTH_INLINE_VERIFY";
     "OCTRA_FHE_MAX_PER_EPOCH"; "OCTRA_MULTI_EXEC_MAX_CALLS"; "OCTRA_FEE_RECIPIENT";
     "OCTRA_PREVERIFY_RECEIPT_ACTIVATION_EPOCH"; "OCTRA_PROPOSAL_PROTOCOL_ACTIVATION_EPOCH";
-    "OCTRA_PVAC_MIGRATION_ROOT";
-    Octra_core.Validator_policy.env_name] in
-  if List.mem key names || List.exists (fun prefix -> String.starts_with ~prefix key) groups
+    "OCTRA_PVAC_MIGRATION_ROOT"] in
+  let validator_schedule = String.starts_with ~prefix:"OCTRA_VALIDATOR_" key
+    && String.ends_with ~suffix:"_ACTIVATION_EPOCH" key in
+  if validator_schedule || List.mem key names || List.exists (fun prefix -> String.starts_with ~prefix key) groups
   then Some key else None
 
 let start_members local =
@@ -200,9 +201,9 @@ let load_wallet ~path ~ensure ~address ~exit_fatal =
     exit_fatal ();
     raise e
 
-let validator_pubkeys_boot ~current ~next ~fallback =
+let validator_pubkeys_boot ~current ~next ~default =
   match current @ next with
-  | [] -> fallback
+  | [] -> default
   | validators -> validators
 
 let local_wallet_check ~permissionless ~validator_env_present
@@ -256,22 +257,6 @@ let admit_local_wallet ~permissionless ~validator_env_present
       "local wallet addr = %s validator_set_pubkey = mismatch role = %s"
       wallet_addr
       role_label
-
-let admit_wallet_validators ~permissionless ~validator_env_present
-    ~current ~next ~fallback ~wallet_addr ~wallet_pub
-    ~voting_consensus_mode ~consensus_mode ~role_label ~exit_fatal =
-  let validators = validator_pubkeys_boot ~current ~next ~fallback in
-  admit_local_wallet
-    ~permissionless
-    ~validator_env_present
-    ~validators
-    ~wallet_addr
-    ~wallet_pub
-    ~voting_consensus_mode
-    ~consensus_mode
-    ~role_label
-    ~exit_fatal;
-  validators
 
 let configure_lwt_engine () =
   try

@@ -726,7 +726,7 @@ void circuit_cases() {
                     amount.range_bits = kind == 2 ? 64 : 0;
                     const auto start = std::chrono::steady_clock::now();
                     const auto bytes = allocation_size([&] {
-                        detail::build_key_bound_circuit(builder, key, nullptr, cipher,
+                        detail::build_key_linked_circuit(builder, key, nullptr, cipher,
                             coefficients, bases, nullptr, nullptr, kind == 0 ? nullptr : &amount);
                     });
                     const auto ms = std::chrono::duration<double, std::milli>(
@@ -862,6 +862,31 @@ void cipher_math_cases() {
         const auto product = ct_mul_seeded(key, pair.first, pair.second, seed, 8, true);
         check(field_eq(dec_value(key, secret, product), fp_from_u64(0)), "empty product");
     }
+    Cipher forty_two;
+    forty_two.slots = 1;
+    forty_two.c0 = {fp_from_u64(42)};
+    const auto seven = enc_value_seeded(key, secret, 7, seed);
+    for (const auto& pair : std::vector<std::pair<Cipher, Cipher>>{{forty_two, seven}, {seven, forty_two}}) {
+        const auto product = ct_mul(key, pair.first, pair.second, 8, true);
+        const auto seeded = ct_mul_seeded(key, pair.first, pair.second, seed, 8, true);
+        check(field_eq(dec_value(key, secret, product), fp_from_u64(294)), "constant product");
+        check(field_eq(dec_value(key, secret, seeded), fp_from_u64(294)), "seeded constant product");
+    }
+    Cipher reduced_zero;
+    reduced_zero.slots = 1;
+    reduced_zero.c0 = {fp_from_u64(0)};
+    const auto reduced_bytes = pvac_ser::serialize_cipher(reduced_zero);
+    check(reduced_bytes.size() == 54, "constant cipher wire size");
+    auto aliased_bytes = reduced_bytes;
+    std::fill(aliased_bytes.begin() + 30, aliased_bytes.begin() + 45, 0xff);
+    aliased_bytes[45] = 0x7f;
+    Cipher rejected_alias;
+    std::string alias_error;
+    check(!pvac_ser::deserialize_cipher_checked(aliased_bytes.data(), aliased_bytes.size(),
+        rejected_alias, alias_error, true, true) && alias_error.find("field element") != std::string::npos,
+        "modulus alias was accepted");
+    std::fill(aliased_bytes.begin() + 30, aliased_bytes.begin() + 46, 0);
+    check(aliased_bytes == reduced_bytes, "modulus alias reduction changed another byte");
     check(empty.c0.empty() && zero.c0.size() == 1, "input unchanged");
 #ifdef PVAC_C_API
     auto input = one;
@@ -919,8 +944,8 @@ void key_field_cases(const pvac::PubKey& key) {
     different([](auto& copy) { copy.powg_B.push_back({}); });
     different([](auto& copy) { copy.circuit_prf_key_commit.front() ^= 1; });
     different([](auto& copy) {
-        copy.circuit_prf_profile = copy.circuit_prf_profile == CircuitPrfProfile::MIMC_X5_V7
-            ? CircuitPrfProfile::MIMC_X3_V6 : CircuitPrfProfile::MIMC_X5_V7;
+        copy.circuit_prf_profile = copy.circuit_prf_profile == CircuitPrfProfile::MIMC_X5
+            ? CircuitPrfProfile::MIMC_X3 : CircuitPrfProfile::MIMC_X5;
     });
     const auto group = [](std::string_view domain, const auto&... values) {
         KeyHash hash;
@@ -937,16 +962,11 @@ void key_field_cases(const pvac::PubKey& key) {
 
 void key_sample(const std::string& path) {
     using namespace pvac;
-    Params params;
-    params.m_bits = 256;
-    params.n_bits = 512;
-    params.h_col_wt = 32;
-    params.x_col_wt = 32;
-    params.err_wt = 32;
     PubKey key;
     SecKey secret;
     const uint8_t seed[32] = {89};
-    keygen_from_seed(params, key, secret, seed);
+    keygen_from_seed(Params{}, key, secret, seed);
+    check(balance_key(key), "key sample profile differs");
     auto rng = make_seeded_rng(seed);
     const auto encrypted = enc_fp_depth_seeded(key, secret,
         {fp_neg(fp_from_u64(1))}, 0, rng);
@@ -976,18 +996,18 @@ void key_sample(const std::string& path) {
     for (bool keyed : {false, true}) {
         for (const auto& item : {key, changed}) {
             const auto zero = make_zero_proof(item, secret, cipher, ScalarRule::Wide, keyed);
-            const auto amount = make_zero_proof_bound(item, secret, cipher, 0, blind, ScalarRule::Wide, keyed);
-            const auto range = make_zero_proof_bound_range(item, secret, cipher, 0, blind, ScalarRule::Wide, keyed);
+            const auto amount = make_zero_proof_amount(item, secret, cipher, 0, blind, ScalarRule::Wide, keyed);
+            const auto range = make_zero_proof_amount_range(item, secret, cipher, 0, blind, ScalarRule::Wide, keyed);
             check(verify_zero(item, cipher, zero, ScalarRule::Wide, keyed), "key sample zero refused");
-            check(verify_zero_bound(item, cipher, amount, point, ScalarRule::Wide, keyed), "key sample amount refused");
-            check(verify_zero_bound_range(item, cipher, range, ScalarRule::Wide, keyed), "key sample range refused");
+            check(verify_zero_amount(item, cipher, amount, point, ScalarRule::Wide, keyed), "key sample amount refused");
+            check(verify_zero_amount_range(item, cipher, range, ScalarRule::Wide, keyed), "key sample range refused");
             pvac_ser::Writer zero_bytes;
             pvac_ser::write_zero_proof_raw(zero_bytes, zero);
             write(zero_bytes.buf);
             pvac_ser::Writer amount_bytes;
             pvac_ser::write_zero_proof_raw(amount_bytes, amount);
             write(amount_bytes.buf);
-            write(pvac_ser::serialize_bound_range_proof(range));
+            write(pvac_ser::serialize_amount_range_proof(range));
         }
     }
     output.close();
@@ -1019,7 +1039,7 @@ void proof_key_cases() {
     check(commit_ct(key, cipher) == commit_ct(changed, cipher), "prior commitment changed");
     const auto challenge = [&](const PubKey& value, bool keyed) {
         bp::Transcript transcript("pvac.verify_zero.key_bound", ScalarRule::Wide);
-        detail::append_key_bound_transcript_context(transcript, value, cipher, "zero", nullptr, keyed);
+        detail::append_key_linked_transcript_context(transcript, value, cipher, "zero", nullptr, keyed);
         const auto scalar = transcript.challenge_scalar("key_context");
         std::array<uint8_t, 32> bytes;
         sc_tobytes(bytes.data(), scalar);
@@ -1039,19 +1059,19 @@ void proof_key_cases() {
     const auto blind = bp::sc_from_u64(17);
     const auto point = pedersen_commit(bp::sc_from_u64(1), blind);
     for (bool keyed : {false, true}) {
-        const auto proof = make_zero_proof_bound(key, secret, cipher, 1, blind, ScalarRule::Wide, keyed);
-        check(verify_zero_bound(key, cipher, proof, point, ScalarRule::Wide, keyed), "amount proof rejected");
-        check(!verify_zero_bound(key, cipher, proof, point, ScalarRule::Wide, !keyed), "proof policy confused");
-        check(verify_zero_bound(unused, cipher, proof, point, ScalarRule::Wide, keyed) == !keyed,
+        const auto proof = make_zero_proof_amount(key, secret, cipher, 1, blind, ScalarRule::Wide, keyed);
+        check(verify_zero_amount(key, cipher, proof, point, ScalarRule::Wide, keyed), "amount proof rejected");
+        check(!verify_zero_amount(key, cipher, proof, point, ScalarRule::Wide, !keyed), "proof policy confused");
+        check(verify_zero_amount(unused, cipher, proof, point, ScalarRule::Wide, keyed) == !keyed,
             "unused key entry not authenticated");
-        check(!verify_zero_bound(changed, cipher, proof, point, ScalarRule::Wide, keyed), "changed relation accepted");
-        check(verify_zero_bound_key_switch(key, cipher, proof, point, ScalarRule::Wide, keyed),
+        check(!verify_zero_amount(changed, cipher, proof, point, ScalarRule::Wide, keyed), "changed relation accepted");
+        check(verify_zero_amount_key_switch(key, cipher, proof, point, ScalarRule::Wide, keyed),
             "key switch proof rejected");
-        check(!verify_zero_bound_key_switch(key, cipher, proof, point, ScalarRule::Wide, !keyed),
+        check(!verify_zero_amount_key_switch(key, cipher, proof, point, ScalarRule::Wide, !keyed),
             "key switch proof policy confused");
-        check(verify_zero_bound_key_switch(unused, cipher, proof, point, ScalarRule::Wide, keyed) == !keyed,
+        check(verify_zero_amount_key_switch(unused, cipher, proof, point, ScalarRule::Wide, keyed) == !keyed,
             "key switch entry not authenticated");
-        check(!verify_zero_bound_key_switch(changed, cipher, proof, point, ScalarRule::Wide, keyed),
+        check(!verify_zero_amount_key_switch(changed, cipher, proof, point, ScalarRule::Wide, keyed),
             "key switch relation accepted");
     }
 }
@@ -1076,20 +1096,20 @@ void api_proof_cases() {
     pvac_free_zero_proof(proof);
     uint8_t commitment[32];
     pvac_pedersen_commit(1, blind, commitment);
-    const auto amount = pvac_make_zero_proof_bound(&key, &secret, &one, 1, blind);
+    const auto amount = pvac_make_zero_proof_amount(&key, &secret, &one, 1, blind);
     check(amount != nullptr, "C amount proof");
-    check(pvac_verify_zero_bound(&key, &one, amount, commitment) == 1, "C amount verification");
+    check(pvac_verify_zero_amount(&key, &one, amount, commitment) == 1, "C amount verification");
     RistrettoPoint point;
     std::copy(commitment, commitment + 32, point.begin());
-    check(verify_zero_bound(key, one, *static_cast<ZeroProof*>(amount), point, ScalarRule::Wide), "C amount current");
-    check(verify_zero_bound(key, one, *static_cast<ZeroProof*>(amount), point, ScalarRule::Prior), "C amount prior control");
+    check(verify_zero_amount(key, one, *static_cast<ZeroProof*>(amount), point, ScalarRule::Wide), "C amount current");
+    check(verify_zero_amount(key, one, *static_cast<ZeroProof*>(amount), point, ScalarRule::Prior), "C amount prior control");
     pvac_pedersen_commit(2, blind, commitment);
-    check(pvac_verify_zero_bound(&key, &one, amount, commitment) == 0, "C amount statement");
+    check(pvac_verify_zero_amount(&key, &one, amount, commitment) == 0, "C amount statement");
     pvac_free_zero_proof(amount);
     check(pvac_make_zero_proof(nullptr, &secret, &zero) == nullptr, "C zero missing key");
-    check(pvac_make_zero_proof_bound(&key, &secret, &one, 1, nullptr) == nullptr, "C amount missing blinding");
+    check(pvac_make_zero_proof_amount(&key, &secret, &one, 1, nullptr) == nullptr, "C amount missing blinding");
     check(pvac_verify_zero(&key, &zero, nullptr) == 0, "C zero missing proof");
-    check(pvac_verify_zero_bound(&key, &one, nullptr, commitment) == 0, "C amount missing proof");
+    check(pvac_verify_zero_amount(&key, &one, nullptr, commitment) == 0, "C amount missing proof");
 }
 #endif
 

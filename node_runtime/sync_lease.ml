@@ -51,10 +51,10 @@ let read ~now ~published_at ~snapshot_id snapshot =
       let fresh = last_seen <= now +. renew_interval
         && now -. last_seen <= active_window
       in
-      let bounded = published_at <= now +. renew_interval
+      let within_age = published_at <= now +. renew_interval
         && now -. published_at <= max_snapshot_age
       in
-      if fresh && bounded then Some { snapshot_id; last_seen }
+      if fresh && within_age then Some { snapshot_id; last_seen }
       else None
     with Unix.Unix_error _ -> None
 

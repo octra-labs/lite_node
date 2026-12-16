@@ -92,7 +92,7 @@ val load_wallet :
 val validator_pubkeys_boot :
   current:(string * string) list ->
   next:(string * string) list ->
-  fallback:(string * string) list ->
+  default:(string * string) list ->
   (string * string) list
 
 val local_wallet_check :
@@ -116,20 +116,6 @@ val admit_local_wallet :
   role_label:string ->
   exit_fatal:(unit -> unit) ->
   unit
-
-val admit_wallet_validators :
-  permissionless:bool ->
-  validator_env_present:bool ->
-  current:(string * string) list ->
-  next:(string * string) list ->
-  fallback:(string * string) list ->
-  wallet_addr:string ->
-  wallet_pub:string ->
-  voting_consensus_mode:bool ->
-  consensus_mode:bool ->
-  role_label:string ->
-  exit_fatal:(unit -> unit) ->
-  (string * string) list
 
 val configure_process :
   exit_fatal:(unit -> unit) ->

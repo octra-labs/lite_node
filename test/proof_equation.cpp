@@ -86,7 +86,7 @@ void generator_cases() {
     for (const size_t count : {0, 1, 4095, 4096, 8193, 16389}) {
         std::vector<std::atomic<unsigned>> seen(count);
         for (auto& value : seen) value = 0;
-        generator_run(17, 17 + count, [&](size_t first, size_t last) {
+        lane_run(17, 17 + count, [&](size_t first, size_t last) {
             check(first >= 17 && last <= 17 + count && first < last,
                 "generator partition exceeds interval");
             for (size_t i = first; i < last; ++i) ++seen.at(i - 17);
@@ -100,7 +100,7 @@ void generator_cases() {
         unsigned attempts = 0;
         bool escaped = false;
         try {
-            generator_run(17, 16406, [&](size_t first, size_t last) {
+            lane_run(17, 16406, [&](size_t first, size_t last) {
                 for (size_t i = first; i < last; ++i) ++seen.at(i - 17);
             }, [&](auto task) {
                 if (attempts++ == failure)
@@ -117,7 +117,7 @@ void generator_cases() {
     std::atomic<size_t> finished{0};
     bool refused = false;
     try {
-        generator_run(17, 16406, [&](size_t first, size_t last) {
+        lane_run(17, 16406, [&](size_t first, size_t last) {
             finished += last - first;
             if (first == 17) throw std::runtime_error("generator task");
         });
@@ -492,8 +492,8 @@ void window_cases() {
             total += count + 2 * ((size_t{1} << width) - 1);
         return total;
     };
-    for (size_t boundary = 1; boundary <= 2 * ready_capacity; boundary *= 2) {
-        for (size_t count : {boundary - 1, boundary, boundary + 1}) {
+    for (size_t step = 1; step <= 2 * ready_capacity; step *= 2) {
+        for (size_t count : {step - 1, step, step + 1}) {
             const size_t selected = ready_width(count);
             check(selected >= 1 && selected <= 16, "scalar width out of range");
             for (size_t width = 1; width <= 16; ++width)
@@ -581,6 +581,10 @@ void ready_digest_cases(const ReadyPoints& ready) {
 int main(int argc, char** argv) {
     try {
         check(argc == 2 || argc == 3, "saved records required");
+        bool refused = false;
+        try { ipp_verification_scalars(std::vector<Scalar>(std::numeric_limits<size_t>::digits)); }
+        catch (const std::length_error&) { refused = true; }
+        check(refused, "inner product exceeds word size");
         square_cases();
         window_cases();
         generator_cases();

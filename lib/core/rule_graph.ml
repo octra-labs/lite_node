@@ -52,6 +52,8 @@ type table = {
   program_factory : string option;
   archived_calls : bool;
   circle_images : (address:string -> string -> bool) option;
+  circle_hosts : Circle_host_names.t option;
+  source_names : Opening_labels.t option;
   program_bytes : bool;
   program_xcalls : bool;
   stored_programs : (string -> (mode:string -> string -> bool) option) option;
@@ -1085,7 +1087,7 @@ let circle_write_names = ["circle_asset_put"; "circle_asset_put_encrypted"; "cir
   "circle_key_revoke"; "circle_outbox_open"; "circle_register_cell_put"; "circle_relay_cancel"; "circle_relay_claim";
   "circle_sealed_slot_put"; "circle_slot_policy_put"; "circle_state_descriptor_put"; "circle_transport_policy_put"]
 
-let open_table ?tx_domain ?(bonded_entry = false) ?(paid_marks = false) ?(founder_entry = false) ?(bond_release = After_election) ?(unearned_burn = false) ?slot_stamp ?(circle_calls = false) ?(circle_writes = []) ?circle_images ?(shared_calls = false) ?(program_calls = false) ?(program_factory = false) ?(archived_calls = false) ?(program_bytes = false) ?(program_xcalls = false) ?stored_programs ?private_work ?fee_rows ?set_terms ?opening ?(circle_code = false) ?(public_debit = false) ?first_output ?(wallet_outputs = false) ?(wallet_entry = false) ?deploy_capacity ?result_epoch
+let open_table ?source_names ?tx_domain ?(bonded_entry = false) ?(paid_marks = false) ?(founder_entry = false) ?(bond_release = After_election) ?(unearned_burn = false) ?slot_stamp ?(circle_calls = false) ?(circle_writes = []) ?circle_hosts ?circle_images ?(shared_calls = false) ?(program_calls = false) ?(program_factory = false) ?(archived_calls = false) ?(program_bytes = false) ?(program_xcalls = false) ?stored_programs ?private_work ?fee_rows ?set_terms ?opening ?(circle_code = false) ?(public_debit = false) ?first_output ?(wallet_outputs = false) ?(wallet_entry = false) ?deploy_capacity ?result_epoch
     ~chain_id ~table_hash ~root_at plans ~round_epoch =
   let ( let* ) = Result.bind in
   let* () = if chain_id = "octra-mainnet" then Ok () else Error "rule table network differs" in
@@ -1101,6 +1103,7 @@ let open_table ?tx_domain ?(bonded_entry = false) ?(paid_marks = false) ?(founde
     then Error "Program call sites require a scoped and stamped table" else Ok () in
   let* () = if program_bytes && (slot_stamp = None || lookup "scalar_work" <> Some plan)
     then Error "program bytes require a metered VM stamp" else Ok () in
+  let* () = if Option.is_some circle_hosts && Option.is_none circle_images then Error "Circle host names require an image proof" else Ok () in
   let* () = match circle_images with
     | Some (pin, _) when not (circle_calls && circle_code && Option.is_some slot_stamp
         && String.length pin = 64 && String.for_all (function '0'..'9' | 'a'..'f' -> true | _ -> false) pin) ->
@@ -1150,6 +1153,7 @@ let open_table ?tx_domain ?(bonded_entry = false) ?(paid_marks = false) ?(founde
   let* () = if program_factory && (not program_calls || stored_programs = None || lookup "program_result" <> Some plan)
     then Error "program factories require stored calls and results" else Ok () in
   let* () = if circle_calls && lookup "circle" = None then Error "circle calls require circle execution" else Ok () in
+  let* () = if circle_calls && lookup "vm_bytes" <> Some plan then Error "circle calls require vm_bytes at opening" else Ok () in
   let* () = if circle_writes = [] then Ok ()
     else if circle_writes <> List.filter (fun name -> List.mem name circle_writes) circle_write_names
     then Error "Circle write names differ"
@@ -1215,12 +1219,14 @@ let open_table ?tx_domain ?(bonded_entry = false) ?(paid_marks = false) ?(founde
     W.put_list (fun buf (name, value) ->
       W.put_string buf name;
       W.put_bool buf (Option.is_some value)) buf rows;
+    Option.iter (fun labels -> W.put_string buf "source_names"; W.put_string buf (Opening_labels.encode labels)) source_names;
     Option.iter (fun stamp ->
       W.put_string buf "program_slots";
       W.put_string buf stamp) slot_stamp;
     if circle_calls then W.put_string buf "circle_calls";
     if circle_code then W.put_string buf "circle_code";
     if circle_writes <> [] then (W.put_string buf "circle_writes"; W.put_list W.put_string buf circle_writes);
+    Option.iter (fun names -> W.put_string buf "circle_hosts"; W.put_string buf (Circle_host_names.encode names)) circle_hosts;
     Option.iter (fun (pin, _) -> W.put_string buf "circle_images"; W.put_string buf pin) circle_images;
     if public_debit then W.put_string buf "public_debit";
     Option.iter (fun n -> W.put_string buf "first_output"; W.put_u64 buf n) first_output;
@@ -1257,7 +1263,7 @@ let open_table ?tx_domain ?(bonded_entry = false) ?(paid_marks = false) ?(founde
   let stored_programs = Option.map snd stored_programs in
   let program_factory = if program_factory then Some ("child:" ^ digest) else None in
   Ok (make ~origin:(Some {plan; digest; lookup; tx_domain; slot_stamp; circle_calls; circle_writes; shared_calls; bonded_entry; paid_marks;
-    circle_images = Option.map snd circle_images; encode_terms; founder_entry; bond_release; unearned_burn; program_calls; program_factory; archived_calls; program_bytes; program_xcalls; stored_programs; private_work; fee_rows; set_terms; opening; circle_code; public_debit; first_output; wallet_outputs; wallet_entry; deploy_capacity; result_epoch; quorum}) ~ready_config_hash:None ~chain_id ~root_at)
+    source_names; circle_hosts; circle_images = Option.map snd circle_images; encode_terms; founder_entry; bond_release; unearned_burn; program_calls; program_factory; archived_calls; program_bytes; program_xcalls; stored_programs; private_work; fee_rows; set_terms; opening; circle_code; public_debit; first_output; wallet_outputs; wallet_entry; deploy_capacity; result_epoch; quorum}) ~ready_config_hash:None ~chain_id ~root_at)
 
 let unearned_burn t = Option.fold ~none:false ~some:(fun table -> table.unearned_burn) t.origin
 let founder_entry t = Option.fold ~none:false ~some:(fun table -> table.founder_entry) t.origin
@@ -1299,6 +1305,18 @@ let circle_calls t ~epoch =
   | Some {circle_calls = true; plan; _} -> mode t (Some plan) ~epoch
   | _ -> Ok Prior
 
+let circle_update t ~epoch =
+  let ( let* ) = Result.bind in
+  let* calls = circle_calls t ~epoch in
+  let* proof = proof_exec t ~epoch in
+  let* batch = circle_batch t ~epoch in
+  Ok (calls = Active && proof = Active && batch = Active)
+
+let circle_host_names t ~epoch = match t.origin with
+  | Some {circle_hosts = Some names; plan; _} ->
+    Result.map (function Active -> Some names | Prior -> None) (mode t (Some plan) ~epoch)
+  | _ -> Ok None
+
 let public_debit t ~epoch =
   match t.origin, t.balance with
   | Some {public_debit = true; plan; _}, Some {decrypt = true; _} -> mode t (Some plan) ~epoch
@@ -1313,6 +1331,8 @@ let circle_code t ~epoch =
   match t.origin with
   | Some {circle_code = true; plan; _} -> mode t (Some plan) ~epoch
   | _ -> Ok Prior
+
+let source_names t = Option.bind t.origin (fun table -> table.source_names)
 
 let table_for_height t epoch =
   if epoch < 0 || Int64.of_int epoch > Int64.of_int32 Int32.max_int then None
@@ -1480,6 +1500,11 @@ let calls_at ?rules ~chain_id epoch =
 let receipt_terms ?rules ~chain_id epoch =
   Result.bind (calls_at ?rules ~chain_id epoch) (fun calls ->
     Result.map (fun work -> calls, work) (private_work ?rules ~chain_id epoch))
+
+let host_names_at ?rules ~chain_id epoch =
+  Result.bind (table_at ?rules ~chain_id epoch) (function
+    | Some graph -> Result.map_error fault_message (circle_host_names graph ~epoch:(Int64.to_int epoch))
+    | None -> Ok None)
 
 let ready_modes rules ~chain_id at =
   let ( let* ) = Result.bind in

@@ -51,8 +51,10 @@ let receive dir ~parent ~(head : Octra_core.Head_manifest.t) ~snapshot ~store ~l
     let read answer = reply answer; serve (index + 1) missing in
     match req.method_, req.params with
     | "node_status", `List [] -> read (Ok status)
-    | "octra_runtimeVersion", `List [] -> read (Ok (`Assoc ["chain_id", `String snapshot.chain_id;
-        "profile_epoch", `Int head.epoch_id; "tx_signing", `Assoc ["mode", `String "historical"; "domain", `String ""]]))
+    | "octra_runtimeVersion", `List [] ->
+      let mode, domain = Octra_core.Tx_signature.report (Network snapshot.chain_id) in
+      read (Ok (`Assoc ["chain_id", `String snapshot.chain_id;
+        "profile_epoch", `Int head.epoch_id; "tx_signing", `Assoc ["mode", `String mode; "domain", `String domain]]))
     | "octra_balance", `List [`String who] when who = address -> read (Ok (balance ()))
     | "octra_validatorEnrollment", `List [] -> read enrollment
     | "octra_transaction", `List [`String hash] when missing = None ->

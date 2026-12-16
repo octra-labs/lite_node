@@ -75,7 +75,7 @@ Theorem cell_cover : forall rows columns index,
 Proof.
   intros rows columns index positive fits.
   pose proof (Nat.div_mod index columns ltac:(lia)).
-  pose proof (Nat.mod_upper_bound index columns ltac:(lia)).
+  pose proof (proj1 (Nat.mod_small_iff _ columns ltac:(lia)) (Nat.Div0.mod_mod index columns)).
   unfold slot. repeat split; nia.
 Qed.
 
@@ -87,7 +87,7 @@ Theorem byte_cover : forall rows columns index,
 Proof.
   intros rows columns index positive fits.
   pose proof (Nat.div_mod index 8 ltac:(lia)) as divided.
-  pose proof (Nat.mod_upper_bound index 8 ltac:(lia)) as remainder.
+  pose proof (proj1 (Nat.mod_small_iff _ 8 ltac:(lia)) (Nat.Div0.mod_mod index 8)) as remainder.
   assert (cell : index / 8 < rows * columns) by nia.
   destruct (cell_cover rows columns (index / 8) positive cell)
     as [row [col position]].
@@ -1317,7 +1317,7 @@ Theorem price_covers : forall unit size,
 Proof.
   intros unit size positive. unfold price.
   pose proof (Nat.div_mod (size + unit - 1) unit ltac:(lia)) as exact.
-  pose proof (Nat.mod_upper_bound (size + unit - 1) unit ltac:(lia)) as rest.
+  pose proof (proj1 (Nat.mod_small_iff _ unit ltac:(lia)) (Nat.Div0.mod_mod (size + unit - 1) unit)) as rest.
   nia.
 Qed.
 
@@ -1649,7 +1649,7 @@ Theorem size_fits : forall encoded maximum,
 Proof.
   intros encoded maximum fits.
   pose proof (Nat.div_mod encoded 4 ltac:(lia)) as parts.
-  pose proof (Nat.mod_upper_bound encoded 4 ltac:(lia)) as rest.
+  pose proof (proj1 (Nat.mod_small_iff _ 4 ltac:(lia)) (Nat.Div0.mod_mod encoded 4)) as rest.
   lia.
 Qed.
 

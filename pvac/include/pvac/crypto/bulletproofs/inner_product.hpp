@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <vector>
 #include <cassert>
+#include <limits>
 #include "transcript.hpp"
 #include "generators.hpp"
 #include "prover_msm.hpp"
@@ -228,8 +229,10 @@ inline std::vector<Scalar> ipp_verification_scalars(
     const std::vector<Scalar>& challenges,
     const ScalarOps& ops = ScalarOps()
 ) {
-    size_t lg = challenges.size();
-    size_t n = 1ULL << lg;
+    const size_t lg = challenges.size();
+    if (lg >= std::numeric_limits<size_t>::digits)
+        throw std::length_error("pvac: inner product dimension exceeds word size");
+    const size_t n = size_t{1} << lg;
 
     std::vector<Scalar> u_inv(lg);
     for (size_t k = 0; k < lg; k++)
@@ -281,7 +284,7 @@ inline bool ipp_verify(
     const auto& ops = transcript.ops;
     size_t lg = proof.L.size();
     if (proof.R.size() != lg) return false;
-    if ((1ULL << lg) != n) return false;
+    if (lg >= std::numeric_limits<size_t>::digits || (size_t{1} << lg) != n) return false;
 
     std::vector<Scalar> challenges(lg);
     for (size_t k = 0; k < lg; k++) {

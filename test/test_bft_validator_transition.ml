@@ -312,7 +312,7 @@ let check_profile_switch () =
   in
   assert_msg
     (String.equal after.consensus_config_hash active)
-    "profile switch advances the wire epoch at a shared boundary";
+    "profile switch advances the wire epoch at a shared edge";
   let repeated =
     Octra_net.P2p_swarm.switch_profile swarm ~epoch:20L
     |> Lwt_main.run
@@ -756,12 +756,12 @@ let check_live_plan () =
   let a = validator "octAAAA" in
   let b = validator "octBBBB" in
   let c = validator "octCCCC" in
-  let stale_vs = C_types.make_validator_set [a; b] in
+  let old_vs = C_types.make_validator_set [a; b] in
   let live_vs = C_types.make_validator_set [a; b; c] in
-  let stale = Driver.{
+  let old_startup_plan = Driver.{
     activate_epoch = 20L;
-    validator_set = stale_vs;
-    fingerprint = "stale-plan";
+    validator_set = old_vs;
+    fingerprint = "old-plan";
     eviction = None;
   } in
   let live = Driver.{
@@ -792,14 +792,14 @@ let check_live_plan () =
     lookup_bundle = (fun _ -> None);
     lookup_catchup_range = (fun ~from_epoch:_ ~max_epochs:_ -> `NotFound);
     on_resource_attestation = (fun _ -> Lwt.return_unit);
-    scheduled_validator_set_config = Some stale;
+    scheduled_validator_set_config = Some old_startup_plan;
     load_scheduled_validator_set_config = (fun () -> Lwt.return !dynamic);
     resource_committee_config = None;
   } in
   let driver =
     Driver.create
       ~config
-      ~validator_set:stale_vs
+      ~validator_set:old_vs
       ~swarm:(make_swarm ~chain_id ~addr:c.address)
       ~start_height:20L
       ~sync_log:(C_sync_log.memory ())
@@ -818,9 +818,9 @@ let check_live_plan () =
   Lwt_main.run
     (Driver.maybe_activate_scheduled_validator_set driver ~target_epoch:21L);
   assert_msg (driver.Driver.engine.C_engine.vs.n = 3)
-    "live validator set cannot fall back to stale startup plan";
+    "live validator set cannot return to old startup plan";
   assert_msg (List.rev !activated = ["live-plan"])
-    "stale startup plan never activates after live plan"
+    "old startup plan never activates after live plan"
 
 let check_start_height_set () =
   let chain_id = "transition-start-height-test" in
@@ -878,7 +878,7 @@ let check_marked_set_repairs_runtime () =
   Lwt_main.run
     (Driver.maybe_activate_scheduled_validator_set driver ~target_epoch:20L);
   assert_msg (!activations = 1)
-    "marked validator set repairs stale runtime";
+    "marked validator set repairs old runtime";
   assert_msg
     (C_types.is_validator driver.Driver.engine.C_engine.vs c.address)
     "marked validator set restores active membership";

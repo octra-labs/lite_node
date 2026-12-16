@@ -21,7 +21,7 @@ type participant = {
   weight : Z.t;
 }
 
-val canonical :
+val sorted_commit :
   t ->
   t
 

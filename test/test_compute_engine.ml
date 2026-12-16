@@ -624,7 +624,7 @@ let seed_compute store code value =
   let path, path_key = Circle.path_key_of_raw_path "/weights/data" |> Result.get_ok in
   let meta = Circle.{
     path_key;
-    canonical_path = path;
+    asset_path = path;
     content_type = "application/octet-stream";
     encoding = "identity";
     size_bytes = Int64.of_int (String.length value);
@@ -2142,7 +2142,7 @@ let payment_flow ?(route = Compute_provider_case.Local) ?tensor ?(assigned = fal
         let asset = run (fetch Cache.{epoch_id = 7L; state_root = request.model_state_root}
           ~max_bytes:65536 ~circle_id:address ~path) |> get in
         let path, path_key = Circle.path_key_of_raw_path path |> get in
-        let meta = Circle.{path_key; canonical_path = path; content_type = asset.content_type;
+        let meta = Circle.{path_key; asset_path = path; content_type = asset.content_type;
           encoding = "identity"; size_bytes = Int64.of_int asset.size_bytes;
           blob_hash = asset.blob_hash; body_mode = Public_resources; plaintext_hash = None;
           key_id = None; padding_class = None; resource_key = path_key; locator_mode = Path_locator;
@@ -2325,7 +2325,8 @@ let payment_flow ?(route = Compute_provider_case.Local) ?tensor ?(assigned = fal
       let terms = Funding.prepare_until ~expires_epoch:500L ~call ~target:Funding.escrow ~nonce:1L |> get in
       let permission = Funding.authorize terms ~signature:(pay_sign (Funding.sign_bytes terms)) |> get in
       let header = P.header call |> get in
-      let signed tx = Octra_core.Transaction.sign_with_privkey tx (Base64.encode_exn payer_key) in
+      let signing = Octra_core.Tx_signature.assigned rules ~chain_id ~epoch:(Int64.of_int env.epoch_id) |> get in
+      let signed tx = Octra_core.Tx_signature.sign signing tx (Base64.encode_exn payer_key) in
       let fund = signed {tx with nonce = 1; op_type = ComputeFund; amount = Z.of_int64 terms.amount;
         ou = Z.of_int 1_000_000; public_key = Some (Base64.encode_exn payer_pub);
         message = Some (Funding.encode_request ~header permission)} in
@@ -2598,7 +2599,7 @@ let payment_flow ?(route = Compute_provider_case.Local) ?tensor ?(assigned = fal
         validator_pubkeys = [leader, leader_pub]} in
       if block || not assigned then Compute_fee_case.check ~block:(if block then Some root else None)
         ~store ~ledger ~fold ~compute ~env:fee_env ~leader_key ~provider:wallet
-        ~pay ~signed ~held:fund.amount ~charged ~bill:(measured.request_id, (List.hd bills).root) ~directory;
+        ~pay ~signed ~signing ~held:fund.amount ~charged ~bill:(measured.request_id, (List.hd bills).root) ~directory;
       Printf.printf "test = payment_replay self = %b steps = %Ld charge = %s refund = %s\n%!"
         self measured.steps (Z.to_string charged) (Z.to_string (Z.sub fund.amount charged)))))
 
@@ -2716,7 +2717,7 @@ let test_asset_decode () =
     "blob_hash", `String Digestif.SHA256.(to_hex (digest_string body));
     "body_b64", `String (Base64.encode_exn body);
     "browser_mode", `String "gateway_allowed";
-    "canonical_path", `String "/weights/data";
+    "asset_path", `String "/weights/data";
     "circle_id", `String address;
     "content_type", `String "application/octet-stream";
     "encoding", `String "identity";
@@ -2766,7 +2767,7 @@ let test_asset_store () =
         (Lwt_main.run (Store.capture_read_snapshot store) |> Result.get_ok)
         address "/weights/data") |> Result.get_ok in
       let path, path_key = Circle.path_key_of_raw_path "/weights/large" |> Result.get_ok in
-      let meta = {stored.Store.meta with canonical_path = path; path_key; size_bytes = 1_048_576L} in
+      let meta = {stored.Store.meta with asset_path = path; path_key; size_bytes = 1_048_576L} in
       Lwt_main.run (let open Lwt.Syntax in
         let* () = Store.begin_epoch_batch store in
         let* () = Store.save_circle_asset_meta store address meta in
@@ -2923,7 +2924,7 @@ let () =
     let module Block = Compute_paid_block in
     let record = Block.read Sys.argv.(3) in
     let pay = List.hd record.txs_json |> Yojson.Safe.from_string |> Octra_core.Tx_payload.decode_final |> Block.ok in
-    Octra_core.Tx_signature.check Historical pay |> Block.ok;
+    Octra_core.Tx_signature.check (Network Block.chain_id) pay |> Block.ok;
     Block.need "wide profile did not admit work" (pay.op_type = ComputeSettle && Octra_core.Transaction.bft_consensus_admits_op pay.op_type);
     Block.scope ~anchor:Sys.argv.(4) pay;
     exit 0

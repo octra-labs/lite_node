@@ -24,7 +24,7 @@ let time () =
 let measure rules store root key source address index seen (op, tx) =
   need "sample transaction terms differ" (tx.Tx.op_type = op && tx.from = address && tx.to_ = address
     && tx.nonce = 1 && tx.amount = Z.of_int 10 && tx.ou = Z.of_int 5000);
-  K.Tx_signature.check Historical tx |> ok;
+  K.Tx_signature.check (Network (K.Rule_graph.chain_id rules)) tx |> ok;
   let proofs = proof_ids tx in
   need "proof sample repeated" (List.for_all (fun id -> not (List.mem id seen)) proofs);
   let start, parent, children = time () in
@@ -61,7 +61,11 @@ let check inputs _ profile store _ _ =
       need "verification wrote to the ledger" (run (S.state_hash store) = root);
       Printf.printf "event = price_samples operations = 2 pairs = 6 warmup = 1 inputs = %s status = passed\n%!" (Opening_chain.digest payload)
     | `List [a; b] :: rest ->
-      let credit = Tx.EncryptOp, (Tx.of_network_yojson a |> ok) and debit = Tx.DecryptOp, (Tx.of_network_yojson b |> ok) in
+      let sample raw =
+        let tx = Tx.of_network_yojson raw |> ok in
+        need "sample signer differs" (Tx.verify tx wallet.public);
+        K.Tx_signature.sign (K.Tx_signature.of_graph rules) tx wallet.signing in
+      let credit = Tx.EncryptOp, sample a and debit = Tx.DecryptOp, sample b in
       let trial = measure rules store root key source wallet.address i in
       let seen, a = trial seen (if i mod 2 = 0 then credit else debit) in
       let seen, b = trial seen (if i mod 2 = 0 then debit else credit) in

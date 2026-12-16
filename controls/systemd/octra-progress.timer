@@ -1,0 +1,10 @@
+[Unit]
+Description = Octra local head observation
+
+[Timer]
+OnActiveSec = 5min
+OnUnitInactiveSec = 60s
+AccuracySec = 5s
+
+[Install]
+WantedBy = timers.target

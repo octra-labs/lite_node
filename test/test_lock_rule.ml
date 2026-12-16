@@ -10,7 +10,7 @@ let mk_validator addr =
 let mk_vs addrs =
   C_engine.make_validator_set (List.map mk_validator addrs)
 
-let mk_header ?(chain_id = "octra-test") ?(epoch_id = 1L) ?(creator = "v1") tag =
+let mk_header ?(chain_id = "octra-test") ?(epoch_id = 1L) ?(creator = "val1") tag =
   C_types.{
     proto_version = C_types.proto_version_current;
     chain_id;
@@ -26,7 +26,7 @@ let mk_header ?(chain_id = "octra-test") ?(epoch_id = 1L) ?(creator = "v1") tag 
   }
 
 let mk_propose ?(chain_id = "octra-test") ?(epoch_id = 1L) ?(round = 0)
-    ?(valid_round = None) ?(proposer = "v0") header =
+    ?(valid_round = None) ?(proposer = "val0") header =
   C_types.{
     chain_id;
     epoch_id;
@@ -63,10 +63,10 @@ let mk_finalize ?(chain_id = "octra-test") ?(epoch_id = 1L) ?(commit_round = 0) 
     parent_commit = None;
   }
 
-let four_validators = ["v0"; "v1"; "v2"; "v3"]
-let one_validator = ["v0"]
+let four_validators = ["val0"; "val1"; "val2"; "val3"]
+let one_validator = ["val0"]
 
-let make_engine ?(my_addr = "v0") validators =
+let make_engine ?(my_addr = "val0") validators =
   let vs = mk_vs validators in
   C_engine.create
     ~chain_id:"octra-test"
@@ -276,7 +276,7 @@ let test_historical_polc_recovery () =
   drain_clear t;
   C_engine.on_vote
     t
-    (mk_vote C_types.Prevote proposal_id "v1")
+    (mk_vote C_types.Prevote proposal_id "val1")
     ~sign_fn:dummy_sign;
   assert (not (C_engine.polc_matches t ~round:0 ~proposal_id));
   C_engine.start_round t 1;
@@ -288,7 +288,7 @@ let test_historical_polc_recovery () =
   assert requested;
   C_engine.on_vote
     t
-    (mk_vote C_types.Prevote proposal_id "v2")
+    (mk_vote C_types.Prevote proposal_id "val2")
     ~sign_fn:dummy_sign;
   assert (C_engine.polc_matches t ~round:0 ~proposal_id);
   assert (not (C_engine.polc_request_pending t 0));
@@ -296,7 +296,7 @@ let test_historical_polc_recovery () =
     (List.map
        (fun (vote : C_types.vote) -> vote.validator)
        (C_engine.polc_votes_for_round t 0)
-     = ["v0"; "v1"; "v2"]);
+     = ["val0"; "val1"; "val2"]);
   match t.state.valid_value with
   | Some value ->
     assert (t.state.valid_round = 0);
@@ -365,7 +365,7 @@ let test_lock_conflict_cache () =
         t
         (mk_vote ~round:1 C_types.Prevote proposal_id_b validator)
         ~sign_fn:dummy_sign)
-    ["v1"; "v2"; "v3"];
+    ["val1"; "val2"; "val3"];
   assert (C_engine.polc_matches t ~round:1 ~proposal_id:proposal_id_b);
   match t.state.valid_value with
   | Some value ->
@@ -379,7 +379,7 @@ let test_vote_quorum_pid () =
   let pid_b = String.make 32 '\x22' in
   let validator_set =
     C_engine.make_validator_set
-      (List.init 7 (fun index -> mk_validator (Printf.sprintf "v%d" index)))
+      (List.init 7 (fun index -> mk_validator (Printf.sprintf "val%d" index)))
   in
   let add validator pid =
     C_engine.add_vote
@@ -387,13 +387,13 @@ let test_vote_quorum_pid () =
       (mk_vote C_types.Prevote pid validator)
       ~validator_set
   in
-  assert (add "v0" pid_b = `Added);
-  assert (add "v1" pid_b = `Added);
-  assert (add "v2" pid_a = `Added);
-  assert (add "v3" pid_a = `Added);
-  assert (add "v4" pid_a = `QuorumAny);
-  assert (add "v5" pid_a = `QuorumAny);
-  assert (add "v6" pid_a = `QuorumOf pid_a);
+  assert (add "val0" pid_b = `Added);
+  assert (add "val1" pid_b = `Added);
+  assert (add "val2" pid_a = `Added);
+  assert (add "val3" pid_a = `Added);
+  assert (add "val4" pid_a = `QuorumAny);
+  assert (add "val5" pid_a = `QuorumAny);
+  assert (add "val6" pid_a = `QuorumOf pid_a);
   assert (C_engine.count_for_pid vs pid_a = 5);
   assert (C_engine.count_for_pid vs pid_b = 2)
 
@@ -442,10 +442,10 @@ let test_polc_reset_on_height_change () =
   assert (t.state.locked_value = None)
 
 let test_closed_proposal () =
-  let t = make_engine one_validator ~my_addr:"v0" in
-  let empty_tlh = Octra_net.Hash_domain.hash "octra:tx_list:v1" "" in
+  let t = make_engine one_validator ~my_addr:"val0" in
+  let empty_tlh = Octra_net.Hash_domain.hash "octra:tx_list" "" in
   let h_a = {
-    (mk_header ~creator:"v0" 0) with
+    (mk_header ~creator:"val0" 0) with
     Octra_consensus.C_types.tx_list_hash = empty_tlh;
   } in
   let _ = lock_on_round_0 t h_a in
@@ -459,7 +459,7 @@ let test_closed_proposal () =
 
 let test_multi_reproposal () =
   let t = make_engine four_validators ~my_addr:(leader_addr (make_engine four_validators) 1) in
-  let empty_tlh = Octra_net.Hash_domain.hash "octra:tx_list:v1" "" in
+  let empty_tlh = Octra_net.Hash_domain.hash "octra:tx_list" "" in
   let h_a = { (mk_header 0) with Octra_consensus.C_types.tx_list_hash = empty_tlh } in
   let _ = lock_on_round_0 t h_a in
   advance_to_round t 1;
@@ -490,7 +490,7 @@ let test_open_hash_cache () =
       Printf.sprintf "%02x" (Char.code s.[i])))
   in
   let agreed_tlh = Octra_net.Hash_domain.hash
-    "octra:tx_list:v1"
+    "octra:tx_list"
     (String.concat "" (List.map raw_to_hex agreed_hashes)) in
   let h_a = {
     (mk_header ~creator:(leader_addr t 0) 0) with
@@ -518,8 +518,8 @@ let test_open_hash_cache () =
   | None -> failwith "no SendPropose emitted"
 
 let test_single_cache_miss () =
-  let t = make_engine one_validator ~my_addr:"v0" in
-  let h_a = mk_header ~creator:"v0" 0 in
+  let t = make_engine one_validator ~my_addr:"val0" in
+  let h_a = mk_header ~creator:"val0" 0 in
   let pid = C_hash.proposal_id h_a in
   C_engine.cache_proposal_header_only t pid h_a;
   t.state <- { t.state with
@@ -529,7 +529,7 @@ let test_single_cache_miss () =
     valid_value = Some h_a;
   };
   advance_to_round t 1;
-  let h_fresh = mk_header ~creator:"v0" 5 in
+  let h_fresh = mk_header ~creator:"val0" 5 in
   C_engine.do_propose t h_fresh ["fresh"] ~sign_fn:dummy_sign;
   let outs = drain t in
   let send_propose =
@@ -538,8 +538,8 @@ let test_single_cache_miss () =
   assert (send_propose = None)
 
 let test_single_cache_hash () =
-  let t = make_engine one_validator ~my_addr:"v0" in
-  let h_a = mk_header ~creator:"v0" 0 in
+  let t = make_engine one_validator ~my_addr:"val0" in
+  let h_a = mk_header ~creator:"val0" 0 in
   let pid = C_hash.proposal_id h_a in
   let bogus_hashes = [String.make 32 '\x99'] in
   C_engine.cache_proposal_bundle
@@ -555,7 +555,7 @@ let test_single_cache_hash () =
     valid_value = Some h_a;
   };
   advance_to_round t 1;
-  let h_fresh = mk_header ~creator:"v0" 5 in
+  let h_fresh = mk_header ~creator:"val0" 5 in
   C_engine.do_propose t h_fresh ["fresh"] ~sign_fn:dummy_sign;
   let outs = drain t in
   let send_propose =
@@ -564,7 +564,7 @@ let test_single_cache_hash () =
   assert (send_propose = None)
 
 let test_precommit_header_wait () =
-  let t = make_engine four_validators ~my_addr:"v0" in
+  let t = make_engine four_validators ~my_addr:"val0" in
   drain_clear t;
   let h = mk_header 8 in
   let pid = C_hash.proposal_id h in
@@ -572,7 +572,7 @@ let test_precommit_header_wait () =
     C_engine.on_vote t
       (mk_vote C_types.Precommit pid validator)
       ~sign_fn:dummy_sign
-  ) ["v1"; "v2"; "v3"];
+  ) ["val1"; "val2"; "val3"];
   let outs = drain t in
   let local_finalize =
     List.exists (function
@@ -590,7 +590,7 @@ let test_precommit_header_wait () =
   assert finalized
 
 let test_reproposal_parent () =
-  let t = make_engine four_validators ~my_addr:"v0" in
+  let t = make_engine four_validators ~my_addr:"val0" in
   drain_clear t;
   let parent_header = mk_header ~epoch_id:0L 2 in
   let parent_finalize = mk_finalize ~epoch_id:0L parent_header in
@@ -617,7 +617,7 @@ let test_reproposal_parent () =
         t
         (mk_vote ~round:1 C_types.Precommit proposal_id validator)
         ~sign_fn:dummy_sign)
-    ["v1"; "v2"; "v3"];
+    ["val1"; "val2"; "val3"];
   let finalize =
     List.find_map
       (function
@@ -633,7 +633,7 @@ let test_reproposal_parent () =
   | None -> failwith "reproposal did not finalize"
 
 let test_local_parent_required () =
-  let t = make_engine four_validators ~my_addr:"v0" in
+  let t = make_engine four_validators ~my_addr:"val0" in
   drain_clear t;
   let parent_header = mk_header ~epoch_id:0L 3 in
   let parent_finalize = mk_finalize ~epoch_id:0L parent_header in
@@ -655,7 +655,7 @@ let test_local_parent_required () =
         t
         (mk_vote C_types.Precommit proposal_id validator)
         ~sign_fn:dummy_sign)
-    ["v1"; "v2"; "v3"];
+    ["val1"; "val2"; "val3"];
   let waiting = drain t in
   assert
     (not
@@ -697,7 +697,7 @@ let test_local_parent_required () =
   | None -> failwith "parent commit recovery did not finalize"
 
 let test_local_parent_mismatch () =
-  let t = make_engine four_validators ~my_addr:"v0" in
+  let t = make_engine four_validators ~my_addr:"val0" in
   drain_clear t;
   let expected_header = mk_header ~epoch_id:0L 4 in
   let carried_header = mk_header ~epoch_id:0L 5 in
@@ -726,7 +726,7 @@ let test_local_parent_mismatch () =
         t
         (mk_vote C_types.Precommit proposal_id validator)
         ~sign_fn:dummy_sign)
-    ["v1"; "v2"; "v3"];
+    ["val1"; "val2"; "val3"];
   let outputs = drain t in
   assert
     (not
@@ -752,10 +752,10 @@ let test_nil_votes () =
     C_engine.add_vote votes (mk_vote C_types.Prevote nil address) ~validator_set
   in
   assert (add "outside" = `Rejected);
-  assert (add "v0" = `Added);
-  assert (add "v1" = `Added);
-  assert (add "v1" = `Duplicate);
-  assert (add "v2" = `QuorumOf nil);
+  assert (add "val0" = `Added);
+  assert (add "val1" = `Added);
+  assert (add "val1" = `Duplicate);
+  assert (add "val2" = `QuorumOf nil);
   assert
     (C_engine.quorum_result votes ~chain_id:"octra-test" ~epoch_id:1L
        ~validator_set = `QuorumOf nil)
@@ -801,10 +801,10 @@ let test_nil_lock () =
   let valid = t.state.valid_value, t.state.valid_round in
   expire_step t;
   drain_clear t;
-  nil_vote t "v1";
-  nil_vote t "v1";
+  nil_vote t "val1";
+  nil_vote t "val1";
   assert (t.state.step = C_types.PrevoteStep);
-  nil_vote t "v2";
+  nil_vote t "val2";
   check_nil_step t;
   assert ((t.state.locked_value, t.state.locked_round) = lock);
   assert ((t.state.valid_value, t.state.valid_round) = valid);
@@ -821,7 +821,7 @@ let test_nil_lock () =
       C_engine.on_vote t
         (mk_vote ~round:1 C_types.Precommit Octra_net.Hash_domain.nil_hash address)
         ~sign_fn:dummy_sign)
-    ["v1"; "v2"];
+    ["val1"; "val2"];
   assert (drain t = []);
   expire_step t;
   assert (t.state.round = 2);
@@ -830,7 +830,7 @@ let test_nil_lock () =
   List.iter
     (fun kind ->
       C_engine.on_vote t
-        (mk_vote ~round:1 kind Octra_net.Hash_domain.nil_hash "v3")
+        (mk_vote ~round:1 kind Octra_net.Hash_domain.nil_hash "val3")
         ~sign_fn:dummy_sign)
     [C_types.Prevote; C_types.Precommit];
   assert (not (Hashtbl.mem t.polc_by_round 1));
@@ -839,7 +839,7 @@ let test_nil_lock () =
 let test_nil_resume pending =
   let ready = ref true in
   let t =
-    C_engine.create ~chain_id:"octra-test" ~my_addr:"v0"
+    C_engine.create ~chain_id:"octra-test" ~my_addr:"val0"
       ~validator_set:(mk_vs four_validators) ~start_height:1L
       ~can_vote:(fun () -> !ready)
   in
@@ -855,7 +855,7 @@ let test_nil_resume pending =
       (mk_propose ~round:1 ~valid_round:(Some 0) ~proposer:(leader_addr t 1) header)
       ~verify_fn:always_true ~execute_fn:(fun _ -> false) ~sign_fn:dummy_sign;
   drain_clear t;
-  List.iter (nil_vote t) ["v1"; "v2"; "v3"];
+  List.iter (nil_vote t) ["val1"; "val2"; "val3"];
   assert (t.state.step =
     (if pending then C_types.ProposeStep else C_types.PrevoteStep));
   assert (Option.is_some t.pending_prevote = pending);
@@ -920,14 +920,14 @@ let test_nil_ready () =
 let test_nil_timeout () =
   let t = make_engine four_validators in
   drain_clear t;
-  List.iter (nil_vote t) ["v1"; "v2"];
+  List.iter (nil_vote t) ["val1"; "val2"];
   expire_step t;
   check_nil_step t
 
 let test_nil_propose () =
   let t = make_engine four_validators in
   drain_clear t;
-  List.iter (nil_vote t) ["v1"; "v2"; "v3"];
+  List.iter (nil_vote t) ["val1"; "val2"; "val3"];
   let proposer = leader_addr t 0 in
   let proposal = mk_propose ~proposer (mk_header ~creator:proposer 2) in
   C_engine.on_propose t proposal ~verify_fn:always_true
@@ -937,7 +937,7 @@ let test_nil_propose () =
 let test_value_timeout () =
   let ready = ref false in
   let t =
-    C_engine.create ~chain_id:"octra-test" ~my_addr:"v0"
+    C_engine.create ~chain_id:"octra-test" ~my_addr:"val0"
       ~validator_set:(mk_vs four_validators) ~start_height:1L
       ~can_vote:(fun () -> !ready)
   in
@@ -951,7 +951,7 @@ let test_value_timeout () =
   List.iter
     (fun address ->
       C_engine.on_vote t (mk_vote C_types.Prevote pid address) ~sign_fn:dummy_sign)
-    ["v1"; "v2"; "v3"];
+    ["val1"; "val2"; "val3"];
   ready := true;
   drain_clear t;
   expire_step t;
@@ -976,7 +976,7 @@ let test_split_timer () =
       C_engine.on_vote t
         (mk_vote C_types.Prevote (String.make 32 tag) address)
         ~sign_fn:dummy_sign)
-    ["v1", 'a'; "v2", 'b'];
+    ["val1", 'a'; "val2", 'b'];
   assert (t.state.step = C_types.PrevoteStep);
   let timers =
     List.filter_map
@@ -994,7 +994,7 @@ let test_prevote_clock_on_return () =
   let validator_set = Result.get_ok (C_types.make_weighted_validator_set
     (List.mapi (fun i address ->
       C_types.{address; pubkey = String.make 32 (Char.chr i)}, Z.one) four_validators)) in
-  let t = C_engine.create_for_policy policy ~chain_id:"octra-test" ~my_addr:"v0"
+  let t = C_engine.create_for_policy policy ~chain_id:"octra-test" ~my_addr:"val0"
     ~validator_set ~start_height:1L ~can_vote:(fun () -> !ready) in
   let clock = function
     | C_engine.ScheduleTimeout {step = C_types.PrevoteStep; _} -> true
@@ -1007,7 +1007,7 @@ let test_prevote_clock_on_return () =
   assert (sent (drain t) = [C_types.Prevote, nil]);
   List.iter (fun address ->
     C_engine.on_vote t (mk_vote C_types.Prevote (String.make 32 'x') address)
-      ~sign_fn:dummy_sign) ["v1"; "v2"];
+      ~sign_fn:dummy_sign) ["val1"; "val2"];
   assert (List.length (List.filter clock (drain t)) = 1);
   ready := false;
   expire_step t;
@@ -1103,22 +1103,22 @@ let test_old_polc_gate () =
   let activation = Option.get (P.linear_epoch ~chain_id:chain) in
   List.iter (fun epoch ->
     let original = make_engine four_validators in
-    let node = C_engine.create ~chain_id:chain ~my_addr:"v0"
+    let node = C_engine.create ~chain_id:chain ~my_addr:"val0"
       ~validator_set:original.vs ~start_height:epoch ~can_vote:(fun () -> true) in
     let header = mk_header ~chain_id:chain ~epoch_id:epoch 9 in
     let pid = C_hash.proposal_id header in
     node.state <- {node.state with round = 100};
     Hashtbl.replace node.polc_by_round 0 pid;
     C_engine.record_historical_prevote node (mk_vote ~chain_id:chain ~epoch_id:epoch
-      C_types.Prevote pid "v1");
-    assert (C_engine.historical_prevote_known node ~round:0 ~validator:"v1"
+      C_types.Prevote pid "val1");
+    assert (C_engine.historical_prevote_known node ~round:0 ~validator:"val1"
       = (epoch >= activation));
     C_engine.record_historical_prevote node (mk_vote ~chain_id:chain ~epoch_id:epoch
-      C_types.Prevote (String.make 32 'x') "v2");
-    assert (not (C_engine.historical_prevote_known node ~round:0 ~validator:"v2"));
+      C_types.Prevote (String.make 32 'x') "val2");
+    assert (not (C_engine.historical_prevote_known node ~round:0 ~validator:"val2"));
     C_engine.record_historical_prevote node (mk_vote ~chain_id:chain ~epoch_id:epoch
-      ~round:99 C_types.Prevote pid "v2");
-    assert (C_engine.historical_prevote_known node ~round:99 ~validator:"v2")
+      ~round:99 C_types.Prevote pid "val2");
+    assert (C_engine.historical_prevote_known node ~round:99 ~validator:"val2")
   ) [Int64.pred activation; activation; Int64.succ activation]
 
 let test_same_height_vote () =

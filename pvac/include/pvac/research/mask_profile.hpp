@@ -17,7 +17,7 @@ enum class Id : uint8_t {
     invalid = 0,
     legacy_lpn_prefix = 1,
     circuit_prf = 2,
-    lpn_v2 = 3,
+    lpn_prf = 3,
     native = 4
 };
 
@@ -45,7 +45,7 @@ inline std::optional<Descriptor> descriptor(Id id) {
         return Descriptor{id, 1};
     case Id::circuit_prf:
         return Descriptor{id, 6};
-    case Id::lpn_v2:
+    case Id::lpn_prf:
         return Descriptor{id, 2};
     case Id::native:
         return Descriptor{id, 1};
@@ -61,7 +61,7 @@ inline const char* domain(Id id) {
         return "pvac.profile.legacy.lpn.prefix";
     case Id::circuit_prf:
         return "pvac.profile.circuit.prf";
-    case Id::lpn_v2:
+    case Id::lpn_prf:
         return "pvac.profile.lpn.v2";
     case Id::native:
         return "pvac.profile.native";
@@ -77,7 +77,7 @@ inline bool valid(Descriptor profile) {
 }
 
 inline bool lpn(Descriptor profile) {
-    return valid(profile) && (profile.id == Id::legacy_lpn_prefix || profile.id == Id::lpn_v2);
+    return valid(profile) && (profile.id == Id::legacy_lpn_prefix || profile.id == Id::lpn_prf);
 }
 
 inline bool legacy(Descriptor profile) {

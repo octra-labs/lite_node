@@ -43,6 +43,10 @@ type t
 
 type node_runtime = {
   saved_members : Octra_consensus.C_types.epoch_header -> (string list * Transaction.request list * string list) option;
+  checked_members :
+    rules:Octra_core.Rule_graph.t option ->
+    Octra_consensus.C_types.epoch_header ->
+    (string list * Transaction.request list * string list) option;
   wait_members : Octra_consensus.C_types.epoch_header -> unit Lwt.t;
   restore_members : proposal_id:string -> tx_hashes:string list -> txs:Transaction.request list -> receipts_json:string list -> unit;
   cached_bundle : Octra_consensus.C_types.epoch_header -> (string list * Transaction.t list * string list) option;
@@ -140,7 +144,7 @@ val node_runtime :
   t ->
   node_runtime
 
-val decode : encoded -> (decoded, string) result
+val decode : ?hosts:Octra_core.Circle_host_names.t -> encoded -> (decoded, string) result
 
 val parse_txs : encoded -> (Transaction.t list, string) result
 

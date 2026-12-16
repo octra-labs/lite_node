@@ -33,7 +33,7 @@ inline bool legacy_params_equal(const Params& a, const Params& b) {
         a.recrypt_rounds == b.recrypt_rounds;
 }
 
-inline void legacy_v1_matrix(PubKey& pk) {
+inline void legacy_matrix(PubKey& pk) {
     const int m = pk.prm.m_bits;
     const int n = pk.prm.n_bits;
     const int wt = pk.prm.h_col_wt;
@@ -76,7 +76,7 @@ inline void legacy_v1_matrix(PubKey& pk) {
     hash.finish(pk.H_digest.data());
 }
 
-inline bool legacy_v1_pubkey_matches(const PubKey& legacy, const PubKey& current) {
+inline bool legacy_pubkey_matches(const PubKey& legacy, const PubKey& current) {
     if (!legacy_params_equal(legacy.prm, current.prm)) return false;
     if (legacy.canon_tag != current.canon_tag) return false;
     if (legacy.powg_B.size() != current.powg_B.size()) return false;
@@ -92,7 +92,7 @@ inline bool legacy_v1_pubkey_matches(const PubKey& legacy, const PubKey& current
     PubKey expected;
     expected.prm = current.prm;
     expected.canon_tag = current.canon_tag;
-    legacy_v1_matrix(expected);
+    legacy_matrix(expected);
     if (legacy.H_digest != expected.H_digest || legacy.H.size() != expected.H.size())
         return false;
     for (size_t i = 0; i < legacy.H.size(); ++i) {

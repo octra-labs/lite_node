@@ -187,9 +187,11 @@ let check_inventory binary root =
     (match await (D.write_prepared store source prepared payload) with
      | Ok id -> expect "Circle creation address differs" (id = no_code)
      | Error (_, reason) -> failwith reason);
-    (match await (D.write_prepared store empty_source empty_prepared empty_payload) with
-     | Ok id -> expect "empty Circle creation address differs" (id = empty_prepared.circle_id)
-     | Error (_, reason) -> failwith reason);
+    expect "new OCTB deployment accepted an empty image" (await
+      (D.write_prepared store empty_source empty_prepared empty_payload) =
+      Error ("circle_program_invalid", "verified Circle image required"));
+    await (S.deploy_circle store empty_prepared.info);
+    await (S.save_circle_program_code_b64 store empty_prepared.circle_id "");
     await (S.write store ["contracts"; address 1; "storage"; "secret"] "PRIVATE_RECORD_MARKER");
     await (S.write store ["circles"; address 2000; "stable"; "secret"] "PRIVATE_RECORD_MARKER");
     let prior = seal store 41 in

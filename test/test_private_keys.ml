@@ -245,6 +245,48 @@ let test_defer_cleanup () =
   run (Cleanup.run_node refs context);
   check "defer counters survived removal from staging" (Hashtbl.length counts = 0)
 
+let test_blob_start () =
+  Test_workspace.with_dir "private-blob-start" (fun dir ->
+    let module Profile = Octra_node_runtime.Startup_private_profile in
+    let store = run (S.open_store (Filename.concat dir "store")) in
+    Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
+      let wallet = "oct" ^ String.make 44 '4' and opened = "oct" ^ String.make 44 '5' in
+      let key = "registered wallet key" and published = "published opening key" in
+      run (S.set_pvac_pubkey store wallet key);
+      run (S.store_opening_key store ~address:opened ~digest:(S.pvac_hash published) published);
+      let wallet_blob = S.pvac_blob_path store (S.pvac_hash key) in
+      let opening_blob = S.pvac_blob_path store (S.pvac_hash published) in
+      let halted full =
+        let refused = ref false in
+        Profile.run ~enabled:true ~full ~store ~exit_fatal:(fun () -> refused := true);
+        !refused in
+      let stopped () = halted false in
+      let start () = run (S.inspect_pvac_start ~sized:Profile.opening_size store) in
+      check "mainnet start skipped key blobs" (Profile.required ~chain_id:"octra-mainnet" ~crypto:false);
+      check "local chain started key blob check" (not (Profile.required ~chain_id:"blob-start-test" ~crypto:false));
+      check "complete key blobs stopped start" (not (stopped ()) && (start ()).S.keyed = 1);
+      write wallet_blob "registered wallet kez";
+      check "changed wallet key started" (stopped () && (start ()).S.corrupt = [wallet]);
+      write wallet_blob key;
+      Unix.unlink opening_blob;
+      check "missing opening key started" (stopped () && (start ()).S.missing = [opened]);
+      write opening_blob "";
+      check "empty opening key started" (stopped () && (start ()).S.corrupt = [opened]);
+      write opening_blob "published opening kez";
+      check "full check missed opening key" ((run (S.inspect_pvac_blobs store)).S.corrupt = [opened]);
+      check "full start missed opening key" (halted true && not (stopped ()));
+      write opening_blob (String.make (C.Pvac_registry.max_pubkey_bytes + 1) 'k');
+      check "oversized opening key started" (stopped () && (start ()).S.corrupt = [opened]);
+      write opening_blob published;
+      Unix.unlink wallet_blob;
+      Unix.mkfifo wallet_blob 0o600;
+      check "wallet key pipe started" (stopped () && (start ()).S.corrupt = [wallet]);
+      Unix.unlink wallet_blob;
+      write wallet_blob key;
+      check "restored key blobs stopped start" (not (stopped ()));
+      run (S.write store ["pvac_hashes"; "opening"; "unlisted"] (S.pvac_hash published));
+      check "malformed opening reference started" (stopped ())))
+
 let () =
   if Array.length Sys.argv = 2 && Sys.argv.(1) = "--local" then begin
     test_cell_fault ();
@@ -276,4 +318,5 @@ let () =
   test_cell_fault ();
   test_single_failure ();
   test_defer_cleanup ();
+  test_blob_start ();
   print_endline "status = pass test = private_keys"

@@ -14,9 +14,9 @@ inline const Fp& circuit_prf_key_for_profile(
     const SecKey& sk,
     CircuitPrfProfile profile
 ) {
-    if (profile == CircuitPrfProfile::MIMC_X3_V6)
-        return sk.circuit_prf_key_v6;
-    if (profile == CircuitPrfProfile::MIMC_X5_V7)
+    if (profile == CircuitPrfProfile::MIMC_X3)
+        return sk.circuit_prf_key_x3;
+    if (profile == CircuitPrfProfile::MIMC_X5)
         return sk.circuit_prf_key;
     throw std::runtime_error("pvac: circuit prf profile rejected");
 }
@@ -25,33 +25,33 @@ inline const std::array<uint8_t, 32>& circuit_prf_blind_for_profile(
     const SecKey& sk,
     CircuitPrfProfile profile
 ) {
-    if (profile == CircuitPrfProfile::MIMC_X3_V6)
-        return sk.circuit_prf_key_blind_v6;
-    if (profile == CircuitPrfProfile::MIMC_X5_V7)
+    if (profile == CircuitPrfProfile::MIMC_X3)
+        return sk.circuit_prf_key_blind_x3;
+    if (profile == CircuitPrfProfile::MIMC_X5)
         return sk.circuit_prf_key_blind;
     throw std::runtime_error("pvac: circuit prf profile rejected");
 }
 
 inline const char* circuit_prf_challenge_domain(CircuitPrfProfile profile) {
-    if (profile == CircuitPrfProfile::MIMC_X3_V6)
+    if (profile == CircuitPrfProfile::MIMC_X3)
         return Dom::CIRCUIT_PRF_CHALLENGE;
-    if (profile == CircuitPrfProfile::MIMC_X5_V7)
-        return Dom::CIRCUIT_PRF_CHALLENGE_V7;
+    if (profile == CircuitPrfProfile::MIMC_X5)
+        return Dom::CIRCUIT_PRF_CHALLENGE_X5;
     throw std::runtime_error("pvac: circuit prf profile rejected");
 }
 
 inline const char* circuit_prf_round_domain(CircuitPrfProfile profile) {
-    if (profile == CircuitPrfProfile::MIMC_X3_V6)
+    if (profile == CircuitPrfProfile::MIMC_X3)
         return Dom::CIRCUIT_PRF_ROUND;
-    if (profile == CircuitPrfProfile::MIMC_X5_V7)
-        return Dom::CIRCUIT_PRF_ROUND_V7;
+    if (profile == CircuitPrfProfile::MIMC_X5)
+        return Dom::CIRCUIT_PRF_ROUND_X5;
     throw std::runtime_error("pvac: circuit prf profile rejected");
 }
 
 inline const char* circuit_prf_proof_version(CircuitPrfProfile profile) {
-    if (profile == CircuitPrfProfile::MIMC_X3_V6)
+    if (profile == CircuitPrfProfile::MIMC_X3)
         return "pvac-v6-key-bound";
-    if (profile == CircuitPrfProfile::MIMC_X5_V7)
+    if (profile == CircuitPrfProfile::MIMC_X5)
         return "pvac-v7-key-bound-x5";
     throw std::runtime_error("pvac: circuit prf profile rejected");
 }
@@ -64,9 +64,9 @@ inline size_t circuit_prf_rounds(CircuitPrfProfile profile) {
 
 inline Fp circuit_prf_power(CircuitPrfProfile profile, const Fp& value) {
     const Fp square = fp_mul(value, value);
-    if (profile == CircuitPrfProfile::MIMC_X3_V6)
+    if (profile == CircuitPrfProfile::MIMC_X3)
         return fp_mul(square, value);
-    if (profile == CircuitPrfProfile::MIMC_X5_V7)
+    if (profile == CircuitPrfProfile::MIMC_X5)
         return fp_mul(fp_mul(square, square), value);
     throw std::runtime_error("pvac: circuit prf profile rejected");
 }

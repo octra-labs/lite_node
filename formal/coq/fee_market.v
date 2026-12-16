@@ -219,7 +219,7 @@ Proof.
   revert price. induction n as [|n ih]; intros p ht hs hk hp upper lower.
   - cbn. lia.
   - rewrite Nat2Z.inj_succ in *. cbn [quiet_windows]. rewrite empty_price by lia.
-    pose proof (Z.div_mod p speed ltac:(lia)). pose proof (Z.mod_pos_bound p speed hs).
+    pose proof (Z.div_mod p speed ltac:(lia)). pose proof (Z_mod_lt p speed (Z.lt_gt _ _ hs)).
     assert (high : p / speed < k + 1) by nia.
     assert (step : Z.max 1 (p / speed) = k).
     { destruct lower as [->|last]; [lia|]. assert (k <= p / speed) by nia. lia. }
@@ -239,9 +239,9 @@ Lemma group_edge p s : 0 < s -> 2 <= p / s ->
 Proof.
   intros hs hk. cbn zeta. unfold idle_group.
   pose proof (Z.div_mod p s ltac:(lia)).
-  pose proof (Z.mod_pos_bound p s hs).
+  pose proof (Z_mod_lt p s (Z.lt_gt _ _ hs)).
   pose proof (Z.div_mod (p mod s) (p / s) ltac:(lia)).
-  pose proof (Z.mod_pos_bound (p mod s) (p / s) ltac:(lia)).
+  pose proof (Z_mod_lt (p mod s) (p / s) ltac:(lia)).
   pose proof (Z.div_pos (p mod s) (p / s) ltac:(lia) ltac:(lia)). nia.
 Qed.
 
@@ -251,7 +251,7 @@ Theorem grouped_price n floor ceiling p target s :
   quiet_windows n floor ceiling p target s = Z.max floor (p - Z.of_nat n * (p / s)).
 Proof.
   intros ht hs hp hk hn. apply quiet_band; try lia.
-  - pose proof (Z.div_mod p s ltac:(lia)). pose proof (Z.mod_pos_bound p s hs). nia.
+  - pose proof (Z.div_mod p s ltac:(lia)). pose proof (Z_mod_lt p s (Z.lt_gt _ _ hs)). nia.
   - right. pose proof (group_edge p s hs hk) as edge. cbn zeta in edge. nia.
 Qed.
 
@@ -479,7 +479,7 @@ Proof.
   intros charged count positive nonempty share extra.
   assert (quota : 0 <= share) by (unfold share; apply Z.div_pos; lia).
   assert (remainder : 0 <= extra < count) by
-    (unfold extra; apply Z.mod_pos_bound; lia).
+    (unfold extra; apply Z_mod_lt; lia).
   pose proof (Z.div_mod charged count ltac:(lia)) as equation.
   unfold share, extra in *. repeat split; nia.
 Qed.
@@ -1772,8 +1772,8 @@ Proof.
   - assert ((lo + bias) / d <= (hi + bias) / d) by (apply Z.div_le_mono; lia). lia.
   - pose proof (Z.div_mod (lo + bias) d ltac:(lia)).
     pose proof (Z.div_mod (hi + bias) d ltac:(lia)).
-    pose proof (Z.mod_pos_bound (lo + bias) d hd).
-    pose proof (Z.mod_pos_bound (hi + bias) d hd).
+    pose proof (Z_mod_lt (lo + bias) d (Z.lt_gt _ _ hd)).
+    pose proof (Z_mod_lt (hi + bias) d (Z.lt_gt _ _ hd)).
     destruct (Z.eq_dec lo hi) as [-> | diff]; [lia|].
     nia.
 Qed.

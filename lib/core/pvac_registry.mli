@@ -11,7 +11,7 @@ type status = {
 type register_decision =
   | Already_registered
   | Existing_key_requires_key_switch
-  | Canonical_key_switch_required
+  | Key_switch_required
 
 type kat_check =
   | Kat_ok
@@ -48,7 +48,7 @@ val validate_shape : string -> (string, string) result
 
 val load_pubkey : string -> (Pvac_ffi.pubkey, string) result
 
-val check_key : keyed:bool -> Pvac_ffi.pubkey -> (unit, string) result
+val check_key : keyed:bool -> string -> (Pvac_ffi.pubkey, string) result
 
 val key_blob : keyed:bool -> string -> (string, string) result
 

@@ -75,7 +75,7 @@ let initial ?range ?rules io head ~max_epoch epochs =
     | None, None, _, _ -> Ok (origin floor epochs)
     | None, Some s, None, first :: _ when first.id = s.head.epoch_id + 1 && first.prev_state_root = s.head.state_root
       && first.start_txid = Int64.succ s.head.txid_hi -> Ok (s.head.epoch_id, first.start_txid, Legacy 0)
-    | _ -> Error "received committed history boundary differs" in
+    | _ -> Error "received committed history start differs" in
   let* () = match head with
     | None when max_epoch = -1 && epochs = [] && floor = None -> Ok ()
     | None -> Error "committed repair requires HEAD"

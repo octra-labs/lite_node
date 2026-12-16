@@ -11,9 +11,8 @@ let need reason condition = if not condition then failwith reason
 
 let work ~dir ~rules ~chain_id ~parent ~store ~ledger ~head ~address ~key signers =
   let height () = Option.map (fun h -> h.H.epoch_id) (head ()) in
-  let target = Int64.succ (Int64.of_int (Option.get (height ()))) in
   let runtime state : N.Node_rest_facade.runtime = {
-    signing = (fun () -> K.Tx_signature.at ~chain_id ~epoch:target);
+    signing = (fun () -> K.Tx_signature.Network chain_id);
     check_ingress = N.Node_rest_facade.check_ingress rules ~head:height;
     duty = (fun () -> N.Duty_rules.read rules ~lifecycle:true (height ()));
     pin_duty = Test_workspace.no_duty_read;

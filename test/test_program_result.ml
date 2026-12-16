@@ -81,17 +81,10 @@ let flow ?(circle = false) output enabled =
   let _, payee_public, payee = identity 181 in
   let _, leader_public, leader = identity 182 in
   let package = compile source in
-  let compiler_key, compiler_public, _ = identity 183 in
-  let program_trust = V.Program_trust.of_env (fun name ->
-    if name = "OCTRA_PROGRAM_RELEASE_KEYS" then Some ("result-test = " ^ compiler_public)
-    else None) |> unwrap in
-  let envelope = V.Program_envelope.decode package.envelope |> unwrap in
-  let cert = V.Program_attestation.attach ~key_id:"result-test"
-    ~private_key:(Base64.decode_exn compiler_key) envelope.cert |> unwrap in
-  let circle_code = V.Program_envelope.encode ~code:envelope.code ~cert |> unwrap in
+  let program_trust = V.Program_trust.empty in
   let payload = C.Circles.{runtime = Octb; privacy_class = Public;
     browser_mode = Native_sealed; resource_mode = Public_resources;
-    code_b64 = Some (Base64.encode_exn circle_code); policy_hash = None;
+    code_b64 = Some (Base64.encode_exn package.package); policy_hash = None;
     members_root = None; export_policy = None; limits = default_limits} in
   let address = if circle then C.Circles.circle_id_of_deploy ~deployer:owner ~nonce:1 payload
     else V.Program.addr_from_code package.envelope owner 1 in
@@ -142,16 +135,21 @@ let flow ?(circle = false) output enabled =
       execution in
     let make nonce fee payload params = transaction ~timestamp:now ~public ~sender:owner ~target:address
       ~nonce ~fee ~operation:(if circle then T.CircleCall else T.ProgramExec) ~payload ~params in
-    let sign = sign ~at:epoch key in
+    let sign = sign key in
     let deploy = transaction ~timestamp:now ~public ~sender:owner ~target:address ~nonce:1 ~fee:400_000
       ~operation:T.ProgramDeploy ~payload:(Base64.encode_exn package.package) ~params:(`List []) in
     let deploy = if circle then {deploy with T.op_type = T.CircleDeploy; encrypted_data = None;
       message = Some (C.Json_tree.write (C.Circles.yojson_of_deploy_payload payload))} else deploy in
     let deploy = sign deploy in
-    if circle then begin match run (Consensus_circle_code_check.admit
-      ~scalar_work:enabled ~resource_errors:true ~store ~program_trust
-      ~point_ops:true deploy) with
-      | Ok () -> ()
+    if circle then begin
+      let parent = Source_proposal.parent (epoch - 1) (run (C.Ledger.hash ledger)) env.epoch_ts in
+      let graph = rules () in
+      let fold = Set_rule.resolve graph ~chain_id:chain ~parent:(Some parent) epoch |> unwrap in
+      let backend = E.make_live_backend ~rules:graph store ledger in
+      match run (Consensus_circle_code_check.prepare ~fold ~at:(graph, epoch) ~scalar_work:enabled
+        ~resource_errors:true ~backend ~point_ops:true deploy) with
+      | Ok (Some _) -> ()
+      | Ok None -> failwith "Circle source compiler not used"
       | Error (code, reason) -> failwith (code ^ ": " ^ reason)
     end;
     ignore (block 0 [deploy]);

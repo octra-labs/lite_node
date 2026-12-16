@@ -9,23 +9,34 @@ let sample values =
   in
   take 3 values |> String.concat ","
 
-let run ~enabled ~store ~exit_fatal =
-  if enabled then begin
-    let report =
-      Lwt_main.run (Octra_core.Store_irmin.inspect_pvac_blobs store)
-    in
-    match report.missing, report.corrupt with
-    | [], [] ->
-      Log.info
-        "init"
-        "event = private_profile_ready bound_keys = %d"
-        report.keyed
-    | missing, corrupt ->
-      Log.fatal
-        "init"
-        "event = private_profile_refused missing = %d corrupt = %d sample = %s"
-        (List.length missing)
-        (List.length corrupt)
-        (sample (missing @ corrupt));
+let required ~chain_id ~crypto = crypto || String.equal chain_id "octra-mainnet"
+
+let opening_size size = size > 0 && size <= Octra_core.Pvac_registry.max_pubkey_bytes
+
+let inspect ~full store =
+  let read = if full then Octra_core.Store_irmin.inspect_pvac_blobs
+    else Octra_core.Store_irmin.inspect_pvac_start ~sized:opening_size in
+  try Ok (Lwt_main.run (read store))
+  with Invalid_argument reason | Failure reason -> Error reason
+
+let run ~enabled ~full ~store ~exit_fatal =
+  if enabled then
+    match inspect ~full store with
+    | Error reason ->
+      Log.fatal "init" "event = private_profile_refused reason = %s" reason;
       exit_fatal ()
-  end
+    | Ok report ->
+      match report.missing, report.corrupt with
+      | [], [] ->
+        Log.info
+          "init"
+          "event = private_profile_ready keyed = %d"
+          report.keyed
+      | missing, corrupt ->
+        Log.fatal
+          "init"
+          "event = private_profile_refused missing = %d corrupt = %d sample = %s"
+          (List.length missing)
+          (List.length corrupt)
+          (sample (missing @ corrupt));
+        exit_fatal ()

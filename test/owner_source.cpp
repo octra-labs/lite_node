@@ -56,11 +56,11 @@ static void destination(const Bytes& blind, const Statement& statement) {
     const auto cipher = pvac::enc_value(pk, sk, 7);
     const auto rule = pvac::ScalarRule::Wide;
     const auto opening = pvac::sc_reduce256(blind.data());
-    const auto proof = pvac::make_zero_proof_bound_range(pk, sk, cipher, 7, opening, rule, true);
-    if (!pvac::verify_zero_bound_range(pk, cipher, proof, statement.amount, rule, true))
+    const auto proof = pvac::make_zero_proof_amount_range(pk, sk, cipher, 7, opening, rule, true);
+    if (!pvac::verify_zero_amount_range(pk, cipher, proof, statement.amount, rule, true))
         throw std::runtime_error("destination amount");
     const auto different = pvac::pedersen_commit(pvac::bp::sc_from_u64(8), opening);
-    if (pvac::verify_zero_bound_range(pk, cipher, proof, different, rule, true))
+    if (pvac::verify_zero_amount_range(pk, cipher, proof, different, rule, true))
         throw std::runtime_error("destination accepts different amount");
     std::cout << "destination range and changed amount: ok\n";
 }

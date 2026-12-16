@@ -32,6 +32,10 @@ type node_deps = {
   cached_body :
     Octra_consensus.C_types.epoch_header ->
     (string list * Octra_core.Transaction.request list * string list) option;
+  checked_body :
+    rules:Octra_core.Rule_graph.t option ->
+    Octra_consensus.C_types.epoch_header ->
+    (string list * Octra_core.Transaction.request list * string list) option;
   wait_bundle : Octra_consensus.C_types.epoch_header -> unit Lwt.t;
   header_has_empty_bundle : Octra_consensus.C_types.epoch_header -> bool;
   store_empty_bundle : Octra_consensus.C_types.epoch_header -> unit;
@@ -224,6 +228,7 @@ let create_node ?rules ?head ?before_apply deps =
           persist_finality_bundle = deps.persist_finality_bundle;
           chaos_after_finality_log = deps.chaos_after_finality_log;
           cached_bundle_data = deps.cached_body;
+          checked_bundle_data = deps.checked_body;
           header_has_empty_bundle = deps.header_has_empty_bundle;
           store_empty_bundle = deps.store_empty_bundle;
           driver = deps.driver;
@@ -330,6 +335,7 @@ let node_deps_of_runtime ?rules runtime =
     chaos_after_finality_log = (fun () ->
       Octra_core.Chaos.inject "after_finality_log");
     cached_body = runtime.bundles.saved_members;
+    checked_body = runtime.bundles.checked_members;
     wait_bundle = runtime.bundles.wait_members;
     header_has_empty_bundle = runtime.bundles.header_has_empty_bundle;
     store_empty_bundle = runtime.bundles.store_empty_bundle;

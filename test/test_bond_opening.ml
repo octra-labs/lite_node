@@ -45,7 +45,7 @@ let signed ?(amount = V.min_bond) ?(nonce = 1) epoch =
   let tx = C.Transaction.{from = address; to_ = R.escrow_address; amount; nonce;
     ou = Z.of_int 1000; timestamp = 360.; signature = ""; public_key = Some public; message = Some message;
     op_type = ValidatorBond; encrypted_data = None} in
-  let mode = C.Tx_signature.at ~chain_id:chain ~epoch:(Int64.of_int epoch) in
+  let mode = C.Tx_signature.Network chain in
   let tx = C.Tx_signature.sign mode tx (Base64.encode_exn (K.priv_to_octets key)) in
   ok (C.Tx_signature.check mode tx);
   tx
@@ -96,14 +96,17 @@ let check_execution_parent graph previous fold (parent : Set.parent_commit) weak
       let fold = ok (Octra_node_runtime.Set_rule.bind rules ~chain_id:chain ~parent:(Some predecessor) ~epoch:(at - 1)) in
       let backend = X.make_live_backend ~rules ~fold store ledger in
       let env = {env with epoch_id = at - 1} in
-      let prior, reason, changed = ok (X.next_set_fold ~backend ~env (ok (fold (at - 1))) F.empty) in
+      let previous_ctx = ok (fold (at - 1)) in
+      let cap_mode = X.duty_order previous_ctx C.Validator_registry.empty in
+      let prior, reason, changed = ok (X.next_set_fold ~backend ~env ~cap_mode previous_ctx F.empty) in
       require "previous duty epoch delayed" (reason = None && changed);
       prior in
     let prior = seed graph in
     let backend = X.make_live_backend ~rules:graph ~fold store ledger in
     let held = X.capture_execution ~backend ~env in
     require "execution did not prepare duty parent" (Option.is_some held.fold_parent);
-    let advance backend = X.next_set_fold ~backend ~env ctx prior in
+    let cap_mode = X.duty_order ctx C.Validator_registry.empty in
+    let advance backend = X.next_set_fold ~backend ~env ~cap_mode ctx prior in
     let state, reason, changed = ok (advance held) in
     require "parent was not recorded" (reason = None && changed && Option.is_some (F.find_final parent.certificate.epoch_id state));
     require "prepared and direct parent differ" (advance held = advance backend);
@@ -117,7 +120,7 @@ let check_execution_parent graph previous fold (parent : Set.parent_commit) weak
     let address = vote.Set.validator and height = parent.certificate.epoch_id in
     let before = (F.receipt ~address stored).marked in
     require "unseen vote was credited" (before = [Int64.pred height]);
-    let claim commit = run (X.update_ready_fold ~backend ~env ~head_epoch:height ~address
+    let claim commit = run (X.update_ready_fold ~backend ~env ~registry:C.Validator_registry.empty ~head_epoch:height ~address
       (F.Commit {vote; commit})) in
     require "credit accepted weight eight" (claim weak = Error "validator duty commit is invalid: quorum");
     let updated = Option.get (ok (claim parent)) in
@@ -144,8 +147,10 @@ let check_node_apply rules (parent : Set.parent_commit) dir =
     let prev = epoch - 1 in
     let first = bind (certificate set (prev - 1)) prev in
     let backend = X.make_live_backend ~rules ~fold:first store ledger in
+    let ctx = ok (first prev) in
+    let cap_mode = X.duty_order ctx C.Validator_registry.empty in
     let state, reason, changed = ok (X.next_set_fold ~backend ~env:{env with epoch_id = prev}
-      (ok (first prev)) C.Set_fold.empty) in
+      ~cap_mode ctx C.Set_fold.empty) in
     require "previous duty missing" (reason = None && changed);
     run (X.save_set_fold backend state);
     let members = Set.weights_of_set set |> List.map (fun ((v : Set.validator_info), weight) ->
@@ -263,28 +268,30 @@ let execute set at graph closed penalized dir =
 let check_signing_report (ctx : Octra_node_runtime.Status_read_rpc.read_ctx) =
   let module N = Octra_node_runtime.Status_read_rpc in
   let head = ref 9L and domain = "octra-copy-test" in
-  let signing () = if Int64.succ !head >= 11L then C.Tx_signature.Scoped (chain, domain) else Historical in
+  let signing () = if Int64.succ !head >= 11L then C.Tx_signature.Scoped (chain, domain) else Network chain in
   let ctx = {ctx with signing} in
   let methods = N.core_dispatch {status_read = Fun.id; node_read = (fun _ _ _ -> failwith "unexpected route")} in
   let read = List.assoc "octra_runtimeVersion" methods in
   let unsigned = {(signed 10) with C.Transaction.op_type = Standard; message = None} in
   let body = C.Transaction.serialize_for_signing unsigned in
-  let protected = W.encode (fun b -> List.iter (W.put_string b)
-    ["octra:transaction:scope"; chain; domain; body]) in
-  List.iter (fun (height, mode, expected_domain) ->
+  let frame fields = W.encode (fun b -> List.iter (W.put_string b) fields) in
+  let network = frame ["octra:transaction:network"; chain; body] in
+  let scoped = frame ["octra:transaction:scope"; chain; domain; body] in
+  List.iter (fun (height, expected_domain, accepted) ->
     head := height;
     let reply = run (read (`List []) ctx) |> Result.get_ok in
     let report = J.Util.member "tx_signing" reply in
     require "signing report chain differs" (J.Util.member "chain_id" reply = `String chain);
-    require "signing report mode differs" (J.Util.member "mode" report = `String mode);
+    require "signing report mode differs" (J.Util.member "mode" report = `String "opening");
     require "signing report domain differs" (J.Util.member "domain" report = `String expected_domain);
-    List.iter (fun (bytes, expected) ->
+    List.iter (fun bytes ->
       let tx = {unsigned with signature = Base64.encode_exn (K.sign ~key:owner bytes)} in
       let checked = Octra_node_runtime.Tx_view.signature_check ~signing:(signing ())
         ~account_public_key:None tx in
-      require "reported signing policy differs from acceptance" (Result.is_ok checked = expected))
-      [body, mode = "historical"; protected, mode = "scoped"])
-    [9L, "historical", ""; 10L, "scoped", domain]
+      let expected = if bytes = accepted then Ok () else Error ("invalid_signature", "signature verification failed") in
+      require "reported signing policy differs from acceptance" (checked = expected))
+      [body; network; scoped])
+    [9L, chain, network; 10L, domain, scoped]
 
 let bonded_terms ?plain (set : Set.validator_set) at graph dir =
   let store = run (C.Store_irmin.open_store (Filename.concat dir "irmin")) in
@@ -362,7 +369,7 @@ let duty_status rules set height dir =
       let who = List.hd set.Set.validators in
       let entry = C.Validator_entry.{address = who.address; pubkey = who.pubkey; bond = V.min_bond;
         bonded_epoch = 1L; ready_epoch = Some 2L; exit_epoch = None} in
-      let ctx = N.{rules; signing = (fun () -> C.Tx_signature.Historical);
+      let ctx = N.{rules; signing = (fun () -> (C.Tx_signature.Network chain));
         data_dir = dir; ledger = C.Ledger.create store; store; chaindata = data;
         tree_ref = ref (C.Tree.create ~epoch_id:height ~parent_commit:""); validator_address = who.address;
         validator_pubkey = Base64.encode_exn who.pubkey; validator_priv_b64 = ""; chain_id = chain;
@@ -399,7 +406,7 @@ let withdrawal rules set dir =
       let entry = C.Validator_entry.{address = who.address; pubkey = who.pubkey; bond = V.min_bond;
         bonded_epoch = 1L; ready_epoch = Some 2L; exit_epoch = Some 10L} in
       let context height =
-        N.{rules; signing = (fun () -> C.Tx_signature.Historical);
+        N.{rules; signing = (fun () -> (C.Tx_signature.Network chain));
           data_dir = dir; ledger = C.Ledger.create store; store; chaindata = data;
           tree_ref = ref (C.Tree.create ~epoch_id:height ~parent_commit:""); validator_address = who.address;
           validator_pubkey = Base64.encode_exn who.pubkey; validator_priv_b64 = ""; chain_id = chain;

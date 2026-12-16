@@ -204,12 +204,12 @@ let hash body =
   let* raw = hash_raw body in
   Ok (raw_to_hex raw)
 
-let canonical_base64 raw encoded =
+let exact_base64 raw encoded =
   Base64.encode_exn raw = encoded
 
 let raw_pubkey encoded =
   let* raw = protect (fun () -> Base64.decode_exn encoded) in
-  if String.length raw <> 32 || not (canonical_base64 raw encoded) then
+  if String.length raw <> 32 || not (exact_base64 raw encoded) then
     Error "invalid signer public key"
   else if not (Octra_ed25519.safe raw) then
     Error "unsafe signer public key"
@@ -218,7 +218,7 @@ let raw_pubkey encoded =
 
 let raw_signature encoded =
   let* raw = protect (fun () -> Base64.decode_exn encoded) in
-  if String.length raw <> 64 || not (canonical_base64 raw encoded) then
+  if String.length raw <> 64 || not (exact_base64 raw encoded) then
     Error "invalid checkpoint signature"
   else
     Ok raw
@@ -278,7 +278,7 @@ let verify_quorum ?policy ~validator_set body signatures =
       |> Result.map (fun _ -> ()) |> Result.map_error C.set_error_message in
   let signers = List.map (fun item -> item.signer) signatures in
   if signers <> List.sort_uniq String.compare signers then
-    Error "checkpoint signatures are not canonical"
+    Error "checkpoint signatures are not sorted"
   else
     let* message = hash_raw body in
     let* () =

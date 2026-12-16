@@ -63,7 +63,7 @@ fn float_custom_name() {
 }
 
 #[test]
-fn float_fuel_boundary() {
+fn float_fuel_edge() {
     for count in [1, 32, 256] {
         let mut ops = vec![I::F64Const(1.)];
         for _ in 0..count {
@@ -540,6 +540,7 @@ fn runtime_program() -> Vec<u8> {
 
 #[test]
 fn float_runtime_cache() {
+    let _guard = super::tests::cache_test();
     use super::{Payload, Runtime, BASE64};
     use base64::Engine;
     use serde::Deserialize;

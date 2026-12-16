@@ -85,6 +85,11 @@ let prune ?(ttl = bucket_ttl_s) ?(max_entries = max_buckets) t ~now =
 let size t =
   Hashtbl.length t.peers
 
+let retry_at ~cfg t ~peer ~now =
+  match Hashtbl.find_opt t.peers peer with
+  | Some b when now < b.start +. cfg.window_s -> b.start +. cfg.window_s
+  | _ -> now +. cfg.window_s
+
 let get_bucket t peer now =
   prune t ~now;
   let t = t.peers in
@@ -118,21 +123,19 @@ let admit ?(cfg=default) t ~now ~peer ~bytes =
 
 let uniq xs =
   let seen = Hashtbl.create (List.length xs) in
-  List.filter
-    (fun x ->
-      if Hashtbl.mem seen x then
-        false
-      else begin
-        Hashtbl.replace seen x ();
-        true
-      end)
-    xs
+  let rec collect kept = function
+    | [] -> List.rev kept
+    | hash :: rest when Hashtbl.mem seen hash -> collect kept rest
+    | hash :: rest ->
+      Hashtbl.add seen hash ();
+      collect (hash :: kept) rest in
+  collect [] xs
 
-let plan_inv ?(cfg=default) ~has hashes =
-  hashes
-  |> uniq
-  |> List.filter (fun h -> not (has h))
-  |> take cfg.max_inv_request
+let inventory ?(cfg = default) ~has hashes =
+  let held, missing = List.partition has (uniq hashes) in
+  take cfg.max_inv_request missing, held
+
+let plan_inv ?cfg ~has hashes = fst (inventory ?cfg ~has hashes)
 
 let plan_get ?(cfg=default) ~has hashes =
   hashes

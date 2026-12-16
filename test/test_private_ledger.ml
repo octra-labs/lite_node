@@ -76,7 +76,7 @@ let payload ?(keyed = false) ?(math = false) pk sk amount seed_ch =
   let ct = Pvac_ffi.enc_value_seeded pk sk amount_i64 (seed (Char.chr (Char.code seed_ch + 1))) in
   let cipher = FB.encode_cipher ct in
   let commitment = b64 (Pvac_ffi.pedersen_commit_amount amount_i64 blind) in
-  let proof = FB.encode_zero_proof (Pvac_ffi.make_zero_proof_bound ~keyed ~math pk sk ct amount_i64 blind) in
+  let proof = FB.encode_zero_proof (Pvac_ffi.make_zero_proof_amount ~keyed ~math pk sk ct amount_i64 blind) in
   cipher, commitment, proof, b64 blind
 
 let payload_json ?range_proof_balance (cipher, amount_commitment, zero_proof, blinding) =
@@ -174,12 +174,108 @@ let test_decrypt_invalid_amount () =
     (tx ~op:T.DecryptOp ~encrypted_data:"{}" ~amount:Z.zero ())
   |> expect_error "invalid_amount" "decrypt amount must be positive"
 
+let test_decrypt_empty_c0 () =
+  let module F = Pvac_ffi in
+  let pk, sk = F.keygen_from_seed (F.default_params ()) (seed '\001') in
+  let current = F.enc_value_seeded pk sk 42L (seed '\022') in
+  let raw = F.serialize_cipher current in
+  let read pos = Int64.to_int (Bytes.get_int64_le raw pos) in
+  let skip_layer pos =
+    let rule = Char.code (Bytes.get raw pos) in
+    let points = pos + 1 + (if rule = 0 then 24 else 8) + 32 in
+    let next = points + 8 + 32 * read points in
+    next + 8 + 32 * read next
+  in
+  let layers = read 14 in
+  let c0_pos = List.fold_left (fun pos _ -> skip_layer pos) 22 (List.init layers Fun.id) in
+  ok "expected zero constant" (read c0_pos = 1
+    && Bytes.sub_string raw (c0_pos + 8) 16 = String.make 16 '\000');
+  let empty_raw = Bytes.concat Bytes.empty [
+    Bytes.sub raw 0 c0_pos;
+    Bytes.make 8 '\000';
+    Bytes.sub raw (c0_pos + 24) (Bytes.length raw - c0_pos - 24);
+  ] in
+  let empty = F.deserialize_cipher empty_raw in
+  ok "empty constant changed balance" (F.dec_value pk sk empty = 42L);
+  let amount_cipher, commitment, zero_proof, blinding =
+    payload ~math:true pk sk (Z.of_int 7) '\023' in
+  let remaining = F.ct_sub_const ~math:true pk empty 7L in
+  let range_proof = FB.encode_keyed_range_proof
+    (F.make_zero_proof_amount_range ~keyed:false ~math:true
+      pk sk remaining 35L (seed '\024')) in
+  let encrypted_data = Some (Yojson.Safe.to_string (`Assoc [
+    "cipher", `String amount_cipher;
+    "amount_commitment", `String commitment;
+    "zero_proof", `String zero_proof;
+    "blinding", `String blinding;
+    "public_range_proof", `String range_proof;
+  ])) in
+  let plan name cipher =
+    let store = ledger name in
+    let _, _ = pvac store (Z.of_int 1000) in
+    ignore (Octra_core.Ledger.update_enc_balance store "octFrom" (FB.encode_cipher cipher));
+    let operation = tx ~op:T.DecryptOp ?encrypted_data ~amount:(Z.of_int 7) ~ou:Z.one () in
+    let result = Lwt_main.run (P.apply_decrypt ~registered:false ~keyed:false
+      ~math:true ~field_policy:P.Public_debit_fields ~strict:true store operation) in
+    let next = match result with
+      | Ok plan -> plan.next_cipher
+      | Error error -> fail error.user_reason in
+    let account = Octra_core.Ledger.find store "octFrom" in
+    ok "public withdrawal balance differs" (account.balance = Z.of_int 1006);
+    ok "public withdrawal nonce differs" (account.nonce = 1);
+    ok "public withdrawal state differs" (account.encrypted_balance = Some next);
+    next
+  in
+  let next = plan "decrypt_empty_c0" empty in
+  let explicit = plan "decrypt_zero_c0" current in
+  ok "empty constant changed encoded withdrawal" (next = explicit);
+  let decoded = match FB.decode_cipher next with
+    | Ok cipher -> cipher
+    | Error reason -> fail reason in
+  ok "empty constant did not reduce balance" (F.dec_value pk sk decoded = 35L);
+  ok "prior subtraction unexpectedly reduced balance"
+    (F.dec_value pk sk (F.ct_sub_const ~math:false pk empty 7L) = 42L)
+
 let test_key_switch_bad_json () =
   P.key_switch_plan ~registered:false ~keyed:false ~strict:true
     ~field_policy:P.Unique_fields
     (ledger "key_switch_bad_json")
     (tx ~op:T.KeySwitch ~encrypted_data:"{" ())
   |> expect_error "key_switch_rejected" "encrypted_data must be JSON with new_pubkey and aes_kat"
+
+let test_field_alias_refused () =
+  let module L = Octra_core.Ledger in
+  let module M = Octra_core.Pvac_migration in
+  let state = ledger "field_alias" in
+  let pk, sk = pvac state (Z.of_int 1000) in
+  let field = FB.prefix ^ Base64.encode_exn (History_images.field_alias ()) in
+  L.update_enc_balance state "octFrom" field |> Result.get_ok;
+  let before = L.find state "octFrom" in
+  let key () = Lwt_main.run (L.get_pvac_pubkey ~registered:false state "octFrom") in
+  let prior = key () in
+  let status = M.status_of_state ~cap:true ~cipher:field ~pubkey:prior in
+  ok "field alias must be blocked" (status.route = M.Blocked);
+  let unchanged () =
+    let after = L.find state "octFrom" in
+    ok "refusal modified account" (after.balance = before.balance && after.nonce = before.nonce
+      && after.encrypted_balance = Some field && key () = prior) in
+  let cause = match FB.check_private_input ~cap:true field with
+    | Error why -> why | Ok () -> fail "field alias accepted" in
+  let encrypted_data = payload_json (payload ~math:true pk sk Z.one '\042') in
+  let withdrawal = tx ~op:T.DecryptOp ?encrypted_data ~amount:Z.one ~ou:Z.one () in
+  P.apply_decrypt ~registered:false ~keyed:false ~math:true ~field_policy:P.Unique_fields ~strict:true state withdrawal
+  |> expect_error "decrypt_cipher_failed" ("decrypt: " ^ cause);
+  unchanged ();
+  let next, _ = Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (seed '\043') in
+  let encrypted_data = key_switch_json (Bytes.to_string (Pvac_ffi.serialize_pubkey next)) in
+  let change = tx ~op:T.KeySwitch ?encrypted_data ~amount:Z.zero ~ou:Z.one () in
+  begin match Lwt_main.run (P.apply_key_switch ~registered:false ~keyed:false ~math:true ~cipher_mode:Octra_core.Rule_graph.Active
+    ~strict:true ~field_policy:P.Unique_fields state change) with
+  | P.Key_switch_rejected r ->
+    ok "field alias key change reason differs" (r.failure.tag = "key_switch_rejected" && r.failure.reason = status.reason)
+  | P.Key_switch_applied _ -> fail "key change accepted field alias"
+  end;
+  unchanged ()
 
 let test_private_version_wrong_type () =
   let payload = Yojson.Safe.to_string (`Assoc ["version", `Bool true]) in
@@ -197,14 +293,14 @@ let test_private_version_wrong_type () =
         (tx ~op:T.StealthOp ~encrypted_data:payload ())
       |> expect_error
            "version_rejected"
-           "only version 5 stealth transfers are accepted";
+           "unsupported stealth transfer format";
       P.claim_plan ~registered:false ~keyed:false ~strict:true
         ~field_policy
         (ledger ("claim_wrong_version_type_" ^ suffix))
         (tx ~op:T.ClaimOp ~encrypted_data:payload ())
       |> expect_error
            "version_rejected"
-           "only version 5 (private) claim operations are accepted")
+           "unsupported private claim format")
     [P.First_field; P.Unique_fields]
 
 let test_balance_fields () =
@@ -608,7 +704,7 @@ let test_apply_decrypt () =
   let next_ct = Pvac_ffi.ct_sub pk current_ct delta_ct in
   let next_range =
     FB.encode_keyed_range_proof
-      (Pvac_ffi.make_zero_proof_bound_range ~keyed:false pk sk next_ct 15L (seed '\014'))
+      (Pvac_ffi.make_zero_proof_amount_range ~keyed:false pk sk next_ct 15L (seed '\014'))
   in
   ignore (Octra_core.Ledger.update_enc_balance ledger "octFrom" (FB.encode_cipher current_ct));
   let encrypted_data = payload_json ~range_proof_balance:next_range delta_payload in
@@ -691,7 +787,7 @@ let test_claim_marked_output () =
     ~field_policy:P.Unique_fields
     ledger
     (tx ~op:T.ClaimOp ?encrypted_data ())
-  |> expect_error "legacy_stealth_output" "stealth output predates key-bound PVAC send verification; legacy output migration is required";
+  |> expect_error "legacy_stealth_output" "stealth output requires migration before its send proof can be checked";
   match
     Lwt_main.run
       (W.run ~registered:false ~keyed:false ~strict:true
@@ -813,7 +909,7 @@ let test_prior_cipher () =
   let fields = payload ~keyed:true ~math:true old reader Z.one '\026' in
   let delta, _, _, _ = fields in
   let rest = Pvac_ffi.ct_sub old original (get (FB.decode_cipher delta)) in
-  let range = Pvac_ffi.make_zero_proof_bound_range ~keyed:true ~math:true old reader rest 6L (seed '\028')
+  let range = Pvac_ffi.make_zero_proof_amount_range ~keyed:true ~math:true old reader rest 6L (seed '\028')
     |> FB.encode_keyed_range_proof in
   let payment = payload_json fields, payload_json ~range_proof_balance:range fields in
   get (L.add_account state addr (Z.of_int 100));
@@ -925,12 +1021,17 @@ let () =
   end else if Array.length Sys.argv = 2 && Sys.argv.(1) = "--json" then begin
     test_json_tree ();
     print_endline "status = pass test = private_json"
+  end else if Array.length Sys.argv = 2 && Sys.argv.(1) = "--empty-c0" then begin
+    test_decrypt_empty_c0 ();
+    print_endline "status = pass test = decrypt_empty_c0"
   end else begin
   test_json_tree ();
   test_encrypt_missing ();
   test_key_memory ();
   test_decrypt_invalid_amount ();
+  test_decrypt_empty_c0 ();
   test_key_switch_bad_json ();
+  test_field_alias_refused ();
   test_private_version_wrong_type ();
   test_balance_fields ();
   test_key_switch_field_policy ();

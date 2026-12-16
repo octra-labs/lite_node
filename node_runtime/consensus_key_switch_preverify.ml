@@ -53,14 +53,18 @@ let create ~registered ~keyed ~field_policy ~strict ~math ~cipher_mode ledger =
                 tx
                 artifact
             in
-            Lwt.return_ok
-              (match binding with
-               | Private_ledger.Key_switch_prepared _ ->
-                 Pool.Verification_ready artifact
-               | Private_ledger.Key_switch_source_changed ->
-                 Pool.Verification_stale
-               | Private_ledger.Key_switch_artifact_invalid failure ->
-                 Pool.Verification_rejected
+            match binding with
+            | Private_ledger.Key_switch_prepared _ ->
+              let* () =
+                if Transaction.renews_wallet tx then Octra_core.Wallet_renewal.check_wire ~priority ledger tx
+                else Lwt.return_unit
+              in
+              Lwt.return_ok (Pool.Verification_ready artifact)
+            | Private_ledger.Key_switch_source_changed ->
+              Lwt.return_ok Pool.Verification_source_changed
+            | Private_ledger.Key_switch_artifact_invalid failure ->
+              Lwt.return_ok
+                (Pool.Verification_rejected
                    (artifact, failure.Private_ledger.reason))
         end);
       bind = (fun tx artifact ->

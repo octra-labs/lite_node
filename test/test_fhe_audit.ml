@@ -229,6 +229,64 @@ let tree_values root =
       ~contents:(fun path value rows -> Lwt.return ((path, value) :: rows)) tree [])
     |> List.sort compare)
 
+let cipher_head root store =
+  let module H = Octra_core.Head_manifest in
+  let commit = run (S.get_commit_hash store) and state_root = Option.get (run (S.get_head_hash store)) in
+  let head = H.{schema_version; generation = 1; epoch_id = 42; state_root; ledger_state_root = None;
+    irmin_commit = commit; txid_hi = -1L; txlog_seg = None; txlog_off = None; epochlog_off = None;
+    commit_id = "layers"; ts = 1.; quorum_cert_hash = None; epoch_index_hash = None; epoch_index_root = None} in
+  let raw = H.to_json head in
+  write (H.path root) raw;
+  hash raw
+
+let test_ciphers binary =
+  let module C = Octra_core.Circles in
+  let module F = Octra_core.Crypto.FheBalance in
+  W.with_dir "cipher-scan" (fun root ->
+    let path = Filename.concat root "irmin_store" in
+    let store = run (S.open_store ~fresh:true path) in
+    Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
+      let pk, sk = Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (Bytes.make 32 'a') in
+      let raw = Pvac_ffi.enc_value_seeded pk sk 1L (Bytes.make 32 'b') |> Pvac_ffi.serialize_cipher in
+      let key = Pvac_ffi.serialize_pubkey pk |> Bytes.to_string |> Base64.encode_exn in
+      let key_header = Base64.encode_exn "PVAC\005\001" in
+      let bytes = History_images.field_alias () in
+      let field = F.prefix ^ Base64.encode_exn bytes in
+      let check code parts =
+        let pin = cipher_head root store and before = files path in
+        let status, output = invoke_args binary root ["--ciphers"; root; pin] in
+        expect ("cipher scan status: " ^ output) (status = Unix.WEXITED code);
+        List.iter (fun part -> expect ("cipher scan missing " ^ part ^ ": " ^ output) (contains output part)) parts;
+        expect "cipher scan changed source" (files path = before) in
+      let put value = run (S.set_account store "holder" (account value)) in
+      let stable value = run (S.save_circle_stable_entry store "sample" (C.make_stable_entry "data" value)) in
+      run (S.set_meta store "last_epoch" "42");
+      put (Some (F.prefix ^ Base64.encode_exn (Bytes.to_string raw)));
+      stable (C.Inline (Yojson.Safe.to_string (`List [`String key; `String key_header; `String (F.prefix ^ key_header); `String (F.prefix ^ Base64.encode_exn (Bytes.to_string raw))])));
+      run (S.write store ["circles"; "sample"; "assets"; "by_hash"; "public-key"; "ciphertext_b64"] key_header);
+      check 0 ["source = circle_stable empty = 0 proven = 1 historical = 0 foreign = 0 malformed = 0";
+        "asset_rows = 1 other_assets = 1"];
+      put (Some "foreign");
+      check 2 ["cipher_foreign source = account location = \"holder\""; hash "foreign"];
+      put (Some field);
+      let reason = match Octra_core.Pvac_migration.classify_cipher ~cap:true field with
+        | Malformed why when why <> "" -> why
+        | _ -> failwith "field alias accepted" in
+      check 2 ["cipher_malformed source = account location = \"holder\""; hash field; Printf.sprintf "reason = %S" reason];
+      put None;
+      stable (C.Inline field);
+      let meta = C.{path_key = "item"; asset_path = "/item"; content_type = "application/octet-stream";
+        encoding = "identity"; size_bytes = Int64.of_int (String.length bytes); blob_hash = hash bytes;
+        body_mode = Sealed_read; plaintext_hash = None; key_id = None; padding_class = None;
+        resource_key = "item"; locator_mode = Path_locator; slot_ref = None; activate_after_epoch = None;
+        expire_after_epoch = None; metadata_mode = Metadata_reveal} in
+      run (S.save_circle_asset_meta store "sample" meta);
+      run (S.save_circle_asset_ciphertext_b64 store "sample" "item" (Base64.encode_exn bytes));
+      check 0 ["cipher_malformed source = circle_stable"; hash field;
+        "cipher_asset_detail circle = sample path_key = item raw_sha256 = " ^ hash bytes];
+      stable (C.Blob_ref {blob_hash = hash "body"; value_size = 4L});
+      check 1 ["circle stable blob needs inspection"]))
+
 let test_layers binary tool =
   let module F = Octra_core.Crypto.FheBalance in
   let module H = Octra_core.Head_manifest in
@@ -241,14 +299,7 @@ let test_layers binary tool =
     let eight = Pvac_ffi.ct_add pk six (make 4) in
     let ten = Pvac_ffi.ct_add pk eight (make 5) in
     let put name cipher = run (S.set_account store name (account cipher)) in
-    let seal () =
-      let commit = run (S.get_commit_hash store) and state_root = Option.get (run (S.get_head_hash store)) in
-      let head = H.{schema_version; generation = 1; epoch_id = 42; state_root; ledger_state_root = None;
-        irmin_commit = commit; txid_hi = -1L; txlog_seg = None; txlog_off = None; epochlog_off = None;
-        commit_id = "layers"; ts = 1.; quorum_cert_hash = None; epoch_index_hash = None; epoch_index_root = None} in
-      let raw = H.to_json head in
-      write (H.path root) raw;
-      hash raw in
+    let seal () = cipher_head root store in
     let call pin = invoke_args binary root ["--layers"; root; pin] in
     Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
       run (S.set_meta store "last_epoch" "42");
@@ -455,7 +506,7 @@ let test_head_change binary =
       expect "HEAD refusal came from another failure" (contains text "source HEAD changed" || contains text "HEAD digest differs");
       expect "changed HEAD was overwritten" (read (Octra_core.Head_manifest.path source) = head ^ "\n")))
 
-let () =
+let run_all () =
   test_wait ();
   let binary = W.absolute Sys.argv.(1) in
   test_scan binary false;
@@ -463,8 +514,14 @@ let () =
   test_absent binary;
   test_readable binary;
   test_root binary;
+  test_ciphers binary;
   test_layers binary (W.absolute Sys.argv.(2));
   test_package binary;
   test_export_refusal binary;
   test_head_change binary;
   print_endline "status = pass test = fhe_audit"
+
+let () =
+  match Array.to_list Sys.argv with
+  | [_; binary; "--ciphers"] -> test_ciphers (W.absolute binary)
+  | _ -> run_all ()

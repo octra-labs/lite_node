@@ -44,18 +44,18 @@ let test_check_accepts_schedule_debt () =
     expect "schedule debt timestamp" (value = 1_700_000_010_000L)
   | Error _ -> failwith "schedule debt timestamp rejected"
 
-let test_next_delay_before_boundary () =
-  expect "next delay before boundary"
+let test_next_delay_before_edge () =
+  expect "next delay before edge"
     (T.next_delay_ms ~now:1_700_000_005.0 ~previous:1_700_000_000.0
      = 5_000L)
 
-let test_next_delay_at_boundary () =
-  expect "next delay at boundary"
+let test_next_delay_at_edge () =
+  expect "next delay at edge"
     (T.next_delay_ms ~now:1_700_000_010.0 ~previous:1_700_000_000.0
      = 0L)
 
-let test_next_delay_after_boundary () =
-  expect "next delay after boundary"
+let test_next_delay_after_edge () =
+  expect "next delay after edge"
     (T.next_delay_ms ~now:1_700_000_100.0 ~previous:1_700_000_000.0
      = 0L)
 
@@ -174,7 +174,7 @@ let test_uniform_clock_drift () =
   | Ok _ -> ()
   | Error _ -> failwith "uniform early reproposal rejected reduced drift"
 
-let test_policy_activation_boundary () =
+let test_policy_activation_edge () =
   let activation =
     match Policy.activation_for_chain "octra-devnet-9871-cluster" with
     | Some value -> value
@@ -217,7 +217,7 @@ let test_finite_recovery () =
         ~now:(parent +. 5.0) ~previous ~entry))) [T.Historical; T.Uniform];
   expect "finite future parent retains a finite delay"
     (T.next_delay_ms ~now ~previous:parent = 86_410_000L);
-  expect "recovery admission still precedes cadence"
+  expect "recovery acceptance still precedes cadence"
     (T.next_delay_ms ~now:(parent +. 5.0) ~previous:parent = 5_000L);
   expect "cadence resumes at parent plus interval"
     (T.next_delay_ms ~now:entry ~previous:parent = 0L);
@@ -246,9 +246,9 @@ let () =
   test_check_accepts ();
   test_protocol_interval ();
   test_check_accepts_schedule_debt ();
-  test_next_delay_before_boundary ();
-  test_next_delay_at_boundary ();
-  test_next_delay_after_boundary ();
+  test_next_delay_before_edge ();
+  test_next_delay_at_edge ();
+  test_next_delay_after_edge ();
   test_check_rejects_drift ();
   test_short_interval ();
   test_check_rejects_future_time ();
@@ -263,4 +263,4 @@ let () =
   test_uniform_future_time ();
   test_uniform_observed_time ();
   test_uniform_clock_drift ();
-  test_policy_activation_boundary ()
+  test_policy_activation_edge ()

@@ -34,6 +34,7 @@ type node_queue = {
 type deps = {
   catchup_active : unit -> bool;
   set_catchup_active : bool -> unit;
+  set_target : int64 option -> unit;
   queue_target : target_epoch:int64 -> reason:string -> string;
   committed_head_epoch : unit -> int;
   start_height : int64 -> unit Lwt.t;

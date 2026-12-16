@@ -7,10 +7,6 @@ publish = false
 [workspace]
 resolver = "2"
 
-[[test]]
-name = "output_pipe"
-harness = false
-
 [dependencies]
 hex = "=0.4.3"
 sha2 = "=0.10.9"

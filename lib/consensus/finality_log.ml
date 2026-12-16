@@ -238,7 +238,7 @@ let check_write base entry =
       | Some historical when same_commitment historical entry -> ()
       | Some _
       | None ->
-        failwith "finality log height regression"
+        failwith "finality log height decreased"
     end
   | Some prior when entry.height = prior.height ->
     if not

@@ -21,7 +21,7 @@ type fatal =
   | Override_preverify_failed of string
   | Missing_finalized_header
   | Receipt_root_mismatch of { proposal_id : string }
-  | Missing_canonical_bundle of { proposal_id : string }
+  | Missing_committed_bundle of { proposal_id : string }
   | Outcome_invalid of string
 
 type deps = {

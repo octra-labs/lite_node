@@ -29,7 +29,7 @@ val read_pre_state :
 
 val validator_pubkeys :
   driver:Octra_consensus.C_driver.t option ->
-  fallback:(unit -> (string * string) list) ->
+  default:(unit -> (string * string) list) ->
   (string * string) list
 
 val current_validator_pubkeys :

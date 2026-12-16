@@ -61,7 +61,7 @@ let recovery_override_error ~consensus_mode ~recovery_required
   if consensus_mode && skip_recovery then
     Some "consensus mode rejects OCTRA_SKIP_RECOVERY"
   else if consensus_mode && skip_indexes then
-    Some "consensus mode rejects OCTRA_SKIP_RECONCILE"
+    Some "consensus mode rejects OCTRA_SKIP_INDEX_MATCH"
   else if recovery_required && (skip_recovery || skip_indexes) then
     Some "recovery marker rejects startup overrides"
   else None
@@ -137,30 +137,61 @@ let check_historical_supply deps ledger =
             deps.exit_fatal ()
         end
 
+let measured_schedule deps state =
+  let module E = Emission_schedule in
+  let ( let* ) = Result.bind in
+  let* schedule = E.of_env deps.env in
+  let stored key = Option.is_some (get_meta deps key) in
+  if Option.is_some (E.activation_epoch schedule)
+    || List.exists stored [E.standard_key; E.activation_key; E.initial_key] then
+    Error "unexpected emission schedule with timed rewards"
+  else if Z.equal state.Octra_core.Reward_cycle.retired Z.zero && stored E.retired_key then
+    Error "unexpected empty retired amount"
+  else Ok ()
+
+let timed_supply deps ~chain rules epoch ledger =
+  let module C = Octra_core in
+  let ( let* ) = Result.bind in
+  let* raw = Option.to_result ~none:"opening reward profile missing" (C.Rule_graph.opening_profile rules) in
+  let* terms = C.Reward_profile.decode_at (Some rules) ~chain_id:chain ~epoch raw in
+  let* state = run_s (C.Reward_restart.money ~rules ~read:(Store_irmin.get_meta deps.store) ~epoch terms.policy) in
+  let* () = match C.Reward_cycle.total state with
+    | Some _ -> measured_schedule deps state
+    | None -> Ok () in
+  if Supply_read.public_within_ceiling state (Ledger.get_total_supply ledger) then Ok ()
+  else Error "public balances exceed observed ceiling"
+
 let check_supply deps ~chain ledger =
   let module C = Octra_core in
+  let refuse reason =
+    Octra_log.fatal "init" "event = supply_guard reason = %s" reason;
+    deps.exit_fatal () in
   match deps.chaindata.rules with
-  | Some rules when Option.is_some (C.Opening_funds.assigned (Some rules)) ->
-    let head = match Head_manifest.load_result deps.data_dir with
-      | Present head -> Some head.epoch_id | Missing | Corrupt _ -> None in
-    let result =
-      let open Lwt_result.Syntax in
-      let* period = Lwt.return (Supply_read.period rules ~chain_id:chain (fun () -> head)) in
-      match period with
-      | Historical | Stored -> Lwt.return_error "observed supply requires active reward rules"
-      | Timed epoch ->
-        let* raw = Lwt.return (Option.to_result ~none:"opening reward profile missing" (C.Rule_graph.opening_profile rules)) in
-        let* terms = Lwt.return (C.Reward_profile.decode_at (Some rules) ~chain_id:chain ~epoch raw) in
-        let* state = C.Reward_restart.money ~rules ~read:(Store_irmin.get_meta deps.store) ~epoch terms.policy in
-        let public = Ledger.get_total_supply ledger in
-        if Supply_read.public_within_ceiling state public then Lwt.return_ok ()
-        else Lwt.return_error "public balances exceed observed ceiling" in
-    (match run_s result with
-     | Ok () -> ()
-     | Error reason ->
-       Octra_log.fatal "init" "event = supply_guard reason = %s" reason;
-       deps.exit_fatal ())
-  | _ -> check_historical_supply deps ledger
+  | None -> check_historical_supply deps ledger
+  | Some rules ->
+    let observed = Option.is_some (C.Opening_funds.assigned (Some rules)) in
+    let fresh () =
+      not observed && Ledger.length ledger = 0
+      && List.for_all (fun key -> Option.is_none (get_meta deps key))
+        ["current_epoch"; "last_epoch"; C.Reward_payout.money_key; C.Reward_epoch.epoch_key;
+         "total_supply"; "emission_remaining"; C.Opening_funds.origin; Emission_schedule.retired_key;
+         Emission_schedule.standard_key; Emission_schedule.activation_key; Emission_schedule.initial_key] in
+    let period =
+      if not (C.Rule_graph.has_table rules) then Supply_read.period rules ~chain_id:chain (fun () -> None)
+      else match Head_manifest.load_result deps.data_dir with
+        | Missing when C.Rule_graph.chain_id rules = chain && fresh () -> Ok Supply_read.Historical
+        | Missing -> Error "supply head missing"
+        | Corrupt why -> Error why
+        | Present head -> Supply_read.period rules ~chain_id:chain (fun () -> Some head.epoch_id) in
+    match period with
+    | Error reason -> refuse reason
+    | Ok (Historical | Stored) ->
+      if observed then refuse "observed supply requires active reward rules"
+      else check_historical_supply deps ledger
+    | Ok (Timed height) ->
+      match timed_supply deps ~chain rules height ledger with
+      | Ok () -> ()
+      | Error reason -> refuse reason
 
 let chain_last_epoch deps () =
   match Store_chaindata.last_epoch_id deps.chaindata with
@@ -270,7 +301,7 @@ let run_index_match deps =
   Startup_recovery_shell.run_index_match {
     irmin_last_epoch = (fun () -> meta_int ~default:(-1) (get_meta deps "last_epoch"));
     chain_last_epoch = chain_last_epoch_or deps ~default:(-1);
-    skip_index_match = (fun () -> deps.env "OCTRA_SKIP_RECONCILE" = Some "1");
+    skip_index_match = (fun () -> deps.env "OCTRA_SKIP_INDEX_MATCH" = Some "1");
     exit_fatal = deps.exit_fatal;
   }
 
@@ -332,7 +363,7 @@ let run_store deps =
 let run_node ?restart deps =
   let chain = (Startup_process_shell.network_config ~env:deps.env).chain_id in
   let skip_recovery = deps.env "OCTRA_SKIP_RECOVERY" = Some "1" in
-  let skip_indexes = deps.env "OCTRA_SKIP_RECONCILE" = Some "1" in
+  let skip_indexes = deps.env "OCTRA_SKIP_INDEX_MATCH" = Some "1" in
   let recovery_required =
     if not (skip_recovery || skip_indexes) then false
     else

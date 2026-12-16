@@ -58,7 +58,7 @@ let check_decode_quota () =
     let accepted = load st opcode ~dst:10 ~input ~off:0 ~count:1 ~scale:Z.one in
     let allocated = Gc.allocated_bytes () -. before in
     require (not accepted) "decode quota ignored";
-    require (allocated < 100_000.) "decode allocated before admission";
+    require (allocated < 100_000.) "decode allocated before check";
     require (Hashtbl.length st.memory.data = 0) "refused decode wrote memory")
     [integer; q16; fp]
 
@@ -156,7 +156,7 @@ let check_spawn_quota () =
     let accepted = exec_one st opcode in
     let allocated = Gc.allocated_bytes () -. before in
     require (not accepted && not !called) "spawn decode quota ignored";
-    require (allocated < 100_000.) "spawn decoded before admission";
+    require (allocated < 100_000.) "spawn decoded before check";
     require (Hashtbl.length st.storage = 0) "spawn refusal changed nonce")
     [SPAWN (1, 0); SPAWN2 (1, 0, 2, 0)]
 

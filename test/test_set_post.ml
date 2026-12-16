@@ -129,7 +129,7 @@ let check_enrollment () =
   let eligible snapshot = Control.eligible ~marks:false ~mode:Rule.Active ~head:100L
     ~bonded_epoch:1L ~snapshot (transaction 100L) in
   expect "same bond cycle is eligible" (eligible (Ok snapshot) = Post.Eligible);
-  expect "absent candidate retires duty"
+  expect "absent entry retires duty"
     (eligible (Ok { snapshot with entry = None }) = Post.Expired);
   let entry = Option.get snapshot.entry in
   expect "new bond cycle retires duty"

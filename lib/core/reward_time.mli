@@ -9,7 +9,7 @@ type authority
 type clock_vote = { through : int; signature : signature }
 type marks
 type slot = private { clock : string; index : Z.t }
-type boundary = private { clock_id : string; period_id : int64; skipped : int }
+type funding_point = private { clock_id : string; period_id : int64; skipped : int }
 type work = Earned | Missing | Disqualified
 type participation = private { address : string; weight : Z.t; count : int; signed : marks; until : int }
 type part = private { first : int; stop : int; stake : Z.t; members : participation list }
@@ -50,8 +50,8 @@ val fold_marks : (int -> 'a -> 'a) -> participation -> 'a -> 'a
 val slot_at : schedule -> Z.t -> (slot, string) result
 val opening_ms : schedule -> Z.t -> Z.t
 val first_edge : schedule -> int64 -> Z.t
-val funding_edge : schedule -> at_ms:Z.t -> (boundary, string) result
-val funded_time : schedule -> boundary -> opening:string ->
+val funding_edge : schedule -> at_ms:Z.t -> (funding_point, string) result
+val funded_time : schedule -> funding_point -> opening:string ->
   validators:Octra_consensus.C_types.validator_set -> (t, string) result
 val fee_slot : schedule -> epoch_ts:float -> (slot, string) result
 val work_at : progress -> slot -> ((string * Z.t * work) list, string) result

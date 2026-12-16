@@ -10,6 +10,7 @@ type runtime = {
 }
 
 val circle_state :
+  ?hosts:Octra_core.Circle_host_names.t ->
   string ->
   Octra_circle_runtime.Circle_exec.hfhe_binding ->
   Octra_core.Preverify_receipt.circle_state

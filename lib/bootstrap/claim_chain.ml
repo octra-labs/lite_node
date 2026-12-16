@@ -185,8 +185,9 @@ let total value store archive ~address ~first_epoch ~last_epoch ~max_txs ~max_re
         Ok (Sum.Claim receipt)
       | Tx.KeySwitch | Tx.RecryptOp | Tx.PrivateOp ->
         Error ("history account effect unresolved: " ^ Tx.op_type_to_string tx.op_type)
-      | Tx.Standard | Tx.Op01Burn
-      | Tx.LegacyDeploy | Tx.ProgramDeploy | Tx.LegacyCall | Tx.ProgramExec
+      | Tx.Standard | Tx.Op01Burn | Tx.Burn
+      | Tx.ProgramOwner | Tx.CircleOwner
+      | Tx.LegacyDeploy | Tx.ProgramDeploy | Tx.ProgramUpgrade | Tx.LegacyCall | Tx.ProgramExec
       | Tx.MultiExec | Tx.LegacyUpgrade | Tx.CircleDeploy | Tx.CircleProgramUpdate
       | Tx.CircleAssetPut | Tx.CircleAssetPutEncrypted | Tx.CircleSealedSlotPut
       | Tx.CircleSlotPolicyPut | Tx.CircleStateDescriptorPut | Tx.CircleBalanceCellPut
@@ -223,10 +224,10 @@ let total value store archive ~address ~first_epoch ~last_epoch ~max_txs ~max_re
 
 let check (value : t) ~activation_epoch totals =
   let* first = match totals with
-    | [] -> Error "history admission has no accounts"
+    | [] -> Error "history claim has no accounts"
     | first :: _ -> Ok first in
   let* header = match Epochs.find_opt first.last_epoch value.headers with
-    | None -> Error "history admission epoch is not authenticated"
+    | None -> Error "history claim epoch is not authenticated"
     | Some header -> Ok header in
   let state_root = State_sync_checkpoint.raw_to_hex header.T.proposed_state_root in
   let rec entries acc = function
@@ -234,10 +235,10 @@ let check (value : t) ~activation_epoch totals =
     | item :: rest ->
       let* () = require
         (item.chain_id = value.chain_id && item.config_hash = value.config_hash)
-        "history admission network differs" in
+        "history claim network differs" in
       let* () = require
         (item.last_epoch = first.last_epoch && item.state_root = state_root)
-        "history admission checkpoint differs" in
+        "history claim checkpoint differs" in
       let audit = Replay.{
         audit_class = Hidden_witness;
         can_public_migrate = false;
@@ -251,5 +252,5 @@ let check (value : t) ~activation_epoch totals =
         source_cipher_hash = item.source_cipher_hash; total = item.records; decision = audit} in
       entries (entry :: acc) rest in
   let* entries = entries [] totals in
-  Records.create ~classifier:Records.Receipt_v1 ~chain_id:value.chain_id
+  Records.create ~classifier:Records.Receipt_class ~chain_id:value.chain_id
     ~snapshot_epoch:first.last_epoch ~state_root ~activation_epoch entries

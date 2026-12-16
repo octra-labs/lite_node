@@ -22,7 +22,7 @@ type fatal =
   | Override_preverify_failed of string
   | Missing_finalized_header
   | Receipt_root_mismatch of { proposal_id : string }
-  | Missing_canonical_bundle of { proposal_id : string }
+  | Missing_committed_bundle of { proposal_id : string }
   | Outcome_invalid of string
 
 type deps = {
@@ -81,7 +81,7 @@ let fatal_lines ~epoch_id = function
         epoch_id
         (proposal_id_short proposal_id);
     ]
-  | Missing_canonical_bundle { proposal_id } ->
+  | Missing_committed_bundle { proposal_id } ->
     [
       Printf.sprintf
         "bft_finalized epoch = %d pid = %s canonical_bundle = missing action = refuse_apply"
@@ -159,7 +159,7 @@ let choose_consensus (deps : deps) request =
       if deps.header_has_empty_bundle header then
         selected deps.rules ~epoch:request.epoch_id [] [] ~effects:[Store_empty_bundle header]
       else
-        Error (Missing_canonical_bundle { proposal_id })
+        Error (Missing_committed_bundle { proposal_id })
 
 let choose (deps : deps) request =
   match request.override_ordered_txs with

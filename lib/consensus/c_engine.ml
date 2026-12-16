@@ -48,7 +48,7 @@ let err_node addr fmt =
 
 let tx_list_hash_for_header tx_hashes =
   Octra_net.Hash_domain.hash
-    "octra:tx_list:v1"
+    "octra:tx_list"
     (String.concat "" (List.map hash32_to_hex tx_hashes))
 
 type vote_set = {
@@ -1529,7 +1529,7 @@ let do_propose ?parent_commit t (header : epoch_header)
   else if not (am_i_leader t) then ()
   else if header.epoch_id <> t.state.height then begin
     err_node t.my_addr
-      "event = drop_do_propose reason = stale_header header_epoch = %Ld state_height = %Ld"
+      "event = drop_do_propose reason = old_header header_epoch = %Ld state_height = %Ld"
       header.epoch_id t.state.height
   end
   else if header.chain_id <> t.chain_id then begin

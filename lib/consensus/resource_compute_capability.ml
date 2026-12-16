@@ -66,17 +66,17 @@ let accelerator_of_code = function
 let hash32 value =
   String.length value = 32
 
-let bounded_non_empty limit value =
+let limited_non_empty limit value =
   let length = String.length value in
   length > 0 && length <= limit
 
 let is_well_formed capability =
-  bounded_non_empty max_chain_id_bytes capability.chain_id
+  limited_non_empty max_chain_id_bytes capability.chain_id
   && capability.observed_epoch >= 0L
   && capability.valid_until >= capability.observed_epoch
   && hash32 capability.validator_set_root
-  && bounded_non_empty max_node_id_bytes capability.node_id
-  && bounded_non_empty max_node_id_bytes capability.circle_id
+  && limited_non_empty max_node_id_bytes capability.node_id
+  && limited_non_empty max_node_id_bytes capability.circle_id
   && capability.model_epoch >= 0L
   && hash32 capability.model_state_root
   && hash32 capability.graph_root

@@ -51,6 +51,7 @@ type entry = {
   added_at : float;
   hash : string;
   bytes : int;
+  wire_size : int Lazy.t;
   usage : Staging_bytes.usage;
   turn : int;
   duty : bool;
@@ -65,6 +66,106 @@ let staging : (string, entry) Hashtbl.t = Hashtbl.create 200
 let arrivals = ref 0
 let generation = ref 0
 let hash_index : (string, entry) Hashtbl.t = Hashtbl.create 200
+
+module Notices : sig
+  type state
+  type message = Offer of string * int | Ahead of string | Sent of string * float | Wait of string * float | Wanted of string
+    | Stop of string | Forget of string | Clear
+  val empty : state
+  val step : state -> message -> state
+  val select : state -> now:float -> limit:int -> string list
+  val fits : state -> count:int -> bytes:int -> bool
+  val offer : string -> unit
+  val submit : confirmed:(string -> int) -> string -> unit
+  val stop : string -> unit
+  val forget : string -> unit
+  val withheld : until:float -> string -> unit
+  val wanted : string -> unit
+  val record : now:float -> string -> unit
+  val room : count:int -> bytes:int -> bool
+  val due : now:float -> limit:int -> string list
+  val current : now:float -> drift:float -> duty:(Transaction.t -> bool) -> confirmed:(string -> int) -> string -> bool
+  val clear : unit -> unit
+end = struct
+  module Hashes = Map.Make (String)
+  module First = Map.Make (Int)
+  module Times = Set.Make (struct type t = float * string let compare = compare end)
+  type phase = Fresh of int | Later of float * int | Quiet
+  type state = {rows : (phase * int) Hashes.t; first : string First.t; times : Times.t;
+    sequence : int; count : int; bytes : int}
+  type message = Offer of string * int | Ahead of string | Sent of string * float | Wait of string * float | Wanted of string
+    | Stop of string | Forget of string | Clear
+  let empty = {rows = Hashes.empty; first = First.empty; times = Times.empty; sequence = 0; count = 0; bytes = 0}
+  let unlink s h = function
+    | Fresh i -> {s with first = First.remove i s.first}
+    | Later (at, _) -> {s with times = Times.remove (at, h) s.times}
+    | Quiet -> s
+  let charged bytes = if bytes > 0 then 1 else 0
+  let rec step s = function
+    | Clear -> empty
+    | (Offer (h, _) | Ahead h) as msg ->
+      let bytes = match msg with Offer (_, n) -> n | _ -> 0 in
+      (match Hashes.find_opt h s.rows with
+      | Some (Quiet, _) -> s
+      | Some (p, old) when old <> bytes ->
+        {s with rows = Hashes.add h (p, bytes) s.rows;
+          count = s.count + charged bytes - charged old; bytes = s.bytes + bytes - old}
+      | Some _ -> s
+      | None -> {s with rows = Hashes.add h (Fresh s.sequence, bytes) s.rows;
+        first = First.add s.sequence h s.first; sequence = s.sequence + 1;
+        count = s.count + charged bytes; bytes = s.bytes + bytes})
+    | (Stop h | Forget h) as msg ->
+      let s = match Hashes.find_opt h s.rows with
+        | Some ((Fresh _ | Later _) as p, bytes) ->
+          let s = unlink s h p in {s with count = s.count - charged bytes; bytes = s.bytes - bytes}
+        | _ -> s in
+      {s with rows = (match msg with Stop _ -> Hashes.add h (Quiet, 0) s.rows | _ -> Hashes.remove h s.rows)}
+    | Wanted h ->
+      (match Hashes.find_opt h s.rows with
+      | Some (Later (at, n), bytes) when n > 0 -> {s with rows = Hashes.add h (Later (at, 0), bytes) s.rows}
+      | _ -> s)
+    | (Sent (h, now) | Wait (h, now)) as msg ->
+      match Hashes.find_opt h s.rows with
+      | None | Some (Quiet, _) -> s
+      | Some (Later (at, _), _) when (match msg with Sent _ -> at > now | _ -> false) -> s
+      | Some (Later (_, n), _) when n >= 4 && (match msg with Sent _ -> true | _ -> false) -> step s (Stop h)
+      | Some (p, bytes) ->
+        let s = unlink s h p in
+        let n = match p with Later (_, n) -> n | _ -> 0 in
+        let time, n = match msg with
+          | Wait _ -> now, 0
+          | _ -> now +. float_of_int (1 lsl (2 * min 3 n)), n + 1 in
+        {s with times = Times.add (time, h) s.times; rows = Hashes.add h (Later (time, n), bytes) s.rows}
+
+  let owner = ref empty
+  let send msg = owner := step !owner msg
+  let offer h = Option.iter (fun (e : entry) -> send (Offer (h, e.bytes))) (Hashtbl.find_opt hash_index h)
+  let submit ~confirmed h = Option.iter (fun (e : entry) ->
+    send (if e.tx.nonce > 0 && e.tx.nonce - 1 = confirmed e.tx.from then Offer (h, e.bytes) else Ahead h))
+    (Hashtbl.find_opt hash_index h)
+  let stop h = if Hashtbl.mem hash_index h then send (Stop h)
+  let forget h = send (Forget h)
+  let withheld ~until h = send (Wait (h, until))
+  let wanted h = send (Wanted h)
+  let record ~now h = send (Sent (h, now))
+  let fits s ~count ~bytes = s.count < count && s.bytes < bytes
+  let room ~count ~bytes = fits !owner ~count ~bytes
+  let select s ~now ~limit =
+    let repeats = Times.to_seq s.times |> Seq.take_while (fun (t, _) -> t <= now)
+      |> Seq.take limit |> Seq.map snd |> List.of_seq in
+    let fresh = First.to_seq s.first |> Seq.take (limit - List.length repeats) |> Seq.map snd |> List.of_seq in
+    repeats @ fresh
+  let due ~now ~limit = select !owner ~now ~limit
+
+  let current ~now ~drift ~duty ~confirmed h = match Hashtbl.find_opt hash_index h with
+    | None -> false
+    | Some e ->
+      e.tx.nonce > confirmed e.tx.from &&
+      (Float.abs (now -. e.tx.timestamp) <= drift ||
+       e.tx.op_type = Transaction.ValidatorReady && Option.fold ~none:false ~some:duty (ordinary e.tx))
+
+  let clear () = send Clear
+end
 
 module Preview : sig
   type state
@@ -347,6 +448,21 @@ let rec first limit seq acc =
 let index_key entry =
   entry.tx.Transaction.from, entry.tx.Transaction.nonce, entry.hash
 
+let relay_page ~after ~now ~drift ~duty ~limit =
+  let sequence = match after with
+    | None -> Index.to_seq !view_index
+    | Some key -> Index.to_seq_from key !view_index |> Seq.drop_while (fun (k, _) -> k = key) in
+  let rec read left cursor hashes sequence =
+    if left = 0 then cursor, List.rev hashes else
+    match sequence () with
+    | Seq.Nil -> None, List.rev hashes
+    | Seq.Cons ((key, e), rest) ->
+      let fresh = Float.abs (now -. e.tx.timestamp) <= drift ||
+        e.tx.op_type = Transaction.ValidatorReady && Option.fold ~none:false ~some:duty (ordinary e.tx) in
+      let hashes = if fresh then e.hash :: hashes else hashes in
+      read (left - 1) (Some key) hashes rest in
+  read (max 0 limit) after [] sequence
+
 let final_regular index sender =
   match Index.find_last_opt (fun (address, _, _) -> String.compare address sender <= 0) index with
   | Some (_, e) when e.tx.from = sender && e.usage.regular > 0 -> Some e
@@ -468,6 +584,7 @@ let recent limit =
   |> List.map (fun entry -> entry.hash, entry.tx)
 
 let clear () =
+  Notices.clear ();
   List.iter Hashtbl.clear [staging; hash_index];
   view_index := Index.empty;
   price_index := Index.empty;
@@ -488,6 +605,7 @@ let find_by_hash h =
   Option.bind (Hashtbl.find_opt hash_index h) (fun e -> ordinary e.tx)
 
 let find_member h = Option.map (fun e -> member e.tx) (Hashtbl.find_opt hash_index h)
+let relay_body h = Option.map (fun e -> e.tx.op_type, Lazy.force e.wire_size) (Hashtbl.find_opt hash_index h)
 
 let insert ?previous ?(turn = 0) ?(duty = false) ~hash ~bytes ~usage tx ou =
   let key = tx.Transaction.from ^ string_of_int tx.nonce in
@@ -497,7 +615,8 @@ let insert ?previous ?(turn = 0) ?(duty = false) ~hash ~bytes ~usage tx ou =
   let added_at, preview = match previous with
     | Some entry -> entry.added_at, entry.preview
     | None -> Unix.gettimeofday (), None in
-  let entry = {tx; ou; key; added_at; hash; bytes; usage; turn; duty; preview} in
+  let wire_size = lazy (String.length (Transaction.request_bytes (member tx))) in
+  let entry = {tx; ou; key; added_at; hash; bytes; wire_size; usage; turn; duty; preview} in
   arrivals := max !arrivals turn;
   incr generation;
   (match tx.ou with Fixed _ -> () | Reserved _ ->
@@ -515,7 +634,7 @@ let insert ?previous ?(turn = 0) ?(duty = false) ~hash ~bytes ~usage tx ou =
   Hashtbl.replace virtual_nonces tx.from
     (max (Hashtbl.find virtual_nonces tx.from) tx.nonce)
 
-let evict entry =
+let evict ?(keep_notice = false) entry =
   incr generation;
   let removed = entry.usage in
   let total = Staging_bytes.remove !byte_usage removed in
@@ -523,6 +642,7 @@ let evict entry =
   (match entry.tx.ou with Fixed _ -> () | Reserved _ ->
     price_index := Index.remove (index_key entry) !price_index);
   Hashtbl.remove staging entry.key;
+  if not keep_notice then Notices.forget entry.hash;
   Hashtbl.remove hash_index entry.hash;
   set_sender_index entry.tx.from (Index.remove (index_key entry) !view_index);
   evict_index := Evict_index.remove entry !evict_index;
@@ -582,6 +702,12 @@ let rbf_bump_ok fee new_ou old =
   Z.geq
     (Z.mul (Z.mul fee old.ou) (Z.of_int 100))
     (Z.mul (Z.mul (bid old.tx) new_ou) (Z.of_int 110))
+
+let nonce_check ~ou_limit ~base (tx : _ Transaction.body) ou =
+  if tx.nonce <= base then Error "nonce too low (already used)"
+  else if tx.nonce > base + 1000 then Error "nonce too far ahead"
+  else if Z.gt ou ou_limit then Error "transaction too large for staging capacity"
+  else Ok ()
 
 let pending_balance_check ~balance ~confirmed tx =
   let existing = Hashtbl.find_opt staging (tx.Transaction.from ^ string_of_int tx.nonce) in
@@ -756,11 +882,9 @@ let add_planned ?head ?available ?(priced = false) ?seated ?market ?(ou_limit = 
   | Ok () ->
   if Z.sign ou_limit <= 0 || tx_limit <= 0 then
     Error "staging limits must be positive"
-  else if tx.nonce <= base_nonce then Error "nonce too low (already used)"
-  else if tx.nonce > base_nonce + 1000 then Error "nonce too far ahead"
-  else if Z.gt ou ou_limit then
-    Error "transaction too large for staging capacity"
-  else
+  else match nonce_check ~ou_limit ~base:base_nonce tx ou with
+  | Error reason -> Error reason
+  | Ok () ->
     match existing with
     | Some existing ->
       let renew = existing.hash = hash && match existing.tx.ou, tx.ou with
@@ -779,7 +903,7 @@ let add_planned ?head ?available ?(priced = false) ?seated ?market ?(ou_limit = 
           let* () = check_bytes existing.usage in
           let* () = accept () in
           begin
-          evict existing;
+          evict ~keep_notice:renew existing;
           let dropped =
             if renew then [] else [record_drop
               existing.hash
@@ -871,6 +995,29 @@ let add_smart ?head ?priced ?seated ?market ?ou_limit ?tx_limit ?byte_limits ?(a
   Result.bind (Staging_bytes.measure tx) (fun bytes ->
     stage ?head ?priced ?seated ?market ?ou_limit ?tx_limit ?byte_limits ~hash:(Transaction.hash tx) ~bytes ~ou:(Transaction.ou_cost tx)
       ~accept ~lookup (fixed tx))
+
+let staged_funds ~lookup sender =
+  if not (sender_has_pending sender) then Ok (Option.fold ~none:Z.zero ~some:fst (lookup sender))
+  else match Hashtbl.find_opt virtual_balances sender with
+    | Some funds when Hashtbl.mem virtual_nonces sender -> Ok funds
+    | _ -> Error "staging sender state is inconsistent"
+
+let replacement_check ~funds ~ou (tx : Transaction.t) existing =
+  let delta = Z.sub (public_balance_cost tx) (retained existing.tx) in
+  if not (rbf_bump_ok tx.ou ou existing) then Error "duplicate nonce (fee rate bump < 10%)"
+  else if Z.sign delta > 0 && Z.lt funds delta then Error "insufficient balance for replacement"
+  else Ok ()
+
+let preflight ~lookup (tx : Transaction.t) =
+  let ( let* ) = Result.bind in
+  let ou = Transaction.ou_cost tx in
+  let* () = nonce_check ~ou_limit:max_ou ~base:(Option.fold ~none:0 ~some:snd (lookup tx.from)) tx ou in
+  if List.exists (fun entry -> duty entry.tx) (sender_entries tx.from) then Ok () else
+  let* funds = staged_funds ~lookup tx.from in
+  match Hashtbl.find_opt staging (tx.from ^ string_of_int tx.nonce) with
+  | Some existing -> replacement_check ~funds ~ou tx existing
+  | None when Z.lt funds (public_balance_cost tx) -> Error "insufficient balance (including pending)"
+  | None -> Ok ()
 
 let stage_program ?accounts ?ou_limit ?tx_limit ?byte_limits ?window ?(inspect = fun ~held:_ _ -> Lwt.return_ok ()) ?(accept = fun () -> Ok ())
     ~store ~rules ~block ~head wire =

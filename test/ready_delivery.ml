@@ -6,11 +6,11 @@ module W = Octra_node_runtime.Ready_sender
 module P = Octra_core.Tx_staging
 module Tx = Octra_core.Transaction
 
-let check ~directory ~runtime ~ledger tx =
+let check ~directory ~chain_id ~runtime ~ledger tx =
   let run = Lwt_main.run in
   let need reason value = if not value then failwith reason in
   let rec pump n = if n = 0 then Lwt.return_unit else Lwt.bind (Lwt.pause ()) (fun () -> pump (n - 1)) in
-  let save, restore = W.outbox ~directory ~chain_id:"reward-retry" ~address:tx.Tx.from in
+  let save, restore = W.outbox ~directory ~chain_id ~address:tx.Tx.from in
   let attempts = ref 0 and loads = ref 0 and writes = ref 0 and checks = ref 0 in
   let timers = ref [] and refusals = ref [] in
   let wait seconds =

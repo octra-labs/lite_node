@@ -27,9 +27,9 @@ enum class NativeResetChosenMaterialKind : uint8_t {
 struct NativeResetChosenPolicy {
     bool reusable = true;
     bool hidden_output = true;
-    bool statement_bound = false;
-    bool transcript_bound = false;
-    bool material_bound = false;
+    bool statement_linked = false;
+    bool transcript_linked = false;
+    bool material_linked = false;
     bool no_basis_oracle = false;
     bool native_backend = false;
     size_t max_queries = 0;
@@ -73,8 +73,8 @@ struct NativeResetChosenTranscript {
     std::array<uint8_t, 32> statement_digest = {};
     std::array<uint8_t, 32> output_digest = {};
     std::array<uint8_t, 32> transcript_digest = {};
-    bool statement_bound = false;
-    bool material_bound = false;
+    bool statement_linked = false;
+    bool material_linked = false;
     bool hidden_output = false;
     bool no_basis_oracle = false;
     bool native_backend = false;
@@ -90,7 +90,7 @@ struct NativeResetChosenDecision {
     bool privacy = false;
     bool rejects_raw = false;
     bool rejects_visible = false;
-    bool rejects_unbound = false;
+    bool rejects_unlinked = false;
     bool rejects_basis_oracle = false;
     bool rejects_query_budget = false;
     bool rejects_wide = false;
@@ -218,8 +218,8 @@ inline std::array<uint8_t, 32> native_chosen_transcript_digest(const NativeReset
     native_chosen_acc_bool(h, transcript.plan.needs_p_correction);
     native_chosen_acc_bool(h, transcript.plan.needs_wide_correction);
     native_chosen_acc_bool(h, transcript.plan.admitted);
-    native_chosen_acc_bool(h, transcript.statement_bound);
-    native_chosen_acc_bool(h, transcript.material_bound);
+    native_chosen_acc_bool(h, transcript.statement_linked);
+    native_chosen_acc_bool(h, transcript.material_linked);
     native_chosen_acc_bool(h, transcript.hidden_output);
     native_chosen_acc_bool(h, transcript.no_basis_oracle);
     native_chosen_acc_bool(h, transcript.native_backend);
@@ -243,9 +243,9 @@ inline NativeResetChosenMaterial make_native_reset_chosen_material(const HiddenC
     return material;
 }
 
-inline NativeResetChosenStmt make_native_reset_chosen_stmt(const std::vector<Fp>& alpha, const HiddenCoeffBound& bound, size_t target_terms, size_t slots, size_t query) {
+inline NativeResetChosenStmt make_native_reset_chosen_stmt(const std::vector<Fp>& alpha, const HiddenCoeffBound& limit, size_t target_terms, size_t slots, size_t query) {
     NativeResetChosenStmt stmt;
-    stmt.coeff = make_hidden_coeff_stmt(alpha, bound);
+    stmt.coeff = make_hidden_coeff_stmt(alpha, limit);
     stmt.target_terms = target_terms;
     stmt.slots = slots;
     stmt.query = query;
@@ -278,12 +278,12 @@ inline NativeResetHiddenOutput make_native_reset_hidden_output(const NativeReset
 
 inline NativeResetChosenTranscript make_native_reset_chosen_transcript(const NativeResetChosenMaterial& material, const NativeResetChosenStmt& stmt, const NativeResetHiddenOutput& out) {
     NativeResetChosenTranscript transcript;
-    transcript.plan = plan_hidden_coeff(stmt.coeff.bound);
+    transcript.plan = plan_hidden_coeff(stmt.coeff.limit);
     transcript.material_digest = native_chosen_material_digest(material);
     transcript.statement_digest = native_chosen_stmt_digest(stmt);
     transcript.output_digest = native_chosen_output_digest(out);
-    transcript.statement_bound = true;
-    transcript.material_bound = true;
+    transcript.statement_linked = true;
+    transcript.material_linked = true;
     transcript.hidden_output = true;
     transcript.no_basis_oracle = true;
     transcript.native_backend = true;
@@ -295,9 +295,9 @@ inline bool native_reset_chosen_policy_ok(const NativeResetChosenPolicy& policy)
     return
         policy.reusable &&
         policy.hidden_output &&
-        policy.statement_bound &&
-        policy.transcript_bound &&
-        policy.material_bound &&
+        policy.statement_linked &&
+        policy.transcript_linked &&
+        policy.material_linked &&
         policy.no_basis_oracle &&
         policy.native_backend &&
         policy.max_queries != 0 &&
@@ -315,15 +315,15 @@ inline bool native_reset_chosen_material_ok(const NativeResetChosenMaterial& mat
         material.native_backend &&
         material.target_terms != 0 &&
         material.slots != 0 &&
-        material.coeff.row_tags.size() == material.coeff.bound.terms;
+        material.coeff.row_tags.size() == material.coeff.limit.terms;
 }
 
 inline bool native_reset_chosen_stmt_ok(const NativeResetChosenMaterial& material, const NativeResetChosenStmt& stmt, const NativeResetChosenPolicy& policy) {
     return
-        stmt.coeff.alpha.size() == material.coeff.bound.terms &&
-        stmt.coeff.bound.terms == material.coeff.bound.terms &&
-        stmt.coeff.bound.alpha_bits == material.coeff.bound.alpha_bits &&
-        stmt.coeff.bound.row_bits == material.coeff.bound.row_bits &&
+        stmt.coeff.alpha.size() == material.coeff.limit.terms &&
+        stmt.coeff.limit.terms == material.coeff.limit.terms &&
+        stmt.coeff.limit.alpha_bits == material.coeff.limit.alpha_bits &&
+        stmt.coeff.limit.row_bits == material.coeff.limit.row_bits &&
         stmt.target_terms == material.target_terms &&
         stmt.slots == material.slots &&
         stmt.query < policy.max_queries;
@@ -358,7 +358,7 @@ inline NativeResetChosenDecision decide_native_reset_chosen_statement(const Nati
     decision.material = native_reset_chosen_material_ok(material);
     decision.statement = decision.material && native_reset_chosen_stmt_ok(material, stmt, policy);
     decision.output = decision.statement && native_reset_hidden_output_ok(material, stmt, out);
-    auto plan = plan_hidden_coeff(stmt.coeff.bound);
+    auto plan = plan_hidden_coeff(stmt.coeff.limit);
     decision.rejects_raw =
         material.kind == NativeResetChosenMaterialKind::RAW_ROWS ||
         material.has_raw_rows;
@@ -367,12 +367,12 @@ inline NativeResetChosenDecision decide_native_reset_chosen_statement(const Nati
         material.visible_coeffs ||
         out.visible_beta ||
         !out.hidden_coeffs;
-    decision.rejects_unbound =
-        !policy.statement_bound ||
-        !policy.transcript_bound ||
-        !policy.material_bound ||
-        !transcript.statement_bound ||
-        !transcript.material_bound ||
+    decision.rejects_unlinked =
+        !policy.statement_linked ||
+        !policy.transcript_linked ||
+        !policy.material_linked ||
+        !transcript.statement_linked ||
+        !transcript.material_linked ||
         !transcript.hidden_output ||
         !transcript.native_backend;
     decision.rejects_basis_oracle =
@@ -388,7 +388,7 @@ inline NativeResetChosenDecision decide_native_reset_chosen_statement(const Nati
         decision.output &&
         !decision.rejects_raw &&
         !decision.rejects_visible &&
-        !decision.rejects_unbound &&
+        !decision.rejects_unlinked &&
         !decision.rejects_basis_oracle &&
         !decision.rejects_query_budget &&
         !decision.rejects_wide;

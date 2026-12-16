@@ -142,7 +142,7 @@ with ExitStack() as scope:
                 recovery.recover_state(directory / "node.env", values, True, None, None)
                 raise AssertionError("old snapshot accepted")
             except recovery.ValidatorError as error:
-                assert "below recovery boundary" in str(error)
+                assert "below recovery floor" in str(error)
         assert json.loads((data / "HEAD.json").read_text()) == old
         assert recovery.read_need(data, need.chain) == selected
         assert action == f"recover.sh --replace-state --min-epoch {floor}"

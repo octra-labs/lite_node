@@ -2,7 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 type action =
-  | Request of string list
+  | Request of { missing : string list; held : string list }
   | Serve of string list
   | Receive of {
       hash : string;
@@ -23,25 +23,21 @@ type tx_check =
       actual : string;
     }
 
-let plan_inv ?cfg ~has hashes =
-  match cfg with
-  | None -> Octra_net.P2p_tx_gossip_guard.plan_inv ~has hashes
-  | Some cfg -> Octra_net.P2p_tx_gossip_guard.plan_inv ~cfg ~has hashes
-
 let plan_get ?cfg ~has hashes =
   match cfg with
   | None -> Octra_net.P2p_tx_gossip_guard.plan_get ~has hashes
   | Some cfg -> Octra_net.P2p_tx_gossip_guard.plan_get ~cfg ~has hashes
 
 let plan ?cfg ~has payload =
-  try
-    match Octra_net.P2p_tx_gossip.decode payload with
-    | Octra_net.P2p_tx_gossip.Inv hashes -> Request (plan_inv ?cfg ~has hashes)
-    | Octra_net.P2p_tx_gossip.Get hashes -> Serve (plan_get ?cfg ~has hashes)
-    | Octra_net.P2p_tx_gossip.Tx { hash; tx_json } -> Receive { hash; tx_json }
-  with
-  | Octra_net.P2p_tx_gossip.Refused { hash; reason } -> Refuse { hash; reason }
-  | _ -> Legacy
+  match Octra_net.P2p_tx_gossip.decode payload with
+  | Octra_net.P2p_tx_gossip.Inv hashes ->
+    let missing, held = Octra_net.P2p_tx_gossip_guard.inventory ?cfg ~has hashes in
+    Request { missing; held }
+  | Octra_net.P2p_tx_gossip.Get hashes -> Serve (plan_get ?cfg ~has hashes)
+  | Octra_net.P2p_tx_gossip.Tx { hash; tx_json } -> Receive { hash; tx_json }
+  | exception Octra_net.P2p_tx_gossip.Refused { hash; reason } -> Refuse { hash; reason }
+  | exception ((Out_of_memory | Stack_overflow | Lwt.Canceled) as error) -> raise error
+  | exception _ -> Legacy
 
 let check_tx ~metered ~hash ~tx_json =
   try

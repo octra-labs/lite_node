@@ -40,7 +40,7 @@ let sane t =
   && hash_ok t.account_hash
 
 let hash_fields ~chain_id ~address ~head_epoch ~state_root ~balance ~nonce ~public_key ~encrypted_balance ~decrypt_allowance =
-  Octra_net.Hash_domain.hash_encoded "octra:light_account:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:light_account" (fun buf ->
     Octra_net.Oce1.put_string buf chain_id;
     Octra_net.Oce1.put_string buf address;
     Octra_net.Oce1.put_u64 buf head_epoch;

@@ -133,7 +133,7 @@ let test_missing_bundle () =
   expect "missing order"
     (List.rev !events = [
       "queue:12:finalized_bundle_missing_tick";
-      "warn:BFT finalize trigger epoch = 12 deferred = canonical_bundle_missing";
+      "warn:BFT finalize trigger epoch = 12 deferred = cert_bundle_missing";
       "clear";
     ])
 

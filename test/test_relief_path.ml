@@ -127,14 +127,12 @@ let test_roles () =
     C.{pubkey; address = Octra_core.Crypto.Address.address_from_pubkey (Base64.encode_exn pubkey)}) in
   let voters = get (C.make_weighted_validator_set
     (List.filteri (fun i _ -> i < 2) members |> List.map (fun member -> member, Z.one))) in
-  let cross = {voters with authors = Some (1_710_743L, [List.nth members 2, Z.one])} in
-  check "wallet author hash agrees" (Octra_bootstrap.State_sync_manifest.raw_to_hex
-    (Octra_consensus.C_config.validator_set_hash cross)
-    = "5c4f470596cf5147bcff628fd4e12693c7de8e23729e3b15b4fe1b0f199394a0");
-  check "wallet author height is hashed"
-    (Octra_consensus.C_config.validator_set_hash cross <>
-      Octra_consensus.C_config.validator_set_hash
-        {cross with authors = Some (1_710_744L, [List.nth members 2, Z.one])});
+  List.iter (fun (height, expected) ->
+    let cross = {voters with authors = Some (height, [List.nth members 2, Z.one])} in
+    check "author set digest differs" (Octra_bootstrap.State_sync_manifest.raw_to_hex
+      (Octra_consensus.C_config.validator_set_hash cross) = expected))
+    [1_710_743L, "0917e104ac0cf83ce4736e814c1f46c3cee3bfd7b59c1537f35f6028adbc03db";
+     1_710_744L, "425735d891c159155a056ca88074375d2564be25f7e43e6c3d730d0b249a1e67"];
   let module Light = Octra_consensus.C_light_validator_set in
   let view = Light.of_validator_set ~chain_id:chain ~config_hash:
     (Octra_consensus.C_config.hash ~chain_id:chain ~validator_set:selected ()) selected in
@@ -142,6 +140,27 @@ let test_roles () =
   let json = Octra_node_runtime.Rpc_view.validator_set_proof view in
   let decoded = get (Octra_consensus.C_light_json.validator_set json) in
   check "light author roundtrip" (decoded = view && Light.verify decoded);
+  let replace name value = function
+    | `Assoc fields -> `Assoc (List.map (fun (k, v) -> k, (if k = name then value else v)) fields)
+    | _ -> failwith "proof is not an object" in
+  let opened = json in
+  check "weighted proof label differs" (Yojson.Safe.Util.member "version" json = `String "octra-validator-weights");
+  check "unknown proof format accepted" (Result.is_error (Octra_consensus.C_light_json.validator_set
+    (replace "version" (`String "unknown") json)));
+  check "opening weighted proof omitted weight" (Result.is_error (Octra_consensus.C_light_json.validator_set
+    (replace "total_weight" `Null opened)));
+  let equal = C.make_validator_set members in
+  List.iter (fun (label, trust, runtime) ->
+    let config_hash = Octra_consensus.C_config.hash ~chain_id:chain ~validator_set:equal
+      ?program_trust_hash:trust ?runtime_profile_hash:runtime () in
+    let proof = Light.of_validator_set ~chain_id:chain ~config_hash
+      ?program_trust_hash:trust ?runtime_profile_hash:runtime equal in
+    let encoded = Octra_node_runtime.Rpc_view.validator_set_proof proof in
+    check "validator proof label differs" (Yojson.Safe.Util.member "version" encoded = `String label);
+    let parsed = get (Octra_consensus.C_light_json.validator_set encoded) in
+    check "validator proof differs" (parsed = proof && Light.verify parsed))
+    ["octra-validator-members", None, None; "octra-validator-program-trust", Some (raw "trust"), None;
+      "octra-validator-runtime-profile", None, Some (raw "rules")];
   check "light missing role refused" (not (Light.verify {view with authors = None}));
   check "light changed role refused" (not (Light.verify {view with
     authors = Option.map (fun (epoch, entries) -> Int64.succ epoch, entries) view.authors}));

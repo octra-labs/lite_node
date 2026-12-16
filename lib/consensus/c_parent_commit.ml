@@ -23,7 +23,7 @@ type participant = {
   weight : Z.t;
 }
 
-let canonical_certificate
+let sorted_certificate
     (certificate : commit_certificate) : commit_certificate =
   {
     certificate with
@@ -34,23 +34,23 @@ let canonical_certificate
         certificate.precommits;
   }
 
-let canonical value =
+let sorted_commit value =
   {
     value with
-    certificate = canonical_certificate value.certificate;
+    certificate = sorted_certificate value.certificate;
   }
 
 let encode value =
   value
-  |> canonical
+  |> sorted_commit
   |> C_codec.encode_parent_commit
 
 let decode payload =
   let value = C_codec.decode_parent_commit payload in
-  let canonical_value = canonical value in
-  if encode canonical_value <> payload then
-    failwith "parent commit is not canonical";
-  canonical_value
+  let sorted_value = sorted_commit value in
+  if encode sorted_value <> payload then
+    failwith "parent commit encoding differs";
+  sorted_value
 
 let hash value =
   C_hash.parent_commit_hash value
@@ -102,7 +102,7 @@ let same_block left right =
   && left.certificate.header = right.certificate.header
 
 let validate ?policy expected value =
-  let value = canonical value in
+  let value = sorted_commit value in
   let certificate = value.certificate in
   if certificate.chain_id <> expected.chain_id then
     Invalid "chain_id"

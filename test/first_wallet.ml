@@ -22,7 +22,7 @@ let entry owner =
     "owner_cipher", C.Crypto.FheBalance.encode_cipher zero;
     "owner_proof", Pay.amount_proof owner zero 0L (C.Pvac_registry.owner_blinding owner.address)] in
   let body = `Assoc (List.map (fun (name, value) -> name, `String value) fields) in
-  T.sign_with_privkey T.{from = owner.address; to_ = owner.address; public_key = Some owner.public;
+  C.Tx_signature.sign (Network A.chain) T.{from = owner.address; to_ = owner.address; public_key = Some owner.public;
     amount = Z.zero; nonce = 1; ou = Z.of_int 5000; timestamp = 0.25; signature = ""; op_type = KeySwitch;
     message = Some "wallet_entry"; encrypted_data = Some (Yojson.Safe.to_string body)} owner.signing
 
@@ -51,8 +51,14 @@ let prepare graph store members parent epoch tx =
   let runtime = {runtime with preverify_admit = (fun item -> ignore (N.Consensus_key_switch_preverify.admit pool item); Ok ())} in
   with_head head (fun () ->
     let offered = offer (Some graph) store epoch tx.T.from in
-    require "first key registration missing from account RPC" (offered = `Assoc ["chain_id", `String A.chain; "domain", `String ""]);
+    require "first key registration missing from account RPC" (offered = `Assoc ["chain_id", `String A.chain; "domain", `String A.chain]);
     require "first key offered outside BFT" (offer None store epoch tx.from = `Null);
+    let reads = ref 0 in
+    let counted store ~head ~epoch address = incr reads; C.Wallet_entry.pin store ~head ~epoch address in
+    let ask () = run (N.Account_read_rpc.entry_offer ~pin:counted (Some graph) store ~epoch tx.T.from) in
+    with_head {head with generation = head.generation + 2} (fun () ->
+      let first = ask () in
+      require "entry offer repeated the wallet read" (first = ask () && first <> Ok None && Result.is_ok first && !reads = 1));
     let pin = run (C.Wallet_entry.pin store ~head:C.Head_manifest.get_cached ~epoch:(Int64.of_int epoch) tx.T.from) |> get in
     require "wallet parent not current" (pin (Int64.of_int epoch));
     with_head {head with generation = head.generation + 1} (fun () ->
@@ -78,8 +84,13 @@ let prepare graph store members parent epoch tx =
       Fun.protect ~finally:C.Tx_staging.clear (fun () ->
         let result = run (N.Node_rest_facade.stage_pinned ~bft_mode:true shifted ledger tx) in
         require "wallet acceptance did not refresh the parent"
-          (!moved && match result with Ok (hash, _) -> hash = T.hash tx | Error _ -> false)));
-    Fun.protect ~finally:C.Tx_staging.clear (fun () -> Opening_ingress.submit runtime ledger (fun () -> tx.timestamp) tx));
+          (!moved && match result with Ok (hash, _) -> hash = T.hash tx | Error _ -> false);
+        let other = {runtime with signing = (fun () -> C.Tx_signature.Network "other-network")} in
+        require "staged wallet entry reached the key check"
+          (match run (N.Node_rest_facade.stage_pinned ~bft_mode:true other ledger tx) with
+            | Error "duplicate nonce (fee rate bump < 10%)" -> true
+            | Ok _ | Error _ -> false)));
+    Opening_ingress.roles runtime ledger tx);
   let run_many = C.Preverify_worker.run_many ~ledger ~registered:term.registered ~keyed:(term.proof_key = G.Active)
     ~math:term.math ~strict:(term.standard_mode = G.Active) ~field_policy:fields ~cipher_mode
     ~prepared:(N.Consensus_key_switch_preverify.await pool) in
@@ -218,14 +229,14 @@ let controls dir graph store owner tx expected =
   let rejected why input = require ("wallet entry refusal differs: " ^ why)
     (apply ledger input = reason why && L.find ledger address = row && root store = before) in
   rejected "transaction network signature is invalid" (T.sign_with_privkey tx (Base64.encode_exn (String.make 32 'D')));
-  let resign item = T.sign_with_privkey item owner.signing in
+  let resign item = C.Tx_signature.sign (Network A.chain) item owner.signing in
   rejected "wallet entry not assigned or invalid" (resign {tx with amount = Z.one});
   let module Sign = Mirage_crypto_ec.Ed25519 in
   let secret = Sign.priv_of_octets (String.make 32 'D') |> Result.get_ok in
   let peer = Sign.pub_of_priv secret |> Sign.pub_to_octets |> Base64.encode_exn |> C.Crypto.Address.address_from_pubkey in
   let other = entry {owner with address = peer} in
   let wrong = resign {tx with encrypted_data = other.encrypted_data} in
-  get (C.Tx_signature.check Historical wrong);
+  get (C.Tx_signature.check (Network A.chain) wrong);
   require "wallet accepted proof for another owner" (match apply ledger wrong with
     | Error ("key_switch_rejected", why) -> String.starts_with ~prefix:"key ownership proof failed" why
       && L.find ledger address = row && root store = before
@@ -252,7 +263,7 @@ let other_terms (key, secret) graph store members parent owner =
     && L.find ledger address = account && run (S.read store (S.pvac_hash_path address)) = None
     && not (Sys.file_exists (S.pvac_blob_path store hash)) && not (Sys.file_exists (S.kat_path store address)) in
   let why = "wallet public key profile differs" in
-  require "other wallet signature differs" (T.verify tx owner.public);
+  require "other wallet signature differs" (C.Tx_signature.verify (Network A.chain) tx owner.public);
   with_head head (fun () -> Fun.protect ~finally:C.Tx_staging.clear (fun () ->
     let validate = N.Node_rest_facade.validate_and_submit_tx ~now runtime ledger in
     let result = run (N.Submit_rpc.submit ~validate (`List [T.to_yojson tx])) in
@@ -306,7 +317,7 @@ let check keys dir opening certify =
     require "wallet live root differs" (commit dir graph store members parent cert tx wires = after);
     let other, _ = Opening_cipher.owners () in
     let next = entry {owner with pk = other.pk; sk = other.sk} in
-    let next = T.sign_with_privkey {next with nonce = 2; timestamp = 0.5} owner.signing in
+    let next = C.Tx_signature.sign (Network A.chain) {next with nonce = 2; timestamp = 0.5} owner.signing in
     require "first wallet replaced another key" (run (C.Wallet_entry.apply ~rules:graph ~epoch:12 ~ledger:(L.create store)
       ~expected ~least:(least next) ~due:(due next) next) = Error ("wallet_entry_refused", "wallet entry already occupied") && root store = after);
     run (S.tag_epoch store 12);
@@ -323,7 +334,7 @@ let check keys dir opening certify =
       | [row] -> row.tx = next && not row.charged && row.error_type = "wallet_entry_refused" && row.reason = "wallet entry already occupied"
       | _ -> false);
     let paid = Pay.deposit ~fee:5000 ~timestamp:0.5 owner (Pay.seed 'p') (Pay.seed 't') in
-    let paid = T.sign_with_privkey {paid with nonce = 2} owner.signing in
+    let paid = C.Tx_signature.sign (Network A.chain) {paid with nonce = 2} owner.signing in
     let _, wires = Output_spend.prepare graph store members cert 13 paid in
     let receipts = get (C.Preverify_commit.receipts_of_strings wires) in
     let preview () = A.applied [paid] (run (A.proposed ~receipts graph store (L.create store) members

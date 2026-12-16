@@ -10,6 +10,10 @@
  (target shared_node.ml)
  (action (copy %{dep:../bin/octra_node.ml} %{target})))
 
+(rule
+ (target shared_stop_node.ml)
+ (action (copy %{dep:../bin/octra_node.ml} %{target})))
+
 (executable
  (name shared_ready)
  (modules shared_ready)
@@ -24,6 +28,13 @@
  (name shared_node)
  (modules shared_node)
  (libraries shared_opening opening_issue octra_core octra_node_runtime octra_bootstrap octra_circle_runtime
+  octra_vm octra_net octra_consensus pvac_ffi lwt.unix cohttp-lwt-unix base64 yojson zarith uri str
+  digestif digestif.c mirage-crypto mirage-crypto-ec mirage-crypto-rng.unix eqaf cstruct))
+
+(executable
+ (name shared_stop_node)
+ (modules shared_stop_node)
+ (libraries signer_commit_step shared_opening opening_issue octra_core octra_node_runtime octra_bootstrap octra_circle_runtime
   octra_vm octra_net octra_consensus pvac_ffi lwt.unix cohttp-lwt-unix base64 yojson zarith uri str
   digestif digestif.c mirage-crypto mirage-crypto-ec mirage-crypto-rng.unix eqaf cstruct))
 
@@ -218,6 +229,7 @@
 
 (rule
  (alias roster_parent)
+ (locks roster_processes)
  (deps archive_pin/check.py snapshot_observer.py roster_start.py observer_link.py (source_tree ../controls/lib))
  (action (run python3 -B %{dep:archive_pin/roster.py} %{exe:roster_node.exe} %{exe:../bin/octra_pvac_worker.exe}
   %{dep:roster_stores.tar.gz} %{dep:roster_opening.json} %{dep:roster_pins.json})))
@@ -242,6 +254,7 @@
 
 (rule
  (alias roster_member)
+ (locks roster_processes)
  (deps ../bin/proof_points.img (source_tree archive_pin) snapshot_observer.py roster_start.py observer_link.py (source_tree ../controls/lib))
  (action (run python3 -B %{dep:archive_pin/roster_job.py} %{dep:archive_pin/roster_quorum.py} --member %{exe:roster_reader.exe}
   %{exe:roster_node.exe} %{exe:../bin/octra_pvac_worker.exe} %{exe:roster_store.exe} %{exe:roster_case.exe} %{dep:../controls/start.sh}
@@ -249,6 +262,7 @@
 
 (rule
  (alias roster_receive)
+ (locks roster_processes)
  (deps (source_tree archive_pin) snapshot_observer.py roster_start.py observer_link.py (source_tree ../controls/lib))
  (action (run python3 -B %{dep:archive_pin/roster_job.py} %{dep:archive_pin/roster_quorum.py} --receive %{exe:roster_reader.exe}
   %{exe:roster_node.exe} %{exe:../bin/octra_pvac_worker.exe} %{exe:roster_store.exe} %{exe:roster_case.exe} %{dep:../controls/start.sh}
@@ -256,6 +270,7 @@
 
 (rule
  (alias roster_download)
+ (locks roster_processes)
  (deps (source_tree archive_pin) snapshot_observer.py roster_start.py observer_link.py (source_tree ../controls/lib))
  (action (run python3 -B %{dep:archive_pin/roster_job.py} %{dep:archive_pin/roster_quorum.py} --download %{exe:roster_reader.exe}
   %{exe:roster_node.exe} %{exe:../bin/octra_pvac_worker.exe} %{exe:roster_store.exe} %{exe:roster_case.exe} %{dep:../controls/start.sh}
@@ -273,6 +288,7 @@
 
 (rule
  (alias roster_quorum)
+ (locks roster_processes)
  (deps (source_tree archive_pin) snapshot_observer.py roster_start.py observer_link.py (source_tree ../controls/lib))
  (action (run python3 -B %{dep:archive_pin/roster_job.py} %{dep:archive_pin/roster_quorum.py} %{exe:roster_node.exe} %{exe:../bin/octra_pvac_worker.exe}
   %{exe:roster_store.exe} %{exe:roster_case.exe} %{dep:../controls/start.sh}
@@ -280,6 +296,7 @@
 
 (rule
  (alias roster_entry)
+ (locks roster_processes)
  (deps ../bin/proof_points.img (source_tree archive_pin) snapshot_observer.py roster_start.py observer_link.py (source_tree ../controls/lib))
  (action (run python3 -B %{dep:archive_pin/roster_job.py} %{dep:archive_pin/roster_quorum.py} --join %{exe:roster_node.exe} %{exe:../bin/octra_pvac_worker.exe}
   %{exe:roster_store.exe} %{exe:roster_case.exe} %{dep:../controls/start.sh}
@@ -287,6 +304,7 @@
 
 (rule
  (alias roster_resume)
+ (locks roster_processes)
  (deps (source_tree archive_pin) snapshot_observer.py roster_start.py observer_link.py (source_tree ../controls/lib))
  (action (run python3 -B %{dep:archive_pin/roster_job.py} %{dep:archive_pin/roster_quorum.py} --resume %{exe:roster_node.exe} %{exe:../bin/octra_pvac_worker.exe}
   %{exe:roster_store.exe} %{exe:roster_case.exe} %{dep:../controls/start.sh}
@@ -380,7 +398,7 @@
  (action
   (run python3 -B %{dep:archive_pin/check.py} %{exe:archive_node.exe} %{exe:../bin/octra_node.exe}
    %{exe:../bin/octra_pvac_worker.exe} %{dep:archive_opening.json} %{dep:archive_pins.json} %{dep:archive_stores.tar.gz}
-   %{dep:../lib/opening_input/embed.py} %{exe:../bin/check_store.exe} %{exe:interrupted_archive.exe})))
+   %{dep:../lib/opening_input/embed.py} %{exe:../bin/check_store.exe} %{exe:interrupted_archive.exe} %{dep:vectors/predecessor.json})))
 
 (rule
  (alias archive_parent)
@@ -413,7 +431,7 @@
 
 (rule
  (target opening_deposit.json)
- (action (run %{exe:test_time_ready.exe} --opening-deposit %{target})))
+ (action (run %{exe:test_time_ready.exe} --opening-deposit %{dep:signer_opening.json} %{dep:signer_pins.json} %{target})))
 
 (rule
  (targets signer_store.ml result_review.ml)
@@ -432,6 +450,15 @@
  (name signer_store)
  (modules signer_store)
  (libraries archive_review signer_opening opening_issue octra_core octra_node_runtime lwt.unix unix yojson zarith base64 digestif))
+
+(rule
+ (target archive_store.ml)
+ (action (copy %{dep:../bin/check_store.ml} %{target})))
+
+(executable
+ (name archive_store)
+ (modules archive_store)
+ (libraries archive_review archive_opening opening_issue octra_core octra_node_runtime lwt.unix unix yojson zarith base64 digestif))
 
 (rule
  (alias archive_quorum)
@@ -485,7 +512,7 @@
  (action
   (run %{exe:shared_ready.exe} --shared-node %{dep:record_check.py} %{exe:shared_replay.exe}
    %{exe:../bin/octra_pvac_worker.exe} %{dep:shared_opening.json} %{dep:factory.wasm}
-   %{dep:shared_restart/check.py} %{exe:shared_node.exe} %{exe:../bin/octra_node.exe})))
+   %{dep:shared_restart/check.py} %{exe:shared_node.exe} %{exe:../bin/octra_node.exe} %{exe:shared_stop_node.exe})))
 
 (alias
  (name runtest)

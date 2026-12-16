@@ -21,7 +21,17 @@ let table_pin rules epoch =
   Option.map (fun digest (graph, at) ->
     at = epoch && G.table_hash_at graph ~epoch:height = Some digest) (G.table_hash_at rules ~epoch:height)
 
-let pin ?frame store ~head ~rules ~epoch address =
+let with_retries stage =
+  let open Lwt_result.Syntax in
+  let rec loop left expected =
+    let* result = stage expected in
+    match result with
+    | `Done result -> Lwt.return_ok result
+    | `Advanced next when left > 0 -> loop (left - 1) (Some next)
+    | `Advanced _ -> Lwt.return_error unavailable in
+  loop 2 None
+
+let pin ?frame ?expected store ~head ~rules ~epoch address =
   let open Lwt_result.Syntax in
   let height = Int64.to_int epoch in
   let inspect tree =
@@ -45,11 +55,19 @@ let pin ?frame store ~head ~rules ~epoch address =
       if Some snap.commit_hash <> parent.irmin_commit || snap.state_root <> H.ledger_state_root parent
       then Lwt.return_error unavailable else inspect snap.tree in
   match head (), table_pin rules epoch with
-  | Some parent, Some matches when Int64.of_int parent.H.epoch_id = Int64.pred epoch ->
+  | Some parent, Some matches when Int64.of_int parent.H.epoch_id = Int64.pred epoch
+      && Option.fold ~none:true ~some:(fun (next, digest) ->
+        parent = next && G.table_hash_at rules ~epoch:height = Some digest) expected ->
     let current row = matches row && head () = Some parent in
     Lwt.catch (fun () ->
       let* result = read parent in
-      if current (rules, epoch) then Lwt.return (Result.map (fun () -> current) result) else Lwt.return_error unavailable)
+      let* () = Lwt.return result in
+      match head (), G.table_hash_at rules ~epoch:height with
+      | Some now, Some digest when matches (rules, epoch) ->
+        if now = parent then Lwt.return_ok (`Pinned current)
+        else if now.H.epoch_id > parent.epoch_id then Lwt.return_ok (`Advanced (now, digest))
+        else Lwt.return_error unavailable
+      | _ -> Lwt.return_error unavailable)
       (function (Out_of_memory | Stack_overflow | Sys.Break | Lwt.Canceled) as exn -> Lwt.fail exn
         | _ -> Lwt.return_error unavailable)
   | _ -> Lwt.return_error unavailable

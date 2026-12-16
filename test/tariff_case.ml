@@ -125,8 +125,8 @@ let ahead_model () =
 let due_basis () =
   List.iter (fun op ->
     let work = List.mem op T.[CircleCall; CircleDeploy; CircleProgramUpdate; ComputeFund; ComputeSettle; LegacyDeploy; LegacyCall;
-      ProgramExec; MultiExec; LegacyUpgrade; ProgramDeploy] in
-    B.need "charge basis differs" (F.basis op = (if work then F.Work else F.Listed));
+      ProgramExec; MultiExec; LegacyUpgrade; ProgramDeploy; ProgramUpgrade] in
+    B.need ("charge basis differs: " ^ T.op_type_to_string op) (F.basis op = (if work then F.Work else F.Listed));
     let service = List.mem op services in
     B.need "load rule differs" (F.counts_load op = not service && F.service op = service);
     List.iter (fun (required, signed) ->
@@ -134,7 +134,7 @@ let due_basis () =
       B.need "charge differs" (F.due (F.basis op) ~required:(z required) ~signed:(z signed)
         = (if signed < required then Error "verification fee is insufficient"
           else Ok {F.required = z required; charge = z charge})))
-      [1000, 999; 1000, 1000; 1000, 5000; 1, 0; 7, 70000]) Fee_pay_case.ops
+      [1000, 999; 1000, 1000; 1000, 5000; 1, 0; 7, 70000]) T.all_ops
 
 let unread store =
   let module G = K.Rule_graph in

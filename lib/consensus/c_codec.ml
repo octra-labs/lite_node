@@ -253,7 +253,7 @@ let decode_validator_set payload =
       payload
   in
   if encode_validator_set validator_set <> payload then
-    failwith "consensus codec: validator set is not canonical";
+    failwith "consensus codec: validator set encoding differs";
   validator_set
 
 let put_commit_vote buf (vote : vote) =
@@ -298,7 +298,7 @@ let decode_commit_certificate payload =
       { chain_id; epoch_id; commit_round; header; proposal_id; precommits })
     payload
 
-let canonical_parent_commit (parent : parent_commit) =
+let sorted_parent_commit (parent : parent_commit) =
   let certificate = parent.certificate in
   {
     parent with
@@ -313,7 +313,7 @@ let canonical_parent_commit (parent : parent_commit) =
   }
 
 let put_parent_commit_fields buf (parent : parent_commit) =
-  let parent = canonical_parent_commit parent in
+  let parent = sorted_parent_commit parent in
   O.put_bytes buf (encode_commit_certificate parent.certificate);
   O.put_bytes buf (encode_validator_set parent.validator_set)
 
@@ -334,7 +334,7 @@ let encode_parent_commit parent =
 let decode_parent_commit payload =
   let parent = O.decode get_parent_commit_fields payload in
   if encode_parent_commit parent <> payload then
-    failwith "consensus codec: parent commit is not canonical";
+    failwith "consensus codec: parent commit encoding differs";
   parent
 
 let put_parent_commit buf parent =
@@ -569,7 +569,7 @@ type catchup_range_response = {
   signature : string;
 }
 
-let encode_catchup_epoch_record_v1 buf (r : catchup_epoch_record) =
+let encode_catchup_epoch_record_basic buf (r : catchup_epoch_record) =
   O.put_u64 buf r.epoch_id;
   O.put_hash32 buf r.prev_state_root;
   O.put_hash32 buf r.state_root;
@@ -578,10 +578,10 @@ let encode_catchup_epoch_record_v1 buf (r : catchup_epoch_record) =
   O.put_list O.put_string buf r.txs_json
 
 let empty_receipt_root =
-  Octra_net.Hash_domain.hash_encoded "octra:preverify_receipt_root:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:preverify_receipt_root" (fun buf ->
     O.put_list O.put_string buf [])
 
-let decode_catchup_epoch_record_v1 c =
+let decode_catchup_epoch_record_basic c =
   let epoch_id = O.get_u64 c in
   let prev_state_root = O.get_hash32 c in
   let state_root = O.get_hash32 c in
@@ -594,7 +594,7 @@ let decode_catchup_epoch_record_v1 c =
     creator_addr = ""; commit_round = 0; reward_source = None;
     finality = None }
 
-let encode_catchup_epoch_record_v2 buf (r : catchup_epoch_record) =
+let encode_catchup_epoch_record_full buf (r : catchup_epoch_record) =
   O.put_u64 buf r.epoch_id;
   O.put_hash32 buf r.prev_state_root;
   O.put_hash32 buf r.state_root;
@@ -617,7 +617,7 @@ let encode_catchup_epoch_record_v2 buf (r : catchup_epoch_record) =
     O.put_bytes buf (encode_validator_set finality.validator_set)
   | None -> invalid_arg "catchup finality is missing"
 
-let decode_catchup_epoch_record_v2 c =
+let decode_catchup_epoch_record_full c =
   let epoch_id = O.get_u64 c in
   let prev_state_root = O.get_hash32 c in
   let state_root = O.get_hash32 c in
@@ -656,16 +656,16 @@ let decode_catchup_query_range payload =
     let from_epoch = O.get_u64 c in
     let max_epochs = O.get_u32_int c in
     if max_epochs <= 0 || max_epochs > max_catchup_records then
-      failwith "consensus codec: catchup range out of bounds";
+      failwith "consensus codec: catchup max_epochs out of range";
     { chain_id; request_id; from_epoch; max_epochs }) payload
 
-let encode_catchup_range_response_v1 (r : catchup_range_response) =
+let encode_catchup_range_response_basic (r : catchup_range_response) =
   O.encode (fun buf ->
     O.put_string buf r.chain_id;
     O.put_string buf r.request_id;
     O.put_string buf r.status;
     O.put_option O.put_string buf r.error_code;
-    O.put_list encode_catchup_epoch_record_v1 buf r.records;
+    O.put_list encode_catchup_epoch_record_basic buf r.records;
     O.put_option O.put_u64 buf r.next_epoch;
     O.put_string buf r.responder_addr;
     O.put_string buf r.signature)
@@ -676,36 +676,36 @@ let catchup_reply_header payload =
   let request_id = get_string max_request_id_bytes cursor in
   chain_id, request_id
 
-let decode_catchup_range_response_v1 ?(max_records = max_catchup_records) payload =
+let decode_catchup_range_response_basic ?(max_records = max_catchup_records) payload =
   O.decode (fun c ->
     let chain_id = get_string max_chain_id_bytes c in
     let request_id = get_string max_request_id_bytes c in
     let status = get_string max_status_bytes c in
     let error_code = O.get_option (get_string max_error_bytes) c in
-    let records = O.get_list_limited ~max:(min max_records max_catchup_records) decode_catchup_epoch_record_v1 c in
+    let records = O.get_list_limited ~max:(min max_records max_catchup_records) decode_catchup_epoch_record_basic c in
     let next_epoch = O.get_option O.get_u64 c in
     let responder_addr = get_string max_addr_bytes c in
     let signature = get_exact_string max_signature_bytes c in
     { chain_id; request_id; status; error_code; records; next_epoch; responder_addr; signature }) payload
 
-let encode_catchup_range_response_v2 (r : catchup_range_response) =
+let encode_catchup_range_response_full (r : catchup_range_response) =
   O.encode (fun buf ->
     O.put_string buf r.chain_id;
     O.put_string buf r.request_id;
     O.put_string buf r.status;
     O.put_option O.put_string buf r.error_code;
-    O.put_list encode_catchup_epoch_record_v2 buf r.records;
+    O.put_list encode_catchup_epoch_record_full buf r.records;
     O.put_option O.put_u64 buf r.next_epoch;
     O.put_string buf r.responder_addr;
     O.put_string buf r.signature)
 
-let decode_catchup_range_response_v2 ?(max_records = max_catchup_records) payload =
+let decode_catchup_range_response_full ?(max_records = max_catchup_records) payload =
   O.decode (fun c ->
     let chain_id = get_string max_chain_id_bytes c in
     let request_id = get_string max_request_id_bytes c in
     let status = get_string max_status_bytes c in
     let error_code = O.get_option (get_string max_error_bytes) c in
-    let records = O.get_list_limited ~max:(min max_records max_catchup_records) decode_catchup_epoch_record_v2 c in
+    let records = O.get_list_limited ~max:(min max_records max_catchup_records) decode_catchup_epoch_record_full c in
     let next_epoch = O.get_option O.get_u64 c in
     let responder_addr = get_string max_addr_bytes c in
     let signature = get_exact_string max_signature_bytes c in

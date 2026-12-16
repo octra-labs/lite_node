@@ -20,8 +20,8 @@ let consensus_types = [
   Octra_net.P2p_frame.msg_bundle_response;
   Octra_net.P2p_frame.msg_query_catchup_range;
   Octra_net.P2p_frame.msg_catchup_range_response;
-  Octra_net.P2p_frame.msg_query_catchup_range_v2;
-  Octra_net.P2p_frame.msg_catchup_range_response_v2;
+  Octra_net.P2p_frame.msg_query_catchup_range_full;
+  Octra_net.P2p_frame.msg_catchup_range_response_full;
   Octra_net.P2p_frame.msg_resource_attestation;
   Octra_net.P2p_frame.msg_vote_evidence;
 ]

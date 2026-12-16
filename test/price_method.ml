@@ -299,7 +299,8 @@ let check ~owners ~checks ~certify ~anchor ~start dir profile source members = O
       persist_finality_certificate = J.prepare ~rules destination ~chain_id:A.chain;
       persist_finality_bundle = J.persist_bundle ~rules destination;
       store_proposer = ignore; chaos_after_finality_log = (fun () -> ());
-      cached_bundle_data = node.saved_members; wait_bundle = node.wait_members;
+      cached_bundle_data = node.saved_members; checked_bundle_data = node.checked_members;
+      wait_bundle = node.wait_members;
       header_has_empty_bundle = node.header_has_empty_bundle; store_empty_bundle = node.store_empty_bundle;
       driver = (fun () -> failwith "certified method lost from cache");
       set_proposal = (fun _ _ -> need "local method replaced by peer" remote); store_proposal_bundle = node.restore_members;

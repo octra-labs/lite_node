@@ -52,7 +52,7 @@ let output_hash tx status =
 let state_hash root =
   hex_hash "octra:preverify_state:v2" root
 
-let bound_payload tx state =
+let state_payload tx state =
   let fields = [
     tx_json tx;
     state.R.pre_state_hash;
@@ -66,12 +66,12 @@ let bound_payload tx state =
   in
   String.concat "\000" fields
 
-let bound_input_hash tx state =
-  hex_hash "octra:preverify_input:v2" (bound_payload tx state)
+let state_input_hash tx state =
+  hex_hash "octra:preverify_input:v2" (state_payload tx state)
 
-let bound_output_hash tx state status =
+let state_output_hash tx state status =
   hex_hash "octra:preverify_output:v2"
-    (T.hash tx ^ "\000" ^ bound_payload tx state ^ "\000" ^ status)
+    (T.hash tx ^ "\000" ^ state_payload tx state ^ "\000" ^ status)
 
 let circle_payload tx (circle : R.circle_state) =
   String.concat "\000" [
@@ -82,7 +82,7 @@ let circle_payload tx (circle : R.circle_state) =
     circle.stable_root;
     circle.public_reads_hash;
     circle.context_hash;
-    Circle_hfhe_transcript.canonical circle.transcript;
+    Circle_hfhe_transcript.transcript_text circle.transcript;
   ]
 
 let circle_input_hash tx circle =
@@ -96,8 +96,8 @@ let circle_output_hash tx circle status =
 let state_receipt ?private_work tx state =
   R.for_state
     ?private_work
-    ~input_hash:(bound_input_hash tx state)
-    ~output_hash:(bound_output_hash tx state "ok")
+    ~input_hash:(state_input_hash tx state)
+    ~output_hash:(state_output_hash tx state "ok")
     ~state
     ~ok:true
     ~reason:""
@@ -135,7 +135,7 @@ let circle_receipt tx circle =
   | Error e -> Skip e
 
 let json_of_receipts receipts =
-  List.map (fun r -> R.canonical r) receipts
+  List.map (fun r -> R.receipt_text r) receipts
 
 let has_hash hashes hash =
   List.exists (String.equal hash) hashes

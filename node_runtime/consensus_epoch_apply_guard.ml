@@ -179,7 +179,7 @@ type stage_batch_effects = {
   dump_subtrees : unit -> (string * string) list Lwt.t;
   dump_meta : unit -> (string * string) list Lwt.t;
   batch_root : unit -> string option Lwt.t;
-  fallback_root : unit -> string Lwt.t;
+  live_ledger_root : unit -> string Lwt.t;
 }
 
 type stage_batch_live_effects = {
@@ -376,7 +376,7 @@ let replay_post_line ~epoch_id ~base ~fees ~accounts ~meta ~root =
     root
 
 let missing_batch_tree_line =
-  "event = state_hash fallback = head reason = missing_batch_tree"
+  "event = state_hash source = head reason = missing_batch_tree"
 
 let live_stage_batch_effects (live : stage_batch_live_effects) =
   {
@@ -390,7 +390,7 @@ let live_stage_batch_effects (live : stage_batch_live_effects) =
     dump_subtrees = (fun () -> Store_irmin.dump_batch_subtree_hashes live.store);
     dump_meta = (fun () -> Store_irmin.dump_batch_meta_pairs live.store);
     batch_root = (fun () -> Store_irmin.get_batch_tree_hash live.store);
-    fallback_root = (fun () -> Ledger.hash live.ledger);
+    live_ledger_root = (fun () -> Ledger.hash live.ledger);
   }
 
 let run_stage_batch (effects : stage_batch_effects) context =
@@ -435,7 +435,7 @@ let run_stage_batch (effects : stage_batch_effects) context =
     | Some root -> Lwt.return root
     | None ->
       effects.warn missing_batch_tree_line;
-      effects.fallback_root ()
+      effects.live_ledger_root ()
   in
   if context.replay_trace then
     effects.replay_output

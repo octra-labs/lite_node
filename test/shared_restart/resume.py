@@ -38,7 +38,7 @@ def finalize(binary, bft, paths, names, group):
     if any(proc.returncode != 0 for proc, _ in starts):
         raise ValueError("shared quorum did not close")
 
-def recover(binary, worker, source, prior, config, voters, page, inspect, initial):
+def recover(binary, worker, source, prior, config, voters, page, inspect, initial, stopped):
     parent = stored(prior)
     signed, = json.loads(page.read_bytes())["records"]
     root = signed["state_root"]
@@ -78,10 +78,10 @@ def recover(binary, worker, source, prior, config, voters, page, inspect, initia
     checkpoint = "after_prepare"
     with running(binary, source, env, "signed-parent") as donor:
         ready(donor, expected, "event = observer_mode")
-        result = subprocess.run([binary], cwd = pending.parent, env = {**bft, **sockets(pending, group, 0),
-            "OCTRA_JOIN_RPC": f"http://127.0.0.1:{donor[0]}", "OCTRA_CHAOS_KILL_AT": checkpoint},
-            stdin = subprocess.DEVNULL, capture_output = True, text = True, timeout = 45)
-        if result.returncode != 137 or "event = kill phase = " + checkpoint not in result.stdout + result.stderr:
+        result = subprocess.run([stopped], cwd = pending.parent, env = {**bft, **sockets(pending, group, 0),
+            "OCTRA_JOIN_RPC": f"http://127.0.0.1:{donor[0]}"}, input = checkpoint + "\n",
+            capture_output = True, text = True, timeout = 45)
+        if result.returncode != 137 or "event = interrupted_write phase = " + checkpoint not in result.stdout + result.stderr:
             raise ValueError(("shared process did not stop before apply", result.returncode, (result.stdout + result.stderr)[-2800:]))
         for i, path in enumerate(paths[1:], 1):
             with running(binary, path, {**bft, "OCTRA_JOIN_RPC": f"http://127.0.0.1:{donor[0]}"},

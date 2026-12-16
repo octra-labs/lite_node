@@ -71,7 +71,7 @@ inline PublicRecryptProof prove_public_recrypt(const PubKey& pk, const SecKey& s
 inline bool verify_public_recrypt(const PubKey& pk, const PublicRecryptKey& key, const Cipher& input, const Cipher& output, const PublicRecryptProof& proof) {
     if (!is_public_recrypt_shape(pk, key, input, output))
         return false;
-    if (proof.equality.is_bound)
+    if (proof.equality.has_amount)
         return false;
     if (proof.output_layers != output.L.size())
         return false;

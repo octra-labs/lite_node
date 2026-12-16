@@ -18,7 +18,7 @@ let asked ?(amount = Z.zero) op = {E.op; target; method_name = "m"; message = "[
 
 let needed ?(floor = T.call_minimum) work checks = Z.to_int (E.needed ~price ~floor {E.work; checks})
 
-let probe ?amount op balance = Z.to_int (E.probe ~price ~balance:(z balance) (asked ?amount op))
+let probe ?amount op balance = Z.to_int (E.probe ~price ~balance:(z balance) ~enhanced_update:false (asked ?amount op))
 
 let read outcome receipt = match E.read_run outcome receipt with
   | Ok {E.work; checks} -> Printf.sprintf "work = %d checks = %d" work checks
@@ -43,7 +43,10 @@ let check () =
   need "room differs" (E.checks_room T.ProgramExec = 2 && E.checks_room T.CircleCall = 2);
   need "probe differs" (probe T.CircleCall 1_000_000_000 = 26_000 && probe T.ProgramExec 1_000_000_000 = 16_000
     && probe T.ProgramExec 5000 = 5000 && probe ~amount:(z 2000) T.CircleCall 7000 = 5000 && probe T.CircleCall 300 = 1000
-    && probe ~amount:(z 9000) T.ProgramExec 3000 = 1000 && Z.equal (E.probe ~price ~balance:plenty (asked T.CircleCall)) (z 26_000));
+    && probe ~amount:(z 9000) T.ProgramExec 3000 = 1000
+    && Z.equal (E.probe ~price ~balance:plenty ~enhanced_update:false (asked T.CircleCall)) (z 26_000)
+    && Z.equal (E.probe ~price ~balance:plenty ~enhanced_update:true (asked T.CircleCall))
+      (Z.add (Z.cdiv (K.Resource_lanes.circle_budget ~enhanced_update:true).max_ou K.Resource_lanes.work_rate) (z 6000)));
   let cost = {E.work = 1_000_001; checks = 0} in
   need "settle differs" (E.settle ~price ~floor:T.call_minimum ~ou:(z 1000) cost
       = E.Refused "estimate_differs:call work at the estimated ou exceeds it"

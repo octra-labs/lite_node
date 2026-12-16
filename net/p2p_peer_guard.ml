@@ -26,7 +26,7 @@ type entry = {
   mutable drop_reason : string;
   mutable invalid_frame_count : int;
   mutable bad_signature_count : int;
-  mutable stale_root_count : int;
+  mutable wrong_height_count : int;
 }
 
 type t = (string, entry) Hashtbl.t
@@ -51,7 +51,7 @@ type score_record = {
   drop_reason : string;
   invalid_frame_count : int;
   bad_signature_count : int;
-  stale_root_count : int;
+  wrong_height_count : int;
 }
 
 let default = {
@@ -86,7 +86,7 @@ let make_entry now = {
   drop_reason = "";
   invalid_frame_count = 0;
   bad_signature_count = 0;
-  stale_root_count = 0;
+  wrong_height_count = 0;
 }
 
 let contains s part =
@@ -109,10 +109,8 @@ let count_reason (e : entry) reason =
   if contains reason "bad_signature"
      || contains reason "signature" then
     e.bad_signature_count <- e.bad_signature_count + 1;
-  if contains reason "stale_root"
-     || contains reason "wrong_height"
-     || contains reason "stale" then
-    e.stale_root_count <- e.stale_root_count + 1
+  if contains reason "wrong_height" then
+    e.wrong_height_count <- e.wrong_height_count + 1
 
 let banned (e : entry) now =
   e.ban_until > now
@@ -297,7 +295,7 @@ let snapshot ?(cfg = default) ~now (t : t) =
       drop_reason = if now -. e.drop_start >= cfg.conn_window_s then "" else e.drop_reason;
       invalid_frame_count = e.invalid_frame_count;
       bad_signature_count = e.bad_signature_count;
-      stale_root_count = e.stale_root_count;
+      wrong_height_count = e.wrong_height_count;
     } :: acc)
     t
     []

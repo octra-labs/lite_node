@@ -64,7 +64,7 @@ def validate_ready_marker(data_dir, values, wallet, head):
         signer = payload["validator"]
         pubkey = payload["validator_pubkey"]
         expected = (
-            f"octra:observer-ready:v1|{values['OCTRA_CHAIN_ID']}|{signer}|"
+            f"octra:observer:readiness|{values['OCTRA_CHAIN_ID']}|{signer}|"
             f"{ready_epoch}|{state_root}|{records}"
         )
         signature = base64.b64decode(payload["signature"], validate=True)

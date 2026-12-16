@@ -4,8 +4,8 @@
 module H = Octra_core.Claim_history
 module T = Octra_core.Transaction
 module FB = Octra_core.Crypto.FheBalance
-module PT = Octra_core.Crypto.PrivateTransferV4
-module SC = Octra_core.Crypto.StealthClaimV5
+module PT = Octra_core.Crypto.StealthTransfer
+module SC = Octra_core.Crypto.StealthClaim
 module SA = Octra_core.Crypto.StealthAddress
 module P = Pvac_ffi
 module R = Octra_core.Claim_archive
@@ -218,7 +218,7 @@ let chain_rules plan policy ~weighted =
   refused "history rule anchor differs" (policy altered ~epoch:plan.activation_epoch);
   Printf.printf "event = claim_history phase = chain_rules status = pass\n%!"
 
-let tx ?(nonce = 1) ?(amount = Z.zero) from to_ op_type payload =
+let tx ?domain ?(nonce = 1) ?(amount = Z.zero) from to_ op_type payload =
   let secret, public = if from = sender then sender_secret, sender_public
     else if from = receiver then receiver_secret, receiver_public
     else failwith "unknown test signer" in
@@ -235,8 +235,11 @@ let tx ?(nonce = 1) ?(amount = Z.zero) from to_ op_type payload =
     op_type;
     encrypted_data = Some (Yojson.Safe.to_string payload);
   } in
-  let signed = T.sign_with_privkey value secret in
-  check "transaction signature" (T.verify signed public);
+  let sign, verify = match domain with
+    | None -> T.sign_with_privkey, T.verify
+    | Some rule -> Octra_core.Tx_signature.(sign rule, verify rule) in
+  let signed = sign value secret in
+  check "transaction signature" (verify signed public);
   signed
 
 let entry epoch index tx =
@@ -259,9 +262,9 @@ let material () =
     delta_cipher = FB.encode_cipher delta;
     commitment = b64 (P.commit_ct pk delta);
     range_proof_delta = FB.encode_keyed_range_proof
-      (P.make_zero_proof_bound_range ~keyed:false pk sk delta 7L (bytes '\007'));
+      (P.make_zero_proof_amount_range ~keyed:false pk sk delta 7L (bytes '\007'));
     range_proof_balance = FB.encode_keyed_range_proof
-      (P.make_zero_proof_bound_range ~keyed:false pk sk balance 93L (bytes '\015'));
+      (P.make_zero_proof_amount_range ~keyed:false pk sk balance 93L (bytes '\015'));
     eph_pub = b64 (bytes '\010');
     stealth_tag = String.make 32 'a';
     enc_amount = b64 (Bytes.make 68 '\011');
@@ -269,7 +272,7 @@ let material () =
       (SA.compute_claim_pub (Bytes.to_string secret) receiver);
     amount_commitment = b64 (P.pedersen_commit_amount 7L blind);
     send_zero_proof = FB.encode_zero_proof
-      (P.make_zero_proof_bound ~keyed:false pk sk delta 7L blind);
+      (P.make_zero_proof_amount ~keyed:false pk sk delta 7L blind);
   } in
   let receipt = SC.{
     version = 5;
@@ -278,7 +281,7 @@ let material () =
     commitment = b64 (P.commit_ct rpk cipher);
     claim_secret = hex secret;
     zero_proof = FB.encode_zero_proof
-      (P.make_zero_proof_bound ~keyed:false rpk rsk cipher 7L blind);
+      (P.make_zero_proof_amount ~keyed:false rpk rsk cipher 7L blind);
   } in
   let public pk sk amount seed =
     let cipher = P.enc_value_seeded pk sk amount (bytes seed) in
@@ -287,14 +290,14 @@ let material () =
       "cipher", `String (FB.encode_cipher cipher);
       "amount_commitment", `String (b64 (P.pedersen_commit_amount amount blinding));
       "zero_proof", `String (FB.encode_zero_proof
-        (P.make_zero_proof_bound ~keyed:false pk sk cipher amount blinding));
+        (P.make_zero_proof_amount ~keyed:false pk sk cipher amount blinding));
       "blinding", `String (b64 blinding);
     ] in
   let _, deposit = public pk sk 100L '\022' in
   let delta, withdraw = public rpk rsk 4L '\023' in
   let remaining = P.ct_sub rpk cipher delta in
   let withdraw = set "range_proof_balance" (`String (FB.encode_keyed_range_proof
-    (P.make_zero_proof_bound_range ~keyed:false rpk rsk remaining 3L (bytes '\025')))) withdraw in
+    (P.make_zero_proof_amount_range ~keyed:false rpk rsk remaining 3L (bytes '\025')))) withdraw in
   key pk, key rpk, transfer, receipt, deposit, withdraw
 
 let amount_case sender_key receiver_key deposit withdraw =
@@ -697,7 +700,7 @@ let check_case chain result cipher =
     (Chain.check chain ~activation_epoch:5 [result; result]);
   refused "record precedes snapshot"
     (Chain.check chain ~activation_epoch:result.last_epoch [result]);
-  rejected "record empty" "history admission has no accounts"
+  rejected "record empty" "history claim has no accounts"
     (Chain.check chain ~activation_epoch:5 []);
   Test_workspace.with_dir "claim_records" (fun dir ->
     let path = Records.state_path dir in
@@ -723,7 +726,7 @@ let check_proof result receiver_key =
   check "proof key" (pk_blob = receiver_key.H.blob);
   let verify amount commitment =
     let cipher = P.enc_value_seeded pk sk amount (bytes '\029') in
-    let proof = P.make_zero_proof_bound ~keyed:false pk sk cipher amount (bytes '\003') in
+    let proof = P.make_zero_proof_amount ~keyed:false pk sk cipher amount (bytes '\003') in
     Octra_core.Pvac_verify_worker.verify_claim_sync ~keyed:false ~math:false ~strict:true
       ~pubkey:pk_blob ~cipher:(FB.encode_cipher cipher)
       ~proof:(FB.encode_zero_proof proof) ~commitment in
@@ -797,14 +800,14 @@ let interval_case mode sender_key receiver_key transfer receipt deposit withdraw
       check "source before empty starting state"
         (suffix.sum.commitment = result.sum.commitment && suffix.sum.records = 2);
       let sender_total = total ~address:sender ~last_epoch:1 ~max_records:2 () |> unwrap in
-      rejected "record mixes epochs" "history admission checkpoint differs"
+      rejected "record mixes epochs" "history claim checkpoint differs"
         (Chain.check chain ~activation_epoch:5 [result; sender_total]);
       let config_hash = digest "other-config" in
       let other_cert = certificate ~config_hash sender_wallet records.(4) view.state_root
         (List.nth pins 4).R.index_root in
       let other_chain = chain_read ~max_epochs:5 ~config_hash sender_wallet other_cert
         (fun epoch -> Ok records.(Int64.to_int epoch)) |> unwrap in
-      rejected "record mixes networks" "history admission network differs"
+      rejected "record mixes networks" "history claim network differs"
         (Chain.check other_chain ~activation_epoch:5 [result]);
       let index_root = digest "other-index" in
       let state_root = E.folded_state_root ~ledger_state_root:view.state_root ~epoch_index_root:index_root in
@@ -814,7 +817,7 @@ let interval_case mode sender_key receiver_key transfer receipt deposit withdraw
       let cert = certificate sender_wallet final view.state_root index_root in
       let other = chain_read ~max_epochs:3 sender_wallet cert
         (fun epoch -> Ok records.(Int64.to_int epoch)) |> unwrap in
-      rejected "record mixes roots" "history admission checkpoint differs"
+      rejected "record mixes roots" "history claim checkpoint differs"
         (Chain.check other ~activation_epoch:5 [result]);
       check "interval unclaimed sender debit" (sender_total.sum.commitment =
         b64 (P.pedersen_sub (P.pedersen_commit_amount 100L (bytes '\000'))
@@ -861,6 +864,7 @@ let execution_case sender_key receiver_key transfer receipt deposit withdraw =
   let run = Lwt_main.run in
   let funds = Z.of_int 1_000_000 in
   let receipt = {receipt with SC.output_id = 0} in
+  let tx ?nonce ?amount = tx ~domain:(Octra_core.Tx_signature.Network chain_id) ?nonce ?amount in
   let txs = [|
     [];
     [tx ~amount:(Z.of_int 100) sender sender T.EncryptOp deposit];

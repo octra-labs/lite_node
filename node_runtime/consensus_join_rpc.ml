@@ -537,7 +537,7 @@ let parse_tx tx_json =
   | Error e -> failwith ("join bad tx_json: " ^ e)
 
 let tx_list_hash tx_hashes =
-  Octra_net.Hash_domain.hash "octra:tx_list:v1" (String.concat "" tx_hashes)
+  Octra_net.Hash_domain.hash "octra:tx_list" (String.concat "" tx_hashes)
   |> Runtime_text.raw_to_hex
 
 let receipt_root receipts_json =
@@ -1094,7 +1094,7 @@ let run_node_catchup ?rules ?(budget = 25.0) (deps : node_deps) base =
           (deps.current_epoch ())
     | Leader_behind p ->
         Octra_log.warn "join"
-          "event = join_source_stale local_head = %Ld source_head = %Ld action = continue_unattested"
+          "event = join_source_behind local_head = %Ld source_head = %Ld action = continue_unattested"
           p.local_head
           p.leader_head
     | Source_unavailable p ->
@@ -1115,7 +1115,7 @@ let ready_marker ~data_dir ~consensus_role ~leader_rpc ~chain_id ~validator
   in
   let sign_payload =
     Printf.sprintf
-      "octra:observer-ready:v1|%s|%s|%Ld|%s|%d"
+      "octra:observer:readiness|%s|%s|%Ld|%s|%d"
       chain_id
       validator
       ready_epoch

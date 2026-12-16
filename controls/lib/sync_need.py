@@ -38,7 +38,7 @@ def make(chain, cause, epoch, head, target):
     if type(epoch) is not int or type(head) is not int:
         raise ValidatorError("recovery marker height is invalid")
     if head < 0 or epoch != head + 1:
-        raise ValidatorError("recovery marker boundary is invalid")
+        raise ValidatorError("recovery marker epoch does not follow head")
     if cause == "range" or (cause == "root" and target is not None):
         if type(target) is not int or target <= head:
             raise ValidatorError("recovery marker target is invalid")

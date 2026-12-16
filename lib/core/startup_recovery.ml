@@ -16,7 +16,7 @@ type result = {
   irmin_last_epoch_after : int;
   index_repaired : int;
   index_errors : string list;
-  boundary_ok : bool;
+  heads_match : bool;
   full_repair_skipped : bool;
   eic_checked : bool;
   eic_ok : bool;
@@ -413,7 +413,7 @@ let recover_using ?archive ?(request = Phase.Resume) effects ~data_dir ~chaindat
     txlog_last_epoch = input.chain_epoch;
     irmin_last_epoch_before = input.irmin_epoch;
     irmin_last_epoch_after = input.irmin_epoch;
-    index_repaired = repaired; index_errors = []; boundary_ok = true;
+    index_repaired = repaired; index_errors = []; heads_match = true;
     full_repair_skipped = Option.is_some range; eic_checked; eic_ok = true; eic_errors = [];
   }
 

@@ -11,7 +11,7 @@ module S = Relay_schedule
 
 let () = Mirage_crypto_rng_unix.use_default ()
 let chain_id = "octra-test-relay"
-let members = ["v0"; "v1"; "v2"; "v3"]
+let members = ["val0"; "val1"; "val2"; "val3"]
 let observers = List.init 8 (fun i -> "observer-" ^ string_of_int i)
 let keys = List.map (fun name -> name, Mirage_crypto_ec.Ed25519.generate ()) ("reader" :: members @ observers)
 let public_key name = Mirage_crypto_ec.Ed25519.pub_to_octets (snd (List.assoc name keys))
@@ -42,7 +42,7 @@ let finalize parent epoch_id =
     creator_addr = (C_engine.leader_of validator_set ~epoch_id ~round:0).address; txid_hi = 0L; ts = Int64.to_float epoch_id} in
   let proposal_id = C_hash.proposal_id header in
   C_types.{chain_id; epoch_id; commit_round = 0; header; proposal_id; parent_commit;
-    precommits = List.map (signed_vote epoch_id proposal_id Precommit) ["v0"; "v1"; "v2"]}
+    precommits = List.map (signed_vote epoch_id proposal_id Precommit) ["val0"; "val1"; "val2"]}
 
 type edge = {conn : N.t; input : Lwt_unix.file_descr; receiver : B.t}
 
@@ -74,7 +74,7 @@ let frame_wire mode =
   Fun.protect ~finally:(fun () -> run (N.close c); run writer; run (Lwt_unix.close reader)) (fun () ->
     let route = if mode = "--frames-copy" then P2p_outbox.Copy else Original in
     let f = finalize None 1L in
-    let vote = signed_vote 1L f.proposal_id Prevote "v0" in
+    let vote = signed_vote 1L f.proposal_id Prevote "val0" in
     let v = F.{msg_type = msg_cons_vote; payload = C_codec.encode_vote vote} in
     let q = F.{msg_type = msg_cons_finalize; payload = C_codec.encode_finalize f} in
     let edge = {input = reader; conn = c; receiver = B.create ~now:0. ~peer_class:B.Observer} in
@@ -91,17 +91,17 @@ let frame_wire mode =
     if mode = "--frames-own" then exchange v else begin
       for _ = 1 to 24 do exchange q done;
       exchange q;
-      let other = {f with precommits = List.map (signed_vote 1L f.proposal_id Precommit) ["v1";"v2";"v3"]} in
+      let other = {f with precommits = List.map (signed_vote 1L f.proposal_id Precommit) ["val1";"val2";"val3"]} in
       exchange {q with payload = C_codec.encode_finalize other}
     end;
     let label = if mode = "--frames-copy" then "copy" else if mode = "--frames-own" then "own" else "direct" in
     Printf.printf "status = pass mode = %s written = %d accepted = %d\n" label c.msg_count_out edge.receiver.consensus.frames)
 
 let relay_links () =
-  let source = swarm "v0" and first = swarm "v1" and middle = swarm "reader" in
-  let one = link source "v1" and two = link first "reader" and back = link first "v0" in
-  let incoming = link middle "v1" and origin = link middle "v0" in
-  let leaves = List.map (link middle) ["v2"; "v3"] in
+  let source = swarm "val0" and first = swarm "val1" and middle = swarm "reader" in
+  let one = link source "val1" and two = link first "reader" and back = link first "val0" in
+  let incoming = link middle "val1" and origin = link middle "val0" in
+  let leaves = List.map (link middle) ["val2"; "val3"] in
   let edges = [one; two; back; incoming; origin] @ leaves in
   List.iter (fun g -> W.set_validator_pubkeys g (List.map public_key members) |> Result.get_ok) [source; first; middle];
   let writers = List.map (fun e -> N.write_loop e.conn) edges in
@@ -119,7 +119,7 @@ let relay_links () =
         let f = Option.get !current in
         let packet = if msg = Finalize then F.{msg_type = msg_cons_finalize; payload = C_codec.encode_finalize f}
           else F.{msg_type = msg_cons_vote; payload = C_codec.encode_vote
-            (signed_vote epoch_id f.proposal_id (if msg = Prevote then Prevote else Precommit) "v0")} in
+            (signed_vote epoch_id f.proposal_id (if msg = Prevote then Prevote else Precommit) "val0")} in
         run (W.broadcast ~required:true source packet);
         let at_first = receive one packet in
         run (W.broadcast_except first ~except:back.conn.peer_id at_first);
@@ -132,7 +132,7 @@ let relay_links () =
       [back; incoming; origin];
     List.iter (fun e -> check (e.conn.msg_count_out = 160 && e.conn.outbox.used.copies.frames = 120
       && e.conn.outbox.relay_skips = 0 && e.conn.outbox.finalize_skips = 0) "leaf delivery") leaves;
-    W.set_validator_pubkeys middle [public_key "reader"; public_key "v0"] |> Result.get_ok;
+    W.set_validator_pubkeys middle [public_key "reader"; public_key "val0"] |> Result.get_ok;
     List.iter (fun e -> check (e.conn.local_class = B.Validator && N.peer_class e.conn = B.Observer
       && e.conn.outbox.used.all.frames = 160) "membership reset the send window") leaves);
   print_endline "status = pass test = relay_links epochs = 40 leaves = 2 votes_per_leaf = 80 finalizes_per_leaf = 40 queries_per_leaf = 40"
@@ -169,13 +169,13 @@ let role ?(switch = false) () =
   let module H = P2p_handshake in
   let profile = W.{epoch = 10L; config_hash = String.make 32 'd'; profile_hash = String.make 32 'e'} in
   let profile_plan = if switch then [profile] else [] in
-  let a = swarm ~profile_plan ~port:11001 "v0" and b = swarm ~profile_plan ~port:11002 "reader" in
-  let active = [public_key "v0"] and planned = [public_key "v0"; public_key "reader"] in
+  let a = swarm ~profile_plan ~port:11001 "val0" and b = swarm ~profile_plan ~port:11002 "reader" in
+  let active = [public_key "val0"] and planned = [public_key "val0"; public_key "reader"] in
   List.iter (fun g -> W.set_validator_pubkeys g active |> Result.get_ok; g.running <- true) [a;b];
   let x,y = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
   let ah = W.make_my_hello a and bh = W.make_my_hello b in
   let dial, accept = run (Lwt.both
-    (H.dial_handshake x ~my_hello:ah ~allowed_pubkeys:[] ~sign_fn:(sign "v0"))
+    (H.dial_handshake x ~my_hello:ah ~allowed_pubkeys:[] ~sign_fn:(sign "val0"))
     (H.accept_handshake y ~my_hello:bh ~allowed_pubkeys:active ~sign_fn:(sign "reader"))) in
   let install g local_hello fd direction = function
     | H.Ok h ->
@@ -206,9 +206,9 @@ let role ?(switch = false) () =
     done;
     let qc = finalize None 101L in
     let encode f = F.{msg_type=msg_cons_finalize;payload=C_codec.encode_finalize f} in
-    let vote = F.{msg_type=msg_cons_vote;payload=C_codec.encode_vote (signed_vote 101L qc.proposal_id Prevote "v0")} in
+    let vote = F.{msg_type=msg_cons_vote;payload=C_codec.encode_vote (signed_vote 101L qc.proposal_id Prevote "val0")} in
     let frames = [vote; encode qc; encode {qc with precommits=List.map
-      (signed_vote 101L qc.proposal_id Precommit) ["v1";"v2";"v3"]}] in
+      (signed_vote 101L qc.proposal_id Precommit) ["val1";"val2";"val3"]}] in
     List.iter (fun f ->
       check (run (N.enqueue ~route:(if f.F.msg_type=F.msg_cons_finalize then Copy else Original) ab f)) "obligation refused";
       let got = read y in check (got = f && B.admit ba.frame_budget ~now:at ~msg_type:got.msg_type
@@ -259,7 +259,7 @@ let role ?(switch = false) () =
       ~sign:(sign "reader") ~allow:true ~view:b.credit_view probe.payload) in
     check (not (P2p_credit.receive ab.lease ~now:(100. +. P2p_credit.lifetime)
       ~pubkey:(public_key "reader") ~allow:true ~view:a.credit_view late.payload)) "expired request was renewed";
-    List.iter (fun g -> W.set_validator_pubkeys ~planned:[public_key "v3"] g active |> Result.get_ok) [a;b];
+    List.iter (fun g -> W.set_validator_pubkeys ~planned:[public_key "val3"] g active |> Result.get_ok) [a;b];
     check (rx () = B.observer_consensus_limit && ab.frame_budget.consensus.bytes = 42)
       "revocation reset usage";
     expect B.observer_consensus_limit;
@@ -272,8 +272,8 @@ let service_credit early =
   let f = finalize None 1L in
   let final = F.{msg_type = msg_cons_finalize; payload = C_codec.encode_finalize f} in
   let reply = C_codec.{chain_id; epoch_id = f.epoch_id; proposal_id = f.proposal_id;
-    responder_addr = "v0"; tx_hashes = []; txs_json = []; receipts_json = []; signature = ""} in
-  let reply = {reply with signature = sign "v0" (C_hash.bundle_response_sign_bytes reply)} in
+    responder_addr = "val0"; tx_hashes = []; txs_json = []; receipts_json = []; signature = ""} in
+  let reply = {reply with signature = sign "val0" (C_hash.bundle_response_sign_bytes reply)} in
   let bundle = F.{msg_type = msg_bundle_response; payload = C_codec.encode_bundle_response reply} in
   Fun.protect ~finally:(fun () -> run (N.close c); run (Lwt_unix.close input)) (fun () ->
     let limit = B.observer_consensus_limit in
@@ -290,7 +290,7 @@ let service_credit early =
     let first = run (F.read_frame ~timeout_s:2. input) in
     check (first = bundle) "bundle reply waited behind consensus credit";
     let received = C_codec.decode_bundle_response first.payload in
-    check (Mirage_crypto_ec.Ed25519.verify ~key:(snd (List.assoc "v0" keys))
+    check (Mirage_crypto_ec.Ed25519.verify ~key:(snd (List.assoc "val0" keys))
       received.signature ~msg:(C_hash.bundle_response_sign_bytes received)) "bundle signature differs";
     run job;
     check (c.msg_count_out = 1 && c.outbox.written.all.frames = limit.max_frames &&
@@ -306,8 +306,8 @@ let choose_wire bytes =
   let f = finalize None 1L in
   let qc vs = F.{msg_type = msg_cons_finalize; payload = C_codec.encode_finalize
     {f with precommits = List.map (signed_vote 1L f.proposal_id Precommit) vs}} in
-  let small = qc ["v1";"v2";"v3"] and large = qc members in
-  let vote = F.{msg_type = msg_cons_vote; payload = C_codec.encode_vote (signed_vote 1L f.proposal_id Prevote "v0")} in
+  let small = qc ["val1";"val2";"val3"] and large = qc members in
+  let vote = F.{msg_type = msg_cons_vote; payload = C_codec.encode_vote (signed_vote 1L f.proposal_id Prevote "val0")} in
   let inv n = F.{msg_type = msg_tx_gossip; payload = P2p_tx_gossip.encode
     (P2p_tx_gossip.Inv [Digestif.SHA256.(to_hex (digest_string n))])} in
   Fun.protect ~finally:(fun () -> run (N.close c); run (Lwt_unix.close input)) (fun () ->
@@ -358,11 +358,11 @@ let choose_close () =
   run (Lwt.pause ());
   check (c.credit_wait && not (Lwt_unix.readable input)) "exhausted peer wrote";
   let remote_lease = P2p_credit.create () in
-  let local = W.make_my_hello (swarm ~port:11001 "v0") and remote = W.make_my_hello (swarm ~port:11002 "reader") in
+  let local = W.make_my_hello (swarm ~port:11001 "val0") and remote = W.make_my_hello (swarm ~port:11002 "reader") in
   P2p_credit.bind c.lease ~local ~remote;
   P2p_credit.bind remote_lease ~local:remote ~remote:local;
   let probe = Option.get (P2p_credit.probe c.lease ~now) in
-  let view = P2p_credit.view [public_key "v0"] [] in
+  let view = P2p_credit.view [public_key "val0"] [] in
   let reply = Option.get (P2p_credit.answer remote_lease ~now ~sign:(sign "reader") ~allow:true ~view probe.payload) in
   check (P2p_credit.receive c.lease ~now ~pubkey:(public_key "reader") ~allow:true ~view reply.payload) "no receiver grant";
   N.set_peer_class c Validator;
@@ -387,8 +387,8 @@ let choose_close () =
   print_endline "status = pass change = live close = once write_error = not_written"
 
 let flow_round () =
-  let graph = swarm "v0" in
-  let slow = List.map (link graph) observers and fast = link graph "v1" in
+  let graph = swarm "val0" in
+  let slow = List.map (link graph) observers and fast = link graph "val1" in
   let close e = run (N.close e.conn); run (Lwt_unix.close e.input) in
   let final epoch = F.{msg_type = msg_cons_finalize; payload = C_codec.encode_finalize (finalize None epoch)} in
   let seed = final 11L in
@@ -426,7 +426,7 @@ let flow_round () =
 let pending_deadline () =
   let host = "127.0.0.1" and port = 11002 in
   let endpoint p = P2p_endpoint.to_string {host; port = p} in
-  let graph = swarm ~port:11001 ~bootstrap_peers:[endpoint port] "v0" in
+  let graph = swarm ~port:11001 ~bootstrap_peers:[endpoint port] "val0" in
   graph.running <- true;
   W.set_validator_pubkeys graph (List.map public_key members) |> Result.get_ok;
   let links = ref [] in
@@ -486,7 +486,7 @@ let route_reserves () =
   let module O = P2p_outbox in
   let frame = F.{msg_type = msg_cons_finalize; payload = C_codec.encode_finalize (finalize None 3L)} in
   List.iter (fun (route, other) -> List.iter (fun bytes ->
-    let e = link (swarm "v0") "reader" in
+    let e = link (swarm "val0") "reader" in
     let c = e.conn and limit = N.send_limit e.conn in
     Fun.protect ~finally:(fun () -> run (N.close c); run (Lwt_unix.close e.input)) (fun () ->
       let seed = N.charge route frame in
@@ -509,10 +509,10 @@ let fanout () =
   route_reserves ();
   flow_round ();
   pending_deadline ();
-  let graph = swarm "v0" in
-  let slow = link graph "reader" and fast = link graph "v1" in
+  let graph = swarm "val0" in
+  let slow = link graph "reader" and fast = link graph "val1" in
   let voter i = F.{msg_type = msg_cons_vote; payload = C_codec.encode_vote
-    (signed_vote (Int64.of_int i) Hash_domain.nil_hash Prevote "v0")} in
+    (signed_vote (Int64.of_int i) Hash_domain.nil_hash Prevote "val0")} in
   let prefill = List.init N.regular_frames voter in
   let close edge = run (N.close edge.conn); run (Lwt_unix.close edge.input) in
   Fun.protect ~finally:(fun () -> close fast; close slow) (fun () ->
@@ -526,7 +526,7 @@ let fanout () =
     let qc = finalize None 202L in
     let encode f = F.{msg_type = msg_cons_finalize; payload = C_codec.encode_finalize f} in
     let proofs = [encode qc; encode {qc with precommits = List.map
-      (signed_vote qc.epoch_id qc.proposal_id Precommit) ["v0"; "v1"; "v3"]}] in
+      (signed_vote qc.epoch_id qc.proposal_id Precommit) ["val0"; "val1"; "val3"]}] in
     check (List.hd proofs <> List.hd (List.rev proofs)) "proofs must differ";
     List.iter (fun p ->
       let relay = W.broadcast_except ~proof:qc.proposal_id graph ~except:"absent" p in
@@ -543,10 +543,10 @@ let fanout () =
 
 let renew_credit wall =
   let module C = P2p_credit in
-  let a = swarm ~port:11001 "v0" and b = swarm ~port:11002 "reader" in
-  let left = link a "reader" and right = link b "v0" in
+  let a = swarm ~port:11001 "val0" and b = swarm ~port:11002 "reader" in
+  let left = link a "reader" and right = link b "val0" in
   Fun.protect ~finally:(fun () -> List.iter (fun e -> run (N.close e.conn); run (Lwt_unix.close e.input)) [left; right]) (fun () ->
-    let active = List.map public_key members and sender = public_key "v0" in
+    let active = List.map public_key members and sender = public_key "val0" in
     let update g planned = W.set_validator_pubkeys ~planned g active |> Result.get_ok in
     update a []; update b [];
     let x = left.conn.lease and y = right.conn.lease in
@@ -586,11 +586,11 @@ let renew_credit wall =
     update b [];
     let at = t +. 12. in
     let signed = pong at in
-    check (C.probe (C.create ()) ~now:at = None && not (receive ~key:(public_key "v2") at signed)
+    check (C.probe (C.create ()) ~now:at = None && not (receive ~key:(public_key "val2") at signed)
       && not (high ())) "peer without an authenticated session elevated";
     check (not (receive (at +. C.lifetime) signed) && not (high ())) "expired challenge revived";
     let ping = Option.get (C.probe y ~now:at) in
-    let answer = Option.get (C.answer x ~now:at ~sign:(sign "v0")
+    let answer = Option.get (C.answer x ~now:at ~sign:(sign "val0")
       ~allow:(W.credit_member a (public_key "reader")) ~view:a.credit_view ping.payload) in
     check (C.receive y ~now:at ~pubkey:sender ~allow:true ~view:b.credit_view answer.payload
       && y.deadline = neg_infinity && N.send_limit right.conn = B.observer_consensus_limit)
@@ -609,7 +609,7 @@ let () = match Array.to_list Sys.argv with
   | [_; "--credit-expiry"] -> renew_credit true
   | [_; "--no-grant"] ->
     let r,w = Lwt_unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
-    let c = N.create ~peer_class:B.Validator w ~peer_id:(id "v1") ~addr:"legacy" ~direction:N.Outbound in
+    let c = N.create ~peer_class:B.Validator w ~peer_id:(id "val1") ~addr:"legacy" ~direction:N.Outbound in
     N.set_peer_class c ~local:B.Validator B.Validator;
     Fun.protect ~finally:(fun () -> run (N.close c); run (Lwt_unix.close r)) (fun () ->
       check (N.send_limit c = B.observer_consensus_limit) "quota elevated without receiver confirmation")

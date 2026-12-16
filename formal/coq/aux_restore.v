@@ -127,7 +127,7 @@ Theorem io_volume : forall bytes entries levels,
 Proof.
   intros bytes entries levels.
   pose proof (Nat.div_mod (bytes + 15) 16) as split.
-  pose proof (Nat.mod_upper_bound (bytes + 15) 16) as rest.
+  pose proof (proj1 (Nat.mod_small_iff _ 16 ltac:(lia)) (Nat.Div0.mod_mod (bytes + 15) 16)) as rest.
   unfold io_cost. nia.
 Qed.
 

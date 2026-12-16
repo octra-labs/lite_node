@@ -153,7 +153,7 @@ let test_phase_retry phase =
     HM.atomic_write dir head;
     let repaired = run dir in
     expect "retry skipped repair" (not repaired.full_repair_skipped);
-    expect "repair not verified" (repaired.boundary_ok && repaired.eic_ok);
+    expect "repair not verified" (repaired.heads_match && repaired.eic_ok);
     expect "commit marker retained after success" (Marker.read_marker dir = None);
     expect "guard retained after success" (not (Sys.file_exists (guard_path dir)));
     expect "clean restart skipped proof" (not (run dir).full_repair_skipped))

@@ -113,7 +113,9 @@ let height epoch =
   Int64.to_int (Int64.max (Int64.of_int min_int) (Int64.min (Int64.of_int max_int) epoch))
 
 let unassigned ~chain_id txs =
-  check_private ~chain_id ~keyed:(fun () -> Ok Rule_graph.Prior) txs
+  if List.exists (fun tx -> tx.Tx.op_type = Tx.Burn) txs then Error "burn is not active"
+  else if List.exists (fun tx -> Code_owner.operation tx.Tx.op_type) txs then Error "owner change is not active"
+  else check_private ~chain_id ~keyed:(fun () -> Ok Rule_graph.Prior) txs
 
 let program_call graph epoch =
   let* mode = Rule_graph.program_calls graph ~epoch |> Result.map_error Rule_graph.fault_message in
@@ -237,6 +239,10 @@ let circle_write rules ~epoch tx =
 let allowed ~admits ?rules ~chain_id ~epoch op =
   match table_at ?rules ~chain_id epoch with
   | Error _ -> false
+  | Ok table when op = Tx.Burn ->
+    Option.fold ~none:false ~some:(fun graph ->
+      Rule_graph.table_started graph ~epoch && Rule_graph.epoch_time graph ~epoch:(height epoch) = Ok Rule_graph.Active
+      && Option.is_some (Rule_graph.prices_at graph ~epoch:(height epoch))) table
   | Ok (Some graph) when op = Tx.ProgramExec -> Result.is_ok (program_call graph (height epoch))
   | Ok (Some graph) when op = Tx.LegacyCall && Rule_graph.table_started graph ~epoch -> false
   | Ok None when Resource_lanes.direct_program op && chain_id = "octra-mainnet" -> false
@@ -247,6 +253,13 @@ let allowed ~admits ?rules ~chain_id ~epoch op =
       Result.is_ok (compute_op ~settle mode op) && (op <> Tx.ComputeFund
         || settle = Rule_graph.Active || admits op)
     end
+  | Ok (Some graph) when op = Tx.ProgramUpgrade ->
+    Rule_graph.scalar_work graph ~epoch:(height epoch) = Ok Rule_graph.Active &&
+    (match Rule_graph.deploy_capacity ~rules:graph ~chain_id (height epoch) with
+     | Ok (Some _) -> true | Ok None -> admits Tx.ProgramDeploy | Error _ -> false)
+  | Ok None when op = Tx.ProgramUpgrade -> false
+  | Ok table when Code_owner.operation op ->
+    Option.fold ~none:false ~some:(fun graph -> Code_owner.active graph ~epoch:(height epoch) op = Ok true) table
   | Ok (Some graph) when op = Tx.ProgramDeploy ->
     begin match Rule_graph.deploy_capacity ~rules:graph ~chain_id (height epoch) with
     | Ok (Some _) -> true | Ok None -> admits op | Error _ -> false
@@ -287,6 +300,12 @@ let permits_tx ?rules ~chain_id ~epoch tx =
     (match table_at ?rules ~chain_id epoch with
      | Ok (Some graph) when Rule_graph.table_started graph ~epoch ->
        Result.is_ok (program_target graph ~epoch:(height epoch) tx)
+     | Error _ -> false
+     | Ok _ -> permits ?rules ~chain_id ~epoch tx.op_type)
+  else if tx.Tx.op_type = Tx.LegacyUpgrade && Program_message.publishes tx.message then
+    (match table_at ?rules ~chain_id epoch with
+     | Ok (Some graph) when Rule_graph.scalar_work graph ~epoch:(height epoch) = Ok Rule_graph.Active ->
+       Rule_graph.program_records graph ~epoch:(height epoch) = Ok Rule_graph.Active
      | Error _ -> false
      | Ok _ -> permits ?rules ~chain_id ~epoch tx.op_type)
   else if tx.Tx.op_type = Tx.MultiExec then
@@ -339,6 +358,12 @@ let check_balance ?rules ~chain_id ~epoch txs =
         | [] -> Ok ()
         | tx :: rest ->
           let* () = if (Tx.renews_wallet tx || Tx.enters_wallet tx) && wallet_payment table ~epoch tx then wallet_scope tx
+            else if tx.op_type = Tx.Burn then
+              if permits ~rules:graph ~chain_id ~epoch:(Int64.of_int epoch) Tx.Burn then Ledger.check_burn tx
+              else Error "burn is not active"
+            else if Code_owner.operation tx.op_type then
+              let* active = Code_owner.active graph ~epoch tx.op_type |> Result.map_error Rule_graph.fault_message in
+              if active then Result.map ignore (Code_owner.parse tx) else Error "owner change is not active"
             else if Resource_lanes.direct_program tx.op_type && Rule_graph.table_started graph ~epoch:(Int64.of_int epoch) then
               Result.map ignore (program_target graph ~epoch tx)
             else if tx.op_type = Tx.MultiExec then
@@ -368,11 +393,13 @@ let block_payments ?rules ~deploys ~chain_id ~epoch txs =
       let* mode = Rule_graph.shared_calls graph ~epoch |> Result.map_error Rule_graph.fault_message in
       if mode <> Rule_graph.Active then Ok () else
       let* rate = Fee_opening.call_rate ~rules:graph ~chain_id (Int64.of_int epoch) in
-      Resource_lanes.circle_work ~rate txs
+      let* enhanced_update = Rule_graph.circle_update graph ~epoch
+        |> Result.map_error Rule_graph.fault_message in
+      Resource_lanes.circle_work ~enhanced_update ~rate txs
     else Ok () in
     let* cap = Rule_graph.deploy_capacity ~rules:graph ~chain_id epoch in
     if Option.is_none cap then Ok () else
-    let count = List.fold_left (fun n tx -> if tx.Tx.op_type = Tx.ProgramDeploy then n + 1 else n) deploys txs in
+    let count = List.fold_left (fun n tx -> if Tx.compiles_program tx.Tx.op_type then n + 1 else n) deploys txs in
     if count <= (Resource_lanes.default_budget Program_deploy).max_txs then Ok () else Error "program deployment lane full"
 
 let check_block_payments ?rules ~chain_id ~epoch txs =
@@ -402,7 +429,7 @@ let check_requests ?timed rules ~epoch inputs =
   let* graph = Option.to_result ~none:"priced inputs require an assigned table" table in
   let exact, deploys = List.fold_left (fun (exact, count) -> function
     | Tx.Exact tx -> tx :: exact, count
-    | Budgeted tx -> exact, (if tx.op_type = Tx.ProgramDeploy then count + 1 else count)) ([], 0) inputs in
+    | Budgeted tx -> exact, (if Tx.compiles_program tx.op_type then count + 1 else count)) ([], 0) inputs in
   let position = function Tx.Exact tx -> checked_position tx | Budgeted tx -> checked_position tx in
   table_inputs ?timed graph ~epoch:(height epoch) ~deploys ~positions:(fun mode -> check_positions mode position inputs) (List.rev exact)
 
@@ -418,7 +445,7 @@ let check_epoch ?rules ?timed ~chain_id ~epoch txs =
     let* () = check_compute ~settle:(Rule_graph.settle_at ~chain_id ~epoch:at)
       (Rule_graph.vm_bytes_at ~chain_id ~epoch:at) txs in
     let* () = check_positions (Rule_graph.tx_envelope_at ~chain_id ~epoch) checked_position txs in
-    Tx_signature.check_active (Tx_signature.at ~chain_id ~epoch) txs
+    Tx_signature.check_active (Tx_signature.Network chain_id) txs
 
 let charged_operation ~compute ~program ~error_type = function
   | Tx.ComputeFund | Tx.ComputeReturn | Tx.ComputeSettle -> compute = Rule_graph.Active
@@ -430,7 +457,10 @@ let charged_tx ?at ~pays ~compute ~program ~error_type (tx : _ Tx.body) =
   let op = match tx.op_type, at with
     | Tx.LegacyCall, Some (graph, epoch) when Result.is_ok (program_target graph ~epoch tx) -> Tx.ProgramExec
     | op, _ -> op in
-  charged_operation ~compute ~program ~error_type op || pays tx.op_type
+  if Code_owner.operation op then
+    error_type = Code_owner.state_refusal &&
+    Option.fold ~none:false ~some:(fun (graph, epoch) -> Code_owner.active graph ~epoch op = Ok true) at
+  else charged_operation ~compute ~program ~error_type op || pays tx.op_type
 
 let uncharged rows = List.for_all (fun (row : _ Tx_outcome.refused) -> not row.charged) rows
 

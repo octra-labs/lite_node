@@ -9,6 +9,7 @@ module Registry = Octra_core.Validator_registry
 module S = Octra_core.Store_irmin
 module Fold = Octra_core.Set_fold
 module T = Octra_core.Transaction
+module Signature = Octra_core.Tx_signature
 module Update = Octra_core.Validator_set_update
 
 type identity = {
@@ -99,11 +100,15 @@ let proposal_hex commit =
   String.concat "" (List.init (String.length value)
     (fun index -> Printf.sprintf "%02x" (Char.code value.[index])))
 
-let bond_message ~chain_id ~amount ~nonce identity =
+let sign chain_id person tx =
+  Signature.sign (Network chain_id) tx
+    (Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets person.consensus_private))
+
+let bond_message ?address ~chain_id ~amount ~nonce identity =
   let message =
     Registry.bond_message
       ~chain_id
-      ~address:identity.address
+      ~address:(Option.value ~default:identity.address address)
       ~amount
       ~nonce
       ~pubkey:identity.consensus_public
@@ -207,12 +212,13 @@ let run_lifecycle ?(ready_exec_mode = Octra_core.Rule_graph.Prior) ?(delay = 0) 
     transaction
       ~ou:(Z.of_int 1_000)
       ~from:first.address
-      ~public_key:(Base64.encode_exn second.consensus_public)
+      ~public_key:(Base64.encode_exn first.consensus_public)
       ~to_:Registry.escrow_address
       ~amount
       ~nonce:1
-      ~message:(bond_message ~chain_id ~amount ~nonce:1 first)
+      ~message:(bond_message ~address:first.address ~chain_id ~amount ~nonce:1 second)
       ~op_type:T.ValidatorBond
+    |> sign chain_id first
   in
   let transactions =
     identities
@@ -232,7 +238,7 @@ let run_lifecycle ?(ready_exec_mode = Octra_core.Rule_graph.Prior) ?(delay = 0) 
                  ~amount
                  ~nonce:1
                  validator)
-            ~op_type:T.ValidatorBond;
+            ~op_type:T.ValidatorBond |> sign chain_id validator;
           transaction
             ~ou:(Z.of_int 1_000)
             ~from:validator.address
@@ -246,7 +252,7 @@ let run_lifecycle ?(ready_exec_mode = Octra_core.Rule_graph.Prior) ?(delay = 0) 
                  ~head_epoch:reference
                  ~state_root
                  validator)
-            ~op_type:T.ValidatorReady;
+            ~op_type:T.ValidatorReady |> sign chain_id validator;
         ])
     |> List.cons mismatched_bond
   in
@@ -321,7 +327,10 @@ let run_lifecycle ?(ready_exec_mode = Octra_core.Rule_graph.Prior) ?(delay = 0) 
   expect "all lifecycle transactions confirmed"
     (List.length result.X.artifacts.confirmed = 10);
   expect "mismatched consensus key rejected"
-    (List.length result.X.artifacts.rejected = 1);
+    (match result.X.artifacts.rejected with
+    | [row] -> row.tx = mismatched_bond && row.error_type = "validator_bond_rejected"
+      && row.reason = "validator consensus public key must match sender public key"
+    | _ -> false);
   expect "prior rule wrote no set fold state"
     (Lwt_main.run (S.get_meta store Fold.meta_key)
      = (if ready_exec_mode = Octra_core.Rule_graph.Prior then None
@@ -404,6 +413,7 @@ let run_lifecycle ?(ready_exec_mode = Octra_core.Rule_graph.Prior) ?(delay = 0) 
       ~nonce:3
       ~message:"{}"
       ~op_type:T.ValidatorExit
+    |> sign chain_id first
   in
   let exit_env = { env with X.epoch_id = 101; epoch_ts = 1_010. } in
   let exit_result =
@@ -484,6 +494,7 @@ let run_lifecycle ?(ready_exec_mode = Octra_core.Rule_graph.Prior) ?(delay = 0) 
       ~nonce:4
       ~message:"{}"
       ~op_type:T.ValidatorWithdraw
+    |> sign chain_id first
   in
   let early_env = {
     env with
@@ -543,8 +554,9 @@ let run_lifecycle ?(ready_exec_mode = Octra_core.Rule_graph.Prior) ?(delay = 0) 
          (add balance_before (sub amount fee)))
 
 let run_manual_takeover_rejected ~validator_policy ~epoch_id store =
+  let chain_id = "manual-takeover-test" in
   let operator = identity () in
-  let attacker = identity () in
+  let takeover_identity = identity () in
   let balance = Z.of_int 100_000 in
   let ledger = L.create store in
   L.add_account ledger operator.address balance
@@ -552,8 +564,8 @@ let run_manual_takeover_rejected ~validator_policy ~epoch_id store =
   Lwt_main.run (L.flush_dirty_lwt ledger);
   let validators = [
     Update.{
-      address = attacker.address;
-      pubkey_b64 = Base64.encode_exn attacker.consensus_public;
+      address = takeover_identity.address;
+      pubkey_b64 = Base64.encode_exn takeover_identity.consensus_public;
       weight = Z.one;
     };
   ] in
@@ -575,9 +587,10 @@ let run_manual_takeover_rejected ~validator_policy ~epoch_id store =
       ~nonce:1
       ~message:(Update.to_string update)
       ~op_type:T.ValidatorSetUpdate
+    |> sign chain_id operator
   in
   let env = {
-    X.chain_id = "manual-takeover-test";
+    X.chain_id;
     epoch_id;
     proposer_addr = operator.address;
     validator_addrs = [operator.address];
@@ -688,6 +701,7 @@ let run_slashing store =
       ~nonce:1
       ~message:(Octra_core.Validator_evidence.message evidence)
       ~op_type:T.ValidatorEvidence
+    |> sign chain_id reporter
   in
   let env = {
     X.chain_id;
@@ -983,11 +997,9 @@ let run_ready_active ~delay store =
     let tx = transaction ~ou:fee ~from:item.address
       ~public_key:(Base64.encode_exn item.consensus_public) ~to_:item.address
       ~amount:Z.zero ~nonce ~message ~op_type:T.ValidatorReady in
-    let secret = Mirage_crypto_ec.Ed25519.priv_to_octets item.consensus_private
-      |> Base64.encode_exn in
-    let tx = T.sign_with_privkey tx secret in
+    let tx = sign chain_id item tx in
     expect "active ready payload is signed"
-      (T.verify tx (Base64.encode_exn item.consensus_public));
+      (Signature.verify (Network chain_id) tx (Base64.encode_exn item.consensus_public));
     tx
   in
   let env epoch = X.{
@@ -1868,7 +1880,7 @@ let run_signed_set store =
     if offset = 0 then check_parent commit;
     commit, omitted in
   let sign_tx epoch item nonce op_type target amount message =
-    let mode = Sig.at ~chain_id ~epoch:(Int64.of_int epoch) in
+    let mode = Sig.Network chain_id in
     let tx = transaction ~ou:Plan.fee ~from:item.address
       ~public_key:(Base64.encode_exn item.consensus_public) ~to_:target ~amount ~nonce ~message ~op_type in
     Sig.sign mode tx (Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets item.consensus_private)) in
@@ -2189,8 +2201,6 @@ let run_evidence_capacity weights selected accepted store =
      Octra_core.Emission_schedule.activation_key, string_of_int epoch;
      Octra_core.Emission_schedule.initial_key, "0"];
   let env = eviction_env ~chain_id ~epoch_id:epoch ~proposer:reporter.address current in
-  let sign person tx = T.sign_with_privkey tx
-    (Mirage_crypto_ec.Ed25519.priv_to_octets person.consensus_private |> Base64.encode_exn) in
   let reports = List.mapi (fun index member ->
     let person = List.nth people member in
     transaction ~ou:(Z.of_int 5000) ~from:reporter.address
@@ -2198,10 +2208,10 @@ let run_evidence_capacity weights selected accepted store =
       ~amount:Z.zero ~nonce:(index + 1)
       ~message:(Octra_core.Validator_evidence.message
         (conflict ~chain_id ~epoch:(Int64.of_int (epoch - 1)) person))
-      ~op_type:T.ValidatorEvidence |> sign reporter) selected in
+      ~op_type:T.ValidatorEvidence |> sign chain_id reporter) selected in
   let ordinary = transaction ~ou:Z.one ~from:sender.address
     ~public_key:(Base64.encode_exn sender.consensus_public) ~to_:(List.hd people).address
-    ~amount:(Z.of_int 7) ~nonce:1 ~message:"" ~op_type:T.Standard |> sign sender in
+    ~amount:(Z.of_int 7) ~nonce:1 ~message:"" ~op_type:T.Standard |> sign chain_id sender in
   let execute store ledger =
     let backend = X.make_live_backend ~emission_policy:E.Allow
       ~emission_schedule:(Archive_terms.schedule epoch)
@@ -2269,7 +2279,7 @@ let run_evidence_capacity weights selected accepted store =
       ~amount:Z.zero ~nonce:(List.length reports + 1)
       ~message:(Octra_core.Validator_evidence.message
         (conflict ~chain_id ~epoch:(Int64.of_int (later - 1)) fresh))
-      ~op_type:T.ValidatorEvidence |> sign reporter in
+      ~op_type:T.ValidatorEvidence |> sign chain_id reporter in
     Lwt_main.run (X.process_validator_evidence_tx ~backend ~env report)
       |> (function Ok _ -> () | Error (_, reason) -> failwith reason);
     let reward = X.{proposer_addr = reporter.address; proposer_public_key = None;
@@ -2615,7 +2625,7 @@ let run_registry_change ?(historical = false) ?(expiry = false) ?(promotion = fa
         "catchup_head_epoch", `String (string_of_int (epoch - 1))]
       |> Yojson.Safe.to_string
     | _ -> "{}" in
-  let sign person tx = Sig.sign (Sig.at ~chain_id ~epoch:(Int64.of_int epoch)) tx
+  let sign person tx = Sig.sign (Sig.Network chain_id) tx
     (Mirage_crypto_ec.Ed25519.priv_to_octets person.consensus_private |> Base64.encode_exn) in
   let operation = transaction ~ou:(Z.of_int 5000) ~from:sender.address
     ~public_key:(Base64.encode_exn sender.consensus_public)
@@ -2625,7 +2635,7 @@ let run_registry_change ?(historical = false) ?(expiry = false) ?(promotion = fa
     ~public_key:(Base64.encode_exn payer.consensus_public) ~to_:payee.address
     ~amount:(Z.of_int 7) ~nonce:1 ~message:"" ~op_type:T.Standard |> sign payer in
   check "operation signature differs"
-    (Sig.verify (Sig.at ~chain_id ~epoch:(Int64.of_int epoch)) operation
+    (Sig.verify (Sig.Network chain_id) operation
       (Base64.encode_exn sender.consensus_public));
   let validator_policy = Policy.of_env_exn (fun name ->
     if name = Policy.env_name then Some "65" else None) in
@@ -2713,7 +2723,7 @@ let check_live_encrypt (runtime : Octra_node_runtime.Consensus_epoch_apply_share
   let cipher = P.enc_value_seeded pk sk 1L (seed 'e') and blind = seed 'b' in
   let data = Yojson.Safe.to_string (`Assoc ["cipher", `String (F.encode_cipher cipher);
     "amount_commitment", `String (b64 (P.pedersen_commit_amount 1L blind)); "blinding", `String (b64 blind);
-    "zero_proof", `String (F.encode_zero_proof (P.make_zero_proof_bound ~keyed:true ~math:true pk sk cipher 1L blind))]) in
+    "zero_proof", `String (F.encode_zero_proof (P.make_zero_proof_amount ~keyed:true ~math:true pk sk cipher 1L blind))]) in
   let public = Base64.encode_exn signer.consensus_public in
   let tx = T.sign_with_privkey T.{from = signer.address; to_ = signer.address; public_key = Some public;
     amount = Z.one; ou = Z.of_int 3000; nonce = 1; timestamp = 430.; signature = ""; message = None;
@@ -2781,7 +2791,7 @@ let run_live_penalty store =
   let tx = transaction ~ou:Z.one ~from:offender.address ~public_key:(Base64.encode_exn offender.consensus_public)
     ~to_:Registry.escrow_address ~amount:Policy.min_bond ~nonce:1
     ~message:(bond_message ~chain_id ~amount:Policy.min_bond ~nonce:1 offender) ~op_type:T.ValidatorBond in
-  let tx = Octra_core.Tx_signature.sign (Octra_core.Tx_signature.at ~chain_id ~epoch:(Int64.of_int epoch)) tx
+  let tx = Octra_core.Tx_signature.sign (Octra_core.Tx_signature.Network chain_id) tx
     (Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets offender.consensus_private)) in
   let chaindata = Data.open_chaindata (Filename.concat (Filename.dirname store.S.store_path) "live") in
   let previous = Sys.getenv_opt Policy.env_name in

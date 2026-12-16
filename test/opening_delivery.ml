@@ -18,7 +18,35 @@ let run task = Lwt_main.run (Lwt_unix.with_timeout 5. (fun () -> task))
 let rec until check =
   if check () then Lwt.return_unit else Lwt.bind (Lwt_unix.sleep 0.001) (fun () -> until check)
 
+let check_output_owner () =
+  let module A = C_output_actor in
+  let open Lwt.Syntax in
+  let first, finish = Lwt.task () in
+  let turns = ref 0 and failures = ref 0 in
+  let fail _ = incr failures in
+  let step () =
+    incr turns;
+    match !turns with
+    | 1 -> let+ () = first in A.Continue
+    | 2 -> Lwt.return A.Stop
+    | _ -> failwith "extra output turn"
+  in
+  let task = A.drain ~step ~fail in
+  Lwt.cancel task;
+  need "caller cancelled active output" (Lwt.is_sleeping first);
+  Lwt.wakeup finish ();
+  Lwt.cancel task;
+  run task;
+  need "output lost between turns" (!turns = 2 && !failures = 0);
+  let exception Closed in
+  let wait, stop = Lwt.task () in
+  let failed = A.drain ~step:(fun () -> wait) ~fail in
+  Lwt.wakeup_exn stop Closed;
+  need "output error lost" (match Lwt.state failed with Lwt.Fail Closed -> true | _ -> false);
+  need "output error counted twice or omitted" (!failures = 1)
+
 let check make (offer : C.propose) signed verify_fn =
+  check_output_owner ();
   let chain_id = offer.chain_id and epoch_id = offer.epoch_id and round = offer.round in
   let pid = C_hash.proposal_id offer.header in
   List.iter (fun outcome -> Test_workspace.with_dir "opening-delivery" (fun data ->
@@ -45,7 +73,7 @@ let check make (offer : C.propose) signed verify_fn =
          cached_bundle = (fun id -> if id = pid then Some ([], [], []) else None);
          sync_bundle = (fun ~tx_hashes:_ ~txs:_ ~receipts_json:_ -> failwith "unexpected bundle write");
          mark_unsynced = (fun () -> ()); write_pending = W.write_pending_commit data; now = (fun () -> offer.header.ts)}
-        ~epoch_id ~round ~proposal_id ~proposed_state_root ~txid_hi ~validator_addr:"v0" ~proposal_wire ~vote_wire) in
+        ~epoch_id ~round ~proposal_id ~proposed_state_root ~txid_hi ~validator_addr:"val0" ~proposal_wire ~vote_wire) in
     let node : D.t = make signer (V.disk ~data_dir:data) before in
     live := Some node;
     let e = node.engine in
@@ -59,7 +87,7 @@ let check make (offer : C.propose) signed verify_fn =
       if frame.F.msg_type = F.msg_cons_vote then votes := C_codec.decode_vote frame.payload :: !votes;
       hear () in
     let hearing = hear () in
-    let saved () = V.round_votes (V.disk ~data_dir:data) ~chain_id ~validator:"v0" ~epoch_id ~round |> Result.get_ok in
+    let saved () = V.round_votes (V.disk ~data_dir:data) ~chain_id ~validator:"val0" ~epoch_id ~round |> Result.get_ok in
     let poll () = run (D.process_outputs node) in
     let ask ?(turn = round) ?(id = pid) kind =
       let row = Bytes.create 37 in
@@ -79,7 +107,7 @@ let check make (offer : C.propose) signed verify_fn =
       if outcome <> Closed then ask C.Prevote;
       poll ();
       need "unsigned prevote acquired weight" (e.prevotes.count_total = 0 && !votes = [] && saved () = []);
-      let first = signed C.Prevote "v0" and final = signed C.Precommit "v0" in
+      let first = signed C.Prevote "val0" and final = signed C.Precommit "val0" in
       let local vote turn id =
         let unsigned = {vote with C.round = turn; proposal_id = id; signature = ""} in
         {unsigned with C.signature = node.config.sign_fn (C_hash.vote_sign_bytes unsigned)} in
@@ -93,20 +121,20 @@ let check make (offer : C.propose) signed verify_fn =
         let next = local first turn id in
         reply next;
         run (until (fun () -> List.mem next !votes));
-        let current = V.round_votes (V.disk ~data_dir:data) ~chain_id ~validator:"v0" ~epoch_id ~round:turn in
+        let current = V.round_votes (V.disk ~data_dir:data) ~chain_id ~validator:"val0" ~epoch_id ~round:turn in
         need "replacement prevote differs from disk" (current = Ok [next] && !votes = next :: expected
           && node.vote_log_issue = None) in
       if outcome = Late || outcome = Late_foreign then advance ();
       let stepped = delayed || List.mem outcome [Step_block; Step_nil; Step_foreign] in
       if stepped then begin
         if outcome = Step_nil then E.on_timeout e ~step:C.PrevoteStep ~round ~generation:e.generation ~sign_fn:node.config.sign_fn
-        else List.iter (fun who -> E.on_vote e (signed C.Prevote who) ~sign_fn:node.config.sign_fn) ["v1"; "v2"; "v3"];
+        else List.iter (fun who -> E.on_vote e (signed C.Prevote who) ~sign_fn:node.config.sign_fn) ["val1"; "val2"; "val3"];
         need "precommit did not supersede the pending prevote" (e.state.step = C.PrecommitStep && e.state.round = round)
       end;
       let lock = e.state.locked_round, e.state.locked_value in
       if delayed then begin
         let write raw = run (Lwt_io.write writes raw); run (Lwt_io.flush writes) in
-        let signature = (if outcome = Other_vote then signed C.Prevote "v1" else first).signature in
+        let signature = (if outcome = Other_vote then signed C.Prevote "val1" else first).signature in
         write (String.sub signature 0 11);
         let frame = Bytes.create 69 in
         (try run (Lwt_io.read_into_exactly reads frame 0 69) with End_of_file -> failwith "no saved-decision query after the vote deadline");
@@ -121,10 +149,10 @@ let check make (offer : C.propose) signed verify_fn =
         let payload = "octra:opening:decision-receipt\x00" ^ C_hash.vote_sign_bytes first ^ nonce in
         write (node.config.sign_fn Digestif.SHA256.(to_raw_string (digest_string payload)))
       end else if outcome <> Silent && outcome <> Closed then
-        reply (if List.mem outcome [Foreign; Late_foreign; Step_foreign] then signed C.Prevote "v1" else first);
+        reply (if List.mem outcome [Foreign; Late_foreign; Step_foreign] then signed C.Prevote "val1" else first);
       if stepped then begin
         run (until (fun () -> node.vote_log_issue <> None || saved () <> []));
-        let intact () = not (Hashtbl.mem e.prevotes.votes "v0") && e.prevotes.count_total = (if outcome = Step_nil then 0 else 3)
+        let intact () = not (Hashtbl.mem e.prevotes.votes "val0") && e.prevotes.count_total = (if outcome = Step_nil then 0 else 3)
           && lock = (e.state.locked_round, e.state.locked_value) in
         need "superseded prevote changed the lock or peer weight" (intact () && !votes = [] && W.read_pending_commits data = []);
         if List.mem outcome [Step_foreign; Other_receipt; Other_vote] then
@@ -152,9 +180,9 @@ let check make (offer : C.propose) signed verify_fn =
               ~chain_id ~validator_set:e.vs pending |> Result.get_ok in
             need "reopened lock differs from the delivered vote" (recovered.vote = ballot && recovered.proposal = offer);
             let accept who = E.on_vote e (signed C.Precommit who) ~sign_fn:node.config.sign_fn in
-            accept "v1";
+            accept "val1";
             need "two of four finalized the opening" (e.pending_finalized = None);
-            accept "v2";
+            accept "val2";
             let final = Option.get e.pending_finalized in
             let verify_vote (v : C.vote) = Option.fold ~none:false
               ~some:(fun pubkey_raw -> C_hash.verify_vote ~pubkey_raw v) (C.pubkey_of_addr e.vs v.validator) in
@@ -179,7 +207,7 @@ let check make (offer : C.propose) signed verify_fn =
         let nil = Octra_net.Hash_domain.nil_hash in
         let id = if outcome = Late_lock then pid else nil in
         if outcome = Late_lock then
-          List.iter (fun who -> E.on_vote e (signed C.Prevote who) ~sign_fn:node.config.sign_fn) ["v1"; "v2"]
+          List.iter (fun who -> E.on_vote e (signed C.Prevote who) ~sign_fn:node.config.sign_fn) ["val1"; "val2"]
         else E.on_timeout e ~step:C.PrevoteStep ~round ~generation:e.generation ~sign_fn:node.config.sign_fn;
         poll ();
         ask ~id C.Precommit;
@@ -197,7 +225,7 @@ let check make (offer : C.propose) signed verify_fn =
       end else begin
         run (until (fun () -> !votes <> []));
         need "published prevote differs from disk" (saved () = [first] && !votes = [first] && e.prevotes.count_total = 1);
-        List.iter (fun who -> E.on_vote e (signed C.Prevote who) ~sign_fn:node.config.sign_fn) ["v1"; "v2"];
+        List.iter (fun who -> E.on_vote e (signed C.Prevote who) ~sign_fn:node.config.sign_fn) ["val1"; "val2"];
         let module Offer = Octra_node_runtime.Opening_offer in
         if outcome = Unstored then Unix.mkdir (Offer.path data) 0o700;
         poll ();

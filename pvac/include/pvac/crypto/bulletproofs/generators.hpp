@@ -20,16 +20,20 @@ namespace bp {
 
 inline constexpr size_t BP_MAX_VECTOR_SIZE = static_cast<size_t>(1) << 20;
 
-template<size_t ceiling = 4, class F, class Launch>
-inline void generator_run(size_t first, size_t last, F worker, Launch launch) {
+template<size_t ceiling>
+inline size_t lane_count(size_t count) {
     static_assert(ceiling > 0 && ceiling <= 8);
+    return std::min({ceiling, std::max(size_t{1}, size_t{std::thread::hardware_concurrency()}),
+        std::max(size_t{1}, count / 4096)});
+}
+
+template<size_t ceiling = 4, class F, class Launch>
+inline void lane_run(size_t first, size_t last, F worker, Launch launch) {
     if (last < first || last > BP_MAX_VECTOR_SIZE)
         throw std::runtime_error("pvac: generator interval rejected");
     if (first == last) return;
     const size_t count = last - first;
-    const size_t lanes = std::min({ceiling,
-        std::max(size_t{1}, size_t{std::thread::hardware_concurrency()}),
-        std::max(size_t{1}, count / 4096)});
+    const size_t lanes = lane_count<ceiling>(count);
     if (lanes == 1) {
         worker(first, last);
         return;
@@ -58,8 +62,8 @@ inline void generator_run(size_t first, size_t last, F worker, Launch launch) {
 }
 
 template<size_t ceiling = 4, class F>
-inline void generator_run(size_t first, size_t last, F worker) {
-    generator_run<ceiling>(first, last, worker,
+inline void lane_run(size_t first, size_t last, F worker) {
+    lane_run<ceiling>(first, last, worker,
         [](auto task) { return std::thread(std::move(task)); });
 }
 
@@ -130,7 +134,7 @@ class GeneratorTable {
         try {
             G_.resize(n);
             H_.resize(n);
-            generator_run(old, n, [&](size_t from, size_t to) {
+            lane_run(old, n, [&](size_t from, size_t to) {
                 for (size_t i = from; i < to; ++i) {
                     G_[i] = hash_to_ristretto_point("pvac.bp.gen.G", i);
                     H_[i] = hash_to_ristretto_point("pvac.bp.gen.H", i);

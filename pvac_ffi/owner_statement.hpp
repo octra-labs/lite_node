@@ -21,7 +21,7 @@ inline bool matrix_matches(const uint8_t* bytes) {
     pvac::PubKey historical;
     historical.prm = pvac::Params{};
     historical.canon_tag = pvac::load_le64(bytes);
-    pvac::legacy_v1_matrix(historical);
+    pvac::legacy_matrix(historical);
     return std::equal(historical.H_digest.begin(), historical.H_digest.end(), bytes + 8);
 }
 

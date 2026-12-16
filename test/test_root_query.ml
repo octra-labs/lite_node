@@ -1066,7 +1066,7 @@ let with_target ?time_for ?(history = 0) action =
       driver.running <- false; Store.close chaindata;
       Test_workspace.remove directory; Lwt.return_unit)
 
-let send_target driver (index, head, forged) =
+let send_target driver (index, head, zero_signed) =
   let module H = Octra_consensus.C_hash in
   let module Codec = Octra_consensus.C_codec in
   let open Lwt.Syntax in
@@ -1076,7 +1076,7 @@ let send_target driver (index, head, forged) =
     ~state_root:(Some root) ~responder_addr:member.T.address ~responder_head_epoch:head in
   let response = Codec.{chain_id; epoch_id; state_root = Some root;
     responder_addr = member.address; responder_head_epoch = head;
-    signature = if forged then String.make 64 '\000'
+    signature = if zero_signed then String.make 64 '\000'
       else H.sign_ed25519 ~priv_raw:secret ~msg:bytes} in
   let* fd = Lwt_unix.openfile "/dev/null" [Unix.O_RDONLY] 0 in
   let conn = Octra_net.P2p_conn.create ~peer_class:Octra_net.P2p_frame_budget.Validator fd
@@ -1141,7 +1141,7 @@ let target_replies () =
     Lwt.return_unit)) [
       "agreed", [0, 42L, false; 1, 42L, false; 2, 42L, false], `String "42";
       "low_weight", [2, 42L, false], `Null;
-      "forged", [0, 42L, true; 1, 42L, false; 2, 42L, false], `Null;
+      "altered", [0, 42L, true; 1, 42L, false; 2, 42L, false], `Null;
       "ceiling", [0, 999999L, false; 1, 999999L, false; 2, 999999L, false], `Null;
       "duplicate", [0, 42L, false; 0, 42L, false; 0, 42L, false], `Null;
     ]

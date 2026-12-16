@@ -41,7 +41,7 @@ let legacy () =
       add_tx = (fun _ -> Lwt.return_error "unused");
       send_payload = ignore; send_batch = ignore; broadcast_payload = ignore;
       report_bad_peer = (fun _ -> incr reports); close_peer = (fun () -> ());
-      now = (fun () -> 0.); signing = (fun () -> Octra_core.Tx_signature.Historical);
+      now = (fun () -> 0.); signing = (fun () -> (Octra_core.Tx_signature.Network "read-work"));
       timed = (fun () -> false); max_drift = 1.}} in
   Lwt_main.run (R.P2p_swarm_dispatch.handle_frame deps N.P2p_frame.{msg_type = msg_epoch_broadcast; payload = ""});
   check (!reports = 1) "bad epoch header not reported"

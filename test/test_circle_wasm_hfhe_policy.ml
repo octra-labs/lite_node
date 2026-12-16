@@ -264,10 +264,7 @@ let test_pairs () =
     List.iter (fun (action, operation) ->
       List.iter (fun (lhs, rhs) ->
         let prior = call [] cap action lhs rhs in
-        check "prior pair class changed"
-          (Yojson.Safe.Util.member "class" prior = `String "unavailable");
-        check "prior pair message changed"
-          (Yojson.Safe.Util.member "error" prior = `String "hfhe backend exception");
+        check "prior pair fault differs" (prior = Backend.unavailable_json "hfhe backend exception");
         check "disabled pair mode changed"
           (call ["hfhe_pairs", `Bool false] cap action lhs rhs = prior);
         let active = call ["hfhe_pairs", `Bool true] cap action lhs rhs in
@@ -307,9 +304,9 @@ let test_proof_key () =
   let pk, sk = F.keygen_from_seed (F.default_params ()) seed in
   let cipher = F.enc_value_seeded pk sk 3L seed in
   let blind = Bytes.make 32 '\072' in
-  let proof = F.make_zero_proof_bound ~math:true ~keyed:true pk sk cipher 3L blind in
+  let proof = F.make_zero_proof_amount ~math:true ~keyed:true pk sk cipher 3L blind in
   let fields = [
-    "action", `String "verify_bound";
+    "action", `String "verify_keyed";
     "cap", `Bool true;
     "strict", `Bool true;
     "math", `Bool true;
@@ -329,6 +326,65 @@ let test_proof_key () =
       (Yojson.Safe.Util.member "error" reply = `String "invalid proof_key"))
     [["proof_key", `String "true"];
      ["proof_key", `Bool true; "proof_key", `Bool false]]
+
+let test_input_refusal () =
+  let module F = Pvac_ffi in
+  let module B = Octra_core.Crypto.FheBalance in
+  let seed = Bytes.make 32 '\064' in
+  let pk, sk = F.keygen_from_seed (F.default_params ()) seed in
+  let public = F.serialize_pubkey pk |> Bytes.to_string |> Base64.encode_exn in
+  let secret = F.serialize_seckey sk |> Bytes.to_string |> Base64.encode_exn in
+  let cipher = F.enc_value_seeded pk sk 1L seed in
+  let multi = F.enc_values_seeded pk sk [|1L; 2L|] seed in
+  let overflow = F.ct_add_const ~math:true pk cipher Int64.max_int 0L in
+  let request action fields =
+    Backend.call_json
+      (Yojson.Safe.to_string (`Assoc (("action", `String action) :: ("cap", `Bool true) :: fields)))
+    |> Yojson.Safe.from_string
+  in
+  let decrypt cipher = [
+    "pubkey_b64", `String public;
+    "seckey_b64", `String secret;
+    "ciphertext", `String (B.encode_cipher cipher);
+  ] in
+  let check_refusal action fields reason =
+    let response = request action fields in
+    if response <> Backend.error_json reason then
+      failwith ("action = " ^ action ^ " response = " ^ Yojson.Safe.to_string response)
+  in
+  check_refusal "encrypt_value_seeded" [
+    "pubkey_b64", `String public;
+    "seckey_b64", `String secret;
+    "amount", `String "-1";
+    "seed_b64", `String (Base64.encode_exn (Bytes.to_string seed));
+  ] "invalid amount";
+  check_refusal "pedersen_commit" [
+    "amount", `String "-1";
+    "blinding_b64", `String (Base64.encode_exn (Bytes.to_string seed));
+  ] "invalid amount";
+  check_refusal "decrypt_value" (decrypt overflow) "hfhe operation rejected";
+  check_refusal "decrypt_value" (decrypt multi) "hfhe slot count mismatch";
+  let other, _ = F.keygen_from_seed (F.default_params ()) (Bytes.make 32 '\065') in
+  let wrong_key = F.serialize_pubkey other |> Bytes.to_string |> Base64.encode_exn in
+  check_refusal "decrypt_value"
+    (("pubkey_b64", `String wrong_key) :: List.remove_assoc "pubkey_b64" (decrypt cipher))
+    "hfhe operation rejected";
+  check_refusal "decrypt_value" (decrypt (Hfhe_case.cipher ~width:2 ()))
+    "hfhe key shape mismatch";
+  check_refusal "pedersen_commit" ["amount", `String "1"; "blinding_b64", `String "!"]
+    "invalid blinding_b64";
+  check_refusal "decrypt_value"
+    (("seckey_b64", `String (Base64.encode_exn "not a key")) :: List.remove_assoc "seckey_b64" (decrypt cipher))
+    "invalid seckey_b64";
+  List.iter (fun fault ->
+    let key = ref (Some (public, pk)) in
+    let response = Backend.call_json_using ~key ~start:(fun _ -> raise fault) "{\"check_fuel\":0}"
+      |> Yojson.Safe.from_string in
+    check "backend fault class or cache differs"
+      (response = Backend.unavailable_json "hfhe backend exception" && !key = None))
+    [Failure "invalid"; Invalid_argument "invalid"; Not_found; End_of_file; Sys_error "channel";
+     Unix.Unix_error (Unix.EPIPE, "write", ""); Out_of_memory; Stack_overflow;
+     Octra_core.Exec_resource.Unavailable Octra_core.Exec_resource.Host]
 
 let run () =
   check
@@ -409,6 +465,7 @@ let run () =
      | Ok _ -> false);
   test_busy_class ();
   test_worker_queue_is_not_held ();
+  test_input_refusal ();
   test_math ();
   test_pairs ();
   test_proof_key ();

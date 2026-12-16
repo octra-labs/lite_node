@@ -12,6 +12,7 @@ val funding : sha256:string -> head:string -> string ->
 val frame : sha256:string -> head:string -> string -> Octra_core.Store_irmin.t -> (Opening_frame.t, string) result Lwt.t
 val store_rules : sha256:string -> string -> (Octra_core.Rule_graph.t, string) result
 val assigned : (Sync_cert.trust, string) result Lazy.t
+val configured : unit -> bool
 val funded_members : unit -> (Octra_consensus.C_types.validator_set option, string) result
 type predecessor = [ `Certified of string | `Stopped of string ]
 type archive = private {raw : string; sha256 : string; predecessor : predecessor; devices : (string * string) list}
@@ -21,7 +22,7 @@ val sealed_files : predecessor:predecessor -> sha256:string -> head:string -> st
   ((Sync_cert.trust * (Octra_core.Store_irmin.t -> (Opening_frame.t, string) result Lwt.t)) * Octra_core.Stopped_files.t option, string) result
 val archive : unit -> (archive, string) result
 val pinned_stopped : head:string -> sha256:string -> signers:string -> (archive, string) result
-val for_chain : chain_id:string -> (Sync_cert.trust option, string) result
+val for_chain : chain_id:string -> (Sync_cert.trust, string) result
 val signing_room : string -> error_ms:Z.t -> delay_ms:Z.t -> (Z.t, string) result
 type circle_price = { fee : Z.t; reserve : Z.t; slots : int }
 val circle_room : sha256:string -> string -> (circle_price * circle_price, string) result

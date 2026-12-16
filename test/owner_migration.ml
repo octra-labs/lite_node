@@ -30,9 +30,9 @@ let fields ~keyed ~math address old sk source pk owner amount =
   let old_ct = F.decode_cipher ~strict:true source |> get in
   let next = P.enc_value_seeded pk owner amount (seed 'n') in
   let zero = P.enc_value_seeded pk owner 0L (seed 'z') in
-  let src = P.make_zero_proof_bound_historical_migration ~keyed ~math old sk old_ct amount blind in
-  let dst = P.make_zero_proof_bound_range ~keyed ~math pk owner next amount blind in
-  let owns = P.make_zero_proof_bound ~keyed ~math pk owner zero 0L (C.Pvac_registry.owner_blinding address) in
+  let src = P.make_zero_proof_amount_historical_migration ~keyed ~math old sk old_ct amount blind in
+  let dst = P.make_zero_proof_amount_range ~keyed ~math pk owner next amount blind in
+  let owns = P.make_zero_proof_amount ~keyed ~math pk owner zero 0L (C.Pvac_registry.owner_blinding address) in
   ["migration_mode", "cipher_proof"; "new_pubkey", b64 (P.serialize_pubkey pk);
     "aes_kat", C.Pvac_registry.expected_kat (); "source_cipher_hash", hash source;
     "owner_cipher", F.encode_cipher zero; "owner_proof", F.encode_zero_proof owns;
@@ -249,7 +249,7 @@ let wallet_state ?(project = false) dir root balance nonce amount =
 let wallet_tx file =
   let tx = Yojson.Safe.from_file file |> T.of_yojson |> get in
   get (C.Tx_signature.check (Scoped ("crypto-test-chain", "copy")) tx);
-  need "accepted outside test domain" (Result.is_error (C.Tx_signature.check Historical tx));
+  need "accepted outside test domain" (Result.is_error (C.Tx_signature.check (Network "crypto-test-chain") tx));
   get (C.Tx_payload.admit tx);
   tx
 

@@ -146,7 +146,7 @@ let test_receipt_shape () =
   let decision = R.{audit_class = Hidden_witness; can_public_migrate = false;
     public_net = None; commitment_net = Some (encode (point 3L '\003'));
     blockers = []; effects = []; reason = "authenticated history requires commitment proof"} in
-  let create decision = A.create ~classifier:A.Receipt_v1 ~chain_id:"octra-devnet"
+  let create decision = A.create ~classifier:A.Receipt_class ~chain_id:"octra-devnet"
     ~snapshot_epoch:99 ~state_root:(String.make 64 '1') ~activation_epoch:100 [entry decision] in
   ignore (create decision |> unwrap);
   List.iter (fun invalid ->

@@ -17,7 +17,7 @@ let root tree = Irmin.Type.to_string S.Store.Hash.t (Tree.hash tree)
 let empty = V.to_string V.empty
 let read file = In_channel.with_open_bin file In_channel.input_all
 
-let table_wire ?domain ?amounts ?prices ?private_work ?capacity ?programs ?(calls = false) ?(bonded = false) ?terms ?(marks = false) ?(retain = false) ?(scalar = false) ?(founders = false) ?(release = G.After_election) ?(retire = false) ?(settle = false) head =
+let table_wire ?names ?domain ?amounts ?prices ?private_work ?capacity ?programs ?(calls = false) ?(circle_calls = false) ?(bonded = false) ?terms ?(marks = false) ?(retain = false) ?(scalar = false) ?(founders = false) ?(release = G.After_election) ?(retire = false) ?(settle = false) head =
   let record = H.of_json head in
   let amounts = Option.value ~default:(Opening_chain.amounts P.chain head) amounts in
   let table h =
@@ -25,6 +25,7 @@ let table_wire ?domain ?amounts ?prices ?private_work ?capacity ?programs ?(call
     let rows = if bonded then ["set_fold"; "set_live"; "set_open"; "set_fold_cap"; "validator_ready";
       "ready_ref"; "ready_exec"; "duty_marks"; "set_plan"; "exit"] else [] in
     let rows = if marks || retain then "vm_bytes" :: rows else rows in
+    let rows = if circle_calls then "circle" :: rows else rows in
     let rows = if scalar then "scalar_work" :: rows else rows in
     let rows = if settle then "settle" :: rows else rows in
     let rows = if Option.is_some private_work then "private_payload" :: rows else rows in
@@ -32,7 +33,9 @@ let table_wire ?domain ?amounts ?prices ?private_work ?capacity ?programs ?(call
     let rows = if calls then ["program_source"; "tx_envelope"; "vm_bytes"; "proof_exec"; "scalar_work";
       "program_result"; "circle"; "wasm_compute"] @ rows else rows in
     P.table ~extra:(if Option.is_some domain then "tx_network" :: rows else rows) h ^ W.encode (fun b ->
+      Option.iter (fun labels -> W.put_string b "source_names"; W.put_string b (K.Opening_labels.encode labels)) names;
       Option.iter (fun _ -> List.iter (W.put_string b) ["program_slots"; Octra_vm.Source_stamp.id]) programs;
+      if circle_calls then W.put_string b "circle_calls";
       Option.iter (fun n -> W.put_string b "deploy_capacity"; W.put_u64 b (Int64.of_int n)) capacity;
       if calls then W.put_string b "program_calls";
       Option.iter (fun (rows, flags) -> List.iter (W.put_string b) ("stored_programs" :: G.program_directory rows :: flags)) programs;
@@ -53,13 +56,79 @@ let table_wire ?domain ?amounts ?prices ?private_work ?capacity ?programs ?(call
   let linked = Price_import.linked table (String.make 128 '1') (digest "read") (digest amounts) in
   record, linked, amounts
 
-let graph ?domain ?amounts ?prices ?private_work ?capacity ?calls ?bonded ?terms ?marks ?retain ?scalar ?founders ?release ?retire profile voters head =
-  let record, wire, amounts = table_wire ?domain ?amounts ?prices ?private_work ?capacity ?calls ?bonded ?terms ?marks ?retain ?scalar ?founders ?release ?retire head in
+let graph ?names ?domain ?amounts ?prices ?private_work ?capacity ?calls ?bonded ?terms ?marks ?retain ?scalar ?founders ?release ?retire profile voters head =
+  let record, wire, amounts = table_wire ?names ?domain ?amounts ?prices ?private_work ?capacity ?calls ?bonded ?terms ?marks ?retain ?scalar ?founders ?release ?retire head in
   let pin = P.payment_record ~head_bytes:head record ~wire ~ready:P.ready ~profile ~payments:false in
   let rules = K.Opening_rules.read ~chain_id:P.chain ~head ~profile ~table:(wire record)
     ~ready_config_hash:P.ready ~encrypt:false ~decrypt:false ~renew:false ~continuation_hash:pin |> get in
   let stopped = G.bind_stopped rules ~head ~sha256:(digest "test package") ~voters |> get in
   rules, stopped, (amounts, wire record)
+
+let circle_inspection profile head =
+  let load retain =
+    let record, wire, _ = table_wire ~circle_calls:true ~retain head in
+    let pin = P.payment_record ~head_bytes:head record ~wire ~ready:P.ready ~profile ~payments:false in
+    K.Opening_rules.read ~chain_id:P.chain ~head ~profile ~table:(wire record)
+      ~ready_config_hash:P.ready ~encrypt:false ~decrypt:false ~renew:false ~continuation_hash:pin in
+  need "opening accepted Circle without module inspection"
+    (load false = Error "circle calls require vm_bytes at opening");
+  let graph = get (load true) in
+  let epoch = (H.of_json head).epoch_id + 1 in
+  let policy = get (Octra_node_runtime.Set_rule.policy graph epoch) in
+  need "opening uses a different inspection schedule from calls"
+    (G.circle_calls graph ~epoch = Ok G.Active && policy.vm_bytes = G.Active)
+
+let refusal_names profile voters head =
+  let labels = K.Opening_labels.{program = digest "program"; delivery = digest "delivery";
+    policy = digest "policy"; output = digest "output"; root = String.make 128 '0'} in
+  let prior, _, _ = graph profile voters head and named, _, _ = graph ~names:labels profile voters head in
+  Opening_read_proof.check ~prior ~named (H.of_json head);
+  let first = (H.of_json head).epoch_id + 1 in
+  Test_workspace.with_dir "refusal-names" (fun dir ->
+    let store = run (S.open_store (Filename.concat dir "irmin_store")) in
+    Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
+      let address = V.escrow_address and before = run (S.state_hash store) in
+      need "future table enabled a wallet reader" (K.Wallet_material.reader (Some named) ~epoch:(first-1) store = None);
+      let text graph =
+        let reader = Option.get (K.Wallet_material.reader (Some graph) ~epoch:first store) in
+        match run (K.Wallet_material.check reader address) with
+        | Error value -> value | Ok () -> failwith "missing wallet key accepted" in
+      need "prior key refusal changed" (text prior = K.Wallet_material.absent);
+      need "opening key refusal differs" (text named = ("pvac_key_unlinked", snd K.Wallet_material.absent));
+      let module M = K.Pvac_migration_check in
+      let disabled = M.disabled ~chain_id:P.chain in
+      let why = "migration record artifact unavailable" in
+      List.iter (fun epoch ->
+        let d = M.decision disabled ~epoch ~address ~cipher:"saved" in
+        need "missing migration record permitted" (not d.can_public_migrate && d.effects = []
+          && d.public_net = None && d.commitment_net = None && d.audit_class = K.Pvac_legacy_public_replay.Poisoned);
+        need "migration refusal depends on height" (d.reason = why && d.blockers = [why]))
+        [first-1; first; first+1];
+      List.iter (fun (issue, expected) -> need "migration refusal wording differs"
+        (M.lookup_message issue = "migration record " ^ expected))
+        M.[Unavailable, "artifact unavailable"; Not_active, "is not active"; Not_found, "not found";
+          Cipher_mismatch, "source ciphertext mismatch"];
+      let module X = K.Epoch_exec in
+      let module T = K.Transaction in
+      let ledger = K.Ledger.create store in
+      Opening_private_text.check ledger address;
+      let row rules height op apply =
+        let backend = X.make_live_backend ~rules store ledger in
+        let env = X.{chain_id = P.chain; epoch_id = height; epoch_ts = 1.; prev_state_root = before;
+          proposer_addr = address; validator_addrs = []; validator_pubkeys = []; ready_state_root_at = None; ready_max_lag = 0} in
+        let tx = T.{from = address; to_ = address; amount = Z.zero; nonce = 1; ou = Z.of_int 1000; timestamp = 1.;
+          signature = ""; public_key = None; message = None; encrypted_data = None; op_type = op} in
+        match run (apply ~backend ~env tx) with
+        | Error (error_type, reason) -> K.Tx_outcome.{position = 0; tx; error_type; reason; charged = false}
+        | Ok _ -> failwith "inactive validator operation accepted" in
+      List.iter (fun (op, apply) ->
+        let old = row prior first op apply and early = row named (first-1) op apply and next = row named first op apply in
+        need "validator refusal depends on height" (early = old && old = next);
+        need "opening validator refusal bytes differ" (K.Tx_outcome.encode_rejection next =
+          K.Tx_outcome.encode_rejection {old with reason = "validator entry is inactive"}))
+        T.[ValidatorBond, X.process_validator_bond_tx; ValidatorExit, X.process_validator_exit_tx;
+          ValidatorWithdraw, X.process_validator_withdraw_tx; ValidatorEvidence, X.process_validator_evidence_tx];
+      need "refusal checks changed state" (run (S.state_hash store) = before)))
 
 let room tree ~head ~voters ~domain =
   let open Lwt.Syntax in
@@ -221,7 +290,7 @@ let received_position rules (parent : H.t) =
       get (K.Stopped_cursor.received data (Option.get (G.stopped_parent rules)) pin);
       let start = 0, Log.header_size in
       let position h count id = D.txlog_end data h count id in
-      need "received empty epoch lost its physical boundary" (position first 0 last = Ok start);
+      need "received empty epoch lost its physical end" (position first 0 last = Ok start);
       need "opening input accepted as a successor" (Result.is_error (position parent.epoch_id 0 last));
       need "received origin accepted a populated epoch" (Result.is_error (position first 1 last));
       need "received origin covered a missing new transaction" (Result.is_error (position first 0 next));
@@ -235,7 +304,7 @@ let received_position rules (parent : H.t) =
       need "received empty epoch ignored an earlier transaction" (Result.is_error (position (first + 3) 0 last));
       let map = data.index.txid_loc in
       Lmdb.Map.set map last "short";
-      need "unreadable index row was treated as absent" (position first 0 last = Error "transaction boundary row differs");
+      need "unreadable index row was treated as absent" (position first 0 last = Error "transaction span row differs");
       Lmdb.Map.remove map last;
       D.set_meta data K.Stopped_cursor.key (digest "other package");
       need "received position accepted another packet" (Result.is_error (position first 0 last))))
@@ -323,6 +392,10 @@ let series_snapshots voters rules first series direct x y =
   need "prior snapshot cache key changed" (cache rules = old (`String origin)
     && cache first = old (`List [`String origin; `Int x; `String marked]));
   let authority graph = N.Snapshot_authority.create ~chain:P.chain ~rules:(Some graph) (Some (trust series)) in
+  List.iter (fun chain ->
+    need "snapshot without opening accepted"
+      (N.Snapshot_authority.create ~chain ~rules:None None = Error "mainnet rule plan missing"))
+    [P.chain; "other"];
   need "snapshot accepted a different intermediate table" (cache series <> cache direct
     && Result.is_ok (authority series) && Result.is_error (authority direct));
   List.iter (fun height ->
@@ -566,12 +639,17 @@ let terms_document profile voters head domain amounts at =
   let module N = Octra_node_runtime in
   let wide = get (opened (Some (Terms.raw ~set:["challenge", "20"] ()))) and h = first + 20 in
   let marks = F.encode_marks (List.init 17 (fun index -> F.{epoch = Int64.of_int (h - index); signature = String.make 64 'm'})) in
-  let message = Yojson.Safe.to_string (`Assoc ["duty_marks", `String marks; "consensus_pubkey", `String (Base64.encode_exn (String.make 32 'D'));
+  let address, public, key = Ready_case.identity 0 in
+  let pub = Base64.encode_exn public in
+  let message = Yojson.Safe.to_string (`Assoc ["duty_marks", `String marks; "consensus_pubkey", `String pub;
     "head_epoch", `String (string_of_int h); "state_root", `String (String.make 64 'a'); "chain_id", `String P.chain;
     "head_proposal_id", `String (String.make 64 'b')]) in
-  let duty = K.Transaction.{from = "duty"; to_ = "duty"; amount = Z.zero; nonce = 1; ou = Z.zero; timestamp = 1.; signature = "";
-    public_key = None; message = Some message; op_type = ValidatorReady; encrypted_data = None} in
-  let deliver rules = N.Set_control.delivery_at ~rules ~signing:(fun () -> K.Tx_signature.Historical) ~timed:(fun _ -> false)
+  let duty = K.Transaction.{from = address; to_ = address; amount = Z.zero; nonce = 1; ou = Z.zero; timestamp = 1.; signature = "";
+    public_key = Some pub; message = Some message; op_type = ValidatorReady; encrypted_data = None} in
+  let deliver rules =
+    let signing = K.Tx_signature.of_graph rules in
+    let duty = K.Tx_signature.sign signing duty (Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets key)) in
+    N.Set_control.delivery_at ~rules ~signing:(fun () -> signing) ~timed:(fun _ -> false)
     ~head:(Some h) ~bonded_epoch:0L ~snapshot:(Error "no snapshot") duty in
   need "duty delivery left the table challenge" (deliver wide = N.Set_post.Eligible && deliver plain = N.Set_post.Expired);
   let packet = digest "test package" in
@@ -908,7 +986,7 @@ let wallet_domain profile head =
         let before = check_state () in
         let verdict mode = run (apply ~rules ~epoch ~ledger ~expected:"" (Sig.sign mode tx priv)) in
         let signed = verdict (Sig.Scoped (P.chain, domain)) and other = verdict (Sig.Network P.chain) in
-        let prior = verdict Sig.Historical in
+        let prior = run (apply ~rules ~epoch ~ledger ~expected:"" (T.sign_with_privkey tx priv)) in
         let refused reason = Error (name ^ "_refused", reason) in
         signed = refused (if name = "wallet_entry" then "wallet entry fields differ" else "wallet renewal fields differ")
         && other = refused "transaction network signature is invalid" && prior = other && check_state () = before in
@@ -1030,6 +1108,7 @@ let source profile voters (old : H.t) =
       run (K.Reward_origin.funding_inputs rules input ~head:bytes ~registry ~amounts) in
     head, prior, stopped, fund in
   let head, prior, stopped, fund = make base in
+  circle_inspection profile head;
   program_table_prices profile voters old;
   bond_step profile voters head;
   received_position stopped (H.of_json head);
@@ -1085,28 +1164,6 @@ let source profile voters (old : H.t) =
   check present (Some empty) (Error ("opening metadata differs: " ^ V.meta_key));
   check (add base ["meta"; V.meta_key; "row"] "occupied") None (Error ("opening metadata differs: " ^ V.meta_key))
 
-let proof file head_hash witness =
-  let module Proof = Tree.Proof in
-  let head = read file in
-  need "stopped HEAD digest differs" (digest head = head_hash);
-  let head = H.of_json head in
-  let raw = read witness in
-  let proof = Irmin.Type.unstage (Irmin.Type.of_bin_string Proof.t) raw |> Result.get_ok in
-  need "opening proof encoding differs" (Irmin.Type.unstage (Irmin.Type.to_bin_string Proof.t) proof = raw);
-  let visit tree =
-    let open Lwt.Syntax in
-    let check head registry = K.Reward_origin.stopped_registry ~head tree ~registry in
-    let* selected = check head None in
-    let* wrong = check {head with epoch_id = head.epoch_id + 1} None in
-    let+ offered = check head (Some empty) in
-    need "stopped proof did not authorize only the empty registry" (selected = Ok (Some empty)
-      && wrong = Error "opening registry height differs"
-      && offered = Error "opening cannot import a registry without bond escrow");
-    tree, () in
-  need "opening proof changed its root" (Proof.before proof = Proof.after proof);
-  ignore (run (Tree.verify_proof proof visit) |> Result.get_ok);
-  Printf.printf "event = opening_registry height = %d registry_rows = 0 proof_sha256 = %s\n%!" head.epoch_id (digest raw)
-
 let public_rows () =
   let row c = "oct" ^ String.make 44 c ^ "\t" ^ digest "public bytes" ^ "\n" in
   let a = row '1' and b = row '2' in
@@ -1116,16 +1173,58 @@ let public_rows () =
   List.iter (fun rows -> need "invalid public key list accepted" (Result.is_error (parse (digest rows) rows)))
     [""; a ^ a; b ^ a; String.trim a; row '0']
 
+let state_names () =
+  let module N = K.Opening_labels in
+  let module Move = K.Opening_state_names in
+  let module C = K.Circles in
+  let addr = "oct" ^ String.make 44 '1' in
+  let path = ["circles"; addr] in
+  let old = K.Circle_hfhe_policy.key "former_mode" and next = K.Circle_hfhe_policy.verify_keyed_mode_key in
+  let labels = N.{program = digest "former_check"; delivery = digest "former_queue";
+    policy = C.stable_key_hash old; output = digest "former_output"; root = String.make 128 '0'} in
+  let build name delivery mark policy =
+    let add tree path raw = run (Tree.add tree path raw) in
+    let tree = Tree.empty () in
+    let tree = add tree ["contracts"; addr; "meta"] (Yojson.Safe.to_string (`Assoc
+      ["address", `String addr; "balance", `String "42"; name, `String "source"])) in
+    let tree = add tree ["stealth"; "4"] (Yojson.Safe.to_string (`Assoc
+      ["amount_hash", `String mark; "claim_tx_hash", `String "kept"])) in
+    let tree = add tree (path @ [delivery; "outbox"; "kept"; "status"]) "ready" in
+    let row = C.make_stable_entry policy (C.Inline "any_registered") in
+    let tree = add tree (path @ ["stable"; "by_hash"; row.key_hash]) (Yojson.Safe.to_string (C.yojson_of_stable_entry row)) in
+    let tree = add tree (path @ ["stable"; "untouched"]) "preserved" in
+    add tree (path @ ["stable_root"]) (Move.root (run (Tree.get_tree tree (path @ ["stable"])))) in
+  let prior = build "former_check" "former_queue" "former_output" old in
+  let expected = build "check" "outbound" "keyed_output" next in
+  let before = Move.root prior in
+  let result = run (Move.project labels prior) in
+  need "opening state names differ from independent tree" (Move.root result = Move.root expected && Move.root prior = before);
+  let wrong tree = try ignore (run (Move.project labels tree)); false with Invalid_argument _ -> true in
+  let extra = "oct" ^ String.make 44 '2' in
+  let at tree path = run (Tree.add tree ("contracts" :: extra :: path) "[]") in
+  let annotated = at prior ["abi"] in
+  need "opening changed separate ABI" (Move.root (run (Move.project labels annotated)) = Move.root (at expected ["abi"]));
+  need "opening accepted ABI directory" (wrong (at prior ["abi"; "child"]));
+  List.iter (fun key ->
+    need "opening accepted extra field without metadata" (wrong (at annotated [key])))
+    ["bytecode"; "storage"; "source"; "certificate"; "verification"; "other"];
+  need "opening state accepted existing destination" (wrong expected);
+  need "opening state accepted wrong stable root" (wrong (run (Tree.add prior (path @ ["stable_root"]) "wrong")));
+  need "opening state changed without assignment" (Move.root (run (Move.prepare None prior)) = before);
+  let raw = N.encode {labels with root = Move.root result} in
+  need "opening name encoding changed" (N.encode (get (N.decode raw)) = raw && Result.is_error (N.decode (raw ^ "!")))
+
 let () =
   match Array.to_list Sys.argv with
   | [_; package] ->
+    state_names ();
     public_rows ();
     let json = Yojson.Safe.from_string (read package) in
     let field key = Yojson.Safe.Util.(member key json |> to_string) in
     let profile = field "profile" in
     let voters = (get (K.Reward_profile.decode ~chain_id:P.chain profile)).context.validators in
+    refusal_names profile voters (field "head");
     source profile voters (H.of_json (field "head")); print_endline "status = pass case = opening_registry"
-  | [_; "--witness"; head; pin; file] -> proof head pin file
   | [_; ("--funding-room" | "--bond-funding-room" as mode); path; pin; roster; roster_pin; file] ->
     let head = read path and members = read roster in
     need "funding witness pins differ" (digest head = pin && digest members = roster_pin);

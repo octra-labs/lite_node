@@ -45,7 +45,7 @@ let price = 3000
 let evidence ~keyed (owner : Pay.wallet) =
   let blind = Pay.seed 'q' in
   let cipher = Pvac_ffi.enc_value_seeded owner.pk owner.sk 10L (Pay.seed 'p') in
-  let proof = Pvac_ffi.make_zero_proof_bound ~keyed ~math:true owner.pk owner.sk cipher 10L blind in
+  let proof = Pvac_ffi.make_zero_proof_amount ~keyed ~math:true owner.pk owner.sk cipher 10L blind in
   J.to_string (`List [`String owner.address; `String (Pay.b64 (Pvac_ffi.serialize_cipher cipher));
     `String (K.Crypto.FheBalance.encode_zero_proof proof); `String (Pay.b64 (Pvac_ffi.pedersen_commit_amount 10L blind))])
 
@@ -85,8 +85,10 @@ let window graph store (head : H.t) lane =
   let tariff = List.find (fun (tariff : K.Fee_policy.tariff) -> tariff.priced.lane = lane) book.tariffs in
   (run (K.Fee_state.read store tariff.priced head) |> ok).work
 
-let deposit (wallet : Cipher_payment.wallet) nonce seed = Pay.operation ~nonce ~fee:price ~timestamp:0.25 wallet T.EncryptOp 10L
-  (Pvac_ffi.enc_value_seeded wallet.pk wallet.sk 10L (Pay.seed seed)) (Pay.seed 'i') []
+let deposit (wallet : Cipher_payment.wallet) nonce seed =
+  let tx = Pay.operation ~nonce ~fee:price ~timestamp:0.25 wallet T.EncryptOp 10L
+    (Pvac_ffi.enc_value_seeded wallet.pk wallet.sk 10L (Pay.seed seed)) (Pay.seed 'i') [] in
+  G.sign wallet tx price
 
 let shown (result : X.exec_result) (tx : T.t) =
   let same (seen : T.t) = T.hash seen = T.hash tx in
@@ -178,17 +180,24 @@ let relayed dir profile original members certify =
         && Fee_quote.field "error" moved = `String "service unavailable");
       found))
 
-let circle_blocks dir profile original members certify =
+let start_workers () =
   ok (K.Pvac_verify_worker.ready_sync ());
   let workers = K.Proof_keeper.members (Sys.getenv "OCTRA_PVAC_VERIFY_WORKER") in
-  need "Circle estimate has no prepared worker pool" (List.length workers = K.Pvac_verify_worker.capacity);
+  need "work estimate has no prepared worker pool" (List.length workers = K.Pvac_verify_worker.capacity);
+  workers
+
+let accepted workers = List.fold_left (fun n worker -> n + (K.Proof_keeper.stats worker).accepted) 0 workers
+
+let circle_blocks dir profile original members certify =
+  let workers = start_workers () in
   let found = relayed dir profile original members certify in
-  let accepted = List.fold_left (fun n worker -> n + (K.Proof_keeper.stats worker).accepted) 0 workers in
+  let accepted = accepted workers in
   need "Circle relay did not use the prepared worker pool" (accepted > 0);
   Printf.printf "event = table_checks relay = %s workers = %d accepted = %d\n%!" found (List.length workers) accepted;
   Circle_check_prices.check ~deposit ~window dir profile original members certify
 
 let check dir profile original members certify =
+  let workers = start_workers () in
   let dir = Filename.concat dir "checks" in
   let copy = Filename.concat dir "replay" in
   List.iter (fun root -> Unix.mkdir root 0o700) [dir; copy];
@@ -228,12 +237,17 @@ let check dir profile original members certify =
     let held = asked ~validator:true head "one" in
     need ("validator estimate differs: " ^ J.to_string held) (Fee_quote.field "code" held = `Int 110
       && Fee_quote.field "data" held = `String "work estimate needs a node outside the validator set");
-    let single_reply = asked folded "one" and pair_reply = asked head "two" in
+    let prior = accepted workers in
+    let single_reply = asked folded "one" in
+    let pair_reply = asked head "two" in
     let matches (head : H.t) json ~work ~count ~ou = G.text "work" json = string_of_int work
       && Fee_quote.field "checks" json = `Int count && G.text "ou_needed" json = string_of_int ou
       && G.text "check_price" json = string_of_int price && G.text "parent_root" json = head.state_root in
     need ("check estimate differs one = " ^ J.to_string single_reply ^ " two = " ^ J.to_string pair_reply)
       (matches folded single_reply ~work:one_work ~count:1 ~ou:one && matches head pair_reply ~work:two_work ~count:2 ~ou:two);
+    let warm = accepted workers - prior in
+    need "Program estimate did not use the prepared worker pool" (warm > 0);
+    Printf.printf "event = estimate_proofs workers = %d accepted = %d\n%!" (List.length workers) warm;
     need "check estimate changed state" (G.observed store live owner = before);
     let late_work, late_count = First_wallet.with_head head (fun () -> measure graph store opening head owner (call "late" (nonce + 1) 10_000)) in
     let late = quoted ~count:1 ~work:late_work in

@@ -3,13 +3,14 @@
 
 type t
 
-val images : limit:int -> epoch:int -> root:string -> string -> (t, string) result
+val images : ?hosts:Circle_host_names.t -> limit:int -> epoch:int -> root:string -> string -> (t, string) result
 val addresses : t -> string list
 val matches : t -> address:string -> string -> bool
 type reader
 val reader : t -> reader
 val at : Rule_graph.t -> epoch:int -> (reader option, Rule_graph.fault) result
 val accepts : reader -> address:string -> string -> bool
+val host : reader option -> address:string -> code:string -> (string * string) option
 
-val produce : Store_irmin.t -> limit:int -> epoch:int -> commit:string -> root:string ->
+val produce : ?hosts:Circle_host_names.t -> Store_irmin.t -> limit:int -> epoch:int -> commit:string -> root:string ->
   (string * string list, string) result Lwt.t

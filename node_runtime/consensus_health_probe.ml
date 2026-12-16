@@ -48,7 +48,7 @@ type lag_mode =
   | Quarantine_lag
 
 type lag_plan =
-  | Snapshot_fallback of int
+  | Snapshot_sync of int
   | Lagging_soft of int
   | Lagging_quarantine of int
 
@@ -171,13 +171,13 @@ let in_sync_plan ~required ~has_committed_root ~genesis_attested root_quorum =
   | Missing_quorum m -> Missing_peer_root_quorum m.count
   | Matching_quorum _ -> Accept_current_root
 
-let moving_head_plan ~stale_retries =
-  if stale_retries > 0 then Retry_probe (stale_retries - 1)
+let moving_head_plan ~moved_retries =
+  if moved_retries > 0 then Retry_probe (moved_retries - 1)
   else Stop_probe
 
-let stale_sample_plan ~live_head_attested ~stale_retries =
-  if (not live_head_attested) && stale_retries > 0 then
-    Retry_probe (stale_retries - 1)
+let moved_sample_plan ~live_head_attested ~moved_retries =
+  if (not live_head_attested) && moved_retries > 0 then
+    Retry_probe (moved_retries - 1)
   else
     Stop_probe
 
@@ -213,7 +213,7 @@ let classify_lag_mode ~lag ~soft_lag =
   if lag <= max 0 soft_lag then Soft_lag else Quarantine_lag
 
 let snapshot_plan ~lag =
-  Snapshot_fallback lag
+  Snapshot_sync lag
 
 let catchup_lag_plan ~lag ~soft_lag =
   match classify_lag_mode ~lag ~soft_lag with

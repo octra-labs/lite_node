@@ -80,7 +80,7 @@ let apply_with ?rules ?election authority ~voting_set ~context ~policy ~store ~l
       (Z.sign principal_burn >= 0 && Z.sub reserve before.remaining = principal_burn);
     let before = R.burn before principal_burn |> unwrap in
     let* retired = S.get_meta store "supply_retired" in
-    require "reward epoch requires supply migration" (retired = None || retired = Some "0");
+    require "reward epoch requires supply migration" (R.matches_retired before retired);
     let* first, target = match before.period with
       | None when waiting ->
         let* () = Reward_origin.check_unopened ~ready:Reward_ready.awaiting_bonds (S.get_meta store) before in

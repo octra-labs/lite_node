@@ -34,7 +34,7 @@ Lemma quota_range total :
 Proof.
   intros positive. unfold quota.
   pose proof (Z.div_mod (2 * total) 3 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (2 * total) 3 ltac:(lia)).
+  pose proof (Z_mod_lt (2 * total) 3 ltac:(lia)).
   nia.
 Qed.
 
@@ -187,7 +187,7 @@ Lemma source_threshold_range total :
 Proof.
   intros positive. unfold source_threshold, Stake.quota.
   pose proof (Z.div_mod (2 * total) 3 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (2 * total) 3 ltac:(lia)).
+  pose proof (Z_mod_lt (2 * total) 3 ltac:(lia)).
   nia.
 Qed.
 

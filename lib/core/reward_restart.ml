@@ -25,7 +25,7 @@ let money ?rules ~read ~epoch policy =
   let* () = expect "emission_remaining" (Z.to_string state.remaining) in
   let* () = expect Reward_epoch.epoch_key (string_of_int epoch) in
   let* retired = Lwt_result.ok (read "supply_retired") in
-  if retired = None || retired = Some "0" then Lwt.return_ok state
+  if R.matches_retired state retired then Lwt.return_ok state
   else Lwt.return_error "restart reward requires supply migration"
 
 let check rules ~read ~balance ~epoch ~stamp =

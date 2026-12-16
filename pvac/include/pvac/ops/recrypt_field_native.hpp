@@ -19,10 +19,10 @@ struct NativeResetProofBundle {
 inline NativeResetPublicSpec native_reset_field_spec() {
     NativeResetPublicSpec spec;
     spec.bind = NativeResetBindKind::FIELD_NATIVE;
-    spec.stmt_bound = true;
-    spec.output_bound = true;
-    spec.material_bound = true;
-    spec.relation_bound = true;
+    spec.stmt_linked = true;
+    spec.output_linked = true;
+    spec.material_linked = true;
+    spec.relation_linked = true;
     spec.no_basis_oracle = true;
     spec.native_backend = true;
     return spec;

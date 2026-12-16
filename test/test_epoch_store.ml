@@ -31,7 +31,7 @@ let sample ?(creator = proposer) ?(reward = reward) ?(txs = []) ?(receipts_json 
   let _, expected_eic = R.E.next_root_from_hashes_i64 ~prev:cursor.eic
     ~epoch_id:cursor.epoch ~start_txid:cursor.txid (R.hashes txs) in
   let tx_list_hash = R.J.root_hex64
-    (Octra_net.Hash_domain.hash "octra:tx_list:v1"
+    (Octra_net.Hash_domain.hash "octra:tx_list"
       (String.concat "" (R.hashes txs))) in
   let receipt_root = R.J.root_hex64 (H.receipt_root receipts_json) in
   let epoch_ts = float_of_int (epoch_int * 10) in
@@ -219,7 +219,7 @@ let parent ?(weighted = false) ~chain_id keys (cursor : R.J.cursor) =
       "prev_state_root", `String (String.make 64 '1');
       "proposed_state_root", `String cursor.prev_root;
       "tx_list_hash", `String (Octra_net.Hash_domain.hash
-        "octra:tx_list:v1" "");
+        "octra:tx_list" "");
       "receipt_root", `String (H.receipt_root []);
     ]) in
   let plan = N.Consensus_replay.build_plan
@@ -275,7 +275,7 @@ let private_epoch keys path =
   let cipher = P.enc_value_seeded pk sk 10L (Bytes.make 32 '\073') in
   let blind = Bytes.make 32 '\074' in
   let payload keyed =
-    let proof = P.make_zero_proof_bound ~keyed ~math:true pk sk cipher 10L blind in
+    let proof = P.make_zero_proof_amount ~keyed ~math:true pk sk cipher 10L blind in
     Yojson.Safe.to_string (`Assoc [
       "cipher", `String (FB.encode_cipher cipher);
       "amount_commitment", `String (P.pedersen_commit_amount 10L blind
@@ -283,7 +283,7 @@ let private_epoch keys path =
       "zero_proof", `String (FB.encode_zero_proof proof);
       "blinding", `String (Base64.encode_exn (Bytes.to_string blind));
     ]) in
-  let tx keyed = T.sign_with_privkey T.{
+  let tx signing keyed = Octra_core.Tx_signature.sign signing T.{
     from = address; to_ = address; amount = Z.of_int 10; nonce = 1;
     ou = Z.of_int 3000; timestamp = float_of_int (epoch_id * 10);
     signature = ""; public_key = Some public_key; message = None;
@@ -310,9 +310,10 @@ let private_epoch keys path =
         prev_root = R.E.folded_state_root ~ledger_state_root:initial
           ~epoch_index_root:R.E.genesis_root} in
       let parent_commit = parent ~chain_id keys cursor in
-      let transaction = tx keyed in
+      let signing = Octra_core.Tx_signature.of_graph context.rules in
+      let transaction = tx signing keyed in
       expect "private replay transaction signature differs"
-        (T.verify transaction public_key);
+        (Octra_core.Tx_signature.verify signing transaction public_key);
       let make ?(receipts_json = []) root = sample ~chain_id ~parent_commit
         ~txs:[transaction] ~receipts_json cursor root in
       let provisional = sample ~chain_id ~parent_commit cursor cursor.prev_root in
@@ -451,7 +452,8 @@ Program ReplayOrder {
           failwith "circle replay requested private history");
         result_policy = (fun _ -> Octra_core.Private_result_policy.Recoverable)} in
       let transaction ~nonce ~circle =
-        T.sign_with_privkey T.{from = owner; to_ = if circle then target else owner;
+        Octra_core.Tx_signature.sign (Octra_core.Tx_signature.of_graph context.rules)
+          T.{from = owner; to_ = if circle then target else owner;
           nonce; amount = if circle then Z.zero else Z.one; ou = Z.of_int 100_000;
           timestamp = float_of_int (epoch_id * 10); signature = "";
           public_key = Some public_key; op_type = if circle then CircleCall else Standard;
@@ -630,7 +632,7 @@ program PaidReplay {
     let cursor = R.J.{epoch = Int64.of_int start; txid = 1L; eic = R.E.genesis_root;
       prev_root = R.E.folded_state_root ~ledger_state_root:initial ~epoch_index_root:R.E.genesis_root} in
     let transaction epoch nonce operation payload params amount ou =
-      Octra_core.Tx_signature.sign (Octra_core.Tx_signature.at ~chain_id ~epoch) T.{
+      Octra_core.Tx_signature.sign (Octra_core.Tx_signature.Network chain_id) T.{
         from = owner; to_ = address; nonce; amount = Z.of_int amount; ou = Z.of_int ou;
         timestamp = float_of_int (Int64.to_int epoch * 10); signature = "";
         public_key = Some public; message = Some (Octra_core.Json_tree.write params);
@@ -747,7 +749,7 @@ let () =
   let path = Test_workspace.unique_path "epoch-store" in
   with_env ["OCTRA_EMISSION_GUARD", "0"; "OCTRA_EMISSION_PROFILE", "";
     "OCTRA_EMISSION_ACTIVATION_EPOCH", "";
-    "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH", "";
+    "OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH", "";
     "OCTRA_PRIVATE_RESULT_ACTIVATION_EPOCH", "0";
     "OCTRA_BFT_RELEASE_PROFILE", "devnet_full_v1"] (fun () ->
     let check ~chain_id ~start ~count ~parent =

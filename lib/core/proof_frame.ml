@@ -1,11 +1,12 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
-type command = Check of int * int * int | Abort of int | Stop
+type command = Check of int * int * int | Abort of int | Stop | Expect of int * string
 type reply = Ready | Started of int * int | Answer of int * int * int * string
-  | Cancelled of int * bool | Fault of int | Loaded of int
+  | Cancelled of int * bool | Fault of int | Loaded of int | Known of int * bool * string
 
 let limit = 4096
+let keys = 4
 let now () = Int64.to_float (Mtime_clock.elapsed_ns ()) /. 1_000_000_000.
 let close fd = try Unix.close fd with Unix.Unix_error (Unix.EBADF, _, _) -> ()
 let signal pid = try Unix.kill pid Sys.sigkill with Unix.Unix_error (Unix.ESRCH, _, _) -> ()
@@ -51,16 +52,25 @@ let command_bytes = function
   | Check (id, bytes, memory) -> pack [1; id; bytes; memory]
   | Abort id -> pack [2; id; 0; 0]
   | Stop -> pack [3; 0; 0; 0]
+  | Expect (id, digest) ->
+    if String.length digest <> 32 then invalid_arg "proof key digest";
+    pack [4; id; 0; 0] ^ digest
 
 let command raw =
-  if String.length raw <> 32 then failwith "proof command size";
+  let size = String.length raw in
+  if size <> 32 && size <> 64 then failwith "proof command size";
   let tag, id, bytes, memory = number raw 0, number raw 8, number raw 16, number raw 24 in
   match tag with
-  | 1 when id > 0 && bytes > 0 && bytes <= Pvac_verify_protocol.max_request_bytes
+  | 1 when size = 32 && id > 0 && bytes > 0 && bytes <= Pvac_verify_protocol.max_request_bytes
       && memory >= 64 && memory <= 32768 -> Check (id, bytes, memory)
-  | 2 when id > 0 && bytes = 0 && memory = 0 -> Abort id
-  | 3 when id = 0 && bytes = 0 && memory = 0 -> Stop
+  | 2 when size = 32 && id > 0 && bytes = 0 && memory = 0 -> Abort id
+  | 3 when size = 32 && id = 0 && bytes = 0 && memory = 0 -> Stop
+  | 4 when size = 64 && id > 0 && bytes = 0 && memory = 0 -> Expect (id, String.sub raw 32 32)
   | _ -> failwith "proof command fields"
+
+let next fd =
+  let head = read fd 32 in
+  command (if number head 0 = 4 then head ^ read fd 32 else head)
 
 let reply_bytes = function
   | Ready -> pack [1; 0; 0]
@@ -69,6 +79,7 @@ let reply_bytes = function
   | Cancelled (id, reuse) -> pack [4; id; if reuse then 1 else 0]
   | Fault id -> pack [5; id; 0]
   | Loaded id -> pack [6; id; 0]
+  | Known (id, verdict, digest) -> pack [8; id; if verdict then 1 else 0] ^ digest
 
 let reply raw =
   if String.length raw < 24 then failwith "proof reply size";
@@ -81,6 +92,7 @@ let reply raw =
   | 4 when id > 0 && value <= 1 && String.length raw = 24 -> Cancelled (id, value = 1)
   | 5 when id > 0 && value = 0 && String.length raw = 24 -> Fault id
   | 6 when id > 0 && value = 0 && String.length raw = 24 -> Loaded id
+  | 8 when id > 0 && value <= 1 && String.length raw = 56 -> Known (id, value = 1, String.sub raw 24 32)
   | _ -> failwith "proof reply fields"
 
 let send fd value =

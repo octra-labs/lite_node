@@ -176,7 +176,7 @@ type stage_batch_effects = {
   dump_subtrees : unit -> (string * string) list Lwt.t;
   dump_meta : unit -> (string * string) list Lwt.t;
   batch_root : unit -> string option Lwt.t;
-  fallback_root : unit -> string Lwt.t;
+  live_ledger_root : unit -> string Lwt.t;
 }
 
 type stage_batch_live_effects = {

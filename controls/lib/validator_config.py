@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlunsplit
 
 from validator_common import ENDPOINT
+from validator_common import JOIN_EPOCH
 from validator_common import NAME
 from validator_common import NETWORK_KEYS
 from validator_common import ValidatorError
@@ -115,7 +116,7 @@ CONSENSUS_INPUTS = frozenset({
     "OCTRA_STEALTH_MAX_DEFER",
     "OCTRA_STEALTH_MAX_PER_EPOCH",
     "OCTRA_STEALTH_MIN_OU",
-    "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH",
+    JOIN_EPOCH,
 })
 
 def require_consensus_inputs(previous, selected):
@@ -660,9 +661,11 @@ def create_identity(data_dir, role):
     emit(event="identity", pubkey=wallet["pub"])
     emit(event="next", command="configure_node")
 
-def load_verified_snapshot(stage, values):
+def load_verified_snapshot(stage, values, fresh = None):
     verified = []
     for marker in sorted((Path(stage) / "snapshots").glob("*/snapshot_verified.json")):
+        if fresh is not None and not fresh(marker):
+            continue
         try:
             payload = json.loads(marker.read_text(encoding="utf-8"))
             epoch = int(payload["snapshot_epoch"])
@@ -698,6 +701,18 @@ def validate_sync_layout(stage, data_dir):
     stage.mkdir(parents=True, exist_ok=True, mode=0o700)
     if stage.stat().st_dev != target.parent.stat().st_dev:
         raise ValidatorError("state sync stage and data directory must share a filesystem")
+
+def save_snapshot_evidence(snapshot):
+    source = snapshot / "data"
+    evidence = source / ".state_sync"
+    evidence.mkdir(mode = 0o700, exist_ok = True)
+    info = evidence.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValidatorError("snapshot evidence directory is not private")
+    copy_private(snapshot / "snapshot_verified.json", evidence / "snapshot_verified.json")
+    copy_private(snapshot / "certificate.json", evidence / "certificate.json")
+    sync_directory(evidence)
+    sync_directory(source)
 
 def install_verified_snapshot(snapshot, data_dir, guard = None, prior = None, identity = None):
     source = snapshot / "data"
@@ -739,15 +754,7 @@ def install_verified_snapshot(snapshot, data_dir, guard = None, prior = None, id
             "target": guard.target,
         })
         sync_directory(recovery)
-    evidence = source / ".state_sync"
-    evidence.mkdir(mode = 0o700, exist_ok = True)
-    info = evidence.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ValidatorError("snapshot evidence directory is not private")
-    copy_private(snapshot / "snapshot_verified.json", evidence / "snapshot_verified.json")
-    copy_private(snapshot / "certificate.json", evidence / "certificate.json")
-    sync_directory(evidence)
-    sync_directory(source)
+    save_snapshot_evidence(snapshot)
     os.replace(source, target)
     descriptor = os.open(target.parent, os.O_RDONLY)
     try:
@@ -807,7 +814,12 @@ def sync_snapshot(
     prior = None,
     identity = None,
     stage_only = False,
+    client = None,
+    accept = None,
+    fresh = None,
 ):
+    if accept is not None and (not stage_only or client is None):
+        raise ValidatorError("fresh import requires verified client and separate stage")
     if guard is not None and guard.chain != values["OCTRA_CHAIN_ID"]:
         raise ValidatorError("recovery guard chain differs")
     floor = int(values["OCTRA_CHECKPOINT_EPOCH"])
@@ -823,9 +835,14 @@ def sync_snapshot(
         source_concurrency,
         min_epoch=floor,
     )
-    run(command, interruptible = True)
+    if client is None:
+        run(command, interruptible = True)
+    else:
+        if client.path != Path(sync_binary) or values["OCTRA_CHAIN_ID"] != client.anchor["chain"]:
+            raise ValidatorError("state sync client differs")
+        run(command, env = client.environment(), interruptible = True)
     with sync_lock(stage):
-        snapshot = load_verified_snapshot(stage, values)
+        snapshot = load_verified_snapshot(stage, values, fresh)
         head = validate_checkpoint(snapshot / "data", values, allow_progress=True)
         if head["epoch"] < floor:
             raise ValidatorError("signed snapshot is below required epoch")
@@ -834,6 +851,8 @@ def sync_snapshot(
                 raise ValidatorError("snapshot contains a vote journal")
             if any(os.path.lexists(snapshot / "data" / name) for name in ("wallet.json", "validator-control")):
                 raise ValidatorError("staged snapshot contains local operator state")
+            if accept is not None:
+                return accept(snapshot, head)
             return snapshot
         install_verified_snapshot(snapshot, data_path, guard = guard, prior = prior, identity = identity)
         if not state_ready(data_path):
@@ -884,7 +903,13 @@ def sync_client_command(
     return command
 
 def check_sync_sources(sync_binary, stage, values, sources):
-    if not head_routes(values, sources):
+    if values.get("OCTRA_CHAIN_ID") == "octra-mainnet":
+        from join_network import routes
+        try:
+            routes(dict(values, OCTRA_STATE_SYNC_SOURCES = ",".join(sources)))
+        except ValueError as error:
+            raise ValidatorError(f"state sync configuration error: {error}") from error
+    elif not head_routes(values, sources):
         raise ValidatorError("state sync configuration error: configure OCTRA_JOIN_RPC with a route outside OCTRA_STATE_SYNC_SOURCES")
     expected = "error = snapshot exceeds configured byte limit"
     for position, source in enumerate(sources, 1):

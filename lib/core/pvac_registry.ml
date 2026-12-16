@@ -13,7 +13,7 @@ type status = {
 type register_decision =
   | Already_registered
   | Existing_key_requires_key_switch
-  | Canonical_key_switch_required
+  | Key_switch_required
 
 type kat_check =
   | Kat_ok
@@ -101,19 +101,22 @@ let load_pubkey raw =
     | Error e -> Error e
     | Ok pk -> Ok pk
 
-let check_key ~keyed pk =
-  if not (FB.pubkey_supports_alias_rejection pk) then
-    Error "pvac pubkey proof circuit lacks alias rejection"
-  else if keyed && not (Pvac_ffi.pubkey_powers_ok pk) then
-    Error "pvac public key powers are not cyclic"
-  else Ok ()
-
-let key_blob ~keyed raw =
-  match load_pubkey raw with
+let check_key ~keyed raw =
+  match FB.load_pubkey_result raw with
   | Error e -> Error e
   | Ok pk ->
-    Result.map (fun () -> Bytes.to_string (Pvac_ffi.serialize_pubkey pk))
-      (check_key ~keyed pk)
+    if not (FB.pubkey_supports_alias_rejection pk) then
+      Error "pvac pubkey proof circuit lacks alias rejection"
+    else if keyed && not (Pvac_ffi.pubkey_powers_ok pk) then
+      Error "pvac public key powers are not cyclic"
+    else if keyed && not (Key_profile.verdict ~profile:Key_profile.wallet raw (fun () ->
+        try Pvac_ffi.balance_key pk with Failure _ -> raise (Exec_resource.Unavailable Host))) then
+      Error "wallet public key profile differs"
+    else Ok pk
+
+let key_blob ~keyed raw =
+  Result.bind (validate_shape raw) (check_key ~keyed)
+  |> Result.map (fun pk -> Bytes.to_string (Pvac_ffi.serialize_pubkey pk))
 
 let status_of_blob ~key_linked = function
   | None ->
@@ -141,4 +144,4 @@ let register_decision ~existing ~incoming =
   match existing with
   | Some blob when blob = incoming -> Already_registered
   | Some _ -> Existing_key_requires_key_switch
-  | None -> Canonical_key_switch_required
+  | None -> Key_switch_required

@@ -26,6 +26,8 @@ let public_key =
   Mirage_crypto_ec.Ed25519.pub_of_priv private_key
   |> Mirage_crypto_ec.Ed25519.pub_to_octets |> Base64.encode_exn
 
+let signing_scope = Octra_core.Tx_signature.Network "duty-wire"
+
 let signed ?(key = private_key) ?(nonce = 1) ?(op = Tx.ValidatorReady) message =
   let public_key = Mirage_crypto_ec.Ed25519.pub_of_priv key
     |> Mirage_crypto_ec.Ed25519.pub_to_octets |> Base64.encode_exn in
@@ -37,7 +39,7 @@ let signed ?(key = private_key) ?(nonce = 1) ?(op = Tx.ValidatorReady) message =
     op_type = op; encrypted_data = None;
   } in
   let key = Mirage_crypto_ec.Ed25519.priv_to_octets key |> Base64.encode_exn in
-  Tx.sign_with_privkey tx key
+  Octra_core.Tx_signature.sign signing_scope tx key
 
 let pulse padding =
   Yojson.Safe.to_string (`Assoc [
@@ -64,7 +66,7 @@ let with_runtime run =
           proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
           pin_duty = Test_workspace.no_duty_read;
           check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
-          signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
+          signing = (fun () -> signing_scope); queue_head = (fun () -> None);
           duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (10L, Octra_core.Rule_graph.Prior); marks = false});
           preverify_admit = (fun tx -> checked := tx :: !checked; Ok ());
           save_drops = (fun rows -> drops := rows @ !drops);
@@ -323,13 +325,13 @@ let check_relay_wire () = with_runtime (fun runtime ledger _ _ ->
         match Octra_net.P2p_tx_gossip.decode frame.payload with
         | Tx wire ->
           let received = Tx.of_yojson (Yojson.Safe.from_string wire.tx_json) |> Result.get_ok in
-          wire.hash = Tx.hash tx && received = tx && Tx.verify received public_key
+          wire.hash = Tx.hash tx && received = tx && Octra_core.Tx_signature.verify signing_scope received public_key
         | _ -> false);
       expect "wire has no second enrollment before fence" (read () = fence);
       run (Conn.close conn);
       run writer))
 
-let fresh_enroll () = Tx.sign_with_privkey
+let fresh_enroll () = Octra_core.Tx_signature.sign signing_scope
   {(enroll ()) with timestamp = Float.floor (Unix.gettimeofday ()); signature = ""} secret
 
 let submit_wire runtime ledger tx =
@@ -438,16 +440,16 @@ let check_sign () =
   let limit = Payload.standard.message_validator_len in
   let oversized = at_size (limit + 1) in
   let refused =
-    try Result.is_error (Delivery.sign ~at:None ~signing:Octra_core.Tx_signature.Historical ~key:"not a key" {oversized with signature = ""})
+    try Result.is_error (Delivery.sign ~at:None ~signing:signing_scope ~key:"not a key" {oversized with signature = ""})
     with _ -> false in
   expect "oversized message refused before reading key"
     refused;
   let exact = at_size limit in
   let draft = {exact with Tx.signature = ""} in
-  let expected = Tx.sign_with_privkey {draft with ou = Tx.ou_cost draft} secret in
-  let actual = Delivery.sign ~at:None ~signing:Octra_core.Tx_signature.Historical ~key:secret draft |> Result.get_ok in
+  let expected = Octra_core.Tx_signature.sign signing_scope {draft with ou = Tx.ou_cost draft} secret in
+  let actual = Delivery.sign ~at:None ~signing:signing_scope ~key:secret draft |> Result.get_ok in
   expect "valid signing bytes unchanged" (actual = expected);
-  expect "valid signature verified" (Tx.verify actual public_key)
+  expect "valid signature verified" (Octra_core.Tx_signature.verify signing_scope actual public_key)
 
 let () =
   let cases = ["local", check_local; "cleanup", check_cleanup;

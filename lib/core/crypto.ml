@@ -133,9 +133,9 @@ module FheBalance = struct
     | Error e -> Error e
     | Ok ct -> Ok (Pvac_ffi.cipher_has_key_linked_material ct)
 
-  let cipher_is_key_bound_extension legacy_s bound_s =
-    match decode_cipher legacy_s, decode_cipher bound_s with
-    | Ok legacy, Ok bound -> Ok (Pvac_ffi.cipher_is_key_bound_extension legacy bound)
+  let cipher_is_key_linked_extension legacy_s linked_s =
+    match decode_cipher legacy_s, decode_cipher linked_s with
+    | Ok legacy, Ok linked -> Ok (Pvac_ffi.cipher_is_key_linked_extension legacy linked)
     | Error e, _ | _, Error e -> Error e
 
   let make_seed ~tx_hash ~epoch_id ~purpose =
@@ -258,9 +258,9 @@ module FheBalance = struct
           refresh_source_base_limit)
       else Ok ()
 
-  let pubkey_is_key_bound_extension legacy_blob bound_blob =
-    match load_pubkey_result legacy_blob, load_pubkey_result bound_blob with
-    | Ok legacy, Ok bound -> Ok (Pvac_ffi.pubkey_is_key_bound_extension legacy bound)
+  let pubkey_is_key_linked_extension legacy_blob linked_blob =
+    match load_pubkey_result legacy_blob, load_pubkey_result linked_blob with
+    | Ok legacy, Ok linked -> Ok (Pvac_ffi.pubkey_is_key_linked_extension legacy linked)
     | Error e, _ | _, Error e -> Error e
 
   let deposit_with_pubkey
@@ -273,7 +273,7 @@ module FheBalance = struct
     | None | Some "0" | Some "" ->
       encode_private_result result_policy delta_cipher
     | Some s when not (is_fhe_cipher s) ->
-      Error (Printf.sprintf "legacy cipher format (not hfhe_v1): %s"
+      Error (Printf.sprintf "unsupported cipher encoding: %s"
                (if String.length s > 20 then String.sub s 0 20 ^ "..." else s))
     | Some s ->
       (match decode_cipher ~cap s with
@@ -292,7 +292,7 @@ module FheBalance = struct
     match current_cipher with
     | None | Some "0" | Some "" -> Error "no encrypted balance"
     | Some s when not (is_fhe_cipher s) ->
-      Error (Printf.sprintf "legacy cipher format (not hfhe_v1): %s"
+      Error (Printf.sprintf "unsupported cipher encoding: %s"
                (if String.length s > 20 then String.sub s 0 20 ^ "..." else s))
     | Some s ->
       (match decode_cipher ~cap s with
@@ -310,7 +310,7 @@ module FheBalance = struct
       let actual = Base64.encode_exn (Bytes.to_string hash) in
       String.equal actual expected_b64
 
-  let compute_bound_commitment ?(cap = true) pk cipher_str amount =
+  let compute_cipher_amount_commitment ?(cap = true) pk cipher_str amount =
     match decode_cipher ~cap cipher_str with
     | Error _ -> None
     | Ok ct ->
@@ -319,11 +319,11 @@ module FheBalance = struct
       let amount_le = Bytes.create 8 in
       Bytes.set_int64_le amount_le 0 amount_i64;
       let buf = Bytes.to_string ct_hash ^ Bytes.to_string amount_le in
-      let bound = Digestif.SHA256.(digest_string buf |> to_raw_string) in
-      Some (Base64.encode_exn bound)
+      let digest = Digestif.SHA256.(digest_string buf |> to_raw_string) in
+      Some (Base64.encode_exn digest)
 
-  let verify_bound_commitment ?(cap = true) pk cipher_str amount expected_b64 =
-    match compute_bound_commitment ~cap pk cipher_str amount with
+  let verify_cipher_amount_commitment ?(cap = true) pk cipher_str amount expected_b64 =
+    match compute_cipher_amount_commitment ~cap pk cipher_str amount with
     | None -> false
     | Some actual -> String.equal actual expected_b64
 
@@ -382,7 +382,7 @@ module FheBalance = struct
     range_proof_prefix ^ Base64.encode_exn (Bytes.to_string blob)
 
   let encode_keyed_range_proof proof =
-    let blob = Pvac_ffi.serialize_bound_range_proof proof in
+    let blob = Pvac_ffi.serialize_amount_range_proof proof in
     range_proof_prefix ^ Base64.encode_exn (Bytes.to_string blob)
 
   let verify_range_any ~keyed ?(math = false) ~strict pk cipher_str range_proof_str =
@@ -421,21 +421,21 @@ module FheBalance = struct
          if Bytes.length commitment_bytes <> 32 then
            Error "amount_commitment must be 32 bytes"
          else if verifier pk ct zp commitment_bytes then Ok ()
-         else Error "bound zero proof verification failed"
+         else Error "keyed zero proof verification failed"
        with (Out_of_memory | Stack_overflow) as error -> raise error | e -> Error ("bad amount_commitment: " ^ Printexc.to_string e))
     | Error e, _ -> Error ("bad claim cipher: " ^ e)
     | _, Error e -> Error ("bad zero proof: " ^ e)
 
-  let verify_claim_amount_v5 ~keyed ?(math = false) ~strict pk =
+  let verify_stealth_claim_amount ~keyed ?(math = false) ~strict pk =
     verify_claim_amount_with
       ~strict
-      (if strict then Pvac_ffi.verify_zero_bound ~keyed ~math
+      (if strict then Pvac_ffi.verify_zero_amount ~keyed ~math
        else Pvac_ffi.verify_zero_amount_prior ~keyed ~math) pk
 
   let verify_key_switch_claim_amount ~keyed ?(math = false) ~strict pk =
     verify_claim_amount_with
       ~strict
-      (if strict then Pvac_ffi.verify_zero_bound_key_switch ~keyed ~math
+      (if strict then Pvac_ffi.verify_zero_amount_key_switch ~keyed ~math
        else Pvac_ffi.verify_zero_amount_key_switch_prior ~keyed ~math) pk
 
   let verify_encrypt_proof
@@ -468,14 +468,14 @@ module FheBalance = struct
             if not (Pvac_ffi.cipher_is_wrapped_scalar ct) then
               Error "amount cipher must be a wrapped scalar"
             else if
-              (if strict then Pvac_ffi.verify_zero_bound ~keyed ~math
+              (if strict then Pvac_ffi.verify_zero_amount ~keyed ~math
                else Pvac_ffi.verify_zero_amount_prior ~keyed ~math)
                 pk
                 ct
                 zp
                 actual_commitment
             then Ok ()
-            else Error "bound zero proof verification failed"
+            else Error "keyed zero proof verification failed"
           | Error e, _ -> Error ("bad cipher: " ^ e)
           | _, Error e -> Error ("bad zero proof: " ^ e)
     with (Out_of_memory | Stack_overflow) as error -> raise error | e -> Error ("verify_encrypt_proof: " ^ Printexc.to_string e)
@@ -484,7 +484,7 @@ module FheBalance = struct
     Pvac_ffi.pedersen_commit_amount amount blinding
 end
 
-module PrivateTransferV2 = struct
+module CommittedTransfer = struct
   type t = {
     version : int;
     delta_cipher : string;
@@ -514,8 +514,8 @@ module PrivateTransferV2 = struct
        | Ok version, Ok delta_cipher, Ok commitment, Ok amount ->
          Ok { version; delta_cipher; commitment; amount }
        | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e ->
-         Error ("PrivateTransferV2: " ^ e))
-    | _ -> Error "PrivateTransferV2: expected object"
+         Error ("committed transfer: " ^ e))
+    | _ -> Error "committed transfer: expected object"
 end
 
 module StealthAddress = struct
@@ -687,7 +687,7 @@ module StealthAddress = struct
       | _ -> false
 end
 
-module PrivateTransferV3 = struct
+module TaggedTransfer = struct
   type t = {
     version : int;
     delta_cipher : string;
@@ -741,8 +741,8 @@ module PrivateTransferV3 = struct
        | Error e, _, _, _, _, _ | _, Error e, _, _, _, _
        | _, _, Error e, _, _, _ | _, _, _, Error e, _, _
        | _, _, _, _, Error e, _ | _, _, _, _, _, Error e ->
-         Error ("PrivateTransferV3: " ^ e))
-    | _ -> Error "PrivateTransferV3: expected object"
+         Error ("tagged transfer: " ^ e))
+    | _ -> Error "tagged transfer: expected object"
 end
 
 module StealthClaimData = struct
@@ -801,7 +801,7 @@ module StealthClaimData = struct
     | _ -> Error "StealthClaimData: expected object"
 end
 
-module PrivateTransferV4 = struct
+module StealthTransfer = struct
   type t = {
     version : int;
     delta_cipher : string;
@@ -862,11 +862,11 @@ module PrivateTransferV4 = struct
        | _, _, _, _, _, _, _, Error e, _, _
        | _, _, _, _, _, _, _, _, Error e, _
        | _, _, _, _, _, _, _, _, _, Error e ->
-         Error ("PrivateTransferV4: " ^ e))
-    | _ -> Error "PrivateTransferV4: expected object"
+         Error ("stealth transfer: " ^ e))
+    | _ -> Error "stealth transfer: expected object"
 end
 
-module StealthClaimV5 = struct
+module StealthClaim = struct
   type t = {
     version : int;
     output_id : int;
@@ -900,8 +900,8 @@ module StealthClaimV5 = struct
        | Error e, _, _, _, _, _ | _, Error e, _, _, _, _
        | _, _, Error e, _, _, _ | _, _, _, Error e, _, _
        | _, _, _, _, Error e, _ | _, _, _, _, _, Error e ->
-         Error ("StealthClaimV5: " ^ e))
-    | _ -> Error "StealthClaimV5: expected object"
+         Error ("stealth claim: " ^ e))
+    | _ -> Error "stealth claim: expected object"
 end
 
 let is_octra_address s =

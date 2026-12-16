@@ -15,29 +15,41 @@ fn backend(pass: bool) -> Result<Vec<u8>, &'static str> {
     if pass { Ok(vec![0, 255, 0, 10]) } else { Err("proof refused") }
 }
 
-fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
-        Some("prior") => {
+#[test]
+#[ignore = "invoked in separate processes by output_pipe"]
+fn output_child() {
+    io::stdout().flush().unwrap();
+    let status = match std::env::var("OCTRA_OUTPUT_CASE").as_deref() {
+        Ok("quiet") => ExitCode::SUCCESS,
+        Ok("prior") => {
             io::stdout().write_all(&backend(true).unwrap()).unwrap();
             ExitCode::SUCCESS
         }
-        Some("pass") => output::send(|| backend(true)),
-        Some("refuse") => output::send(|| backend(false)),
-        None => {
-            let run = |mode| Command::new(std::env::current_exe().unwrap()).arg(mode).output().unwrap();
-            let expected = [0, 255, 0, 10];
-            let prior = run("prior");
-            assert!(prior.status.success());
-            assert_eq!(prior.stdout, [b"native stdout\nchild-out".as_slice(), &expected].concat());
-            assert_eq!(prior.stderr, b"native stderr\nchild-err");
-            let good = run("pass");
-            assert!(good.status.success() && good.stdout == expected && good.stderr.is_empty());
-            let bad = run("refuse");
-            assert_eq!(bad.status.code(), Some(1));
-            assert!(bad.stdout.is_empty() && bad.stderr == b"proof refused\n");
-            println!("native output isolated; prior bytes differ; refusal is empty");
-            ExitCode::SUCCESS
-        }
-        _ => ExitCode::FAILURE,
-    }
+        Ok("pass") => output::send(|| backend(true)),
+        Ok("refuse") => output::send(|| backend(false)),
+        _ => panic!("expected an output case"),
+    };
+    std::process::exit(if status == ExitCode::SUCCESS { 0 } else { 1 });
+}
+
+#[test]
+fn output_pipe() {
+    let run = |mode| Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "output_child", "--ignored", "--nocapture", "--test-threads=1", "--color=never"])
+        .env("OCTRA_OUTPUT_CASE", mode).output().unwrap();
+    let quiet = run("quiet");
+    assert!(quiet.status.success() && quiet.stderr.is_empty());
+    let prefix = quiet.stdout.as_slice();
+    let expected = [0, 255, 0, 10];
+    let prior = run("prior");
+    assert!(prior.status.success());
+    assert_eq!(prior.stdout, [prefix, b"native stdout\nchild-out", &expected].concat());
+    assert_eq!(prior.stderr, b"native stderr\nchild-err");
+    let good = run("pass");
+    assert!(good.status.success() && good.stderr.is_empty());
+    assert_eq!(good.stdout, [prefix, &expected].concat());
+    let bad = run("refuse");
+    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(bad.stdout, prefix);
+    assert_eq!(bad.stderr, b"proof refused\n");
 }

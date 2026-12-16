@@ -364,15 +364,17 @@ let test_programs binary root =
     && member "owner" a = `String left && member "code_check" a = `String "binary"
     && member "balance_raw" a = `String "701" && member "storage_root" a <> `Null
     && member "format" b = `String "unknown" && member "balance_raw" b = `String "0" && member "storage_root" b = `Null);
-  let refused pin why =
+  let refused pin error =
     let code, out, err = inspect pin in
-    let msg = Printf.sprintf "event = store_copy status = refused reason = %S\n" (Printexc.to_string (Failure why)) in
+    let msg = Printf.sprintf "event = store_copy status = refused reason = %S\n" (Printexc.to_string error) in
     expect ("program inventory refusal differs: " ^ err) (code = Unix.WEXITED 2 && out = "" && err = msg) in
-  refused (digest "another HEAD") "HEAD digest differs";
+  refused (digest "another HEAD") (Failure "HEAD digest differs");
   let changed = save (fun store -> run (S.write store ["contracts"; right; "bytecode"] (Base64.encode_exn image))) in
-  refused changed "program bytecode digest differs";
-  let corrupt = save (fun store -> run (S.remove_path store ["contracts"; right; "meta"])) in
-  refused corrupt "program metadata missing or unreadable"
+  refused changed (Failure "program bytecode digest differs");
+  let unreadable = save (fun store -> run (S.write store ["contracts"; right; "meta"] "{}")) in
+  refused unreadable (Failure "program metadata missing or unreadable");
+  let missing = save (fun store -> run (S.remove_path store ["contracts"; right; "meta"])) in
+  refused missing (Invalid_argument "program origin record missing")
 
 let () =
   if Array.length Sys.argv <> 2 then failwith "expected copy tool path";

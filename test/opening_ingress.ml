@@ -88,7 +88,7 @@ let pool graph ledger height state =
     ~field_policy:(fun () -> C.Private_ledger.fields_at graph ~epoch:(height + 1)
       |> Result.map_error C.Rule_graph.fault_message |> ok)
     ~math:(fun () -> policy.math) ~result_policy:(fun () -> C.Private_result_policy.Recoverable) ledger in
-  let runtime = N.Node_rest_facade.{swarm_ref = ref None; signing = (fun () -> C.Tx_signature.at ~chain_id ~epoch:(Int64.of_int (height + 1)));
+  let runtime = N.Node_rest_facade.{swarm_ref = ref None; signing = (fun () -> C.Tx_signature.Network chain_id);
     pin_duty = Test_workspace.no_duty_read;
     check_ingress = check_ingress graph ~head:(fun () -> Some height);
     queue_head = (fun () -> Some (Int64.of_int height));
@@ -98,11 +98,24 @@ let pool graph ledger height state =
     drops_by_addr = (fun _ ~limit:_ ~offset:_ -> [])} in
   runtime, worker
 
-let submit ?fees runtime ledger now tx =
-  let validate = N.Node_rest_facade.validate_and_submit_tx ?fees ~now runtime ledger in
+let submit ?fees ?(observer = false) runtime ledger now tx =
+  let announced = ref [] in
+  let role = if observer then "observer" else "bft" in
+  let route = N.Submit_relay.{mode = (fun () -> N.Consensus_mode.of_inputs ~cli_observer:observer ~env_mode:(Some role));
+    available = (fun () -> true); offer = (fun hash -> announced := hash :: !announced)} in
+  let validate = N.Node_rest_facade.validate_and_submit_tx ~route ?fees ~now runtime ledger in
   match run (N.Submit_rpc.submit ~validate (`List [T.to_yojson tx])) with
-  | Ok row -> require "private submission hash differs" (Yojson.Safe.Util.(row |> member "tx_hash" |> to_string) = T.hash tx)
+  | Ok row ->
+      let hash = T.hash tx in
+      require "private submission hash differs" (Yojson.Safe.Util.(row |> member "tx_hash" |> to_string) = hash);
+      require "payment notice differs" (!announced = (if observer then [hash] else []));
+      require "payment bytes differ" (Queue.find_member hash = Some (T.Exact tx))
   | Error e -> failwith ("private submission refused: " ^ e.message ^ " " ^ Yojson.Safe.to_string (Option.value e.data ~default:`Null))
+
+let roles ?fees runtime ledger (tx : T.t) =
+  require "role comparison needs an empty queue" (Queue.staging_size () = 0);
+  List.iter (fun observer -> Fun.protect ~finally:Queue.clear (fun () ->
+    submit ?fees ~observer runtime ledger (fun () -> tx.timestamp) tx)) [false; true]
 
 let check_plan_key dir graph store epoch worker txs =
   let module PL = C.Private_ledger in
@@ -188,6 +201,9 @@ let select dir graph store ledger ~low txs =
       require "payment worker missed a transaction" (List.sort String.compare (List.map fst artifacts)
         = List.sort String.compare (List.map T.hash txs)) in
     with_head head (fun () -> stage (submit runtime ledger now));
+    Queue.clear ();
+    N.Consensus_private_preverify.retain worker (fun _ -> false);
+    with_head head (fun () -> stage (submit ~observer:true runtime ledger now));
     Queue.clear ();
     N.Consensus_private_preverify.retain worker (fun _ -> false);
     with_head head (fun () -> stage (relay runtime ledger now));

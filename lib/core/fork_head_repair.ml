@@ -275,13 +275,13 @@ let resume_chain ~data_dir ~chaindata =
           Store_chaindata.fsync chaindata;
           match Store_chaindata.last_epoch_id chaindata with
           | Ok (Some epoch) when epoch = target -> Ok (Resumed target)
-          | _ -> Error "fork repair chaindata boundary mismatch"
+          | _ -> Error "fork repair chaindata head mismatch"
         end
       | Error reason, _, _, _, _, _, _ -> Error reason
       | _, Ok None, _, _, _, _, _ ->
         Error "fork repair chaindata head is missing"
       | _, Error reason, _, _, _, _, _ -> Error reason
-      | _ -> Error "fork repair boundary is incomplete"
+      | _ -> Error "fork repair head is incomplete"
     end
 
 let clear data_dir =

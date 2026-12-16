@@ -102,9 +102,14 @@ let check dir profile original members certify =
     let prices = run (K.Fee_state.block store book ~parent:head) |> B.ok in
     let price = K.Fee_state.check_price (Some prices) |> Option.get |> Z.to_int in
     let nonce = (K.Ledger.find (K.Ledger.create store) owner.address).nonce + 1 in
-    let tx = G.body owner T.CircleCall ~target:Guest.pair_id nonce (2 * price - 1) (Some "[]") (fst first) in
-    need "Circle request signature differs" (T.verify tx owner.public);
+    let call ou = G.body owner T.CircleCall ~target:Guest.pair_id nonce ou (Some "[]") (fst first) in
     First_wallet.with_head head (fun () ->
+      let (outcome, _), _, work, raw, _ = P.compare_modes graph store parent head prices owner (call P.reference) in
+      need ("two-check reference = " ^ outcome) (outcome = "confirmed" && P.count raw = 2);
+      let tx = call ((work + 999) / 1000) in
+      Printf.printf "event = paid_refusal phase = reference work = %d ou = %s price = %d\n%!" work (Z.to_string tx.ou) price;
+      need "Circle request signature differs" (tx.public_key = Some owner.public
+        && K.Tx_signature.check (K.Tx_signature.of_graph graph) tx = Ok ());
       let prior = circle_root store in
       let raw = exercise graph store parent head owner tx prices first in
       let height = head.epoch_id + 1 in

@@ -36,7 +36,7 @@ inline NativeResetStmt native_reset_stmt_from_cipher(const PubKey& pk, const Cip
     stmt.c = input.c0.empty() ? field::Op::zeros(input.slots) : input.c0;
     stmt.alpha = compute_layer_coeffs(pk, input);
     stmt.target_terms = target_terms;
-    stmt.bound = HiddenCoeffBound{stmt.alpha.size(), 127, 127};
+    stmt.limit = HiddenCoeffBound{stmt.alpha.size(), 127, 127};
     return stmt;
 }
 

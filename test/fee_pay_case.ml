@@ -8,15 +8,7 @@ module L = K.Ledger
 module T = K.Transaction
 module W = K.Fee_state
 
-let ops = T.[Standard; EncryptOp; DecryptOp; PrivateOp; LegacyDeploy; ProgramDeploy; LegacyCall; ProgramExec;
-  MultiExec; LegacyUpgrade; CircleDeploy; CircleProgramUpdate; CircleAssetPut; CircleAssetPutEncrypted;
-  CircleSealedSlotPut; CircleSlotPolicyPut; CircleStateDescriptorPut; CircleBalanceCellPut; CircleRegisterCellPut;
-  CircleTransportPolicyPut; CircleHfhePolicyPut; CircleKeyPolicyPut; CircleKeyGrant; CircleKeyExtend;
-  CircleKeyRevoke; CircleKeyErase; CircleOutboxOpen; CircleRelayClaim; CircleRelayCancel; CircleIngressCommit;
-  CircleCall; ValidatorSetUpdate; ValidatorReady; ValidatorBond; ValidatorExit; ValidatorWithdraw;
-  ValidatorEvidence; StealthOp; ClaimOp; RecryptOp; KeySwitch; Op01Burn; ComputeFund; ComputeReturn; ComputeSettle]
-
-let plain = T.[LegacyDeploy; ProgramDeploy; LegacyCall; ProgramExec; MultiExec; LegacyUpgrade; CircleCall;
+let plain = T.[LegacyDeploy; ProgramDeploy; ProgramUpgrade; LegacyCall; ProgramExec; MultiExec; LegacyUpgrade; CircleCall;
   EncryptOp; DecryptOp; PrivateOp; StealthOp; ClaimOp; RecryptOp; KeySwitch]
 
 let sample = Fee_input.offer T.Standard 1_000
@@ -27,7 +19,7 @@ let terms () =
   List.iter (fun op_type -> List.iter (fun ou ->
     let tx = {sample with T.op_type; ou = B.z ou} in
     B.need "charge without prices differs" (W.due None tx = Ok {K.Fee_policy.required = T.ou_cost tx; charge = B.z ou}))
-    [0; 1; 2_999; 3_000; 1_000_000]) ops
+    [0; 1; 2_999; 3_000; 1_000_000]) T.all_ops
 
 let observed (backend : X.backend) =
   let seen = ref [] in
@@ -84,6 +76,9 @@ let quoted block ~metered (tx : T.t) =
 
 let revise block (live : X.backend) (env : X.env) (tx : T.t) =
   let module I = K.Circles in
+  let module P = Octra_vm.Program_package in
+  let image = P.compile ~main:"main.aml" ~sources:[P.{path = "main.aml";
+    body = "program Example { view fn number(): int { return 1 } }"}] |> Result.get_ok in
   let data = I.{runtime = Octb; privacy_class = Public; browser_mode = Native_sealed; resource_mode = Public_resources;
     code_b64 = None; policy_hash = None; members_root = None; export_policy = None; limits = default_limits} in
   let circle = {tx with to_ = I.circle_id_of_deploy ~deployer:tx.from ~nonce:tx.nonce data; amount = Z.zero;
@@ -91,13 +86,18 @@ let revise block (live : X.backend) (env : X.env) (tx : T.t) =
   let deploy = {circle with op_type = T.CircleDeploy;
     message = Some (K.Json_tree.write (I.yojson_of_deploy_payload data))} in
   let update = {circle with ou = Z.zero; nonce = tx.nonce + 1; op_type = T.CircleProgramUpdate;
-    message = Some (K.Json_tree.write (I.yojson_of_program_update_payload {code_b64 = "AA=="}))} in
+    message = Some (K.Json_tree.write (I.yojson_of_program_update_payload
+      {code_b64 = Base64.encode_exn image.package}))} in
   K.Tx_savepoint.run ~ledger:live.ledger ~store:live.store (fun () ->
     let spare = X.make_overlay_backend live.store live.ledger (L.Overlay.create live.ledger) in
     let open Lwt.Syntax in
     let* placed = X.process_circle_operation_tx ~backend:spare ~current_epoch:env.epoch_id deploy in
     B.need "circle placement refused" (placed = Ok deploy.ou);
-    X.process_circle_operation_tx ~backend:{spare with X.prices = Some block} ~current_epoch:env.epoch_id update)
+    let backend = {spare with X.prices = Some block} in
+    let* compiled = Octra_node_runtime.Consensus_circle_code_check.prepare ~backend ~point_ops:true update in
+    match compiled with
+    | Error e -> Lwt.return_error e
+    | Ok compiled -> X.process_circle_operation_tx ?compiled ~backend ~current_epoch:env.epoch_id update)
 
 let priced block (live : X.backend) (env : X.env) ~metered (tx : T.t) =
   quoted block ~metered tx;

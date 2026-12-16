@@ -63,7 +63,7 @@ let check graph book store first hot quiet deposit secret =
   let chain_id = K.Rule_graph.chain_id graph in
   let block parent = B.run (F.block store book ~parent) |> B.ok in
   let old = block first and high = block hot and low = block quiet in
-  let sign nonce ou = K.Tx_signature.sign Historical {deposit with T.nonce; ou = Z.of_int ou} secret in
+  let sign nonce ou = K.Tx_signature.sign (Network chain_id) {deposit with T.nonce; ou = Z.of_int ou} secret in
   let exact = sign 1 1301 and next = sign 2 1301 and other = Fee_input.offer Standard 5000 in
   let account = {K.Ledger.empty_account with balance = Z.of_int 900000} in
   let lookup _ = Some (account.balance, account.nonce) in

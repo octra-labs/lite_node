@@ -347,7 +347,7 @@ let has_encrypted_data_marker tx =
   | Transaction.EncryptOp
   | Transaction.DecryptOp
   | Transaction.LegacyDeploy -> Option.is_some tx.Transaction.encrypted_data
-  | Transaction.ProgramDeploy -> Option.is_some tx.Transaction.encrypted_data
+  | Transaction.ProgramDeploy | Transaction.ProgramUpgrade -> Option.is_some tx.Transaction.encrypted_data
   | _ -> false
 
 let staging_row ~decode_message tx =
@@ -506,6 +506,7 @@ let semantic_check tx =
   if Z.sign tx.Transaction.amount < 0 then Error "amount must not be negative"
   else if Z.sign tx.Transaction.ou < 0 then Error "ou must not be negative"
   else match tx.Transaction.op_type with
+  | Transaction.ProgramOwner | Transaction.CircleOwner -> Result.map ignore (Octra_core.Code_owner.parse tx)
   | Transaction.Standard ->
     if Z.leq tx.Transaction.amount Z.zero then Error "amount must be positive" else Ok ()
   | Transaction.ComputeFund ->
@@ -552,7 +553,7 @@ let semantic_check tx =
   | Transaction.EncryptOp
   | Transaction.DecryptOp ->
     if Z.leq tx.Transaction.amount Z.zero then Error "amount must be positive" else Ok ()
-  | Transaction.LegacyUpgrade ->
+  | Transaction.LegacyUpgrade | Transaction.ProgramUpgrade ->
     if not (Z.equal tx.Transaction.amount Z.zero) then Error "amount must be zero for this operation" else Ok ()
   | Transaction.StealthOp ->
     if not (Z.equal tx.Transaction.amount Z.zero) then Error "amount must be zero for stealth transfer" else Ok ()
@@ -562,6 +563,7 @@ let semantic_check tx =
     if not (Z.equal tx.Transaction.amount Z.zero) then Error "amount must be zero for recrypt" else Ok ()
   | Transaction.KeySwitch ->
     if not (Z.equal tx.Transaction.amount Z.zero) then Error "amount must be zero for key_switch" else Ok ()
+  | Transaction.Burn -> Ledger.check_burn tx
   | Transaction.Op01Burn ->
     if Z.leq tx.Transaction.amount Z.zero then Error "amount must be positive for op01_burn" else Ok ()
 
@@ -636,6 +638,7 @@ let self_route_check tx =
     Error ("self_only_operation", "recrypt operation must target sender")
   | Transaction.KeySwitch, false ->
     Error ("self_only_operation", "key_switch operation must target sender")
+  | Transaction.Burn, false -> Error ("self_only_operation", "burn must target sender")
   | Transaction.Op01Burn, false ->
     Error ("self_only_operation", "op01_burn must target sender (self-tx)")
   | _ -> Ok ()
@@ -783,6 +786,7 @@ let staging_error msg =
     || m = "program check parent differs" || m = "program sender queue awaiting retirement" then "pre_verify_unavailable", msg
   else if m = "program sender account missing" then "sender_not_found", msg
   else if m = "observer node is read-only" then "read_only_observer", msg
+  else if m = "validator relay unavailable" then "pre_verify_unavailable", msg
   else if m = "program work requires consensus" then "unsupported_operation", msg
   else if m = "fee order signature differs" || m = "fee order sender differs" || m = "program sender key differs" then "invalid_signature", msg
   else if m = "payload parse queue is full" then "pre_verify_busy", msg
@@ -939,7 +943,7 @@ let stealth_payload_ok json =
     match Yojson.Safe.Util.(member "version" j |> to_int_option) with
     | Some 5 ->
       begin
-        match Crypto.PrivateTransferV4.of_json j with
+        match Crypto.StealthTransfer.of_json j with
         | Ok ptd ->
           hex_len 64 ptd.claim_pub
           && hex_len 32 ptd.stealth_tag
@@ -961,7 +965,7 @@ let preverify_stealth_payload tx =
   | Transaction.StealthOp, Some payload ->
     begin
       try
-        match Crypto.PrivateTransferV4.of_json (Octra_core.Json_tree.read payload) with
+        match Crypto.StealthTransfer.of_json (Octra_core.Json_tree.read payload) with
         | Ok ptd -> Some ptd
         | Error _ -> None
       with _ -> None
@@ -1054,7 +1058,7 @@ let preverify_range ~keyed ~math ~strict ~pubkey ~cipher ~proof =
 
 let preverify_stealth_ranges ~keyed ~math ~strict ~pubkey_blob ~sender_enc ptd =
   let open Lwt.Syntax in
-  let delta_cipher = ptd.Crypto.PrivateTransferV4.delta_cipher in
+  let delta_cipher = ptd.Crypto.StealthTransfer.delta_cipher in
   if not (stealth_delta_cipher_allowed delta_cipher) then
     Lwt.return_error (Preverify_invalid "stealth delta cipher shape invalid")
   else
@@ -1077,7 +1081,7 @@ let preverify_stealth_ranges ~keyed ~math ~strict ~pubkey_blob ~sender_enc ptd =
           ~strict
           ~pubkey:pubkey_blob
           ~cipher:delta_cipher
-          ~proof:ptd.Crypto.PrivateTransferV4.range_proof_delta
+          ~proof:ptd.Crypto.StealthTransfer.range_proof_delta
       in
       begin
         match delta with
@@ -1089,7 +1093,7 @@ let preverify_stealth_ranges ~keyed ~math ~strict ~pubkey_blob ~sender_enc ptd =
               ~strict
               ~pubkey:pubkey_blob
               ~cipher:new_enc
-              ~proof:ptd.Crypto.PrivateTransferV4.range_proof_balance
+              ~proof:ptd.Crypto.StealthTransfer.range_proof_balance
           in
           match balance with
           | Error reason -> Lwt.return_error (Preverify_unavailable reason)
@@ -1102,7 +1106,7 @@ let claim_payload_ok json =
     match Yojson.Safe.Util.(member "version" j |> to_int_option) with
     | Some 5 ->
       begin
-        match Crypto.StealthClaimV5.of_json j with
+        match Crypto.StealthClaim.of_json j with
         | Ok claim ->
           hex_len 64 claim.claim_secret
           && claim.output_id >= 0
@@ -1114,9 +1118,10 @@ let claim_payload_ok json =
     | _ -> false
   with error -> payload_parse_failed error
 
-let key_switch_payload_ok json =
+let key_switch_payload_ok ~renewal json =
   try
     let j = Octra_core.Json_tree.read json in
+    (not renewal || Octra_core.Wallet_renewal.shaped j) &&
     let str_k k = Yojson.Safe.Util.(member k j |> to_string_option) in
     match str_k "new_pubkey", str_k "aes_kat" with
     | Some new_pk_b64, Some kat_hex ->
@@ -1148,14 +1153,16 @@ let encrypted_contents ?linked tx =
     claim_payload_ok json
   | Transaction.RecryptOp, _ -> true
   | Transaction.KeySwitch, Some json ->
-    key_switch_payload_ok json
+    key_switch_payload_ok ~renewal:(Transaction.renews_wallet tx) json
   | Transaction.KeySwitch, None -> false
-  | Transaction.ProgramDeploy, Some package ->
+  | Transaction.ProgramUpgrade, _ when not (Option.fold ~none:false
+      ~some:(fun raw -> Result.is_ok (Octra_core.Program_message.expected raw)) tx.message) -> false
+  | (Transaction.ProgramDeploy | Transaction.ProgramUpgrade), Some package ->
     if Program_link_input.json_payload package then
       Option.fold ~none:false ~some:(fun (graph, height, fee) ->
         Program_link_input.valid_payload graph ~epoch:(Int64.to_int height) ~fee package) linked
     else Result.is_ok (Program_package.validate_base64 package)
-  | Transaction.ProgramDeploy, None -> false
+  | (Transaction.ProgramDeploy | Transaction.ProgramUpgrade), None -> false
   | (Transaction.EncryptOp
     | Transaction.DecryptOp
     | Transaction.StealthOp
@@ -1259,7 +1266,12 @@ let bft_op_check ?at ~bft_mode tx =
         && Octra_core.Rule_graph.table_started graph ~epoch)
         && (chain_id <> "octra-mainnet" || not (Octra_core.Tx_envelope.wallet_payment (Some graph) ~epoch:(Int64.to_int epoch) tx)) in
   if not permitted then
-    Error ("unsupported_operation", Transaction.bft_reject_reason tx.Transaction.op_type)
+    let reason = match op, at with
+      | Transaction.LegacyUpgrade, Some (graph, epoch) when
+          Octra_core.Rule_graph.scalar_work graph ~epoch:(Int64.to_int epoch) = Ok Octra_core.Rule_graph.Active
+          && not (Octra_core.Program_message.publishes tx.message) -> "ProgramUpgrade is required"
+      | _ -> Transaction.bft_reject_reason op in
+    Error ("unsupported_operation", reason)
   else
     Ok ()
 

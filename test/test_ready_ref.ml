@@ -95,7 +95,7 @@ let test_reference () =
 let test_prior () =
   let known = Some (fun _ -> Lwt.return_some root) in
   expect "prior lag changed"
-    (verify R.Prior (env 0 known) (Int64.pred head) root = Error "head_epoch too stale");
+    (verify R.Prior (env 0 known) (Int64.pred head) root = Error "head_epoch lag exceeds limit");
   expect "prior history changed"
     (verify R.Prior (env 64 None) (Int64.pred head) root = Error "state_root reference unavailable");
   expect "prior reference changed"

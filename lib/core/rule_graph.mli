@@ -167,7 +167,7 @@ val continuation_plan :
 val valid_output : int64 -> bool
 val program_directory : string list -> string
 val terms_limit : int
-val open_table : ?tx_domain:string -> ?bonded_entry:bool -> ?paid_marks:bool -> ?founder_entry:bool -> ?bond_release:bond_release -> ?unearned_burn:bool -> ?slot_stamp:string -> ?circle_calls:bool -> ?circle_writes:string list -> ?circle_images:(string * (address:string -> string -> bool)) -> ?shared_calls:bool -> ?program_calls:bool -> ?program_factory:bool -> ?archived_calls:bool -> ?program_bytes:bool -> ?program_xcalls:bool -> ?stored_programs:(string list * (string -> (mode:string -> string -> bool) option)) -> ?private_work:int -> ?fee_rows:string -> ?set_terms:string -> ?opening:opening_ledger -> ?circle_code:bool -> ?public_debit:bool -> ?first_output:int64 -> ?wallet_outputs:bool -> ?wallet_entry:bool -> ?deploy_capacity:int -> ?result_epoch:int ->
+val open_table : ?source_names:Opening_labels.t -> ?tx_domain:string -> ?bonded_entry:bool -> ?paid_marks:bool -> ?founder_entry:bool -> ?bond_release:bond_release -> ?unearned_burn:bool -> ?slot_stamp:string -> ?circle_calls:bool -> ?circle_writes:string list -> ?circle_hosts:Circle_host_names.t -> ?circle_images:(string * (address:string -> string -> bool)) -> ?shared_calls:bool -> ?program_calls:bool -> ?program_factory:bool -> ?archived_calls:bool -> ?program_bytes:bool -> ?program_xcalls:bool -> ?stored_programs:(string list * (string -> (mode:string -> string -> bool) option)) -> ?private_work:int -> ?fee_rows:string -> ?set_terms:string -> ?opening:opening_ledger -> ?circle_code:bool -> ?public_debit:bool -> ?first_output:int64 -> ?wallet_outputs:bool -> ?wallet_entry:bool -> ?deploy_capacity:int -> ?result_epoch:int ->
   chain_id:string -> table_hash:string -> root_at:(int -> root_read) ->
   (string * activation option) list -> round_epoch:int64 option -> (t, string) result
 
@@ -189,6 +189,7 @@ val set_terms : t -> string option
 val set_terms_at : t -> epoch:int -> string option
 val balance_record : t -> string option
 val opening_profile : t -> string option
+val source_names : t -> Opening_labels.t option
 val output_origin : t -> output_origin option
 val opening_ledger : t -> (Head_record.t * opening_ledger) option
 val wallet_outputs : t -> epoch:int -> output_origin option
@@ -228,6 +229,9 @@ val circle_reader : t -> epoch:int -> ((address:string -> string -> bool) option
 val archived_reader : t -> epoch:int -> ((address:string -> mode:string -> string -> bool) option, fault) result
 val calls_at : ?rules:t -> chain_id:string -> int64 -> (mode, string) result
 val circle_calls : t -> epoch:int -> (mode, fault) result
+val circle_update : t -> epoch:int -> (bool, fault) result
+val circle_host_names : t -> epoch:int -> (Circle_host_names.t option, fault) result
+val host_names_at : ?rules:t -> chain_id:string -> int64 -> (Circle_host_names.t option, string) result
 val circle_write : t -> string -> epoch:int -> (mode, fault) result
 val public_debit : t -> epoch:int -> (mode, fault) result
 val wallet_entry : t -> epoch:int -> (mode, fault) result

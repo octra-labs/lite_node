@@ -246,7 +246,7 @@ def opening_session(path, data, release, expected, *, first = False, resume = Fa
         if first and (device is None or device.verify_key == key.verify_key or replay
             or node != initial(bytes(key.verify_key), pin)):
             raise ValueError("first vote requires an unused signing device")
-        binding = sha256(b"octra:opening:session:v1\x00" + pin + epoch.to_bytes(8, "big")
+        binding = sha256(b"octra:opening:signer_session\x00" + pin + epoch.to_bytes(8, "big")
             + bytes(key.verify_key) + node).digest()
         def confirm(request):
             nonlocal confirmed, follow

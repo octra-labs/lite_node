@@ -246,13 +246,13 @@ let range_recovery_reason reason =
   || String.starts_with ~prefix:"finalized_bundle_unavailable:" reason
   || String.starts_with ~prefix:"rule anchor unreadable epoch = " reason
 
-let run ?(stale_retries = 1) ?repair
+let run ?(moved_retries = 1) ?repair
     ?(http_target = fun () -> Lwt.return_none) cfg deps =
   let open Lwt.Syntax in
   let stop () =
     deps.reset_ahead_streak ();
     Lwt.return_unit in
-  let rec attempt stale_retries =
+  let rec attempt moved_retries =
     if deps.catchup_active () then stop () else
     let () = deps.normalize_next_epoch_for_head ~source:"probe_consensus_health" in
     let our_head_int = deps.committed_head_epoch () in
@@ -270,8 +270,8 @@ let run ?(stale_retries = 1) ?repair
       deps.reset_ahead_streak ();
       Log.trace "catchup"
         "event = moving_head phase = query start_head = %d head_after_query = %d retries_left = %d"
-        our_head_int head_after_query stale_retries;
-      match H.moving_head_plan ~stale_retries with
+        our_head_int head_after_query moved_retries;
+      match H.moving_head_plan ~moved_retries with
       | H.Retry_probe next_retries -> attempt next_retries
       | H.Stop_probe -> Lwt.return_unit
     end else match weights with
@@ -341,15 +341,15 @@ let run ?(stale_retries = 1) ?repair
         match C_catchup.classify_probe_sample
                 ~start_head:our_head_int
                 ~live_head:live_epoch_before_root with
-        | C_catchup.Stale _ ->
+        | C_catchup.Head_moved _ ->
           deps.reset_ahead_streak ();
           Log.trace "catchup"
-            "event = stale_sample phase = query start_head = %d live_head = %d responses = %d retries_left = %d"
-            our_head_int live_epoch_before_root n_resp stale_retries;
+            "event = head_moved phase = query start_head = %d live_head = %d responses = %d retries_left = %d"
+            our_head_int live_epoch_before_root n_resp moved_retries;
           begin
-            match H.stale_sample_plan
+            match H.moved_sample_plan
                     ~live_head_attested:(deps.attested_head live_epoch_before_root)
-                    ~stale_retries with
+                    ~moved_retries with
             | H.Retry_probe next_retries -> attempt next_retries
             | H.Stop_probe -> Lwt.return_unit
           end
@@ -362,8 +362,8 @@ let run ?(stale_retries = 1) ?repair
             deps.reset_ahead_streak ();
             Log.trace "catchup"
               "event = moving_head phase = root_read start_head = %d head_after_root = %d retries_left = %d"
-              our_head_int head_after_root stale_retries;
-            match H.moving_head_plan ~stale_retries with
+              our_head_int head_after_root moved_retries;
+            match H.moving_head_plan ~moved_retries with
             | H.Retry_probe next_retries -> attempt next_retries
             | H.Stop_probe -> Lwt.return_unit
           end else
@@ -371,15 +371,15 @@ let run ?(stale_retries = 1) ?repair
             match C_catchup.classify_probe_sample
                     ~start_head:our_head_int
                     ~live_head:live_epoch_after_root with
-            | C_catchup.Stale _ ->
+            | C_catchup.Head_moved _ ->
               deps.reset_ahead_streak ();
               Log.trace "catchup"
-                "event = stale_sample phase = root_read start_head = %d live_head = %d responses = %d retries_left = %d"
-                our_head_int live_epoch_after_root n_resp stale_retries;
+                "event = head_moved phase = root_read start_head = %d live_head = %d responses = %d retries_left = %d"
+                our_head_int live_epoch_after_root n_resp moved_retries;
               begin
-                match H.stale_sample_plan
+                match H.moved_sample_plan
                         ~live_head_attested:(deps.attested_head live_epoch_after_root)
-                        ~stale_retries with
+                        ~moved_retries with
                 | H.Retry_probe next_retries -> attempt next_retries
                 | H.Stop_probe -> Lwt.return_unit
               end
@@ -724,7 +724,7 @@ let run ?(stale_retries = 1) ?repair
                         Log.info "catchup"
                           "event = soft_catchup_local_finalize head_before = %d head_after = %d target = %Ld"
                           our_head_int refreshed_head target_epoch;
-                        attempt stale_retries
+                        attempt moved_retries
                       end else begin
                         match peer_root_quorum with
                         | H.Matching_quorum _ when lag = 1 && not already_attested ->
@@ -752,5 +752,5 @@ let run ?(stale_retries = 1) ?repair
                   end
   in
   Lwt.catch
-    (fun () -> attempt stale_retries)
+    (fun () -> attempt moved_retries)
     (fun exn -> deps.reset_ahead_streak (); Lwt.fail exn)

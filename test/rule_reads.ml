@@ -137,10 +137,11 @@ let linked store height (tx : T.t) =
   need ("linked fields differ found = " ^ fields) (fields = "refused reason = linked input fields differ");
   let bare () = R.create ~chain_id:Source_case.chain ~root_at:(fun _ -> R.Missing) in
   need "bare graph differs" (Result.is_error (R.program_source (bare ()) ~epoch:Source_case.epoch)
-    && K.Tx_signature.at ~chain_id:Source_case.chain ~epoch:(Int64.of_int Source_case.epoch) = K.Tx_signature.Historical);
+    && K.Tx_signature.assigned (Some (bare ())) ~chain_id:Source_case.chain ~epoch:(Int64.of_int Source_case.epoch) = Ok (Network Source_case.chain));
   let unsigned = check ~epoch:Source_case.epoch (bare ()) in
+  let fault = R.program_source (bare ()) ~epoch:Source_case.epoch |> Result.get_error |> R.fault_message in
   need ("bare refusal differs found = " ^ unsigned)
-    (unsigned = "refused reason = linked deployment requires a transaction domain")
+    (unsigned = "local reason = " ^ fault)
 
 let estimate () =
   let unavailable error = match N.Work_estimate.failed error with

@@ -67,7 +67,7 @@ def check(tool, work):
         with opening_votes(path, data, work, pin.hex()) as issue:
             prevote = delayed(tool, public, block, issue, path)
             precommit = issue(2, Step.PRECOMMIT, block)
-    binding = sha256(b"octra:opening:session:v1\x00" + pin + (11).to_bytes(8, "big") + pub + prior).hexdigest()
+    binding = sha256(b"octra:opening:signer_session\x00" + pin + (11).to_bytes(8, "big") + pub + prior).hexdigest()
     before = path.read_bytes(), path.with_suffix(".first").read_bytes()
     for label, reason in (("recorded", None), ("device", "opening signer did not confirm the local state"),
         ("ballot", "recorded vote signature differs"), ("digest", "retained digest differs")):

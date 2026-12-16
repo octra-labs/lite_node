@@ -9,7 +9,7 @@ import sys
 import time
 from urllib.parse import urlencode
 
-from snapshot_observer import read_head, read_supply, running
+from snapshot_observer import observer_env, ports, read_head, read_supply, reject_setting, running
 
 def wait(instance, expected):
     api, proc, log = instance
@@ -23,6 +23,13 @@ def wait(instance, expected):
         time.sleep(0.05)
     raise ValueError(("observer did not reach head", expected, proc.poll()))
 
+def check_certificate(row, epoch, reference):
+    fields = ("state_root", "tx_hashes", "receipts_json")
+    proof = {key: value for key, value in reference.items() if key not in fields}
+    if (row["epoch_id"] != str(epoch) or not proof or row.get("finality") != proof
+            or any(row[key] != reference[key] for key in fields)):
+        raise ValueError(("observer certificate differs", epoch))
+
 def certificates(api, signed):
     conn = http.client.HTTPConnection("127.0.0.1", api, timeout = 5)
     try:
@@ -33,10 +40,7 @@ def certificates(api, signed):
         if reply.status != 200 or body["status"] != "ok" or len(body["records"]) != 2:
             raise ValueError(("observer range missing", reply.status, body.get("status")))
         for epoch, (row, reference) in enumerate(zip(body["records"], signed, strict = True), 12):
-            actual = {key: row[key] for key in ("state_root", "tx_hashes", "receipts_json")}
-            actual.update(row["finality"])
-            if row["epoch_id"] != str(epoch) or actual != reference:
-                raise ValueError(("observer certificate differs", epoch))
+            check_certificate(row, epoch, reference)
     finally:
         conn.close()
 
@@ -64,13 +68,14 @@ def main():
     count = {"empty": 0, "paid": 2, "circle": 1, "window": 0}[mode]
     if [len(row["tx_hashes"]) for row in signed] != [6, count] or [len(row["receipts_json"]) for row in signed] != [0, count]:
         raise ValueError("signed payment inputs differ")
-    source = {**values, "OCTRA_FHE_MAX_PER_EPOCH": "128", "OCTRA_STEALTH_MAX_PER_EPOCH": "0"} if paid else values
-    target_env = {**values, "OCTRA_FHE_MAX_PER_EPOCH": "0", "OCTRA_STEALTH_MAX_PER_EPOCH": "128"} if paid else values
+    source = values
+    target_env = dict(values)
     if paid:
         from payment_profile import refused, setting
-        refused(target, [Path(node).resolve(), "--observer"], {**target_env, "OCTRA_DATA_DIR": target.name,
-            "OCTRA_CONSENSUS_PORT": "19101", "OCTRA_ADVERTISE_ENDPOINT": "127.0.0.1:19101",
-            "OCTRA_PEERS": "127.0.0.1:19102", "OCTRA_GRPC_ENABLE": "invalid"},
+        for key in ("OCTRA_FHE_MAX_PER_EPOCH", "OCTRA_STEALTH_MAX_PER_EPOCH"):
+            reject_setting(node, target, values, key, "128")
+        refused(target, [Path(node).resolve(), "--observer"], observer_env(target,
+            {**target_env, "OCTRA_GRPC_ENABLE": "invalid"}, *ports()),
             78, "private result schedule differs" if scheduled else "restart ready configuration differs")
         target_env[setting] = "7" if scheduled else "0"
     with running(node, origin, source, "source") as server:

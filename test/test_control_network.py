@@ -72,7 +72,7 @@ def run(server, wallet):
     server.fee = None
     def sealed(binary, chain, domain, first):
         server.profile = {"chain_id": chain, "profile_epoch": first,
-            "tx_signing": {"mode": "network" if domain == chain else "scoped", "domain": domain}}
+            "tx_signing": {"mode": "opening", "domain": domain}}
         args = ["--chain-id", chain, "--nonce", "2", "--amount", "1000000", "--prepare"]
         for flags in ([], ["--tx-domain", domain]):
             packet = call(binary, args + flags, "validator_bond")
@@ -105,10 +105,10 @@ def run(server, wallet):
         server.profile = {"chain_id": chain, "profile_epoch": 101}
         packet = call(binary, ["--chain-id", chain, "--nonce", "2", "--prepare"])
         methods([])
-        check(verify(packet["tx"], chain, "prior", "validator_exit") == packet["tx_hash"], "offline hash differs")
-    for epoch, mode in [(99, "prior"), (100, "network"), (101, "network")]:
+        check(verify(packet["tx"], chain, "network", "validator_exit") == packet["tx_hash"], "offline hash differs")
+    for epoch, mode in [(99, "network"), (100, "network"), (101, "network")]:
         server.profile = {"chain_id": main, "profile_epoch": epoch, "head_epoch": 99}
-        server.profile["tx_signing"] = {"mode": "historical", "domain": ""} if mode == "prior" else {"mode": mode, "domain": main}
+        server.profile["tx_signing"] = {"mode": "opening", "domain": main}
         for op in ["validator_bond", "validator_exit", "validator_withdraw"]:
             args = ["--chain-id", main, "--amount", "1000000"] if op == "validator_bond" else ["--chain-id", main]
             packet = call(scheduled, args + ["--nonce", "2", "--prepare"], op)
@@ -124,7 +124,7 @@ def run(server, wallet):
         verify(server.calls[-1][1][0], main, mode, "validator_exit")
     domain = "octra-copy-test"
     pin = ["--chain-id", main, "--tx-domain", domain]
-    server.profile = {"chain_id": main, "profile_epoch": 99, "tx_signing": {"mode": "scoped", "domain": domain}}
+    server.profile = {"chain_id": main, "profile_epoch": 99, "tx_signing": {"mode": "opening", "domain": domain}}
     for binary in (release, scheduled):
         for op in ("standard", "validator_bond"):
             packet = call(binary, pin + ["--nonce", "2", "--amount", "1000000", "--prepare"], op)
@@ -137,7 +137,7 @@ def run(server, wallet):
         call(binary, ["--chain-id", main], error = "transaction signing profile differs")
         methods([version])
     for report in (None, {"mode": "historical", "domain": ""}, {"mode": "scoped", "domain": main},
-                   {"mode": "network", "domain": domain},
+                   {"mode": "network", "domain": domain}, {"mode": "opening", "domain": main},
                    {"mode": "network", "domain": True}, {"mode": "network"}):
         server.profile = {"chain_id": main, "tx_signing": report}
         for flags in ([], ["--prepare", "--nonce", "2"]):
@@ -176,15 +176,15 @@ def run(server, wallet):
         server.profile = profile
         call(scheduled, ["--chain-id", main], error = reason)
         methods([version])
-    server.profile = {"chain_id": main}
+    server.profile = {"chain_id": main, "tx_signing": {"mode": "opening", "domain": main}}
     packet = call(release, ["--chain-id", main, "--prepare"])
     methods([version, account])
-    verify(packet["tx"], main, "prior", "validator_exit")
+    verify(packet["tx"], main, "network", "validator_exit")
     for value in ["--prepare", "--print-only", "--chain-id"]:
         receipt = call(release, ["--message", value, "--chain-id", main, "--nonce", "3"])
         methods([version, submit])
         check(receipt == "received" and server.calls[-1][1][0]["message"] == value, "message parsed as an option")
-    server.profile = {"chain_id": main, "profile_epoch": 100, "tx_signing": {"mode": "scoped", "domain": "rehearsal.operator"}}
+    server.profile = {"chain_id": main, "profile_epoch": 100, "tx_signing": {"mode": "opening", "domain": "rehearsal.operator"}}
     server.fee = {"minimum": "962", "limit": "99900", "charge": "required"}
     packet = call("full case", ["--chain-id", main, "--nonce", "2", "--prepare"])
     methods([version, fee])
@@ -222,7 +222,7 @@ def run(server, wallet):
     packet = call("successor case", ["--chain-id", main, "--nonce", "2", "--prepare"])
     methods([version])
     check(packet["tx"]["ou"] == plain["ou"], "offline fee before the successor differs")
-    server.profile = {"chain_id": main, "profile_epoch": 105, "tx_signing": {"mode": "scoped", "domain": "rehearsal.operator"}}
+    server.profile = {"chain_id": main, "profile_epoch": 105, "tx_signing": {"mode": "opening", "domain": "rehearsal.operator"}}
     server.fee = {"minimum": "962", "limit": "99900", "charge": "required"}
     row = call("successor case", ["--chain-id", main, "--print-only"])
     methods([version, account, fee])

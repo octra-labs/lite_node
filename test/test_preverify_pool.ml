@@ -68,12 +68,12 @@ let test_duplicate_ready_job () =
     Pool.create {
       eligible = (fun _ -> true);
       verify = (fun _priority _ -> incr calls; pending);
-      bind = (fun _ artifact -> Lwt.return (Pool.Bound (artifact ^ ":prepared")));
+      bind = (fun _ artifact -> Lwt.return (Pool.Prepared (artifact ^ ":prepared")));
     }
   in
-  Pool.admit pool item |> expect_pending "first admission";
-  Pool.admit pool item |> expect_pending "duplicate admission";
-  expect "admission returns before verification" (!calls = 0);
+  Pool.admit pool item |> expect_pending "first entry";
+  Pool.admit pool item |> expect_pending "duplicate entry";
+  expect "entry returns before verification" (!calls = 0);
   advance ();
   expect "duplicate verification deduplicated" (!calls = 1);
   Lwt_main.run (Pool.observe pool item) |> expect_pending "running item";
@@ -92,10 +92,10 @@ let test_validator_joins_running_job () =
     Pool.create {
       eligible = (fun _ -> true);
       verify = (fun _priority _ -> incr calls; pending);
-      bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+      bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
     }
   in
-  Pool.admit pool item |> expect_pending "validator admission";
+  Pool.admit pool item |> expect_pending "validator entry";
   advance ();
   let waiting = Pool.await pool item in
   expect "validator waits for running job" (Lwt.is_sleeping waiting);
@@ -131,10 +131,10 @@ let test_builder_slow_job () =
     Pool.create {
       eligible = Private_pool.eligible;
       verify = (fun _priority _ -> incr calls; job);
-      bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+      bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
     }
   in
-  Pool.admit pool item |> expect_pending "private admission";
+  Pool.admit pool item |> expect_pending "private entry";
   advance ();
   Lwt_main.run (Pool.observe pool item)
   |> expect_pending "builder defers slow private job";
@@ -154,10 +154,10 @@ let test_cancel_shared_job () =
     Pool.create {
       eligible = (fun _ -> true);
       verify = (fun _priority _ -> incr calls; pending);
-      bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+      bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
     }
   in
-  Pool.admit pool item |> expect_pending "cancel admission";
+  Pool.admit pool item |> expect_pending "cancel entry";
   advance ();
   let waiting = Pool.await pool item in
   Lwt.cancel waiting;
@@ -181,11 +181,11 @@ let test_validator_artifact_retry () =
         incr calls;
         Lwt.return_ok (Pool.Verification_ready !source));
       bind = (fun _ artifact ->
-        if artifact = !source then Lwt.return (Pool.Bound artifact)
+        if artifact = !source then Lwt.return (Pool.Prepared artifact)
         else Lwt.return Pool.Source_changed);
     }
   in
-  Pool.admit pool item |> expect_pending "superseded validator admission";
+  Pool.admit pool item |> expect_pending "superseded validator entry";
   advance ();
   source := 2;
   Lwt_main.run (Pool.await pool item)
@@ -198,10 +198,10 @@ let test_validator_worker_error () =
     Pool.create {
       eligible = (fun _ -> true);
       verify = (fun _priority _ -> Lwt.return_error "worker unavailable");
-      bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+      bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
     }
   in
-  Pool.admit pool item |> expect_pending "failed validator admission";
+  Pool.admit pool item |> expect_pending "failed validator entry";
   Lwt_main.run (Pool.await pool item)
   |> expect_unmanaged "validator synchronous retry"
 
@@ -224,7 +224,7 @@ let test_required_job_priority () =
           if item.Transaction.from = first.Transaction.from then first_job
           else if item.Transaction.from = second.Transaction.from then second_job
           else required_job);
-        bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+        bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
       }
   in
   Pool.admit pool first |> expect_pending "first worker slot";
@@ -280,12 +280,12 @@ let test_required_job_capacity () =
           else if item.Transaction.from = old.Transaction.from then old_job
           else if item.Transaction.from = recent.Transaction.from then recent_job
           else required_job);
-        bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+        bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
       }
   in
-  Pool.admit pool active |> expect_pending "active admission";
-  Pool.admit pool old |> expect_pending "old queued admission";
-  Pool.admit pool recent |> expect_pending "recent queued admission";
+  Pool.admit pool active |> expect_pending "active entry";
+  Pool.admit pool old |> expect_pending "old queued entry";
+  Pool.admit pool recent |> expect_pending "recent queued entry";
   advance ();
   let waiting = Pool.await pool required in
   expect "required job waits after displacement" (Lwt.is_sleeping waiting);
@@ -311,11 +311,11 @@ let test_source_change_retry () =
         incr calls;
         Lwt.return_ok (Pool.Verification_ready !source));
       bind = (fun _ artifact ->
-        if artifact = !source then Lwt.return (Pool.Bound artifact)
+        if artifact = !source then Lwt.return (Pool.Prepared artifact)
         else Lwt.return Pool.Source_changed);
     }
   in
-  Pool.admit pool item |> expect_pending "source admission";
+  Pool.admit pool item |> expect_pending "source entry";
   advance ();
   Lwt_main.run (Pool.observe pool item) |> expect_ready "initial source" 1;
   source := 2;
@@ -337,11 +337,11 @@ let test_wallet_parallel_jobs () =
         started := item.Transaction.from :: !started;
         if item.Transaction.from = first.Transaction.from then first_job
         else second_job);
-      bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+      bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
     }
   in
-  Pool.admit pool first |> expect_pending "first wallet admission";
-  Pool.admit pool second |> expect_pending "second wallet admission";
+  Pool.admit pool first |> expect_pending "first wallet entry";
+  Pool.admit pool second |> expect_pending "second wallet entry";
   advance ();
   expect "distinct wallet jobs started"
     (List.sort String.compare !started = ["octFirst"; "octSecond"]);
@@ -362,7 +362,7 @@ let test_retain_running_job () =
       verify = (fun _priority _ ->
         incr calls;
         job);
-      bind = (fun _ (artifact : string) -> Lwt.return (Pool.Bound artifact));
+      bind = (fun _ (artifact : string) -> Lwt.return (Pool.Prepared artifact));
     }
   in
   Pool.admit pool item |> expect_pending "retained job";
@@ -388,7 +388,7 @@ let test_source_restart_limit () =
       bind = (fun _ _ -> Lwt.return Pool.Source_changed);
     }
   in
-  Pool.admit pool item |> expect_pending "capped source admission";
+  Pool.admit pool item |> expect_pending "capped source entry";
   Lwt_main.run (Pool.await pool item)
   |> expect_unmanaged "capped source local check";
   expect "source retries are finite" (!calls = 2)
@@ -412,10 +412,10 @@ let test_invalid_result_is_stable () =
         else if artifact = 1 then
           Lwt.return (Pool.Source_invalid "invalid proof")
         else
-          Lwt.return (Pool.Bound artifact));
+          Lwt.return (Pool.Prepared artifact));
     }
   in
-  Pool.admit pool item |> expect_pending "invalid admission";
+  Pool.admit pool item |> expect_pending "invalid entry";
   advance ();
   begin
     match Lwt_main.run (Pool.observe pool item) with
@@ -441,7 +441,7 @@ let test_artifact_lookup () =
   let pool = Pool.create {
     eligible = (fun _ -> true);
     verify = (fun _ _ -> pending);
-    bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+    bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
   } in
   expect "missing artifact" (Pool.artifact pool item = None);
   ignore (Pool.admit pool item);
@@ -470,7 +470,7 @@ let test_collect () =
   let pool = Pool.create {
     eligible = (fun _ -> true);
     verify = (fun _ _ -> incr calls; pending);
-    bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+    bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
   } in
   expect "missing collection does not launch work"
     (Lwt_main.run (Pool.collect pool [item]) = [] && !calls = 0);
@@ -504,7 +504,7 @@ let test_collect_queue () =
       calls := (priority, item.Transaction.nonce) :: !calls;
       if item.nonce = first.nonce then pending
       else Lwt.return_ok (Pool.Verification_ready "second"));
-    bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+    bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
   } in
   ignore (Pool.admit pool first);
   ignore (Pool.admit pool second);
@@ -526,7 +526,7 @@ let test_collect_errors () =
     let pool = Pool.create {
       eligible = (fun _ -> true);
       verify = (fun _ _ -> incr calls; pending);
-      bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+      bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
     } in
     ignore (Pool.admit pool item);
     advance ();
@@ -535,7 +535,7 @@ let test_collect_errors () =
     expect "only verified results are collected" (Lwt_main.run applied = []);
     expect "failed collection does not restart" (!calls = 1))
     [Error "unavailable";
-     Ok Pool.Verification_stale;
+     Ok Pool.Verification_source_changed;
      Ok (Pool.Verification_rejected ("rejected", "reason"))]
 
 let test_collect_batch () =
@@ -552,7 +552,7 @@ let test_collect_batch () =
       List.assoc item.nonce
         [active.nonce, active_job; older.nonce, older_job;
          first.nonce, first_job; second.nonce, second_job]);
-    bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+    bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
   } in
   List.iter (fun item -> ignore (Pool.admit pool item)) [active; older; first; second];
   advance ();
@@ -588,7 +588,7 @@ let test_collect_reverse () =
     eligible = (fun _ -> true);
     verify = (fun _ item -> incr calls;
       if item.Transaction.nonce = first.nonce then first_job else second_job);
-    bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+    bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
   } in
   List.iter (fun item -> ignore (Pool.admit pool item)) [first; second];
   advance ();
@@ -607,7 +607,7 @@ let test_collect_exception () =
   let pool = Pool.create {
     eligible = (fun _ -> true);
     verify = (fun _ _ -> pending);
-    bind = (fun _ artifact -> Lwt.return (Pool.Bound artifact));
+    bind = (fun _ artifact -> Lwt.return (Pool.Prepared artifact));
   } in
   ignore (Pool.admit pool item);
   advance ();

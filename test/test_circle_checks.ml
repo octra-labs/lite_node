@@ -25,7 +25,7 @@ let sample path =
     let proof = C.Crypto.FheBalance.zero_proof_prefix ^ Base64.encode_exn proofs.(2).(1) in
     let commitment = Base64.encode_exn point in
     let case pubkey =
-      let request = C.Circle_wasm_codec.encode_request ~method_name:"fhe_verify_bound"
+      let request = C.Circle_wasm_codec.encode_request ~method_name:"fhe_verify_keyed"
         [`String (Base64.encode_exn pubkey); `String cipher; `String proof; `String commitment] |> P.unwrap in
       request, W.with_rules ~keyed:true ~math:true (W.P.Claim {pubkey; cipher; proof; commitment; strict = true}) in
     keys.(0), case keys.(0), case keys.(1))
@@ -44,7 +44,7 @@ let worker () =
   owner
 
 let price = 3000
-let grant ou = 6_000_000 + 100 * Z.to_int ou
+let grant ou = 10_000_000 + 100 * Z.to_int ou
 let limit = grant (Z.of_int (2 * price))
 
 let meter ?(slot = fun () -> true) ?(grant = grant) ou =
@@ -54,11 +54,11 @@ let host ?(seen = ref []) ~meter ~mode ~call ~code storage_tbl =
   let work, start = Checks.budget meter in
   let check = Some (work, fun fuel -> seen := fuel :: !seen; start fuel) in
   Lwt_main.run (Checks.with_receipt "circle-checks" (fun () ->
-    H.execute_checked ~check ~call ~table_mode:Active ~inspect_mode:Active ~proof_mode:Active
+    H.execute_checked ~enhanced_update:false ~host_name:None ~check ~call ~table_mode:Active ~inspect_mode:Active ~proof_mode:Active
     ~code_b64:(Base64.encode_exn code) ~export_name:"octra_update"
     ~request_bytes:(C.Circle_wasm_codec.encode_request ~method_name:"check" [] |> P.unwrap)
     ~storage_tbl ~storage_cache_key:None ~caller:"caller" ~address:"circle" ~tx_hash:"circle-checks"
-    ~current_epoch:1 ~hfhe_caps:["fhe_verify_bound"] ~hfhe_pubkeys:[] ~hfhe_active_key:None ~hfhe_strict:true
+    ~current_epoch:1 ~hfhe_caps:["fhe_verify_keyed"] ~hfhe_pubkeys:[] ~hfhe_active_key:None ~hfhe_strict:true
     ~keyed:true ~math:true ~float_mode:Active ~hfhe_mode:mode ~public_reads:[] ~fuel_limit:limit
     ~is_view:false ~update_policy:true))
 
@@ -99,7 +99,7 @@ let key_reads key =
   need "refused check kept key" (!slot = None)
 
 let bad_key () =
-  let request = C.Circle_wasm_codec.encode_request ~method_name:"fhe_verify_bound"
+  let request = C.Circle_wasm_codec.encode_request ~method_name:"fhe_verify_keyed"
     [`String (Base64.encode_exn "not a key"); `String ""; `String ""; `String ""] |> P.unwrap in
   let run mode =
     let m = meter price and seen = ref [] in
@@ -115,6 +115,7 @@ let exercise owner request =
   let before = K.stats owner in
   let watch = ref [] and paid = meter (2 * price) in
   let both = execute ~seen:watch ~meter:paid ~mode:T.Capture twice |> result in
+  Printf.printf "event = circle_checks effort = %d limit = %d\n%!" both.effort_used limit;
   let entries = both.hfhe_transcript in
   need "two paid proofs" (both.success && M.count paid = 2 && M.cut paid = 200 * price
     && List.length entries = 2 && List.for_all (fun e -> e.T.result = Some true) entries);
@@ -170,7 +171,113 @@ let exercise owner request =
     need "refusal changed prepared worker" (K.stats owner = before && M.count busy = 0 && M.refusal busy = None))
     [false; true]
 
+let deterministic_refusals () =
+  let module F = Pvac_ffi in
+  let module B = C.Crypto.FheBalance in
+  let seed = Bytes.make 32 '\064' in
+  let pk, sk = F.keygen_from_seed (F.default_params ()) seed in
+  let public = F.serialize_pubkey pk |> Bytes.to_string |> Base64.encode_exn in
+  let secret = F.serialize_seckey sk |> Bytes.to_string |> Base64.encode_exn in
+  let active = Some ("test", public, secret) in
+  let cipher = F.enc_value_seeded pk sk 1L seed in
+  let overflow = F.ct_add_const ~math:true pk cipher Int64.max_int 0L in
+  let multi = F.enc_values_seeded pk sk [|1L; 2L|] seed in
+  let request method_name args = C.Circle_wasm_codec.encode_request ~method_name args |> P.unwrap in
+  let run ?(mode = T.Direct) wire =
+    let code = P.host_code ~request:wire () in
+    let storage = Hashtbl.create 1 in
+    let answer = Lwt_main.run (H.execute_checked ~enhanced_update:false ~host_name:None
+      ~check:None ~call:None ~table_mode:Active ~inspect_mode:Active ~proof_mode:Active
+      ~code_b64:(Base64.encode_exn code) ~export_name:"octra_update"
+      ~request_bytes:(request "check" []) ~storage_tbl:storage ~storage_cache_key:None
+      ~caller:"caller" ~address:"circle" ~tx_hash:"circle-refusal"
+      ~current_epoch:1 ~hfhe_caps:["fhe_encrypt"; "fhe_decrypt"; "fhe_pedersen"]
+      ~hfhe_pubkeys:[] ~hfhe_active_key:active ~hfhe_strict:true
+      ~keyed:true ~math:true ~float_mode:Active ~hfhe_mode:mode
+      ~public_reads:[] ~fuel_limit:20_000_000 ~is_view:false ~update_policy:true) in
+    answer, storage in
+  let valid = request "fhe_pedersen"
+    [`Int 1; `String (Base64.encode_exn (Bytes.to_string seed))] in
+  let rejected = [
+    "encrypt_negative", "fhe_encrypt", "invalid amount", request "fhe_encrypt"
+      [`Int (-1); `String (Base64.encode_exn (Bytes.to_string seed))];
+    "pedersen_negative", "fhe_pedersen", "invalid amount", request "fhe_pedersen"
+      [`Int (-1); `String (Base64.encode_exn (Bytes.to_string seed))];
+    "decrypt_overflow", "fhe_decrypt", "hfhe operation rejected",
+      request "fhe_decrypt" [`String (B.encode_cipher overflow)];
+    "decrypt_slots", "fhe_decrypt", "hfhe slot count mismatch",
+      request "fhe_decrypt" [`String (B.encode_cipher multi)];
+  ] in
+  List.iter (fun (name, method_name, reason, wire) ->
+    let answer, storage = run wire in
+    (match answer with
+    | Ok result ->
+      need (Printf.sprintf "%s result differs success = %b error = %s storage = %b"
+        name result.success (Option.value ~default:"none" result.error)
+        (Option.is_some (Hashtbl.find_opt result.storage_tbl "counter")))
+        (not result.success && Option.fold ~none:false
+          ~some:(String.ends_with ~suffix:reason) result.error)
+    | Error error -> failwith (name ^ " became " ^ H.error_message error));
+    need (name ^ " changed input storage") (Hashtbl.find_opt storage "counter" = None);
+    let replay mode = match fst (run ~mode wire) with
+      | Ok result -> result
+      | Error error -> failwith (name ^ ": " ^ H.error_message error) in
+    let captured = replay T.Capture in
+    let entries = captured.hfhe_transcript in
+    need (name ^ " refusal entry missing") (match entries with
+      | [e] -> e.method_name = method_name && e.result = None | _ -> false);
+    let applied = replay (T.Consume entries) in
+    need (name ^ " refusal replay differs") (not applied.success && not captured.success
+      && captured.error = Some ("wasm export trapped: " ^ reason) && applied.error = captured.error
+      && applied.hfhe_transcript = entries && applied.effort_used = captured.effort_used);
+    let following, _ = run valid in
+    match following with
+    | Ok result -> need (name ^ " blocked the following call: "
+      ^ Option.value ~default:"none" result.error) result.success
+    | Error error -> failwith (name ^ " blocked the following call: " ^ H.error_message error))
+    rejected;
+  let module S = C.Store_irmin in
+  let module E = Octra_circle_runtime.Circle_exec in
+  let module VM = Octra_vm.Program_vm in
+  Test_workspace.with_dir "circle-hfhe-refusals" (fun root ->
+  let store = Lwt_main.run (S.open_store (Filename.concat root "irmin")) in
+  Fun.protect ~finally:(fun () -> Lwt_main.run (S.close store)) (fun () ->
+    let ctx = {VM.default_ctx with
+      current_epoch = 1_663_000; proof_exec = Active; proof_key = Active;
+      fhe_work = Active; math = true; circle_hfhe_key_id = Some "test";
+      get_fhe_keypair = (fun _ -> Some (C.Fhe_image.of_key pk, Bytes.to_string (F.serialize_seckey sk)));
+      fhe_memory = Some (Octra_vm.Fhe_memory.create ())} in
+    List.iteri (fun index (name, method_name, reason, wire) ->
+      let circle = "octHFHE_REFUSAL_" ^ string_of_int index in
+      ignore (P.install store "caller" circle C.Circles.Wasm (P.host_code ~request:wire ()));
+      let runtime = Lwt_main.run (E.load_runtime_hfhe_ctx ctx store circle "caller") |> P.unwrap in
+      let caps = E.wasm_hfhe_caps_of_runtime_ctx
+        ~has_active_keypair:(Option.is_some (E.wasm_active_key runtime.exec_ctx)) runtime.exec_ctx in
+      need (name ^ " missing HFHE policy: " ^ String.concat "," caps)
+        (List.mem "fhe_encrypt" caps && List.mem "fhe_decrypt" caps
+         && List.mem "fhe_pedersen" caps);
+      let before = Lwt_main.run (S.get_tree_hash_at_path store ["circles"; circle]) in
+      let result = Lwt_main.run (E.execute_call ~ctx ~limit:20_000_000
+        store circle method_name [] "caller" Z.zero) in
+      need (name ^ " did not return a Circle refusal")
+        (not result.receipt.success && Option.fold ~none:false
+          ~some:(String.ends_with ~suffix:reason) result.receipt.error
+         && result.receipt.effort_used > 0);
+      need (name ^ " changed Circle state")
+        (Lwt_main.run (S.get_tree_hash_at_path store ["circles"; circle]) = before))
+      rejected;
+    let circle = "octHFHE_FOLLOWING" in
+    ignore (P.install store "caller" circle C.Circles.Wasm (P.host_code ~request:valid ()));
+    let following = Lwt_main.run (E.execute_call ~ctx ~limit:20_000_000
+      store circle "fhe_pedersen" [] "caller" Z.zero) in
+    need ("following Circle call refused: "
+      ^ Option.value ~default:"none" following.receipt.error) following.receipt.success))
+
 let () =
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--deterministic" then begin
+    deterministic_refusals ();
+    print_endline "status = pass test = circle_hfhe_refusals"
+  end else begin
   let key, (request, proof), (other, wrong) = sample Sys.argv.(1) in
   key_reads key;
   bad_key ();
@@ -190,3 +297,4 @@ let () =
   need "false verdict replayed as worker failure" (not same.success && same.error = no.error
     && same.hfhe_transcript = no.hfhe_transcript && M.count replay = 1 && M.refusal replay = None && K.stats owner = before);
   print_endline "status = pass test = circle_checks"
+  end

@@ -12,7 +12,7 @@ let () =
   let pool = member "program" plan |> to_string in
   let now = member "test_time" plan |> to_float in
   let _, _, proposer = identity_for (compile factory_source).envelope in
-  let attack_key, attack_public, attacker = identity 198 in
+  let flooder_key, flooder_public, flooder = identity 198 in
   let honest_key, honest_public, honest = identity 199 in
   let store = run (S.open_store (Filename.concat output "store")) in
   Fun.protect ~finally:(fun () -> C.Tx_staging.clear (); run (S.close store)) (fun () ->
@@ -20,7 +20,7 @@ let () =
     List.iter (fun (address, public) ->
       need "test writer already exists" (C.Ledger.find_opt ledger address = None);
       C.Ledger.add_account_with_pubkey ledger address initial public |> unwrap)
-      [attacker, attack_public; honest, honest_public];
+      [flooder, flooder_public; honest, honest_public];
     run (C.Ledger.flush_dirty_lwt ledger);
     let at = epoch + 10 in
     let env = {(environment now proposer) with E.epoch_id = at} in
@@ -31,10 +31,10 @@ let () =
     run (S.set_meta store "emission_remaining" "0");
     Source_proposal.initialize ~store ~ledger ~env;
     let account address = C.Ledger.find_opt ledger address |> Option.get in
-    let attack_start = account attacker and honest_start = account honest in
+    let flooder_start = account flooder and honest_start = account honest in
     let tx at ~key ~public ~sender ~nonce slot data =
       transaction ~timestamp:now ~public ~sender ~target:pool ~nonce ~fee:1000
-        ~operation:T.ProgramExec ~payload:"put" ~params:(`List [`Int slot; `String data]) |> sign ~at key in
+        ~operation:T.ProgramExec ~payload:"put" ~params:(`List [`Int slot; `String data]) |> sign key in
     let block offset ?(paid = []) ?(refused = []) expected =
       let env = {env with E.epoch_id = at + offset; epoch_ts = now +. float_of_int (offset * 10)} in
       let txs = expected @ List.map fst paid @ List.map fst refused in
@@ -50,9 +50,9 @@ let () =
       execution in
     List.iter (fun group -> ignore (block group (List.init 8 (fun index ->
       let slot = group * 8 + index in
-      tx (at + group) ~key:attack_key ~public:attack_public ~sender:attacker ~nonce:(slot + 1) slot "x")))) [0; 1];
-    need "attack fee differs" ((account attacker).balance = Z.sub attack_start.balance (Z.of_int 16000));
-    need "attack nonce differs" ((account attacker).nonce = 16);
+      tx (at + group) ~key:flooder_key ~public:flooder_public ~sender:flooder ~nonce:(slot + 1) slot "x")))) [0; 1];
+    need "flooder fee differs" ((account flooder).balance = Z.sub flooder_start.balance (Z.of_int 16000));
+    need "flooder nonce differs" ((account flooder).nonce = 16);
     let occupied = fields store pool in
     let failed = tx (at + 2) ~key:honest_key ~public:honest_public ~sender:honest ~nonce:1 0 "y" in
     let reason = "execution reverted [chunk occupied]" in
@@ -65,7 +65,7 @@ let () =
     need "buffer refusal changed storage" (fields store pool = occupied);
     if enabled then need "paid refusal replay accepted" (Result.is_error (ingress ~at:(at + 3) ledger failed));
     save (Filename.concat output "result.json") (`Assoc ["status", `String "reproduced";
-      "shared_slots", `Int 16; "attacker_paid", `String "16000";
+      "shared_slots", `Int 16; "flooder_paid", `String "16000";
       "honest_refusal_paid", `String (Z.to_string fee);
       "honest_nonce", `Int (account honest).nonce; "program_result_active", `Bool enabled;
       "signed_rpc_proposal_verify_apply", `Bool true; "pool_changed_by_refusal", `Bool false;

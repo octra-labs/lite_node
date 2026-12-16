@@ -10,11 +10,11 @@ Theorem split_quota : forall q a b total,
 Proof.
   intros q a b total Hq Ha Hb Ht.
   pose proof (Z.div_mod (q * a) total ltac:(lia)).
-  pose proof (Z.mod_pos_bound (q * a) total Ht).
+  pose proof (Z_mod_lt (q * a) total (Z.lt_gt _ _ Ht)).
   pose proof (Z.div_mod (q * b) total ltac:(lia)).
-  pose proof (Z.mod_pos_bound (q * b) total Ht).
+  pose proof (Z_mod_lt (q * b) total (Z.lt_gt _ _ Ht)).
   pose proof (Z.div_mod (q * (a + b)) total ltac:(lia)).
-  pose proof (Z.mod_pos_bound (q * (a + b)) total Ht).
+  pose proof (Z_mod_lt (q * (a + b)) total (Z.lt_gt _ _ Ht)).
   nia.
 Qed.
 
@@ -39,9 +39,9 @@ Proof.
   intros credit a b scale positive.
   pose proof (Z.div_mod (credit + a) scale ltac:(lia)).
   pose proof (Z.div_mod ((credit + a) mod scale + b) scale ltac:(lia)).
-  pose proof (Z.mod_pos_bound ((credit + a) mod scale + b) scale positive).
+  pose proof (Z_mod_lt ((credit + a) mod scale + b) scale (Z.lt_gt _ _ positive)).
   pose proof (Z.div_mod (credit + a + b) scale ltac:(lia)).
-  pose proof (Z.mod_pos_bound (credit + a + b) scale positive).
+  pose proof (Z_mod_lt (credit + a + b) scale (Z.lt_gt _ _ positive)).
   nia.
 Qed.
 
@@ -95,7 +95,9 @@ Proof.
     - intro H. eapply Z.le_trans.
       + apply Z.mul_le_mono_nonneg_l; [lia | exact H].
       + apply Z.mul_div_le. exact N.
-    - apply Z.div_le_lower_bound. exact N. }
+    - intro enough. rewrite Z.mul_comm in enough.
+      apply (Z.div_le_mono _ _ n N) in enough.
+      now rewrite Z.div_mul in enough by lia. }
   rewrite Z.min_glb_iff, !cut by nia. reflexivity.
 Qed.
 
@@ -116,7 +118,7 @@ Theorem vested_window origin stamp width through window :
 Proof.
   intros Hw Hi.
   pose proof (Z.div_mod (stamp - origin) width ltac:(lia)) as Hdiv.
-  pose proof (Z.mod_pos_bound (stamp - origin) width Hw) as Hmod.
+  pose proof (Z_mod_lt (stamp - origin) width (Z.lt_gt _ _ Hw)) as Hmod.
   destruct (Z.min_spec through ((stamp - origin) / width)) as [[? ->]|[? ->]];
   match goal with
   | |- context [Z.max 0 ?x] =>
@@ -133,7 +135,7 @@ Theorem fee_close_range origin stamp width first before through :
 Proof.
   intros Hw.
   pose proof (Z.div_mod (stamp - origin) width ltac:(lia)) as Hdiv.
-  pose proof (Z.mod_pos_bound (stamp - origin) width Hw) as Hmod.
+  pose proof (Z_mod_lt (stamp - origin) width (Z.lt_gt _ _ Hw)) as Hmod.
   split; intros [Ha Hb]; split; nia.
 Qed.
 
@@ -197,7 +199,7 @@ Proof.
     pose proof (Z.mod_le x w ltac:(lia) ltac:(lia)). lia. }
   induction H as [|[x w] xs Hx Hxs IH]; [constructor | ].
   specialize (sum_le xs Hxs). cbn [fold_right fst snd] in *. change (carry (x, w)) with (x mod w).
-  intros Heq. pose proof (Z.mod_pos_bound x w ltac:(lia)).
+  intros Heq. pose proof (Z_mod_lt x w ltac:(lia)).
   pose proof (Z.mod_le x w ltac:(lia) ltac:(lia)).
   constructor; [simpl; lia | apply IH; lia].
 Qed.
@@ -213,7 +215,7 @@ Proof.
   induction 1; simpl.
   - lia.
   - unfold stake in H. unfold carry at 1.
-    pose proof (Z.mod_pos_bound (fst x) (snd x) ltac:(lia)).
+    pose proof (Z_mod_lt (fst x) (snd x) ltac:(lia)).
     change (0 <= fst x mod snd x + fold_right (fun p sum => carry p + sum) 0 l <=
       Z.of_nat (S (length l)) * (cap - 1)).
     rewrite Nat2Z.inj_succ. nia.
@@ -327,7 +329,7 @@ Theorem issue_span_count c n i k :
 Proof.
   intros Hn Hc Hi Hk q budget extra.
   pose proof (Z.div_mod c n ltac:(lia)) as D.
-  pose proof (Z.mod_pos_bound c n Hn) as M.
+  pose proof (Z_mod_lt c n (Z.lt_gt _ _ Hn)) as M.
   assert (forall j, c * j / n = c mod n * j / n + (c / n) * j) as prefix.
   { intros j. replace (c * j) with (c mod n * j + (c / n * j) * n) by nia.
     now rewrite Z.div_add by lia. }
@@ -347,8 +349,8 @@ Proof.
   intros Hb Hs Hn dust loss.
   pose proof (Z.div_mod base stake ltac:(lia)).
   pose proof (Z.div_mod (base + 1) stake ltac:(lia)).
-  pose proof (Z.mod_pos_bound base stake Hs).
-  pose proof (Z.mod_pos_bound (base + 1) stake Hs).
+  pose proof (Z_mod_lt base stake (Z.lt_gt _ _ Hs)).
+  pose proof (Z_mod_lt (base + 1) stake (Z.lt_gt _ _ Hs)).
   unfold dust, loss. split; nia.
 Qed.
 
@@ -420,7 +422,7 @@ Proof.
   - cbn [finish]. set (next := advance m active more burn).
     set (total := credit m + (prefix (active + more) - prefix active)).
     assert (N : 0 <= credit next < scale).
-    { unfold next, advance; simpl. apply Z.mod_pos_bound; lia. }
+    { unfold next, advance; simpl. apply Z_mod_lt; lia. }
     specialize (IH (active + more) next S N) as [R [V T]].
     replace (active + sum fst ((more,burn)::rest)) with
       (active + more + sum fst rest) by (cbn [sum fold_right fst]; lia).

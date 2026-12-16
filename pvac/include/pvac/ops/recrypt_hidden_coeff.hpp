@@ -21,8 +21,8 @@ enum class HiddenCoeffCertKind : uint8_t {
 struct HiddenCoeffProfile {
     bool reusable = true;
     bool visible_output = false;
-    bool statement_bound = false;
-    bool transcript_bound = false;
+    bool statement_linked = false;
+    bool transcript_linked = false;
     HiddenCoeffCertKind cert = HiddenCoeffCertKind::NONE;
 };
 
@@ -47,12 +47,12 @@ struct HiddenCoeffPlan {
 
 struct HiddenCoeffMaterial {
     std::vector<std::array<uint8_t, 32>> row_tags;
-    HiddenCoeffBound bound;
+    HiddenCoeffBound limit;
 };
 
 struct HiddenCoeffStmt {
     std::vector<Fp> alpha;
-    HiddenCoeffBound bound;
+    HiddenCoeffBound limit;
 };
 
 struct HiddenCoeffTranscript {
@@ -74,23 +74,23 @@ inline size_t hidden_coeff_ceil_log2(size_t x) {
     return bits;
 }
 
-inline HiddenCoeffPlan plan_hidden_coeff(const HiddenCoeffBound& bound) {
+inline HiddenCoeffPlan plan_hidden_coeff(const HiddenCoeffBound& limit) {
     HiddenCoeffPlan plan;
-    plan.sum_bits = bound.alpha_bits + bound.row_bits + hidden_coeff_ceil_log2(bound.terms);
+    plan.sum_bits = limit.alpha_bits + limit.row_bits + hidden_coeff_ceil_log2(limit.terms);
     plan.needs_p_correction = plan.sum_bits >= 127;
     plan.needs_wide_correction = plan.sum_bits >= 252;
-    plan.admitted = bound.terms != 0 && bound.alpha_bits <= 127 && bound.row_bits <= 127;
+    plan.admitted = limit.terms != 0 && limit.alpha_bits <= 127 && limit.row_bits <= 127;
     return plan;
 }
 
-inline HiddenCoeffPlan plan_hidden_coeff_proof(const HiddenCoeffBound& bound) {
-    return plan_hidden_coeff(bound);
+inline HiddenCoeffPlan plan_hidden_coeff_proof(const HiddenCoeffBound& limit) {
+    return plan_hidden_coeff(limit);
 }
 
-inline void hidden_coeff_acc_bound(Sha256& h, const HiddenCoeffBound& bound) {
-    sha256_acc_u64(h, bound.terms);
-    sha256_acc_u64(h, bound.alpha_bits);
-    sha256_acc_u64(h, bound.row_bits);
+inline void hidden_coeff_acc_limit(Sha256& h, const HiddenCoeffBound& limit) {
+    sha256_acc_u64(h, limit.terms);
+    sha256_acc_u64(h, limit.alpha_bits);
+    sha256_acc_u64(h, limit.row_bits);
 }
 
 inline void hidden_coeff_acc_fp(Sha256& h, const Fp& x) {
@@ -110,7 +110,7 @@ inline std::array<uint8_t, 32> hidden_coeff_material_digest(const HiddenCoeffMat
     Sha256 h;
     h.init();
     h.update("pvac.native.reset.material", std::strlen("pvac.native.reset.material"));
-    hidden_coeff_acc_bound(h, material.bound);
+    hidden_coeff_acc_limit(h, material.limit);
     sha256_acc_u64(h, material.row_tags.size());
     for (const auto& tag : material.row_tags) {
         h.update(tag.data(), tag.size());
@@ -124,7 +124,7 @@ inline std::array<uint8_t, 32> hidden_coeff_stmt_digest(const HiddenCoeffStmt& s
     Sha256 h;
     h.init();
     h.update("pvac.native.reset.statement", std::strlen("pvac.native.reset.statement"));
-    hidden_coeff_acc_bound(h, stmt.bound);
+    hidden_coeff_acc_limit(h, stmt.limit);
     sha256_acc_u64(h, stmt.alpha.size());
     for (const auto& alpha : stmt.alpha) {
         hidden_coeff_acc_fp(h, alpha);
@@ -141,8 +141,8 @@ inline HiddenCoeffDecision decide_hidden_coeff_profile(const HiddenCoeffProfile&
     decision.admitted =
         decision.rejects_basis_oracle &&
         !decision.needs_native_certificate &&
-        profile.statement_bound &&
-        profile.transcript_bound;
+        profile.statement_linked &&
+        profile.transcript_linked;
     return decision;
 }
 
@@ -151,25 +151,25 @@ inline void require_hidden_coeff_profile(const HiddenCoeffProfile& profile) {
         throw std::runtime_error("pvac: native hidden coefficient profile rejected");
 }
 
-inline HiddenCoeffMaterial make_hidden_coeff_material(const std::vector<std::array<uint8_t, 32>>& row_tags, const HiddenCoeffBound& bound) {
+inline HiddenCoeffMaterial make_hidden_coeff_material(const std::vector<std::array<uint8_t, 32>>& row_tags, const HiddenCoeffBound& limit) {
     if (row_tags.empty())
         throw std::runtime_error("pvac: native hidden coefficient material is empty");
-    if (row_tags.size() != bound.terms)
+    if (row_tags.size() != limit.terms)
         throw std::runtime_error("pvac: native hidden coefficient material bound mismatch");
     HiddenCoeffMaterial material;
     material.row_tags = row_tags;
-    material.bound = bound;
+    material.limit = limit;
     return material;
 }
 
-inline HiddenCoeffStmt make_hidden_coeff_stmt(const std::vector<Fp>& alpha, const HiddenCoeffBound& bound) {
+inline HiddenCoeffStmt make_hidden_coeff_stmt(const std::vector<Fp>& alpha, const HiddenCoeffBound& limit) {
     if (alpha.empty())
         throw std::runtime_error("pvac: native hidden coefficient statement is empty");
-    if (alpha.size() != bound.terms)
+    if (alpha.size() != limit.terms)
         throw std::runtime_error("pvac: native hidden coefficient statement bound mismatch");
     HiddenCoeffStmt stmt;
     stmt.alpha = alpha;
-    stmt.bound = bound;
+    stmt.limit = limit;
     return stmt;
 }
 
@@ -193,7 +193,7 @@ inline HiddenCoeffTranscript make_native_hidden_coeff_transcript(const HiddenCoe
     if (material.row_tags.size() != stmt.alpha.size())
         throw std::runtime_error("pvac: native hidden coefficient shape mismatch");
     HiddenCoeffTranscript transcript;
-    transcript.plan = plan_hidden_coeff(stmt.bound);
+    transcript.plan = plan_hidden_coeff(stmt.limit);
     transcript.material_digest = hidden_coeff_material_digest(material);
     transcript.statement_digest = hidden_coeff_stmt_digest(stmt);
     transcript.aggregate_tag = native_hidden_coeff_tag(material, stmt, transcript.plan);
@@ -203,7 +203,7 @@ inline HiddenCoeffTranscript make_native_hidden_coeff_transcript(const HiddenCoe
 inline bool verify_native_hidden_coeff_transcript(const HiddenCoeffMaterial& material, const HiddenCoeffStmt& stmt, const HiddenCoeffTranscript& transcript) {
     if (material.row_tags.size() != stmt.alpha.size())
         return false;
-    auto plan = plan_hidden_coeff(stmt.bound);
+    auto plan = plan_hidden_coeff(stmt.limit);
     if (!plan.admitted)
         return false;
     if (!hidden_coeff_digest_eq(transcript.material_digest, hidden_coeff_material_digest(material)))

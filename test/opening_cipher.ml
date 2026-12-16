@@ -14,6 +14,7 @@ let run = Lwt_main.run
 let require = Opening_payment.require
 let ok = Opening_payment.ok
 let signed_root = "7afa1dd4113aa9dd71f7fd42a87525a47220def4325d07450a79c77a874368fb650e09fcbc872e554595e4274bcc156baec6c9782e2f588f70c5a007e484d685"
+let assigned_roster_root = "0ed1d9e643b1f5ba2a101efb2223551b18fdc21abb6d079d30a88122aa81b669f275d79a467df4578159730d8a87584130a3ead0fd6bbc011860df5a8b76648e"
 let signed_marker = {|{"epoch":12,"profile":"e4f9a08368eca0cdf8a81b7e57a98f3554e488f7cd45111fdcfc53d45acc87db"}|}
 
 let payment_marker graph =
@@ -33,7 +34,7 @@ let check_payment_root graph store root =
   let active = payment_marker graph in
   require "payment profile differs" (view.epoch_id = 12L && view.state_root = root && active <> signed_marker
     && run (S.Store.Tree.find view.tree ["meta"; Octra_core.Epoch_exec.execution_meta_key]) = Some active);
-  let matches state = marker_root state signed_marker = signed_root in
+  let matches state = marker_root state signed_marker = assigned_roster_root in
   require "signed payment history differs" (matches view);
   let module T = S.Store.Tree in
   let path = ["meta"; "total_supply"] in
@@ -76,7 +77,7 @@ let rules ?(renew = false) ?(public_debit = false) dir =
   let prior = Octra_core.Head_manifest.of_json head in
   let wire = Opening_pair.table ~public_debit:true ~extra:["private_payload"] in
   let pin = Opening_pair.payment_record prior ~wire ~ready:Opening_pair.ready ~profile ~payments:true in
-  read (bytes "debit-rules") pin
+  read (bytes "debit-rules") (if renew then Octra_net.Hash_domain.hash_hex "octra:wallet_renewal" pin else pin)
 
 let commit_block ?worker ?keys ~charges dir graph store members height parent cert txs wire =
   let module A = Opening_payment in
@@ -259,12 +260,14 @@ let check ~public_debit ~ingress dir source store profile members certify =
   let opening = ok (F.decode_cipher ~strict:true raw) in
   require "opening private principal differs" (P.dec_value b.pk b.sk opening = 600000L);
   let fee = if ingress then 5000 else 3000 in
-  let txs = Pay.pair ~fee a b ~opening ~amount:600000L ~timestamp:0.001 in
+  let sign (owner : Pay.wallet) tx = Octra_core.Tx_signature.sign (Network chain_id) tx owner.signing in
+  let txs = Pay.pair ~fee a b ~opening ~amount:600000L ~timestamp:0.001
+    |> List.map (fun tx -> sign (if tx.Tx.from = a.address then a else b) tx) |> Tx.consensus_order in
   let result = run (Octra_core.Reward_profile.load ~rules:(Some graph) ~read:(S.get_meta store)
     ~chain_id ~epoch:11) |> ok |> Option.get in
   require "opening money terms differ" (Octra_core.Reward_profile.encode result = profile);
   require "laboratory release profile enabled" (not (Tx.bft_crypto_active ()));
-  List.iter (fun tx -> Octra_core.Tx_signature.check Historical tx |> ok) txs;
+  List.iter (fun tx -> Octra_core.Tx_signature.check (Network Opening_payment.chain) tx |> ok) txs;
   let root = run (S.state_hash store) in
   let funds () =
     let accounts = List.map (fun (owner : Pay.wallet) ->
@@ -289,7 +292,7 @@ let check ~public_debit ~ingress dir source store profile members certify =
   let txs = if not ingress then txs else
     let low = List.map (fun tx ->
       let wallet = if tx.Tx.from = a.address then a else b in
-      Tx.sign_with_privkey {tx with ou = Z.of_int 3000; signature = ""} wallet.signing) txs in
+      sign wallet {tx with ou = Z.of_int 3000; signature = ""}) txs in
     Opening_ingress.select dir graph store ledger ~low txs in
   let good = prepare 11 txs in
   require ("opening payment refused: " ^ good.skipped_sample) (good.ready_txs = txs && good.skipped_count = 0);
@@ -305,9 +308,9 @@ let check ~public_debit ~ingress dir source store profile members certify =
   let payload tx = Yojson.Safe.from_string (Option.get tx.Tx.encrypted_data) |> Yojson.Safe.Util.to_assoc in
   let fields = List.map (fun (k,v) -> k, if k = "zero_proof" then List.assoc k (payload withdrawal) else v)
     (payload deposit) in
-  let other = Tx.sign_with_privkey {deposit with signature = "";
-    encrypted_data = Some (Yojson.Safe.to_string (`Assoc fields))} a.signing in
-  Octra_core.Tx_signature.check Historical other |> ok;
+  let other = sign a {deposit with signature = "";
+    encrypted_data = Some (Yojson.Safe.to_string (`Assoc fields))} in
+  Octra_core.Tx_signature.check (Network Opening_payment.chain) other |> ok;
   let denied = prepare 11 (Tx.consensus_order [other; withdrawal]) in
   let kept = Octra_core.Preverify_commit.receipts_of_strings denied.receipts_json |> ok in
   require ("opening proof refusal differs: " ^ denied.skipped_sample) (match denied.batch.skipped with

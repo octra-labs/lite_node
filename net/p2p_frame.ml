@@ -25,8 +25,8 @@ let msg_query_bundle = 0x36
 let msg_bundle_response = 0x37
 let msg_query_catchup_range = 0x38
 let msg_catchup_range_response = 0x39
-let msg_query_catchup_range_v2 = 0x3a
-let msg_catchup_range_response_v2 = 0x3b
+let msg_query_catchup_range_full = 0x3a
+let msg_catchup_range_response_full = 0x3b
 let msg_resource_attestation = 0x3c
 let msg_vote_evidence = 0x3d
 let msg_cons_round_sync = 0x3e
@@ -70,8 +70,8 @@ let known_msg_types = [
   msg_bundle_response;
   msg_query_catchup_range;
   msg_catchup_range_response;
-  msg_query_catchup_range_v2;
-  msg_catchup_range_response_v2;
+  msg_query_catchup_range_full;
+  msg_catchup_range_response_full;
   msg_resource_attestation;
   msg_vote_evidence;
   msg_epoch_broadcast;
@@ -100,7 +100,7 @@ let max_payload_size msg_type =
   else if msg_type = msg_bundle_response then
     bundle_payload_max
   else if msg_type = msg_catchup_range_response
-       || msg_type = msg_catchup_range_response_v2 then
+       || msg_type = msg_catchup_range_response_full then
     catchup_payload_max
   else if msg_type = msg_resource_attestation then
     attestation_payload_max

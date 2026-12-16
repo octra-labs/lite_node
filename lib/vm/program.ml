@@ -3,6 +3,39 @@
 
 include Contract
 
+let upgrade_owner ~journal store ~address ~caller ~expected_code_hash =
+  if Program_journal.has_upgrade journal address then Error "program upgrade already staged"
+  else if Program_journal.has_deploy journal address then Error "staged program cannot be upgraded"
+  else match run_s (Octra_core.Store_irmin.get_program_meta store address) with
+    | None -> Error "program not found"
+    | Some meta when meta.owner <> caller -> Error "only the program owner can upgrade"
+    | Some meta when meta.code_hash <> expected_code_hash -> Error "program upgrade code hash mismatch"
+    | Some meta -> Ok meta
+
+let upgrade ~journal ?(trusted = []) ?admitted ~(ctx : Program_vm.exec_ctx) store
+    ~address ~caller ~expected_code_hash ~bytecode_raw =
+  match admitted with
+  | None when ctx.scalar_work -> Error "ProgramUpgrade is required"
+  | None -> Contract.upgrade ~journal ~trusted ~ctx store ~address ~caller ~expected_code_hash ~bytecode_raw
+  | Some _ when not ctx.scalar_work -> Error "ProgramUpgrade is not active"
+  | Some (package : Program_package.admitted) ->
+    let ( let* ) = Result.bind in
+    let* meta = upgrade_owner ~journal store ~address ~caller ~expected_code_hash in
+    let* () = if String.equal bytecode_raw package.envelope then Ok ()
+      else Error "Program source and envelope mismatch" in
+    let* () = Code_check.check_standard ~point_ops:ctx.point_ops package.program
+      |> Result.map_error Code_check.error_message in
+    let code_hash = Digestif.SHA256.(digest_string package.envelope |> to_hex) in
+    if code_hash = meta.code_hash then Error "program upgrade bytecode unchanged"
+    else begin
+      Program_journal.add_upgrade journal {
+        address; expected_code_hash; code_hash; bytecode_b64 = Base64.encode_exn package.envelope;
+        owner = meta.owner; ctype = meta.ctype; check = "source";
+        version = Option.value (Code_check.compiler_version package.program) ~default:Oct_compile.lang_version;
+      };
+      Ok {old_code_hash = meta.code_hash; new_code_hash = code_hash}
+    end
+
 let refused effort reason : exec_result = {
   success = false; return_value = None; effort_used = effort; events = [];
   error = Some reason; storage_writes = 0;

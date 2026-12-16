@@ -530,6 +530,23 @@ let test_deploy_input () =
     ok "deploy input exception" (String.length e > 0)
   | _ -> fail "deploy input exception missing")
 
+let test_circle_storage_work () =
+  let module W = Octra_core.Circle_storage_work in
+  let storage = Hashtbl.create 2 in
+  Hashtbl.add storage "k" "";
+  Hashtbl.add storage "long" (String.make 19 'x');
+  let pairs = `List (Octra_core.Circle_wasm_host.make_storage_pairs_json storage) in
+  ok "aggregate storage byte rounding" (W.table storage = Z.of_int 1285);
+  ok "storage entry precharge composes" (W.table storage =
+    Z.add (W.entry_cost (Hashtbl.length storage)) (W.table_bytes storage));
+  ok "storage byte ratio" (W.bytes_work (Z.of_int 24) = Z.of_int 5);
+  ok "encoded storage cost" (W.encoded pairs = Ok (W.table storage));
+  ok "empty storage cost" (W.encoded (`List []) = Ok Z.zero);
+  ok "invalid storage encoding" (Result.is_error (W.encoded (`List [
+    `Assoc ["key_b64", `String "bad"; "value_b64", `String ""]])));
+  ok "active circle cap" (Z.equal Octra_core.Resource_lanes.circle_update_max_ou
+    (Octra_core.Resource_lanes.circle_budget ~enhanced_update:true).max_ou)
+
 let () =
   test_list_form ();
   test_object_form ();
@@ -552,4 +569,5 @@ let () =
   test_deploy_reject ();
   test_deploy_fee ();
   test_deploy_input ();
+  test_circle_storage_work ();
   print_endline "status = pass test = call_plan"

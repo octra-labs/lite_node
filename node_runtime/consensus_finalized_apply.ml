@@ -25,6 +25,15 @@ type deps = {
   cached_bundle_data :
     C_types.epoch_header ->
     (string list * Octra_core.Transaction.request list * string list) option;
+  checked_bundle_data :
+    rules:Octra_core.Rule_graph.t option ->
+    C_types.epoch_header ->
+    (string list * Octra_core.Transaction.request list * string list) option;
+  check_bundle :
+    ?rules:Octra_core.Rule_graph.t ->
+    C_types.finalize ->
+    Consensus_finality_journal.bundle ->
+    (unit, string) result;
   header_has_empty_bundle : C_types.epoch_header -> bool;
   store_empty_bundle : C_types.epoch_header -> unit;
   query_bundle :
@@ -57,6 +66,10 @@ type node_deps = {
     unit;
   chaos_after_finality_log : unit -> unit;
   cached_bundle_data :
+    C_types.epoch_header ->
+    (string list * Octra_core.Transaction.request list * string list) option;
+  checked_bundle_data :
+    rules:Octra_core.Rule_graph.t option ->
     C_types.epoch_header ->
     (string list * Octra_core.Transaction.request list * string list) option;
   wait_bundle : C_types.epoch_header -> unit Lwt.t;
@@ -119,6 +132,8 @@ let node_deps ?rules input =
     persist_finality_bundle = input.persist_finality_bundle;
     chaos_after_finality_log = input.chaos_after_finality_log;
     cached_bundle_data = input.cached_bundle_data;
+    checked_bundle_data = input.checked_bundle_data;
+    check_bundle = Consensus_finality_journal.validate_bundle;
     header_has_empty_bundle = input.header_has_empty_bundle;
     store_empty_bundle = input.store_empty_bundle;
     query_bundle = (fun header ~validate ->
@@ -184,14 +199,22 @@ let persist_available_bundle (deps : deps) finalize =
   | None ->
     false
 
+let memo_checked rules (deps : deps) header (hashes, txs, receipts) =
+  match deps.checked_bundle_data ~rules header with
+  | Some (held_hashes, held_txs, held_receipts) ->
+    hashes == held_hashes && txs == held_txs && receipts == held_receipts
+  | None -> false
+
 let check_cached_bundle ?rules (deps : deps) finalize =
-  match deps.cached_bundle_data finalize.C_types.header with
-  | None -> ()
-  | Some (hashes, txs, receipts) ->
-    match Consensus_finality_journal.validate_bundle ?rules finalize
-            (journal_bundle hashes txs receipts) with
-    | Ok () -> ()
-    | Error reason -> failwith reason
+  let header = finalize.C_types.header in
+  match deps.cached_bundle_data header with
+  | Some ((hashes, txs, receipts) as body) when not (memo_checked rules deps header body) ->
+    begin
+      match deps.check_bundle ?rules finalize (journal_bundle hashes txs receipts) with
+      | Ok () -> ()
+      | Error reason -> failwith reason
+    end
+  | Some _ | None -> ()
 
 let seconds () =
   Int64.to_float (Mtime_clock.elapsed_ns ()) /. 1e9

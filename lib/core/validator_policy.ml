@@ -14,7 +14,7 @@ type t =
   | Inactive
   | Bonded of active
 
-let env_name = "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH"
+let env_name = "OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH"
 let standard_name = "bonded_stake"
 let min_bond = Z.of_int 1_000_000
 let max_validators = 64
@@ -85,11 +85,11 @@ let parse_activation raw =
   try
     let epoch = int_of_string raw in
     if epoch < Int64.to_int activation_delay then
-      Error "validator admission activation precedes snapshot delay"
+      Error "validator entry activation precedes snapshot delay"
     else
       Ok epoch
   with _ ->
-    Error "invalid validator admission activation epoch"
+    Error "invalid validator entry activation epoch"
 
 let bonded activation_epoch = Bonded (standard activation_epoch)
 

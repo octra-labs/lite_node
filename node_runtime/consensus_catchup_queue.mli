@@ -20,6 +20,10 @@ val snapshot : t -> snapshot
 
 val target : t -> int64 option
 
+val set_active_target : t -> int64 option -> unit
+
+val furthest : t -> int64 option
+
 val gap_active : t -> bool
 
 val activate_gap : t -> unit

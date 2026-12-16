@@ -26,7 +26,7 @@ Proof.
   assert (H : sumf xs (fun x => f x / d) * d <= sumf xs f).
   { induction xs as [|x xs IH]; cbn; [lia|].
     pose proof (Z.div_mod (f x) d ltac:(lia)).
-    pose proof (Z.mod_pos_bound (f x) d Hd). nia. }
+    pose proof (Z_mod_lt (f x) d (Z.lt_gt _ _ Hd)). nia. }
   apply (Z.div_le_mono _ _ d Hd) in H. rewrite Z.div_mul in H by lia. exact H.
 Qed.
 
@@ -81,7 +81,7 @@ Lemma cash_sum scale xs credit :
 Proof.
   intros Hs. revert credit. induction xs as [|g xs IH]; intros credit Hc; cbn.
   - rewrite Z.add_0_r, Z.div_small by lia. reflexivity.
-  - rewrite IH by (apply Z.mod_pos_bound; lia).
+  - rewrite IH by (apply Z_mod_lt; lia).
     pose proof (Z.div_mod (credit + g) scale ltac:(lia)) as H.
     replace (credit + (g + sumf xs (fun x => x))) with
       (((credit + g) / scale) * scale + ((credit + g) mod scale + sumf xs (fun x => x))) by nia.

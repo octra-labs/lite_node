@@ -335,7 +335,7 @@ struct Gen {
         s.nonce.hi ^= dd << 32;
         s.ztag ^= dd << 48;
 
-        return lpn_v2::noise(pk, sk, s);
+        return lpn_prf::noise(pk, sk, s);
     }
 
     Fp operator()(uint32_t i, uint8_t d) const {
@@ -719,7 +719,7 @@ inline Fp circuit_prf_R(const PubKey& pk, const SecKey& sk, const RSeed& seed, s
         state = circuit_prf_power(profile, t);
     }
     Fp out = fp_add(fp_add(state, key), fp_from_u64(1));
-    if (profile == CircuitPrfProfile::MIMC_X3_V6)
+    if (profile == CircuitPrfProfile::MIMC_X3)
         return ct::fp_is_nonzero(out) ? out : fp_from_u64(1);
     return out;
 }

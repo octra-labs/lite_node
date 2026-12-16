@@ -17,10 +17,12 @@ let key () =
   let public = Mirage_crypto_ec.Ed25519.pub_to_octets public |> Base64.encode_exn in
   Octra_core.Crypto.Address.address_from_pubkey public, secret, public
 
+let signing_scope = Octra_core.Tx_signature.Network "octra-test"
+
 let signed () =
   let from, secret, public = key () in
   let to_, _, _ = key () in
-  Tx.sign_with_privkey Tx.{
+  Octra_core.Tx_signature.sign signing_scope Tx.{
     from; to_; amount = Z.one; nonce = 1; ou = Z.of_int 10_000;
     timestamp = Unix.gettimeofday (); signature = ""; public_key = Some public;
     message = None; op_type = Standard; encrypted_data = None;
@@ -114,7 +116,7 @@ let runtime checked = Rest.{
   proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
   pin_duty = Test_workspace.no_duty_read;
   check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
-  signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
+  signing = (fun () -> signing_scope); queue_head = (fun () -> None);
   preverify_admit = (fun tx -> checked := tx :: !checked; Ok ());
   save_drops = ignore; find_drop = (fun _ -> None);
   drops_by_addr = (fun _ ~limit:_ ~offset:_ -> []);
@@ -130,7 +132,7 @@ let test_hash_forms () =
     expect "same signature bytes"
       (Base64.decode_exn form.Tx.signature = Base64.decode_exn tx.signature);
     expect "same signed body" (Tx.serialize_for_signing form = Tx.serialize_for_signing tx);
-    expect "valid signature variant" (Tx.verify form public)) forms
+    expect "valid signature variant" (Octra_core.Tx_signature.verify signing_scope form public)) forms
 
 let check_rpc ~known forms =
   let tx = signed () in
@@ -201,11 +203,11 @@ let peer_io ledger tx seen sent = Handler.{
   add_tx = (fun input -> seen := input :: !seen;
     Rest.stage_tx ~relay:false (runtime (ref [])) ledger input);
   send_payload = (fun payload -> sent := payload :: !sent);
-  send_batch = (List.iter (fun build -> Option.iter (fun payload -> sent := payload :: !sent) (build ())));
+  send_batch = (List.iter (fun build -> Option.iter (fun (_, payload) -> sent := payload :: !sent) (build ())));
   broadcast_payload = (fun payload -> sent := payload :: !sent);
   report_bad_peer = (fun _ -> failwith "unexpected peer penalty");
   close_peer = (fun () -> failwith "unexpected peer close");
-  now = (fun () -> tx.Tx.timestamp); signing = (fun () -> Octra_core.Tx_signature.Historical);
+  now = (fun () -> tx.Tx.timestamp); signing = (fun () -> signing_scope);
   timed = (fun () -> false); max_drift = 300.;
 }
 

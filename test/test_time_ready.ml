@@ -52,13 +52,13 @@ let opening_vote index =
 let message state index = W.prepare ~state ~key:(key index) ~address:(address index)
   ~now_ms:(z 30000) ~head:{height = 10L; root} |> ok |> Option.get
 
-let transaction ?(nonce = 1) ?(units = 1000) ?(amount = Z.zero) ?(stamp = 30.)
+let transaction ?(signing = Octra_core.Tx_signature.Network chain) ?(nonce = 1) ?(units = 1000) ?(amount = Z.zero) ?(stamp = 30.)
     ?target ?(op_type = Tx.ValidatorReady) index message =
   let to_ = if op_type = Tx.ValidatorBond then Registry.escrow_address else address (Option.value target ~default:index) in
   let tx = Tx.{from = address index; to_; amount; nonce;
     ou = z units; timestamp = stamp; signature = ""; public_key = Some (Base64.encode_exn (public index));
     message = Some message; op_type; encrypted_data = None} in
-  Octra_core.Tx_signature.sign Octra_core.Tx_signature.Historical tx
+  Octra_core.Tx_signature.sign signing tx
     (E.priv_to_octets (key index) |> Base64.encode_exn)
 
 let parameters = Octra_core.Validator_entry.{min_bond = Z.one; max_validators = 1000;
@@ -508,7 +508,7 @@ let test_work_epoch () = Test_workspace.with_dir "work-epoch" (fun directory ->
   let mark = T.sign_work state ~key:(key 0) ~now_ms:(z 800000) ~window:1 ~head |> ok in
   let note epoch_ts = T.note_at state ~epoch_ts ~window:1 ~head mark in
   require "work precedes shifted opening" (note 784.999 = Error "reward work window has not opened");
-  require "shifted work boundary differs" (note 785. = T.note state ~window:1 ~head mark);
+  require "shifted work edge differs" (note 785. = T.note state ~window:1 ~head mark);
   let store = run (S.open_store (Filename.concat directory "live")) in
   Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
     let ledger = setup store in
@@ -660,6 +660,7 @@ let fee_record_faults store ledger =
     require "refused fee close changed state" ((run (S.get_batch_tree_hash store), accounts ledger) = before);
     S.abort_epoch_batch store;
     L.abort_journal ledger |> ok in
+  refuse "supply_retired" "1" "reward epoch requires supply migration";
   refuse Book.scope "[]" "reward fee history differs";
   refuse (Book.key Z.zero) (Book.words ["9"; "7"]) "reward fee history differs";
   refuse (Book.key Z.zero) (Book.words ["0"; "0"]) "reward fee history differs";
@@ -1095,7 +1096,7 @@ let test_escrow_deposits () =
       run (S.create_compact_store store ~expected_commit ~target:cold) |> ok |> ignore;
       let payment = transaction ~amount:(z 7) ~target:1 ~op_type:Tx.Standard 0 "" in
       let payment = if not deposited then payment else Octra_core.Tx_signature.sign
-        Octra_core.Tx_signature.Historical {payment with to_ = P.escrow} (Base64.encode_exn (E.priv_to_octets (key 0))) in
+        (Octra_core.Tx_signature.Network chain) {payment with to_ = P.escrow} (Base64.encode_exn (E.priv_to_octets (key 0))) in
       let close i = transaction i (Octra_core.Reward_close.encode
         {period = 0L; through = 1; signature = (opening_vote i).signature.bytes}) in
       let blocks = [11, 35., [payment]; 12, 182., List.map close [1; 2; 3]] in
@@ -1362,12 +1363,18 @@ let test_clock_payout through = Test_workspace.with_dir "clock-payout" (fun dire
       run (S.set_meta store key raw);
       let start = run (S.get_batch_tree_hash store) and saved = accounts ledger in
       let result = run (X.process_standard_tx ~backend:(evidence_backend store ledger) ~env tx) in
-      require ("slash refusal differs: " ^ reason) (result = Error ("validator_evidence_rejected", reason));
+      let actual = match result with
+        | Ok _ -> "accepted"
+        | Error (tag, why) -> tag ^ ": " ^ why in
+      require ("slash refusal differs for " ^ key ^ ": expected " ^ reason ^ ", got " ^ actual)
+        (result = Error ("validator_evidence_rejected", reason));
       require "rejected evidence changed accounts"
         (start = run (S.get_batch_tree_hash store) && saved = accounts ledger);
       S.abort_epoch_batch store;
       L.abort_journal ledger |> ok in
-    refuse "supply_retired" "1" "reward epoch requires supply migration";
+    refuse "supply_retired" "1" "validator slash supply envelope mismatch";
+    refuse "supply_retired" "01" "invalid retired supply";
+    refuse "supply_retired" "-1" "retired supply is negative";
     refuse (Cut.key (address 0)) (Cut.encode cut) "reward penalty marker is missing";
     refuse (Cut.penalty (address 0)) proof.id "reward penalty cut is missing";
     refuse "total_supply" ("0" ^ Z.to_string supply) "invalid total supply";
@@ -1535,7 +1542,7 @@ let test_dispatch_faults () = Test_workspace.with_dir "reward-write" (fun direct
     L.abort_journal ledger |> ok))
 
 let pool_runtime state = Octra_node_runtime.Node_rest_facade.{
-  signing = (fun () -> Octra_core.Tx_signature.Historical);
+  signing = (fun () -> Octra_core.Tx_signature.Network chain);
   swarm_ref = ref None; duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (10L, Octra_core.Rule_graph.Active); marks = false});
   reward_state = state; proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
   pin_duty = Test_workspace.no_duty_read;
@@ -1700,7 +1707,7 @@ let test_pool () = Test_workspace.with_dir "reward-pool" (fun directory ->
     let state = ref (Ok (Some (Pool.Open {context; authority = None; work = (fun _ -> Ok validators); time = initial; epoch = 11L; root = None}))) in
     let runtime = pool_runtime (fun () -> !state) in
     let tx = transaction 0 (message initial 0) in
-    Ready_delivery.check ~directory ~runtime ~ledger tx;
+    Ready_delivery.check ~directory ~chain_id:chain ~runtime ~ledger tx;
     let hash = Rest.add_tx_to_staging ~relay:false ~bft_mode:true runtime ledger tx |> ok in
     require "timed ready not staged" (Option.is_some (Staging.find_by_hash hash));
     require "pool accepted bad clock signature"
@@ -1717,6 +1724,28 @@ let test_pool () = Test_workspace.with_dir "reward-pool" (fun directory ->
     state := Ok None;
     require "pool enabled timed work without profile"
       (Result.is_error (Rest.add_tx_to_staging ~relay:false ~bft_mode:true runtime ledger tx))))
+
+let test_pool_memo () =
+  let module Pool = Octra_node_runtime.Reward_pool in
+  let key = ref 1 and reads = ref 0 and answer = ref (Ok "head") in
+  let fetch () = incr reads; Lwt.return (Result.map (fun text -> text ^ string_of_int !reads) !answer) in
+  let memo = Pool.keyed (fun () -> !key) fetch in
+  let first = run (memo ()) in
+  require "pool memo reread one head" (run (memo ()) == first && first = Ok "head1" && !reads = 1);
+  key := 2;
+  require "pool memo kept a replaced head" (run (memo ()) = Ok "head2" && run (memo ()) = Ok "head2" && !reads = 2);
+  answer := Error "read interrupted";
+  key := 3;
+  require "pool memo lost a read failure" (run (memo ()) = Error "read interrupted");
+  require "pool memo kept a read failure" (run (memo ()) = Error "read interrupted" && !reads = 4);
+  let pending, wake = Lwt.wait () in
+  let delayed = Pool.keyed (fun () -> !key) (fun () -> incr reads; pending) in
+  let started = delayed () in
+  key := 4;
+  Lwt.wakeup wake (Ok "moved");
+  require "pool memo lost a moved read" (run started = Ok "moved");
+  key := 3;
+  require "pool memo kept a read across heads" (run (delayed ()) = Ok "moved" && !reads = 6)
 
 let test_ready_gossip () = Test_workspace.with_dir "reward-gossip" (fun directory ->
   let module N = Octra_node_runtime in
@@ -2270,7 +2299,7 @@ let test_withdrawn_work withdraw = Test_workspace.with_dir "withdrawn-work" (fun
 
 let rebond_config = String.make 64 'e'
 
-let pulse_by id ?(chain = chain) ?policy ?stamp ?(receipts = []) ?(first_key = 0) ?(first_txid = 0L) ?(execute = fun _ -> true) ?(work_vote = true)
+let pulse_by id ?(chain = chain) ?policy ?stamp ?(receipts = []) ?(first_key = 0) ?(key_count = 5) ?(first_txid = 0L) ?(execute = fun _ -> true) ?(work_vote = true)
     ?check_by ?(prevote = fun _ -> ()) ?(precommit = fun _ _ -> ()) ~fixed parent epoch set before after txs =
   let module C = Octra_consensus.C_types in
   let module H = Octra_consensus.C_hash in
@@ -2278,7 +2307,7 @@ let pulse_by id ?(chain = chain) ?policy ?stamp ?(receipts = []) ?(first_key = 0
   let epoch_id = Int64.of_int epoch in
   let sign i = E.sign ~key:(key i) in
   let raw = Octra_node_runtime.Consensus_epoch_apply_guard.raw32_of_pre_root in
-  let members = List.init 5 (fun i -> first_key + (epoch + i) mod 5)
+  let members = List.init key_count (fun i -> first_key + (epoch + i) mod key_count)
     |> List.filter (fun i -> C.is_validator set (address i)) in
   let policy = Option.value policy ~default:(Octra_consensus.C_quorum_policy.for_chain chain) in
   let nodes = List.map (fun i -> i, B.create_for_policy policy ~chain_id:chain ~my_addr:(address i)
@@ -2394,7 +2423,7 @@ let test_saved_close () = Test_workspace.with_dir "saved-close" (fun directory -
       let set = entry_set store height opening and before = root () in
       let txs = Tx.consensus_order txs in
       List.iter (fun tx -> require "saved close transaction signature differs"
-        (Tx.verify tx (Option.get tx.Tx.public_key))) txs;
+        (Octra_core.Tx_signature.check (Network chain) tx = Ok ())) txs;
       let previous = !parent in
       let module Time = Octra_consensus.Epoch_time in
       let rule = Octra_consensus.C_epoch_time_policy.rule_for_epoch ~chain_id:chain ~epoch_id:(Int64.of_int height) in
@@ -2503,6 +2532,7 @@ let test_join_pulses ?payment ?mailbox ?receipt ?(work_vote = true) fixed marks 
         | None -> floor (Unix.gettimeofday ()) -. 23. in
       "octra-mainnet", Octra_core.Validator_policy.min_bond, origin,
       {parameters with min_bond = Octra_core.Validator_policy.min_bond} in
+  let transaction = transaction ~signing:(Octra_core.Tx_signature.Network chain) in
   let payment = ref payment and complete = ref None and delay = ref 0. and records = ref [] in
   let now ms = Z.add (Z.of_float (origin *. 1000.)) (z ms) in
   let clock = schedule chain (now 0) and validators = roster weight in
@@ -2550,7 +2580,7 @@ let test_join_pulses ?payment ?mailbox ?receipt ?(work_vote = true) fixed marks 
           "config_hash", `String snapshot.config_hash; "chain_id", `String snapshot.chain_id;
           "head_proposal_id", `String (N.Text.raw_to_hex parent.certificate.proposal_id)]) in
         let nonce = (L.find ledger wallet).nonce + 1 in
-        let signing = Octra_core.Tx_signature.at ~chain_id:chain ~epoch in
+        let signing = Octra_core.Tx_signature.Network chain in
         let draft = transaction ~nonce ~stamp:(origin +. Int64.to_float epoch) 4 msg in
         let tx = N.Set_delivery.sign ~timed:true ~at:None ~signing
           ~key:(Base64.encode_exn (E.priv_to_octets (key 4))) draft |> ok in
@@ -2670,7 +2700,7 @@ let test_join_pulses ?payment ?mailbox ?receipt ?(work_vote = true) fixed marks 
         let backend, env = prepare store ledger in
         let cash = if height = 106 then balance () else Z.zero in
         List.iter (fun tx -> require "join signature differs"
-          (Octra_core.Tx_signature.check (Octra_core.Tx_signature.at ~chain_id:chain ~epoch) tx = Ok ())) !inputs;
+          (Octra_core.Tx_signature.check (Octra_core.Tx_signature.Network chain) tx = Ok ())) !inputs;
         let copy = if Option.is_some !payment && (height = 24 || height = 106) then begin
           let path = Filename.concat dir ("replay-" ^ string_of_int height) in
           let commit = Option.get (run (S.get_commit_hash store)) in
@@ -2781,7 +2811,8 @@ let operator_payment value =
   require "operator payment identity differs" (field "tx_hash" value = `String (Tx.hash tx)
     && tx.from = address 4 && tx.to_ = Registry.escrow_address && tx.amount = Octra_core.Validator_policy.min_bond
     && tx.op_type = Tx.ValidatorBond && tx.nonce = 1 && Z.geq tx.ou (Tx.ou_cost tx)
-    && Tx.verify tx (Base64.encode_exn (public 4)));
+    && tx.public_key = Some (Base64.encode_exn (public 4))
+    && Octra_core.Tx_signature.check (Network "octra-mainnet") tx = Ok ());
   let module Q = Octra_consensus.C_parent_commit in
   let observe work_vote =
     let seen = ref None in
@@ -4122,7 +4153,7 @@ let certified_first_open dir store ~unopened_root =
           |> transaction ~stamp ~nonce:(next i) i) [0; 1; 2]
       | _ -> [] in
     let txs = Tx.consensus_order inputs in
-    List.iter (fun tx -> Octra_core.Tx_signature.check (Octra_core.Tx_signature.at ~chain_id:chain ~epoch) tx |> ok) txs;
+    List.iter (fun tx -> Octra_core.Tx_signature.check (Octra_core.Tx_signature.Network chain) tx |> ok) txs;
     let context store ledger =
       let selected = committee store ~root:before height in
       let backend, env = member_context store ledger height stamp before selected in
@@ -4254,9 +4285,9 @@ let opening_fee store =
   L.begin_journal ledger |> ok;
   Fun.protect ~finally:(fun () -> L.abort_journal ledger |> ok; S.abort_epoch_batch store) (fun () ->
     let refused = transaction ~stamp:0. ~units:1001 ~op_type:Tx.ComputeReturn 0 root in
-    let refused = Octra_core.Tx_signature.sign Historical {refused with to_ = Octra_core.Compute_funding.escrow}
+    let refused = Octra_core.Tx_signature.sign (Network Opening_pair.chain) {refused with to_ = Octra_core.Compute_funding.escrow}
       (E.priv_to_octets (key 0) |> Base64.encode_exn) in
-    Octra_core.Tx_signature.check Historical refused |> ok;
+    Octra_core.Tx_signature.check (Network Opening_pair.chain) refused |> ok;
     let fold height = Result.map (fun (ctx : X.fold_ctx) ->
       {ctx with vm_bytes = Octra_core.Rule_graph.Active}) (backend.fold height) in
     let confirmed, rejected, paid, total = consensus_fees ~charge_rejected:true {backend with fold} env [refused] in
@@ -4389,7 +4420,7 @@ let test_first_open ?(count = 4) ?(stake = 100000) ?(funding = 0) ?tool ?proof ?
   Fun.protect ~finally:(fun () -> run (S.close store); run (S.close source)) (fun () ->
     match output_tool with
     | Some (tool, pending) ->
-      let tx = transaction ~stamp:Output_block.stamp ~amount:(z 13) ~target:1 ~op_type:Tx.Standard 0 "" in
+      let tx = transaction ~signing:(Network chain) ~stamp:Output_block.stamp ~amount:(z 13) ~target:1 ~op_type:Tx.Standard 0 "" in
       let certify execute members before after txs = pulse_final ~chain ~stamp:Output_block.stamp ~execute
         ~fixed:true None 11 members before after txs in
       Opening_output.check tool dir store source ~head ~raw:record ~profile ~unopened:unopened_root ~pending
@@ -4454,7 +4485,7 @@ let test_first_open ?(count = 4) ?(stake = 100000) ?(funding = 0) ?tool ?proof ?
       | Error reason -> failwith ("unopened reader refused: " ^ reason)) (Opening_chain.readers ~chain store old.epoch_id);
     match route with
     | `Table when Option.is_some pending ->
-      let ordinary = transaction ~amount:(z 7) ~target:3 ~stamp:0.001 ~op_type:Tx.Standard 2 "work" in
+      let ordinary = transaction ~signing:(Network chain) ~amount:(z 7) ~target:3 ~stamp:0.001 ~op_type:Tx.Standard 2 "work" in
       let helper, keys = Option.get pending in
       Opening_pending.check ~helper ~keys ~ordinary dir store validators
         (fun receipts execute stamp parent height before after txs ->
@@ -4477,7 +4508,7 @@ let test_first_open ?(count = 4) ?(stake = 100000) ?(funding = 0) ?tool ?proof ?
           pulse_final ~chain ~stamp ~execute ~receipts ~fixed:true parent height validators before after txs)
     | `Table ->
       let check dense source = Opening_payment.check ~funded:assigned ~dense ~key ~address ~validators ~fees:consensus_fees
-        ~sign:(fun nonce stamp i body -> transaction ~stamp ~nonce i body)
+        ~sign:(fun nonce stamp i body -> transaction ~signing:(Network chain) ~stamp ~nonce i body)
         ~certify:(fun execute stamp parent height before after txs ->
           pulse_final ~chain ~stamp ~execute ~fixed:true parent height validators before after txs) dir source unopened_root in
       let target = path "payment-series" in
@@ -4725,8 +4756,8 @@ let test_range_close ?saved ?result_epoch ?package ?operator ?replay ?records ?n
     let module Roots = Octra_bootstrap.Root_win in
     let initial = C.make_validator_set (List.init 4 (fun i -> C.{address = address (5 + i); pubkey = public (5 + i)})) in
     let initial_txs = if not retained then [] else begin
-      let tx = transaction ~target:4 ~amount:Z.one ~stamp:0. ~op_type:Tx.Standard 8 "opening transfer" in
-      require "old transfer signature differs" (Octra_core.Tx_signature.verify Octra_core.Tx_signature.Historical tx (Option.get tx.public_key));
+      let tx = transaction ~signing:(Network chain_id) ~target:4 ~amount:Z.one ~stamp:0. ~op_type:Tx.Standard 8 "opening transfer" in
+      require "old transfer signature differs" (Octra_core.Tx_signature.verify (Network chain_id) tx (Option.get tx.public_key));
       L.debit_amount_only ledger tx.to_ tx.amount |> ok;
       L.add_account_with_pubkey ledger tx.from (Z.add tx.ou tx.amount) (Base64.encode_exn (public 8)) |> ok;
       (match Octra_core.Ledger_apply.apply_epoch_public ledger tx with
@@ -4794,10 +4825,13 @@ let test_range_close ?saved ?result_epoch ?package ?operator ?replay ?records ?n
     let wire = if deployment then Some (Program_page.wire (Program_page.capacity program))
       else if Option.is_some circle_file then Some (Circle_page.wire ~calls:factory ~shared)
       else if Option.is_some result_epoch then Some (fun head -> Opening_pair.table ?result_epoch head)
-      else Option.map (fun _ head -> Proof_request.wire ~allowed:true head) proof in
+      else Option.map (fun _ head -> Proof_request.wire ~batch:first_window ~allowed:true head) proof in
     let release = Opening_pair.snapshot ?payments ?wire old_head ~ready:ready_config_hash ~profile ~config:(String.make 64 'c')
       ~validators:initial ~exporters in
     let trust = N.Opening_release.read release |> ok in
+    if first_window && Option.is_some proof then
+      require "wallet opening requires batch Circle calls"
+        (G.circle_batch (Option.get trust.rules) ~epoch:13 = Ok G.Active);
     if Option.is_some circle_file && Option.is_none package then
       require "Circle pages opening differs" (Base64.decode_exn N.Opening_blob.data = release);
     Option.iter (fun at ->
@@ -4900,11 +4934,12 @@ let test_range_close ?saved ?result_epoch ?package ?operator ?replay ?records ?n
       ~policy:(fun () -> G.table_quorum rules) ~store ~chain_id ~data_dir:path ~read_floor:(duty_floor path) in
     let authority = run (N.Reward_pool.wallet_parent (read store dir) point clock) |> ok in
     let state = start_time ~clock ~validators:old opening in
+    let signing = Octra_core.Tx_signature.of_graph rules in
     let signed_mark i height root = W.prepare_with ~validators:old ~state ~key:(key i) ~address:(address i) ~now_ms:(z 150000)
-      ~head:{height; root = X.normalize_ready_state_root root} |> ok |> Option.get |> transaction i in
+      ~head:{height; root = X.normalize_ready_state_root root} |> ok |> Option.get |> transaction ~signing i in
     let mark i = if references && i <> 0 then signed_mark i 10L (List.assoc 10 history) else signed_mark i 11L root in
     let close i = Octra_core.Reward_close.prepare_with (Some authority) ~state ~votes:[] ~key:(key i) ~address:(address i)
-      ~now_ms:(z vote) |> ok |> Option.get |> transaction ~nonce:(if i = 2 then 2 else 1) i in
+      ~now_ms:(z vote) |> ok |> Option.get |> transaction ~signing ~nonce:(if i = 2 then 2 else 1) i in
     let first_ns = if first_window then Mtime_clock.now_ns () else 0L in
     let txs = Tx.consensus_order (List.map mark [0; 2; 3] @ List.map close [4; 1; 2]) in
     let hashes = List.map Tx.hash txs in
@@ -4924,7 +4959,7 @@ let test_range_close ?saved ?result_epoch ?package ?operator ?replay ?records ?n
       let digest = Octra_net.Hash_domain.hash_hex "octra:continuation_rules" bytes in
       Reward_journal.journal_rules ~height:10 ~anchor ~timed:false ~digest false
     else Reward_journal.journal_rules ~height:10 ~anchor ~timed:false
-      ~digest:"aa99475930dded9d1b439cf01eb620d37875ecd8ed5c8dee9f949f37cba8a0d6" true in
+      ~digest:"0db1b755c54e75e83c1ef06b28b554a8ad0b0fef5fd57a6f8da4fdd16b4161b1" true in
     let block = environment point proposer finish next in
     let backend = X.make_live_backend ~rules store ledger in
     let funded = run (X.reward_backend ~backend ~env:block) in
@@ -5172,9 +5207,9 @@ let test_range_close ?saved ?result_epoch ?package ?operator ?replay ?records ?n
           ~record ~script ~binary ~worker ~voters:(Snapshot_transfer.entries trust.validators)
       else if factory then
         let sign ~precommit ~execute ~receipts ~stamp parent = pulse_final ~chain:chain_id ~fixed:true ~precommit ~execute ~receipts ~stamp parent in
-        let nodes = Option.map (fun (script, node, plain, pin) ->
+        let nodes = Option.map (fun (script, node, plain, pin, stopped) ->
           let serve at dir rows = Roster_link.serve ~at ~rules ~chain_id ~environment ~initial ~expected:entry_set dir rows in
-          script, node, plain, pin, serve, trust.config) nodes in
+          script, node, plain, pin, stopped, serve, trust.config) nodes in
         Factory_page.history ?nodes (Option.get circle_file) ~shared ~key ~address ~sign ~dir ~path ~rules ~store ~ledger ~environment
           ~members:(fun height -> entry_set store height next) ~head ~parent:child ~record ~script ~binary ~worker
           ~voters:(Snapshot_transfer.entries trust.validators)
@@ -5289,7 +5324,12 @@ let test_mark_journal () = Test_workspace.with_dir "mark-journal" (fun dir ->
   let state = start_time ~clock (start_money (timed_policy clock)) in
   let msg = W.prepare_with ~validators ~state ~key:(key 0) ~address:(address 0) ~now_ms:(z 30000)
     ~head:{height = 42L; root} |> ok |> Option.get in
+  let foreign = transaction ~signing:(Octra_core.Tx_signature.Network chain) 0 msg in
+  let transaction = transaction ~signing:(Octra_core.Tx_signature.Network chain_id) in
   let tx = transaction 0 msg in
+  require "mark signed for another network was not refused"
+    (Octra_core.Tx_envelope.check_outcome ~rules:(Reward_journal.journal_rules true)
+      ~chain_id ~epoch:43L ~receipts:[] [foreign] = Error "transaction network signature is invalid");
   let cert epoch =
     let parent = pulse_final ~chain:chain_id ~fixed:true None epoch validators root (String.make 64 'b') [tx] in
     let c = parent.certificate in
@@ -5348,37 +5388,42 @@ let run_cases args = match args with
   | [_; "--read-output-spend"; dir] -> Output_spend.cold dir
   | [_; "--read-output-work"; dir] -> Output_spend.read_work dir
   | [_; "--read-bridge"; dir; pin; full; signers; count] -> Price_bridge.cold dir pin full signers (int_of_string count)
-  | [_; "--opening-deposit"; file] ->
+  | [_; "--opening-deposit"; package; pins; file] ->
+    let mode = Archive_signers.offer_domain package pins in
     let owner = Cipher_payment.wallet 'A' 'a' in
     let tx = Cipher_payment.deposit ~fee:1300 ~timestamp:1. owner (Cipher_payment.seed 'e') (Cipher_payment.seed 'i') in
-    Yojson.Safe.to_file file (Tx.to_yojson tx)
-  | [_; "--opening-offers"; file] ->
+    Yojson.Safe.to_file file (Tx.to_yojson (Octra_core.Tx_signature.sign mode tx owner.signing))
+  | [_; "--opening-offers"; package; pins; file] ->
+    let mode = Archive_signers.offer_domain package pins in
     let prior = Tx.of_network_yojson (Yojson.Safe.from_file file) |> ok in
     let wallet = Base64.encode_exn (E.priv_to_octets (key 0)) in
-    let sign = Octra_core.Tx_signature.sign Historical in
     require "opening deposit identity differs" (prior.from = address 0 && prior.op_type = Tx.EncryptOp
-      && Octra_core.Tx_signature.check Historical prior = Ok ());
+      && Octra_core.Tx_signature.check mode prior = Ok ());
+    let sign = Octra_core.Tx_signature.sign mode in
     let tx = sign {prior with timestamp = Unix.gettimeofday (); ou = z 1300} wallet in
     let low = sign {tx with ou = z 1299} wallet in
     print_endline (Yojson.Safe.to_string (`List [Tx.to_yojson low; Tx.to_yojson tx; `String (Tx.hash tx)]))
   | [_; "--signer-history"; dir; package; pin; index; through] ->
-    let prior = idle_members [0, 100000; 1, 100000; 2, 100000; 4, 100000] in
+    let seats = Archive_signers.seats ~address validators in
+    let prior = idle_members (List.map (fun i -> i, 100000) (4 :: seats)) in
     Archive_signers.inspect ~prior ~active:validators ~owner:(address (int_of_string index))
-      ~required:(List.map address [0; 1; 2]) ~sha256:pin dir (Price_bridge.read package) (int_of_string through)
+      ~required:(List.map address seats) ~sha256:pin dir (Price_bridge.read package) (int_of_string through)
   | [_; "--joined-history"; dir; package; pin; a; b; c] ->
     Archive_signers.joined ~evidence:(`Owners (List.map (fun i -> address (int_of_string i)) [a; b; c])) ~sha256:pin dir (Price_bridge.read package)
   | [_; "--ordinary-history"; dir; package; pin; root] ->
     Archive_signers.joined ~evidence:(`Root root) ~sha256:pin dir (Price_bridge.read package)
-  | [_; ("--fund-wallet" | "--fund-member" as action)] ->
+  | [_; ("--fund-wallet" | "--fund-member" as action); package; pins] ->
+    let signing = Archive_signers.offer_domain package pins in
     let amount = if action = "--fund-member" then 1064000 else 1004000 in
-    let tx = transaction ~amount:(z amount) ~stamp:(Unix.gettimeofday ()) ~target:7 ~op_type:Tx.Standard 0 "" in
+    let tx = transaction ~signing ~amount:(z amount) ~stamp:(Unix.gettimeofday ()) ~target:7 ~op_type:Tx.Standard 0 "" in
     print_endline (Yojson.Safe.to_string (`List [Tx.to_yojson tx; `String (Tx.hash tx)]))
-  | [_; "--bond-wallet"] ->
+  | [_; "--bond-wallet"; package; pins] ->
+    let signing = Archive_signers.offer_domain package pins in
     let amount = z 1000000 and pubkey = public 7 in
     let proof = Registry.bond_message ~chain_id:Opening_pair.chain ~address:(address 7) ~amount ~nonce:1 ~pubkey
       |> E.sign ~key:(key 7) |> Base64.encode_exn in
     let body = Yojson.Safe.to_string (`Assoc ["consensus_pubkey", `String (Base64.encode_exn pubkey); "proof", `String proof]) in
-    let tx = transaction ~amount ~stamp:(Unix.gettimeofday ()) ~op_type:Tx.ValidatorBond 7 body in
+    let tx = transaction ~signing ~amount ~stamp:(Unix.gettimeofday ()) ~op_type:Tx.ValidatorBond 7 body in
     print_endline (Yojson.Safe.to_string (`List [Tx.to_yojson tx; `String (Tx.hash tx)]))
   | [_; "--funded-wallet"; dir; package; pin; height; digest; amount] ->
     Archive_signers.payment ~sha256:pin ~address dir (Price_bridge.read package) (int_of_string height) digest (Z.of_string amount)
@@ -5444,33 +5489,42 @@ let run_cases args = match args with
          && Octra_consensus.Finality_log.hex row.finalize.header.proposed_state_root = String.sub root 0 64
          && row.finalize.header.txid_hi = Int64.of_string cursor);
        Printf.printf "%d %s\n" row.finalize.commit_round (Octra_consensus.Finality_log.hex row.finalize.proposal_id))
-  | _ :: ("--price-bridge" | "--price-bridge-change" | "--price-bridge-fee" | "--price-bridge-archive" | "--archive-parent" | "--archive-signers" | "--stopped-archive" | "--roster-archive" as mode) :: tool :: args ->
+  | _ :: ("--price-bridge" | "--price-bridge-change" | "--price-bridge-fee" | "--price-bridge-archive" | "--archive-parent" | "--archive-signers" | "--stopped-archive" | "--roster-archive" | "--exit-archive" as mode) :: tool :: args ->
     let parent_only = mode = "--archive-parent" in
-    let only_parent = mode = "--roster-archive" in
+    let exit_copy = mode = "--exit-archive" in
+    let only_parent = mode = "--roster-archive" || exit_copy in
     let count = if only_parent then 7 else 4 in
     let stake, funding = if only_parent then 1000000, 1004000 else 100000, 0 in
     let validators = roster ~count (z stake) in
     let stopped = mode = "--stopped-archive" || only_parent in
     let signers = mode = "--archive-signers" in
     let node, outputs = match mode, args with
-      | ("--archive-parent" | "--archive-signers" | "--stopped-archive" | "--roster-archive"), [file; pins; stores] -> None, Some (file, pins, stores)
+      | ("--archive-parent" | "--archive-signers" | "--stopped-archive" | "--roster-archive" | "--exit-archive"), [file; pins; stores] -> None, Some (file, pins, stores)
       | "--price-bridge-archive", [node; file; pins; stores] -> Some (Unix.realpath node), Some (file, pins, stores)
       | "--price-bridge-archive", [node] -> Some (Unix.realpath node), None
       | ("--price-bridge-archive" | "--archive-parent" | "--archive-signers"), _ -> failwith "unexpected archive arguments"
       | _, [] -> None, None | _ -> failwith "unexpected bridge argument" in
-    let archive = if stopped || signers || parent_only || Option.is_some node then Some (transaction ~stamp:(if signers then Archive_signers.stamp 1 else 0.) ~amount:(z 7)
-      ~target:3 ~op_type:Tx.Standard 2 "") else None in
-    let prior = if mode = "--price-bridge" then validators else idle_members [0, 100000; 1, 100000; 2, 100000; 4, 100000] in
-    let txs = if mode = "--price-bridge-fee" || Option.is_some node then [transaction ~stamp:Price_bridge.stamp ~units:1001 ~amount:(z 13)
-      ~target:1 ~op_type:Tx.Standard 0 ""] else [] in
+    let archive = if stopped || signers || parent_only || Option.is_some node then
+      let tx = transaction ~stamp:(if signers then Archive_signers.stamp 1 else 0.) ~amount:(z 7) ~target:3 ~op_type:Tx.Standard 2 "" in
+      let secret = Base64.encode_exn (E.priv_to_octets (key 2)) in
+      Some (if signers then Octra_core.Tx_signature.sign (Network Opening_pair.chain) tx secret
+        else Tx.sign_with_privkey tx secret) else None in
+    let seats = if signers then Archive_signers.seats ~address validators else [0; 1; 2] in
+    let owners = seats @ [4] in
+    let prior = if mode = "--price-bridge" then validators else idle_members (List.map (fun i -> i, 100000) owners) in
+    let txs = if mode = "--price-bridge-fee" || Option.is_some node then
+      [transaction ~signing:(Network Opening_pair.chain) ~stamp:Price_bridge.stamp ~units:1001 ~amount:(z 13)
+        ~target:1 ~op_type:Tx.Standard 0 ""] else [] in
     let certify ~stamp execute parent height before after txs =
       require "parent archive requested a successor signature" (not parent_only || height = 10 && parent = None && txs = []);
       let set = if Option.is_none parent then prior else validators in
       pulse_final ~chain:Opening_pair.chain ~stamp ~execute ~fixed:true parent height set before after txs in
     let check dir old funds opened profile record =
-      if stopped then ignore (Price_bridge.parent_package ~bonded:only_parent ~owner:(address 1) ~prior ~active:validators dir old opened profile record)
+      let terms = if exit_copy then Some {Octra_core.Validator_policy.terms with exit_wait = 64L; exit_window = 32L} else None in
+      let domain = if exit_copy then Some Opening_pair.chain else None in
+      if stopped then ignore (Price_bridge.parent_package ?domain ?terms ~bonded:only_parent ~owner:(address 1) ~prior ~active:validators dir old opened profile record)
       else if signers then begin
-        Archive_signers.history dir ~set:prior ~address ~key ~public old;
+        Archive_signers.history dir ~owners ~set:prior ~address ~key ~public old;
         ignore (Price_bridge.parent_package ~payments:true ~owner:(address 1) ~prior ~active:validators dir old opened profile record)
       end else if parent_only then begin
         let historical ~stamp execute before after = certify ~stamp execute None old.Octra_core.Head_record.epoch_id before after [] in
@@ -5487,7 +5541,7 @@ let run_cases args = match args with
         let packet = if not only_parent then packet else
           let pins = List.init count (fun i -> address i, `String (Base64.encode_exn (public (16 + i)))) in
           Yojson.Safe.to_string (`Assoc (("devices", `Assoc pins) :: Yojson.Safe.Util.to_assoc (Yojson.Safe.from_string packet))) in
-        if stopped && not only_parent then begin
+        if stopped && (not only_parent || exit_copy) then begin
           let sign rules stamp execute prior after =
             let root = file "first-pending" in
             Unix.mkdir root 0o700;
@@ -5518,8 +5572,11 @@ let run_cases args = match args with
                   ~round:v.round ~proposal_id:v.proposal_id ~proposed_state_root:p.header.proposed_state_root ~txid_hi:p.header.txid_hi
                   ~validator_addr:v.validator ~proposal_wire:(Wire.encode_propose p) ~vote_wire:(Wire.encode_vote v))
               end in
-            pulse_final ~policy:(Option.get (Octra_core.Rule_graph.table_quorum rules)) ~prevote ~precommit
+            let proof = pulse_final ?key_count:(if exit_copy then Some count else None)
+              ~policy:(Option.get (Octra_core.Rule_graph.table_quorum rules)) ~prevote ~precommit
               ~chain:Opening_pair.chain ~first_txid:old.txid_hi ~stamp ~execute ~fixed:true None (old.epoch_id + 1) validators prior after [] in
+            if exit_copy then Price_bridge.write (file "exit-parent") (Octra_consensus.C_codec.encode_parent_commit proof);
+            proof in
           List.iter (fun (copy, stamp, certify) ->
             Price_bridge.stopped_reward ?certify ~owner:(address 1) ~copy ~stamp dir old packet set_hash validators)
             ["first-reward", old.ts, None; "later-reward", old.ts +. 0.001, Some sign]
@@ -5532,11 +5589,13 @@ let run_cases args = match args with
         require "archive test needs a changed roster" (Octra_consensus.C_config.validator_set_hash prior
           <> Octra_consensus.C_config.validator_set_hash validators);
         let digest = Octra_consensus.Finality_log.hex (Octra_consensus.C_config.validator_set_hash validators) in
-        Price_bridge.write (file "voters") (Yojson.Safe.to_string (`Assoc ["entries", `String (String.concat "," members);
-          "digest", `String digest]));
+        let fields = ["entries", `String (String.concat "," members); "digest", `String digest] in
+        let fields = if signers then ("seats", `List (List.map (fun i -> `Int i) seats)) :: fields else fields in
+        Price_bridge.write (file "voters") (Yojson.Safe.to_string (`Assoc fields));
         let target = if Filename.is_relative stores then Filename.concat (Sys.getcwd ()) stores else stores in
         let paths = ["old"; "funded-root"; "voters"] in
-        let paths = if signers then ["0"; "1"; "2"; "4"] @ paths else if only_parent || parent_only then paths
+        let paths = if exit_copy then ["later-reward/irmin_store"; "exit-parent"; "old/HEAD.json"]
+          else if signers then List.map string_of_int owners @ paths else if only_parent || parent_only then paths
           else if stopped then "first-signed" :: "first-pending" :: paths else "opening-start-first" :: paths in
         let cmd = Array.of_list (["python3"; "-B"; "-m"; "tarfile"; "-c"; target] @ paths) in
         require "archive package copy failed" (run (Lwt_process.exec ~cwd:dir ("python3", cmd)) = Unix.WEXITED 0)
@@ -5565,7 +5624,6 @@ let run_cases args = match args with
     Price_payment.cold ~public_debit:(mode = "--read-priced-debit") dir first
   | [_; "--opening-prices"; package] -> Price_opening.run package
   | [_; "--table-cover"; package] -> Table_cover.check package
-  | [_; "--table-rehearsal"; package] -> Table_cover.rehearsal package
   | [_; "--table-block"] -> test_first_open ~prices:(Table_block.check ~key) ~transfers:true `Table
   | [_; "--read-table-block"; dir; first; heads] -> Table_block.cold dir first heads
   | [_; "--circle-check-blocks"] -> test_first_open ~prices:Table_checks.circle_blocks ~transfers:true `Table
@@ -5574,11 +5632,11 @@ let run_cases args = match args with
       Table_program.check dir profile original members certify;
       Table_checks.check dir profile original members certify) ~transfers:true `Table
   | [_; "--read-table-program"; dir; first] -> Table_program.cold dir first
+  | [_; "--owner-blocks"] -> test_first_open ~prices:Table_program.owner_blocks ~transfers:true `Table
   | [_; "--table-link"] -> test_first_open ~prices:Table_link.check ~transfers:true `Table
   | [_; "--rule-reads"] -> test_first_open ~prices:Rule_reads.check ~transfers:true `Table
   | [_; "--fault-hold"] -> test_first_open ~prices:Fault_hold.check ~transfers:true `Table
   | [_; "--table-batch"] -> test_first_open ~prices:Table_batch.check ~transfers:true `Table
-  | [_; "--batch-archive"; archive] -> test_first_open ~prices:(Batch_archive.check archive) ~transfers:true `Table
   | [_; "--circle-room"; tool; sample] -> Price_opening.circle_room tool sample
   | [_; "--store-prices"; sample; path] -> Price_opening.store_packet sample path
   | [_; "--read-parent-price"; package; dir; first; hot] -> Price_opening.run ~cold:(dir, first, hot) package
@@ -5603,7 +5661,6 @@ let run_cases args = match args with
   | [_; "--read-apply-reuse"; dir] -> Apply_reuse.cold dir
   | [_; "--key-memo"] -> Apply_reuse.memo ()
   | [_; "--work-case"] -> Work_case.check ()
-  | [_; "--entry-terms"; package] -> Apply_reuse.launch package
   | [_; "--opening-cipher"] -> test_first_open ~transfers:true `Table
   | [_; "--opening-ingress"] -> test_first_open ~transfers:true ~ingress:true `Table
   | [_; "--read-close"; path; sr; index; proposer] -> read_range_close path sr index proposer
@@ -5880,7 +5937,7 @@ let run_cases args = match args with
     test_wallet_nonce ();
     test_work_epoch ();
     test_reserve false;
-    test_profile (); test_preview_parent (); test_pool (); test_ready_gossip (); test_live_footer (); test_paid_receipts ();
+    test_profile (); test_preview_parent (); test_pool (); test_pool_memo (); test_ready_gossip (); test_live_footer (); test_paid_receipts ();
     test_paths (); test_refusals (); test_committed (); test_clock_payout 4; test_clock_payout 40000; test_cut_order ();
     test_escrow_deposits ();
     List.iter test_issue_dust [Z.one; z 10]; test_issue_dust ~extra:7 (z 10);
@@ -5897,8 +5954,8 @@ let () = match Array.to_list Sys.argv with
   | [_; "--shared-roots"; dir; prior; first; next] -> Factory_page.check_roots dir prior first next
   | [_; "--shared-head"; path; height; root; nonce] ->
     Factory_page.check_head path (int_of_string height) root (address 2) (int_of_string nonce)
-  | [_; "--shared-node"; script; binary; worker; release; file; check; node; plain] ->
+  | [_; "--shared-node"; script; binary; worker; release; file; check; node; plain; stopped] ->
     let real = Unix.realpath in
     test_range_close ~factory:true ~shared:true ~circle_file:(real file) ~records:(real script, real binary, real worker)
-      ~nodes:(real check, real node, real plain, real release) ~retained:true ~download:true ()
+      ~nodes:(real check, real node, real plain, real release, real stopped) ~retained:true ~download:true ()
   | args -> run_cases args

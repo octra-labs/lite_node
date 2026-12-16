@@ -22,8 +22,8 @@ def price(api, parent):
         "1300", "0", "1300", parent["epoch_id"], parent["state_root"]):
         raise ValueError(("opening fee quote differs", quote))
 
-def submit(api, check, deposit):
-    low, exact, digest = json.loads(subprocess.check_output([check, "--opening-offers", deposit], timeout = 15))
+def submit(api, offers, end):
+    low, exact, digest = offers
     try:
         rpc(api, "octra_submit", [low])
     except ValueError as exc:
@@ -31,9 +31,13 @@ def submit(api, check, deposit):
             raise
     else:
         raise ValueError("opening queue accepted less than the tariff")
-    reply = rpc(api, "octra_submit", [exact])
+    started = time.monotonic()
+    if started >= end:
+        raise TimeoutError("archive offer deadline reached before submission")
+    reply = rpc(api, "octra_submit", [exact], timeout = end - started)
     if reply.get("status") != "accepted" or reply.get("tx_hash") != digest:
         raise ValueError(("opening queue did not accept the signed offer", reply))
+    print("event = archive_offer_reply elapsed_ms =", round((time.monotonic() - started) * 1000), flush = True)
     return digest
 
 def joined(binary, env, source, paths):
@@ -92,12 +96,16 @@ def cold_ledger(reader, paths, epoch, certified, index, mode):
 def certify(mode, binary, worker, package, archive, work, check = None, pins = None, deposit = None, store = None, *, interrupted = None, reader = None):
     stops = {"restart": "before_head_write", "cut": "after_chaindata_committed"}
     first = mode == "first" or mode in stops
-    members = ("0", "1", "2", "4") if first else ()
+    members = tuple(map(str, range(5))) if first else ()
     stores(archive, work, members)
     plan = json.loads(package.read_bytes())
     pin = json.loads(pins.read_bytes())["package_sha256"] if first else None
     prior = json.loads(plan["head"])
-    voters = json.loads((work / "voters").read_bytes())["entries"]
+    roster = json.loads((work / "voters").read_bytes())
+    voters = roster["entries"]
+    seats = roster["seats"] if first else [0, 1, 3]
+    if len(seats) != 3 or len(set(seats)) != 3 or any(type(i) is not int or i not in range(4) for i in seats):
+        raise ValueError("archive signer seats differ")
     old = work / "old"
     heights = [prior["epoch_id"] + 1, prior["epoch_id"] + 2]
     if prior != json.loads((old / "HEAD.json").read_bytes()) or heights != [11, 12]:
@@ -107,7 +115,10 @@ def certify(mode, binary, worker, package, archive, work, check = None, pins = N
     if mode != "first":
         env["OCTRA_VALIDATORS"] = voters
     if first or mode == "parent":
-        if {p.name for p in work.iterdir()} != {"old", "voters", "funded-root", *members}:
+        expected = {"old", "voters", "funded-root"}
+        if first:
+            expected.update(map(str, [*seats, 4]))
+        if {p.name for p in work.iterdir()} != expected:
             raise ValueError("first signing archive contains another store")
         if (not first and {p.name for p in (old / "finality/committed").iterdir()} != {"10.json"}) or (old / "vote_log").exists():
             raise ValueError("first signing requires only the historical certificate and no signer log")
@@ -130,7 +141,7 @@ def certify(mode, binary, worker, package, archive, work, check = None, pins = N
             raise ValueError("missing signer log changed the historical head")
         print("event = archive_parent epoch = 10 successor = absent vote = held", flush = True)
         return
-    paths = [work / str(i) / "data" for i in range(3)]
+    paths = [work / str(i) / "data" for i in (seats if first else range(3))]
     if mode == "first":
         check_local_members(binary, store, paths[0], env, voters)
     if first:
@@ -141,10 +152,10 @@ def certify(mode, binary, worker, package, archive, work, check = None, pins = N
                 capture_output = True, text = True, timeout = 30)
             if result.returncode == 0 or reason not in result.stderr:
                 raise ValueError(("historical check did not refuse", owner, result.returncode, result.stderr))
-        refused("1", "own historical votes missing")
+        refused(str(seats[1]), "own historical votes missing")
         next((trial / "vote_log").glob("*.vote")).unlink()
-        refused("0", "unexpected signing records at historical stop")
-    for i, path in enumerate(paths):
+        refused(str(seats[0]), "unexpected signing records at historical stop")
+    for i, path in zip(seats, paths, strict = True):
         if first:
             if json.loads((path / "HEAD.json").read_bytes()) != prior:
                 raise ValueError("stopped signer has another head")
@@ -153,18 +164,19 @@ def certify(mode, binary, worker, package, archive, work, check = None, pins = N
             shutil.copytree(old, path)
         if (path / "ready_to_vote.json").exists() or (path / "finality/committed/11.json").exists():
             raise ValueError("archive quorum requires only the historical parent")
-    names = [wallet(path, key) for path, key in zip(paths, (0, 1, 2) if first else (0, 1, 3), strict = True)]
+    names = [wallet(path, key) for path, key in zip(paths, seats, strict = True)]
     parent = prior["state_root"]
     if mode == "join":
         parent = joined(binary, env, work / "opening-start-first", paths)
         heights = [12, 13]
     elif not first:
         raise ValueError("unknown archive voter route")
+    offers = json.loads(subprocess.check_output([check, "--opening-offers", package, pins, deposit], timeout = 15)) if first else None
     certified = advance(binary, env, paths, names, heights, plan["validators"], parent, prior = prior if first else None,
-        cut_at = stops.get(mode), interrupted = interrupted, check = check, deposit = deposit)
+        cut_at = stops.get(mode), interrupted = interrupted, offers = offers)
     if first:
         through = heights[-1]
-        for i, path in enumerate(paths):
+        for i, path in zip(seats, paths, strict = True):
             subprocess.run([check, "--signer-history", path, package, pin, str(i), str(through)], check = True, timeout = 30)
         parent = json.loads((paths[0] / "HEAD.json").read_bytes())
         with running(binary, paths[0], env, "opening-fee-restart") as receiver:
@@ -195,11 +207,12 @@ def certify(mode, binary, worker, package, archive, work, check = None, pins = N
     print("event = archive_quorum route =", mode, "first =", heights[0], "next =", heights[1], "voters = 3", flush = True)
 
 def advance(binary, env, paths, names, heights, validators, parent, *, prior = None, cut_at = None, interrupted = None,
-        check = None, deposit = None):
+        offers = None):
     first = prior is not None
     group = ports(9)
     history = []
     starts = []
+    end = time.monotonic() + 60
     with ExitStack() as stack:
         for i, path in enumerate(paths):
             api, p2p, consensus = group[3 * i:3 * i + 3]
@@ -218,7 +231,7 @@ def advance(binary, env, paths, names, heights, validators, parent, *, prior = N
             if cut:
                 proc.stdin.write((cut + "\n").encode())
                 proc.stdin.close()
-                if (proc.wait(timeout = 60) != 137 or f"event = interrupted_write phase = {cut}" not in log.read_text()
+                if (proc.wait(timeout = max(0, end - time.monotonic())) != 137 or f"event = interrupted_write phase = {cut}" not in log.read_text()
                     or json.loads((path / "HEAD.json").read_bytes()) != prior):
                     raise ValueError(("signer did not stop before the first HEAD", log.read_text()[-1800:]))
                 stopped_phase(path, heights[0], cut)
@@ -232,11 +245,10 @@ def advance(binary, env, paths, names, heights, validators, parent, *, prior = N
             if first and i == 0:
                 observed((api, proc, log), (10, prior["state_root"], prior["txid_hi"]), "event = driver_start")
                 price(api, prior)
-                digest = submit(api, check, deposit)
+                digest = submit(api, offers, end)
                 if read_head(api) != (10, prior["state_root"], prior["txid_hi"]):
                     raise ValueError("staging published the opening")
                 print("event = opening_offer epoch = 10 fee = 1300 hash =", digest, flush = True)
-        end = time.monotonic() + 60
         def available(path, api):
             if not (path / f"finality/committed/{heights[-1]}.json").is_file():
                 return False
@@ -250,6 +262,10 @@ def advance(binary, env, paths, names, heights, validators, parent, *, prior = N
                         ("held", "refus", "vote_floor", "quarantine", "driver_start"))][:14], *rows[-8:], sep = "\n", file = sys.stderr)
                 raise ValueError("archive voters did not finalize the opening and successor")
             time.sleep(0.05)
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("archive successor reached after the deadline")
+        print("event = archive_quorum_time first =", heights[0], "next =", heights[1], "remaining_ms =", int(remaining * 1000), flush = True)
         for (_, log, _, api), name in zip(starts, names, strict = True):
             saved = log.read_text()
             for height in heights:

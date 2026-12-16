@@ -24,7 +24,7 @@ let both label = List.iter (fun value -> noted (label ^ " = " ^ string_of_bool v
 let chain_id = "octra-test-replies"
 
 let member index =
-  T.{address = "v" ^ string_of_int index; pubkey = String.make 32 (Char.chr (index + 1))}
+  T.{address = "val" ^ string_of_int index; pubkey = String.make 32 (Char.chr (index + 1))}
 
 let range first last = List.init (max 0 (last - first + 1)) (fun index -> first + index)
 
@@ -127,7 +127,7 @@ let edges () =
       (not (M.attested four ~required:4 ~seats:3 ~weight:Z.zero)
         && M.attested four ~required:3 ~seats:3 ~weight:Z.zero
         && M.attested four ~required:0 ~seats:0 ~weight:Z.zero);
-    let closed = M.ruled rule ~declared:true ["v0", Z.of_int (-3)] in
+    let closed = M.ruled rule ~declared:true ["val0", Z.of_int (-3)] in
     expect ("closed minority reported peers ahead rule = " ^ name)
       (Z.sign (M.minority (M.shape ~seats:1 ~total:(Z.of_int (-3)))) <= 0
         && List.for_all (fun weight ->
@@ -163,22 +163,22 @@ let promise () =
   let other = weighted_set (entries 7 (fun _ -> 1)) in
   expect "promise sets differ" (boot.n = 4 && boot.quorum = 3 && other.n = 7 && other.quorum = 5);
   let lists = [
-    []; ["v1"]; ["v0"]; ["v1"; "v2"]; ["v2"; "v3"]; ["v1"; "v1"]; ["absent0"; "absent1"];
-    ["absent0"; "absent0"]; ["v1"; "absent0"]; ["v0"; "v1"; "v2"]; ["v4"; "v5"; "v6"];
-    ["v0"; "v1"; "v2"; "v3"]; ["v1"; "v2"; "v3"; "v4"];
+    []; ["val1"]; ["val0"]; ["val1"; "val2"]; ["val2"; "val3"]; ["val1"; "val1"]; ["absent0"; "absent1"];
+    ["absent0"; "absent0"]; ["val1"; "absent0"]; ["val0"; "val1"; "val2"]; ["val4"; "val5"; "val6"];
+    ["val0"; "val1"; "val2"; "val3"]; ["val1"; "val2"; "val3"; "val4"];
   ] in
   List.iter (fun epoch_id ->
     let rule = rule_name (P.select planned epoch_id) in
     let reached set responders = T.promise_at ~policy:planned ~chain_id ~epoch_id set responders in
-    expect ("light peers did not keep the promise rule = " ^ rule) (reached boot ["v1"; "v2"]);
-    expect ("one peer kept the promise rule = " ^ rule) (not (reached boot ["v1"]));
-    expect ("one heavy peer kept the promise rule = " ^ rule) (not (reached boot ["v0"]));
+    expect ("light peers did not keep the promise rule = " ^ rule) (reached boot ["val1"; "val2"]);
+    expect ("one peer kept the promise rule = " ^ rule) (not (reached boot ["val1"]));
+    expect ("one heavy peer kept the promise rule = " ^ rule) (not (reached boot ["val0"]));
     expect ("promise read the responder set rule = " ^ rule)
       (reached boot ["absent0"; "absent1"]);
-    expect ("promise merged repeated records rule = " ^ rule) (reached boot ["v1"; "v1"]);
+    expect ("promise merged repeated records rule = " ^ rule) (reached boot ["val1"; "val1"]);
     expect ("promise used another set rule = " ^ rule)
-      (not (reached other ["v1"; "v2"]) && not (reached other ["v1"; "v2"; "v3"])
-        && reached other ["v1"; "v2"; "v3"; "v4"]);
+      (not (reached other ["val1"; "val2"]) && not (reached other ["val1"; "val2"; "val3"])
+        && reached other ["val1"; "val2"; "val3"; "val4"]);
     expect ("promise level differs rule = " ^ rule)
       (M.promise_text (T.space ~policy:planned ~chain_id ~epoch_id boot) = "2"
         && M.promise_text (T.space ~policy:planned ~chain_id ~epoch_id other) = "4");
@@ -199,10 +199,10 @@ let promise () =
       ~level:(M.promise_text (T.space ~chain_id ~epoch_id:0L boot))
       ~promised_root_raw:(Some promised) (List.map (record promised) matched) in
   expect "two matching peers did not confirm"
-    (decide ["v2"; "v3"] = W.Confirmed_elsewhere {agreed = 2; level = "2"}
+    (decide ["val2"; "val3"] = W.Confirmed_elsewhere {agreed = 2; level = "2"}
       && decide ["absent0"; "absent1"] = W.Confirmed_elsewhere {agreed = 2; level = "2"});
   expect "one matching peer confirmed"
-    (decide ["v0"] = W.Inconclusive {agreed = 1; peers = 3; responses = 1; level = "2"})
+    (decide ["val0"] = W.Inconclusive {agreed = 1; peers = 3; responses = 1; level = "2"})
 
 let contains text part =
   let size = String.length part in

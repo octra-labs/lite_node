@@ -1082,10 +1082,10 @@ let test_journal_set () =
   expect "opening stake differs" (get (A.stake_set ~opening initial ~epoch:11L) = opening);
   expect "opening replaced active stake" (get (A.stake_set ~opening assigned ~epoch:11L) = get (V.validator_set old));
   expect "opening replaced scheduled stake" (get (A.stake_set ~opening assigned ~epoch:12L) = get (V.validator_set next));
-  let boundary = {initial with rules = Some (boot_rules false); chain_id = "octra-mainnet"} in
+  let edge = {initial with rules = Some (boot_rules false); chain_id = "octra-mainnet"} in
   expect "opening stake used before assignment"
-    (A.stake_set ~opening boundary ~epoch:42L = Error "opening validator set precedes its assignment");
-  let past epoch = {boundary with current_height = (fun () -> 42L);
+    (A.stake_set ~opening edge ~epoch:42L = Error "opening validator set precedes its assignment");
+  let past epoch = {edge with current_height = (fun () -> 42L);
     active_raw = (fun () -> Some (V.to_string (update ~epoch (members 1))))} in
   expect "opening replaced historical weights"
     (get (A.stake_set ~opening (past 1L) ~epoch:42L) = get (V.validator_set old));
@@ -1299,15 +1299,15 @@ let test_eviction_metadata () =
   expect "persistent active changed eviction weights" (restored.active_vs = next && restored.stake_vs = next);
   expect "persistent pending used uncommitted epoch"
     (Result.is_error (bind (Int64.pred epoch) (Some active) (Some exact)));
-  let forged_keys = List.mapi (fun index (member, key) ->
+  let altered_keys = List.mapi (fun index (member, key) ->
     if index = 2 then {member with Octra_core.Validator_entry.weight = Z.one}, key
     else member, key) keys in
-  let forged_source = get (V.validator_set (update ~epoch forged_keys)) in
+  let altered_source = get (V.validator_set (update ~epoch altered_keys)) in
   let witness = Option.get exact.eviction in
-  let forged, _ = get (V.make_eviction ~source_epoch:epoch ~activate_epoch:(Int64.succ epoch)
-    ~offenders:witness.offenders forged_source) in
+  let altered, _ = get (V.make_eviction ~source_epoch:epoch ~activate_epoch:(Int64.succ epoch)
+    ~offenders:witness.offenders altered_source) in
   expect "persistent pending trusted self declared source"
-    (Result.is_error (bind epoch (Some active) (Some forged)));
+    (Result.is_error (bind epoch (Some active) (Some altered)));
   let source_at head active pending = A.{rules = None; getenv = (fun _ -> None); chain_id = chain;
     current_height = (fun () -> head); active_raw = (fun () -> Some (V.to_string active));
     pending_raw = (fun () -> pending); relief = (fun _ -> Ok None)} in
@@ -1317,8 +1317,8 @@ let test_eviction_metadata () =
   expect "anchor lost committed eviction weights"
     (get (A.expected_set (source_at (Int64.succ epoch) exact None)
       ~epoch:(Int64.add epoch 2L)) = next);
-  expect "anchor accepted forged pending source"
-    (Result.is_error (A.expected_set (source_at epoch active (Some (V.to_string forged)))
+  expect "anchor accepted altered pending source"
+    (Result.is_error (A.expected_set (source_at epoch active (Some (V.to_string altered)))
       ~epoch:(Int64.succ epoch)));
   let loaded = Lwt_main.run (Config.load_persistent_update Config.{
     read_pending = (fun () -> Lwt.return_some (V.to_string exact)); log_invalid = ignore}) in
@@ -1341,17 +1341,17 @@ let test_eviction_loader () =
   expect "batch eviction escaped durable guard" (load () = None && List.length !effects = initial);
   head := epoch;
   let witness = Option.get exact.eviction in
-  let forged_source = T.make_weighted_validator_set
+  let altered_source = T.make_weighted_validator_set
     (T.weights_of_set source |> List.mapi (fun index (member, weight) ->
       member, if index = 2 then Z.succ weight else weight)) |> get in
-  expect "loader source mutation did not change weights" (not (T.same_voting_set source forged_source));
-  let forged, _ = get (V.make_eviction ~source_epoch:epoch ~activate_epoch:(Int64.succ epoch)
-    ~offenders:witness.offenders forged_source) in
+  expect "loader source mutation did not change weights" (not (T.same_voting_set source altered_source));
+  let altered, _ = get (V.make_eviction ~source_epoch:epoch ~activate_epoch:(Int64.succ epoch)
+    ~offenders:witness.offenders altered_source) in
   List.iter (fun invalid ->
     pending := Some (V.to_string invalid);
-    expect "forged loader plan installed side effects"
+    expect "altered loader plan installed side effects"
       (load () = None && List.length !effects = initial))
-    [forged;
+    [altered;
      {exact with eviction = None};
      {exact with activate_epoch = Int64.add epoch 2L};
      {exact with eviction = Some {witness with offenders = []}};
@@ -1649,7 +1649,7 @@ let test_trusted_source_union () =
     (driver.engine.vs = stake && driver.stake_vs = stake);
   List.iter (fun expected ->
     let refused = try ignore (create expected); false with Invalid_argument _ -> true in
-    expect "forged trusted source union accepted" refused)
+    expect "altered trusted source union accepted" refused)
     [source;
      {actual with authors = Some (epoch, [author, Z.of_int 2])};
      {actual with authors = Some (Int64.pred epoch, [author, Z.one])};
@@ -1935,19 +1935,19 @@ let test_relief_entry_epoch () =
            | Some selected -> selected.fingerprint = future.fingerprint
              && T.same_voting_set selected.validator_set restart.engine.vs
            | None -> false);
-      let forged epoch_id = Parent.set_at_head parent ~epoch_id
+      let altered epoch_id = Parent.set_at_head parent ~epoch_id
         {manifest with state_root = String.make 64 '0'} in
-      let stopped = try ignore (Shell.start_node ~eviction_source:forged runtime); false
+      let stopped = try ignore (Shell.start_node ~eviction_source:altered runtime); false
         with Failure _ -> true in
-      expect "boundary startup accepted forged HEAD source" stopped;
+      expect "stop start accepted altered HEAD" stopped;
       let changed = retained |> List.mapi
         (fun index ((member : Octra_core.Validator_entry.member), key) ->
           (if index = 0 then {member with weight = Z.succ member.weight} else member), key) in
       let unsafe = update ~epoch:future.activate_epoch changed in
       let unsafe_config = Option.get (Config.driver_config_of_update unsafe) in
-      expect "boundary startup source mutation did not change weights"
+      expect "edge startup source mutation did not change weights"
         (not (T.same_voting_set target unsafe_config.validator_set));
-      expect "boundary identity accepted different unsafe entry"
+      expect "edge identity accepted different unsafe entry"
         (Result.is_error (Driver.check_validator_plan ~chain_id:chain ~head:at
           ~current_epoch:height ~current:target ~finalized:None unsafe_config));
       expect "recovery admitted different unsafe weights"
@@ -2539,7 +2539,7 @@ let test_clock_profile () =
       let report config_hash =
         let runtime_profile_hash = P.status_hash profile ~chain_id ~epoch ~config_hash deps.env in
         match Lwt_main.run (Rpc.runtime_version ~profile ~chain_id ~epoch ~validator_address:deps.wallet.address
-          ~signing:Octra_core.Tx_signature.Historical
+          ~signing:(get (Octra_core.Tx_signature.assigned (Some deps.rules) ~chain_id ~epoch:at))
           ~program_trust_hash:trust ~runtime_profile_hash ~validator_set_ref:deps.p2p_refs.consensus_validator_set
           ~scheduled_validator_set_ref:deps.p2p_refs.scheduled_validator_set) with
         | Ok json -> json | Error _ -> fail "profile report refused" in
@@ -2628,7 +2628,8 @@ let check_mark_lock (deps : S.deps) driver validators (final : T.finalize) keys 
   let tx = Tx.{from = leader.address; to_ = leader.address; amount = Z.zero; nonce = 1; ou = Z.of_int 1000;
     timestamp = 30.; signature = ""; public_key = Some (Base64.encode_exn leader.pubkey);
     op_type = ValidatorReady; message = Some message; encrypted_data = None} in
-  let tx = Octra_core.Tx_signature.sign Octra_core.Tx_signature.Historical tx (Base64.encode_exn (E.priv_to_octets key)) in
+  let signing = get (Octra_core.Tx_signature.assigned (Some deps.rules) ~chain_id ~epoch:epoch_id) in
+  let tx = Octra_core.Tx_signature.sign signing tx (Base64.encode_exn (E.priv_to_octets key)) in
   let hashes = [N.Consensus_epoch_apply_guard.raw32_of_pre_root (Tx.hash tx)] in
   let header = {final.header with T.epoch_id; creator_addr = leader.address;
     proto_version = Octra_consensus.C_protocol.version_for_epoch epoch_id; txid_hi = 1L;

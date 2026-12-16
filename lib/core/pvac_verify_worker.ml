@@ -375,7 +375,7 @@ let run_process ?control ?pipe ?deadline ?memory worker request =
       begin match process_response expected_hash stdout stderr status with
       | Completed response when not response.accepted
           && List.mem response.reason ["op_invalid"; "schema_invalid"; "math_invalid";
-            "proof_key_invalid";
+            "proof_key_invalid"; "proof_kind_invalid";
             "request_invalid"; "request_json_invalid"; "request_too_large"] ->
         Unavailable ("worker_protocol_" ^ response.reason)
       | outcome -> outcome
@@ -496,15 +496,17 @@ let run_recovery owner ~control ~memory worker request (ticket : Proof_keeper.re
   | outcome -> finish outcome
   | exception error -> Proof_keeper.recover owner ticket Proof_warm.Cold_unfinished; raise error
 
-let run_prepared ?deadline ~control ~memory worker owner request =
+let use_prepared ?on_cold ?deadline ~control ~memory worker owner request =
   let deadline = Option.value deadline ~default:(monotonic_seconds () +. timeout_seconds ()) in
   match Proof_keeper.run owner ~control ~deadline request with
   | Proof_keeper.Accepted response -> Completed response
   | Proof_keeper.Cancelled -> Unavailable "worker_cancelled"
   | Proof_keeper.Timed_out -> Timed_out
   | Proof_keeper.Recovery ticket ->
+    Option.iter (fun note -> note ()) on_cold;
     run_recovery owner ~control ~memory:(memory - Proof_keeper.reserve_mb) worker request ticket
   | Proof_keeper.Recheck token ->
+    Option.iter (fun note -> note ()) on_cold;
     let settle result = Option.iter (fun token -> Proof_keeper.settle owner token result) token in
     match run_process ~control ~deadline
       ~memory:(memory - Proof_keeper.reserve_mb) worker request with
@@ -515,15 +517,44 @@ let run_prepared ?deadline ~control ~memory worker owner request =
       outcome
     | exception error -> settle Proof_warm.Unfinished; raise error
 
-let run_unmanaged ?(control = Atomic.make Continue) ?deadline request =
+let run_prepared ?deadline ~control ~memory worker owner request =
+  use_prepared ?deadline ~control ~memory worker owner request
+
+type check_use = {worker : string; hash : string; slots : Proof_keeper.slot_view list;
+  selected : int option; warm : int; cold : int; reused : bool; answer : outcome}
+
+let check_scope = Lwt.new_key ()
+let with_check_trace record action = Lwt.with_value check_scope (Some record) action
+
+let run_selected ?record ?(control = Atomic.make Continue) ?deadline request =
   match worker_path () with
   | None -> Unavailable "worker_missing"
   | Some worker ->
     let memory = max_rss_mb () in
-    match Proof_keeper.with_slot ~memory worker (fun owner limit ->
-      run_prepared ?deadline ~control ~memory:limit worker owner request) with
-    | None -> run_process ~control ?deadline ~memory:(max 64 (memory - Proof_keeper.footprint ())) worker request
+    let view = ref ([], None) in
+    let observe = Option.map (fun _ rows index -> view := rows, index) record in
+    let finish warm cold reused answer =
+      Option.iter (fun record ->
+        let slots, selected = !view in
+        record {worker; hash = P.request_hash request; slots; selected; warm; cold; reused; answer}) record;
+      answer in
+    match Proof_keeper.with_slot ?observe ~memory worker (fun owner limit ->
+      let before = Option.map (fun _ -> Proof_keeper.stats owner) record in
+      let processes = ref 0 in
+      let on_cold = Option.map (fun _ () -> incr processes) record in
+      let answer = use_prepared ?on_cold ?deadline ~control ~memory:limit worker owner request in
+      match before with
+      | None -> answer
+      | Some prior ->
+        let after = Proof_keeper.stats owner in
+        let reused = after.reused > prior.reused in
+        let warm = if not reused && (!processes = 0 || after.rechecked > prior.rechecked) then 1 else 0 in
+        finish warm !processes reused answer) with
+    | None -> finish 0 1 false
+        (run_process ~control ?deadline ~memory:(max 64 (memory - Proof_keeper.footprint ())) worker request)
     | Some result -> result
+
+let run_unmanaged ?control ?deadline request = run_selected ?control ?deadline request
 
 let run_sync ?(priority = Required) request =
   match
@@ -578,7 +609,39 @@ let checked_job ?reservation ?wait ~priority verify request =
       Lwt.cancel pending;
       Lwt.no_cancel !finished)
 
-type proof_job = {owner : Proof_keeper.t; hash : string; work : outcome Lwt.t}
+type proof_source =
+  | Slots of Proof_keeper.t * int
+  | Process of (string * int * int * int * int * float * float)
+
+let process_source path memory =
+  try
+    let file = Unix.stat path in
+    Some (Process (path, memory, file.st_dev, file.st_ino, file.st_size, file.st_mtime, file.st_ctime))
+  with Unix.Unix_error _ -> None
+
+let proof_source path memory =
+  let owners = Proof_keeper.members path in
+  let slots = List.length owners in
+  match owners with
+  | owner :: _ when Proof_keeper.matches owner ~memory:(Proof_keeper.slot_memory ~workers:slots memory) ->
+    Some (Slots (owner, slots))
+  | [] when not (Proof_keeper.configured ()) -> process_source path memory
+  | _ -> None
+
+let same_source a b = match a, b with
+  | Slots (left, n), Slots (right, m) -> left == right && n = m
+  | Process left, Process right -> left = right
+  | _ -> false
+
+let last_source = ref None
+let proof_owner source = match !last_source with
+  | Some (prior, owner) when same_source prior source -> owner
+  | _ ->
+    let owner = ref () in
+    last_source := Some (source, owner);
+    owner
+
+type proof_job = {owner : unit ref; hash : string; work : outcome Lwt.t}
 type offer_step = Start | Follow of outcome Lwt.t | Occupied
 let offered : proof_job list ref = ref []
 
@@ -588,24 +651,35 @@ let offer_step owner hash slots =
   | None when List.length !offered >= slots -> Occupied
   | None -> Start
 
-let replies : (Proof_keeper.t * string * P.response) list ref = ref []
+module Reply = struct
+  type 'a t = ('a * string * P.response list) list
+  let empty = []
+  let same owner caller (slot, tx, _) = slot == owner && tx = caller
+  let find owner caller hash rows =
+    Option.bind (List.find_opt (same owner caller) rows) (fun (_, _, answers) ->
+      List.find_opt (fun (r : P.response) -> r.request_hash = hash) answers)
+  let record ~slots owner caller hash outcome rows =
+    match outcome with
+    | Completed response when response.request_hash = hash ->
+      let group, other = List.partition (same owner caller) rows in
+      let answers = match group with (_, _, xs) :: _ -> xs | [] -> [] in
+      let answers = List.filter (fun (r : P.response) -> r.request_hash <> hash) answers in
+      let answers = response :: List.filteri (fun i _ -> i < Private_slots.pvac_units - 1) answers in
+      (owner, caller, answers) :: List.filteri (fun i _ -> i < slots) other
+    | _ -> rows
+end
 
-let same_reply owner caller hash (slot, tx, (response : P.response)) =
-  slot == owner && tx = caller && response.request_hash = hash
+let replies = ref Reply.empty
 
-let find_reply owner caller hash =
-  List.find_opt (same_reply owner caller hash) !replies |> Option.map (fun (_, _, value) -> value)
+let find_reply owner caller hash = Reply.find owner caller hash !replies
 
 let keep_proof owner ~slots ~caller hash work expired =
   let job = {owner; hash; work} in
   let missed = ref false in
   offered := job :: !offered;
   Lwt.on_termination work (fun () -> offered := List.filter ((!=) job) !offered);
-  Lwt.on_success work (function
-    | Completed response when !missed && response.request_hash = hash ->
-      let other = List.filter (fun row -> not (same_reply owner caller hash row)) !replies in
-      replies := (owner, caller, response) :: List.filteri (fun i _ -> i < slots - 1) other
-    | _ -> ());
+  Lwt.on_success work (fun outcome ->
+    if !missed then replies := Reply.record ~slots owner caller hash outcome !replies);
   Lwt.finalize (fun () -> Lwt.protected work) (fun () ->
     if expired () then (missed := true; Lwt.return_unit)
     else if Lwt.is_sleeping work then begin
@@ -619,34 +693,36 @@ let rec circle_proof = function
   | _ -> false
 
 let run_joined ?reservation ?(priority = Required) request =
+  let record = Lwt.get check_scope in
   let standard () = checked_job ?reservation ~priority (fun ~control request ->
-    run_unmanaged ~control request) request in
+    run_selected ?record ~control request) request in
   match Exec_resource.offer_expiry (), priority with
   | Some (caller, expired), Required when circle_proof request ->
     let memory = max_rss_mb () in
-    let worker = Option.map (fun path -> path, Proof_keeper.members path) (worker_path ()) in
+    let worker = Option.bind (worker_path ()) (fun path ->
+      Option.map (fun source -> path, source) (proof_source path memory)) in
     begin match worker with
-    | Some (path, (owner :: _ as owners)) when Proof_keeper.matches owner
-        ~memory:(Proof_keeper.slot_memory ~workers:(List.length owners) memory) ->
+    | Some (path, source) ->
+      let owner = proof_owner source in
+      let slots = match source with Slots (_, count) -> count | Process _ -> capacity in
       let hash = P.request_hash request in
       begin match find_reply owner caller hash with
       | Some response -> Lwt.return (Completed response)
-      | None -> match offer_step owner hash (List.length owners) with
+      | None -> match offer_step owner hash slots with
       | Occupied -> Lwt.return Busy
       | Follow work -> Lwt.protected work
-      | Start when not (List.exists (fun slot -> match Proof_keeper.phase slot with
-          | Proof_warm.Ready _ -> true | _ -> false) owners) -> standard ()
       | Start ->
-        let verify ~control request = match run_unmanaged ~control request with
+        let verify ~control request =
+          match run_selected ?record ~control request with
           | Completed response when response.request_hash <> hash || worker_path () <> Some path
-              || not (Proof_keeper.matches owner ~memory:(Proof_keeper.slot_memory ~workers:(List.length owners) memory)) ->
+              || not (Option.fold ~none:false ~some:(same_source source) (proof_source path (max_rss_mb ()))) ->
             Unavailable "proof result differs"
           | result -> result in
         let work = checked_job ~wait:false ~priority verify request in
-        begin match Lwt.state work with
-        | Lwt.Return Busy -> standard ()
-        | _ -> keep_proof owner ~slots:(List.length owners) ~caller hash work expired
-        end
+        let work = match Lwt.state work with
+          | Lwt.Return Busy -> checked_job ?reservation ~priority verify request
+          | _ -> work in
+        keep_proof owner ~slots ~caller hash work expired
       end
     | _ -> standard ()
     end
@@ -978,10 +1054,10 @@ let verify_claim_sync_classified ~keyed ~math ~strict ~pubkey ~cipher ~proof ~co
 let verify_range_sync ~keyed ~math ~strict ~pubkey ~cipher ~proof =
   result_sync ~keyed ~math (P.Range { pubkey; cipher; proof; strict })
 
-let verify_range_bound_sync ~keyed ~math ~strict ~pubkey ~cipher ~proof ~commitment =
+let verify_range_amount_sync ~keyed ~math ~strict ~pubkey ~cipher ~proof ~commitment =
   result_sync ~keyed ~math (P.Range_keyed { pubkey; cipher; proof; commitment; strict })
 
-let verify_range_bound_sync_classified ~keyed ~math
+let verify_range_amount_sync_classified ~keyed ~math
     ~strict
     ~pubkey
     ~cipher
@@ -990,7 +1066,7 @@ let verify_range_bound_sync_classified ~keyed ~math
   classified_result_sync ~keyed ~math
     (P.Range_keyed { pubkey; cipher; proof; commitment; strict })
 
-let try_verify_range_bound_sync_classified ~keyed ~math
+let try_verify_range_amount_sync_classified ~keyed ~math
     ~strict
     ~pubkey
     ~cipher

@@ -19,7 +19,7 @@ let check_concat () =
         state.regs.(1) <- right;
         let bytes = match left, right with VBytes _, VBytes _ -> true | _ -> false in
         let expected = not strict_values || byte_result = String_bytes || bytes in
-        require (exec_one state (CONCAT (2, 0, 1)) = expected) "concat admission differs";
+        require (exec_one state (CONCAT (2, 0, 1)) = expected) "concat check differs";
         if expected then begin
           let text = to_string left ^ to_string right in
           let value = if byte_result = Typed_bytes && bytes then VBytes text else VString text in
@@ -108,7 +108,9 @@ let check_pool_errors () =
     require (Bytecode.decode ~active raw = Error expected) "unused integer changed error order";
     let raw = pool_image [Bytecode.CInt "1"] [|"\x0b\x00\x01\x00"|] in
     let expected = if active then "constant reference 1 at pc 0"
-      else "Invalid_argument(\"index out of bounds\")" in
+      else match Array.get [||] 0 with
+        | exception (Invalid_argument _ as reason) -> Printexc.to_string reason
+        | _ -> failwith "missing array index returned a value" in
     require (Bytecode.decode ~active raw = Error expected) "constant index error differs";
     let raw = pool_image [Bytecode.CStr "name"; Bytecode.CBool true]
       [|"\x0b\x00\x00\x00"; "\x0b\x01\x01\x00"; "\x17"|] in

@@ -39,7 +39,7 @@ struct ComCell {
     ComOp op = ComOp::NONE;
     std::array<uint8_t, 32> tag = {};
     std::array<uint8_t, 32> digest = {};
-    bool bound = false;
+    bool binding = false;
     bool hiding = false;
     bool native = false;
     bool basis_closed = false;
@@ -50,13 +50,13 @@ struct ComCell {
 struct ComDecision {
     bool admitted = false;
     bool digest = false;
-    bool bound = false;
+    bool binding = false;
     bool hiding = false;
     bool native = false;
     bool basis_closed = false;
     bool prebound = false;
     bool composable = false;
-    bool rejects_unbound = false;
+    bool rejects_unlinked = false;
     bool rejects_basis_open = false;
     bool rejects_posthoc = false;
     bool rejects_nonclosed = false;
@@ -179,7 +179,7 @@ inline ComCell make_com_cell(const std::array<uint8_t, 32>& tag, const ComOpen& 
     cell.op = ComOp::SOURCE;
     cell.tag = tag;
     cell.digest = com_cell_digest(tag, open);
-    cell.bound = true;
+    cell.binding = true;
     cell.hiding = true;
     cell.native = true;
     cell.basis_closed = true;
@@ -196,7 +196,7 @@ inline ComCell make_com_expr(ComOp op, const ComCell& left, const ComCell& right
     cell.op = op;
     cell.tag = com_expr_digest(op, left.digest, right.digest, scalar);
     cell.digest = cell.tag;
-    cell.bound = left.bound && right.bound;
+    cell.binding = left.binding && right.binding;
     cell.hiding = left.hiding && right.hiding;
     cell.native = left.native && right.native;
     cell.basis_closed = left.basis_closed && right.basis_closed;
@@ -219,19 +219,19 @@ inline ComDecision decide_com_open(const ComCell& cell, const ComOpen& open) {
         cell.kind == ComKind::CELL &&
         fp_is_reduced(open.value) &&
         com_digest_eq(cell.digest, com_cell_digest(cell.tag, open));
-    decision.bound = cell.bound;
+    decision.binding = cell.binding;
     decision.hiding = cell.hiding;
     decision.native = cell.native;
     decision.basis_closed = cell.basis_closed;
     decision.prebound = cell.prebound;
     decision.composable = cell.composable;
-    decision.rejects_unbound = !cell.bound || !cell.hiding || !cell.native;
+    decision.rejects_unlinked = !cell.binding || !cell.hiding || !cell.native;
     decision.rejects_basis_open = !cell.basis_closed;
     decision.rejects_posthoc = !cell.prebound;
     decision.rejects_nonclosed = false;
     decision.admitted =
         decision.digest &&
-        decision.bound &&
+        decision.binding &&
         decision.hiding &&
         decision.native &&
         decision.basis_closed &&
@@ -242,13 +242,13 @@ inline ComDecision decide_com_open(const ComCell& cell, const ComOpen& open) {
 inline ComDecision decide_com_claim(const ComCell& cell) {
     ComDecision decision;
     decision.digest = cell.kind != ComKind::NONE;
-    decision.bound = cell.bound;
+    decision.binding = cell.binding;
     decision.hiding = cell.hiding;
     decision.native = cell.native;
     decision.basis_closed = cell.basis_closed;
     decision.prebound = cell.prebound;
     decision.composable = cell.composable;
-    decision.rejects_unbound = !cell.bound || !cell.hiding || !cell.native;
+    decision.rejects_unlinked = !cell.binding || !cell.hiding || !cell.native;
     decision.rejects_basis_open = !cell.basis_closed;
     decision.rejects_posthoc = !cell.prebound;
     decision.rejects_nonclosed = cell.kind == ComKind::EXPR && !cell.composable;
@@ -293,19 +293,19 @@ inline ComDecision decide_com_expr_open(ComOp op, const ComCell& left, const Com
         com_digest_eq(out.digest, com_cell_digest(out.tag, out_open)) &&
         com_digest_eq(out_open.blind, expected.blind) &&
         com_fp_eq(out_open.value, expected.value);
-    decision.bound = out.bound && left_decision.bound && right_decision.bound;
+    decision.binding = out.binding && left_decision.binding && right_decision.binding;
     decision.hiding = out.hiding && left_decision.hiding && right_decision.hiding;
     decision.native = out.native && left_decision.native && right_decision.native;
     decision.basis_closed = out.basis_closed && left_decision.basis_closed && right_decision.basis_closed;
     decision.prebound = out.prebound && left_decision.prebound && right_decision.prebound;
     decision.composable = out.composable;
-    decision.rejects_unbound = !decision.bound || !decision.hiding || !decision.native;
+    decision.rejects_unlinked = !decision.binding || !decision.hiding || !decision.native;
     decision.rejects_basis_open = !decision.basis_closed;
     decision.rejects_posthoc = !decision.prebound;
     decision.rejects_nonclosed = !decision.composable;
     decision.admitted =
         decision.digest &&
-        decision.bound &&
+        decision.binding &&
         decision.hiding &&
         decision.native &&
         decision.basis_closed &&

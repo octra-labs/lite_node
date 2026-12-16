@@ -30,15 +30,15 @@ let max_feature_bytes = 64
 let max_records = 32
 
 let node_id_of_pubkey pubkey =
-  Hash_domain.hash_hex "octra:node_id:v1" pubkey
+  Hash_domain.hash_hex "octra:peer_identity" pubkey
 
 let transport_config_hash ~config_hash ~binary_hash =
-  Hash_domain.hash_encoded "octra:p2p_transport_config:v1" (fun buf ->
+  Hash_domain.hash_encoded "octra:p2p_transport_config" (fun buf ->
     Oce1.put_hash32 buf config_hash;
     Oce1.put_hash32 buf binary_hash)
 
 let sign_bytes r =
-  Hash_domain.hash_encoded "octra:p2p_peer_record:v1" (fun buf ->
+  Hash_domain.hash_encoded "octra:p2p_peer_record" (fun buf ->
     Oce1.put_u16 buf proto;
     Oce1.put_string buf r.chain_id;
     Oce1.put_string buf r.node_id;
@@ -142,7 +142,7 @@ let validate ?binary_hash ~chain_id ~config_hash ~allowed_pubkeys r =
 let split_dot host =
   String.split_on_char '.' host
 
-let private_v4 = function
+let private_ipv4_parts = function
   | ["127"; _; _; _] -> true
   | ["10"; _; _; _] -> true
   | ["192"; "168"; _; _] -> true
@@ -154,7 +154,7 @@ let private_v4 = function
     with _ -> false)
   | _ -> false
 
-let v4_bucket = function
+let ipv4_bucket = function
   | [a; b; c; d] ->
     (try
       ignore (int_of_string a);
@@ -165,7 +165,7 @@ let v4_bucket = function
     with _ -> None)
   | _ -> None
 
-let overlay_v4 = function
+let overlay_ipv4 = function
   | ["100"; b; _; _] ->
     (try
       let n = int_of_string b in
@@ -174,14 +174,14 @@ let overlay_v4 = function
   | _ -> false
 
 let bucket_of_host host =
-  if host = "localhost" || host = "::1" || private_v4 (split_dot host) then
+  if host = "localhost" || host = "::1" || private_ipv4_parts (split_dot host) then
     "local"
-  else if overlay_v4 (split_dot host) then
-    match v4_bucket (split_dot host) with
+  else if overlay_ipv4 (split_dot host) then
+    match ipv4_bucket (split_dot host) with
     | Some b -> "overlay:" ^ b
     | None -> "overlay"
   else
-    match v4_bucket (split_dot host) with
+    match ipv4_bucket (split_dot host) with
     | Some b -> "v4:" ^ b
     | None -> "dns:" ^ host
 

@@ -560,7 +560,7 @@ let base_fee op_type wire_hint tx =
   match op_type, wire_hint with
   | op, Some wire_len when Octra_core.Fee_policy.sized op ->
     Transaction.circle_asset_min_ou_from_wire_len wire_len
-  | Transaction.ProgramDeploy, Some wire_len ->
+  | op, Some wire_len when Transaction.compiles_program op ->
     Transaction.program_deploy_min_ou_from_wire_len wire_len
   | _ -> Transaction.ou_cost tx
 

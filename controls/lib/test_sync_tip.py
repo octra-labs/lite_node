@@ -34,6 +34,33 @@ class SyncTipTest(unittest.TestCase):
             return sync_tip.sync_head({"OCTRA_STATE_SYNC_SOURCES": sources,
                 "OCTRA_JOIN_RPC": "https://head.example"})
 
+    def test_shared_source(self):
+        import join_network
+        import join_prepare
+        base = "https://sync.example"
+        values = dict(OCTRA_CHAIN_ID = "octra-mainnet", OCTRA_CHECKPOINT_EPOCH = "100",
+            OCTRA_PEERS = "peer.example:19000", OCTRA_GC_KEEP_EPOCHS = "8192",
+            OCTRA_STATE_SYNC_SOURCES = base, OCTRA_JOIN_RPC = base)
+        self.assertEqual(join_network.routes(values), ([base], [base]))
+        with mock.patch.object(join_prepare, "sync_epoch", side_effect = [
+                {"head": 4100}, {"snapshot": 1150}, {"head": 4151}]) as probe:
+            minimum, latest, selected = join_prepare.floor(values, [base], [base], 1110)
+            self.assertEqual((minimum, latest, selected), (1110, 4100, [base]))
+            current, _ = join_prepare.range_at(values, [base], minimum, join_prepare.time.monotonic() + 30, 0)
+            self.assertEqual(current, 1151)
+            self.assertEqual([c.kwargs["manifest"] for c in probe.call_args_list], [False, True, False])
+        with mock.patch.object(join_prepare, "sync_epoch", side_effect = [{"head": 4100}, {"snapshot": 1099}]):
+            with self.assertRaisesRegex(ValidatorError, "recent signed snapshot"):
+                join_prepare.floor(values, [base], [base], 0)
+        for change in (dict(OCTRA_CHAIN_ID = "other"), dict(OCTRA_JOIN_RPC = base + "/rpc"),
+                       dict(OCTRA_JOIN_RPC = base + "/state-sync/head"), dict(OCTRA_JOIN_RPC = base + ":9443"),
+                       dict(OCTRA_JOIN_RPC = base + ",https://head.example"),
+                       dict(OCTRA_STATE_SYNC_SOURCES = base + ",https://other.example")):
+            with self.subTest(change = change), self.assertRaises(ValueError):
+                join_network.routes(values | change)
+        self.assertEqual(join_network.routes(values | {"OCTRA_JOIN_RPC": "https://head.example"}),
+            ([base], ["https://head.example"]))
+
     def test_http_head_only(self):
         for heads in ["", "https://a.example", "https://a.example,https://b.example"]:
             with self.subTest(heads = heads), mock.patch.object(sync_tip, "sync_epoch",

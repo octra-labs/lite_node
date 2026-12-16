@@ -16,7 +16,7 @@ type tx_callbacks = {
 
 type transport = {
   send_tx_gossip : string -> unit;
-  send_batch : (unit -> string option) list -> unit;
+  send_batch : (unit -> (string * string) option) list -> unit;
   broadcast_tx_gossip : string -> unit;
   report_bad_peer : string -> unit;
   close_peer : unit -> unit;
@@ -53,6 +53,8 @@ val node_lifecycle_deps :
 
 val handle_frame_with_transport :
   ?duty_head:(unit -> (int64 * Octra_core.Rule_graph.mode) option) ->
+  ?reply:P2p_tx_handler.reply ->
+  ?known:(string -> unit) ->
   ?orders:P2p_tx_handler.orders ->
   ?ingress:Octra_core.Tx_envelope.ingress ->
   ?bft_mode:bool ->
@@ -67,6 +69,7 @@ val handle_frame_with_transport :
 
 val start :
   ?duty_head:(unit -> (int64 * Octra_core.Rule_graph.mode) option) ->
+  ?relay:((voter:bool -> P2p_tx_handler.reply) * P2p_tx_handler.orders option) ->
   ?orders:P2p_tx_handler.orders ->
   ?ingress:Octra_core.Tx_envelope.ingress ->
   ?bft_mode:bool ->
@@ -74,8 +77,17 @@ val start :
   Octra_net.P2p_swarm.t ->
   unit Lwt.t
 
+val handle_frame :
+  ?duty_head:(unit -> (int64 * Octra_core.Rule_graph.mode) option) ->
+  ?relay:((voter:bool -> P2p_tx_handler.reply) * P2p_tx_handler.orders option) ->
+  ?orders:P2p_tx_handler.orders ->
+  ?ingress:Octra_core.Tx_envelope.ingress ->
+  ?bft_mode:bool ->
+  deps -> Octra_net.P2p_swarm.t -> Octra_net.P2p_conn.t -> Octra_net.P2p_frame.frame -> unit Lwt.t
+
 val node_task :
   ?duty_head:(unit -> (int64 * Octra_core.Rule_graph.mode) option) ->
+  ?relay:((voter:bool -> P2p_tx_handler.reply) * P2p_tx_handler.orders option) ->
   ?orders:P2p_tx_handler.orders ->
   ?ingress:Octra_core.Tx_envelope.ingress ->
   ?bft_mode:bool ->

@@ -226,7 +226,10 @@ let node_backend
                     let receipt = match binding with
                       | None -> Error "circle receipt capture missing"
                       | Some binding ->
-                        let circle = Consensus_circle_preverify.circle_state snapshot binding in
+                        let hosts = match Core.Rule_graph.circle_host_names rules ~epoch:epoch_id with
+                          | Ok value -> value
+                          | Error fault -> raise (Local_fault.Policy_unavailable (Core.Rule_graph.fault_message fault)) in
+                        let circle = Consensus_circle_preverify.circle_state ?hosts snapshot binding in
                         match Core.Preverify_worker.circle_receipt tx circle with
                         | Core.Preverify_worker.Ready receipt -> Ok receipt
                         | Skip error | Defer error -> Error error in

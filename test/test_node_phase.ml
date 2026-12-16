@@ -125,7 +125,7 @@ let node_tools () =
     | None -> Filename.concat directory ("bin/" ^ file)
   in
   let binary, worker = match Array.length Sys.argv with
-    | 1 -> configured "OCTRA_TEST_NODE_BINARY" "octra_node.exe",
+    | 1 -> Option.value (Sys.getenv_opt "OCTRA_TEST_NODE_BINARY") ~default:(Filename.concat directory "test/archive_node.exe"),
         configured "OCTRA_TEST_PVAC_WORKER" "octra_pvac_worker.exe"
     | 3 -> Sys.argv.(1), Sys.argv.(2)
     | _ -> failwith "test_node_phase expects node and worker paths"
@@ -295,39 +295,22 @@ let test_anchor_start root =
     let config, head = node_sample dir ~chain_id ~anchor:plan.anchor_epoch ~advance in
     if advance then Case.expect "synthetic root equals rule anchor" (head.state_root <> plan.anchor_state_root);
     let head_before = Case.read (Case.HM.path dir) in
-    let stage = Printf.sprintf
-      "event = rule_graph rule = scalar_work status = awaiting_anchor anchor_epoch = %d activation_epoch = %d"
-      plan.anchor_epoch plan.activation_epoch in
-    let status, stopped, output = node_process ~binary ~worker ~worker_hash ~chain_id ~dir ~config
-      ~stop:(if advance then None else Some stage) in
-    let log = Filename.concat root (name ^ ".log") in
-    write_file log output;
-    let check message condition =
-      if not condition then begin
-        Printf.eprintf "test = node_anchor case = %s status = failed reason = %S log = %S\n%!" name message log;
-        failwith message
-      end
-    in
-    List.iter (fun marker -> check ("node did not reach " ^ marker) (contains output marker))
-      ["event = pvac_worker status = ready"; "event = circle_worker status = ready";
-       "event = storage_ready"; "observer mode = true local_account_creation = skipped";
-       Printf.sprintf "starting epoch = %d" (head.epoch_id + 1)];
-    check "startup changed HEAD" (Case.read (Case.HM.path dir) = head_before);
-    if advance then begin
-      let rejected = Printf.sprintf
-        "event = rule_graph rule = scalar_work status = rejected reason = rule anchor mismatch epoch = %d expected = %s actual = %s"
-        plan.anchor_epoch plan.anchor_state_root head.state_root in
-      check "wrong anchor did not exit with rule refusal" (status = Unix.WEXITED 1 && not stopped);
-      check "wrong anchor refusal differs" (contains output rejected);
-      check "wrong anchor was accepted" (not (contains output "event = rule_graph rule = scalar_work status = bound"))
-    end else begin
-      check "pre-anchor control did not reach rule check" (stopped && contains output stage);
-      check "pre-anchor control failed before controlled stop"
-        (status = Unix.WSIGNALED Sys.sigterm || status = Unix.WEXITED 0);
-      check "pre-anchor control rejected a rule"
-        (not (List.exists (fun line -> contains line "event = rule_graph" && contains line "status = rejected")
-          (String.split_on_char '\n' output)))
-    end;
+    let sampled = Rule_history.read dir ["scalar_work"] in
+    let field name = Yojson.Safe.Util.member name sampled in
+    Case.expect "recovery read another height" (field "epoch" = `Int (head.epoch_id + 1));
+    let expected = if advance then
+        `Assoc ["error", `String (Printf.sprintf "rule anchor mismatch epoch = %d expected = %s actual = %s"
+          plan.anchor_epoch plan.anchor_state_root head.state_root)]
+      else `Assoc ["awaiting", `Int plan.anchor_epoch; "activation", `Int plan.activation_epoch] in
+    Case.expect ("scalar work decision differs: " ^ Yojson.Safe.to_string sampled)
+      (field "scalar_work" = expected);
+    let status, _, output = node_process ~binary ~worker ~worker_hash ~chain_id ~dir ~config ~stop:None in
+    write_file (Filename.concat root (name ^ ".log")) output;
+    Case.expect ("assigned node accepted foreign history: " ^ output)
+      (status = Unix.WEXITED 1 && contains output "event = rule_plan status = rejected reason = opening release network differs");
+    Case.expect "foreign history reached storage or workers"
+      (not (contains output "event = pvac_worker" || contains output "event = storage_ready"));
+    Case.expect "startup changed HEAD" (Case.read (Case.HM.path dir) = head_before);
     Printf.printf "test = node_anchor case = %s epoch = %d status = pass\n%!" name head.epoch_id)
     [true; false]
 

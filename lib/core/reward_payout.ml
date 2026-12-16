@@ -98,7 +98,7 @@ let apply_with ?rules authority ~epoch ~epoch_ts ~fee_pool ~context ~policy ~sto
     let* retired = S.get_meta store "supply_retired" in
     require "reward payout supply differs"
       (total = Option.map Z.to_string (R.total money) && reserve = Some (Z.to_string money.remaining));
-    require "reward payout requires supply migration" (retired = None || retired = Some "0");
+    require "reward payout requires supply migration" (R.matches_retired money retired);
     let* raw_burn = S.get_meta store burn_key in
     let burn_credit = Z.of_string (present raw_burn) in
     let scale = P.precision policy in

@@ -164,7 +164,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         reason startup_network.chain_id;
       exit_error () in
 
-    let opening_rules = Option.bind opening (fun trust -> trust.Octra_node_runtime.Sync_cert.rules) in
+    let opening_rules = opening.Octra_node_runtime.Sync_cert.rules in
     let env_opt = match Octra_node_runtime.Consensus_profile.result_env ?rules:opening_rules
       ~chain_id:startup_network.chain_id env_opt with
       | Ok read -> read | Error reason -> refuse_inputs ~code:Wal_start.exit_code reason in
@@ -334,22 +334,6 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
        | Ok () -> ()
        | Error why -> refuse_inputs why);
       channel) signer_channel in
-    if Option.is_none opening then ignore (Startup_process_shell.admit_wallet_validators
-      ~permissionless:permissionless_validator_lifecycle
-      ~validator_env_present:(env_opt "OCTRA_VALIDATORS" <> None)
-      ~current:(Octra_node_runtime.Validators.pubkeys_of_env_name_in_order
-        "OCTRA_VALIDATORS")
-      ~next:(Octra_node_runtime.Validators.pubkeys_of_env_name_in_order
-        "OCTRA_VALIDATORS_NEXT")
-      ~fallback:(validator_pubkeys_of_env
-        ~wallet_addr:wallet.address
-        ~wallet_pub:wallet.pub)
-      ~wallet_addr:wallet.address
-      ~wallet_pub:wallet.pub
-      ~voting_consensus_mode
-      ~consensus_mode
-      ~role_label:role.label
-      ~exit_fatal:exit_error);
 
     let validator_view_sk, validator_view_pub =
       StealthAddress.derive_view_keypair wallet.Wallet.priv
@@ -380,7 +364,9 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         exit_fatal = exit_error;
       }));
     Startup_private_profile.run
-      ~enabled:(Transaction.bft_crypto_active ())
+      ~enabled:(Startup_private_profile.required ~chain_id:startup_network.chain_id
+        ~crypto:(Transaction.bft_crypto_active ()))
+      ~full:(Transaction.bft_crypto_active ())
       ~store
       ~exit_fatal:exit_error;
 
@@ -398,23 +384,11 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           Log.fatal "init"
             "event = history_floor status = rejected reason = chain_id_mismatch";
           exit_error ()
-      | Some floor ->
-          begin
-            match (match opening with
-              | Some trust -> Ok trust.config
-              | None -> Snapshot_authority.local_config ()) with
-            | Ok expected when expected = History_floor.config_hash floor ->
-                Some expected
-            | Ok _ ->
-                Log.fatal "init"
-                  "event = history_floor status = rejected reason = config_hash_mismatch";
-                exit_error ()
-            | Error reason ->
-                Log.fatal "init"
-                  "event = history_floor status = rejected reason = %s"
-                  reason;
-                exit_error ()
-          end
+      | Some floor when History_floor.config_hash floor = opening.config -> Some opening.config
+      | Some _ ->
+          Log.fatal "init"
+            "event = history_floor status = rejected reason = config_hash_mismatch";
+          exit_error ()
     in
     let rules, ready_roots =
       match Startup_store_shell.startup_rules ?received ?restart ~chain_id:startup_network.chain_id ~ready_config_hash ~data_dir
@@ -424,7 +398,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         Log.fatal "init" "event = startup_rules status = rejected reason = %s" reason;
         exit_error ()
     in
-    let snapshot = match Snapshot_authority.create ~chain:startup_network.chain_id ~rules:(Some rules) opening with
+    let snapshot = match Snapshot_authority.create ~chain:startup_network.chain_id ~rules:(Some rules) (Some opening) with
       | Ok authority -> authority | Error reason -> refuse_inputs reason in
     let opening_voters = match Snapshot_authority.opening_voters snapshot with
       | Ok voters -> voters | Error reason -> refuse_inputs reason in
@@ -469,7 +443,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         with
         | Ok () ->
           Log.info "init"
-            "event = migration_snapshot status = bound epoch = %s root = %s"
+            "event = migration_snapshot status = matched epoch = %s root = %s"
             (Pvac_migration_check.snapshot_epoch migration_checks
              |> Option.map string_of_int
              |> Option.value ~default:"none")
@@ -614,7 +588,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         match mode, check.activation with
          | Rule_graph.Active, None ->
            Log.info "init"
-             "event = rule_graph rule = %s status = bound activation_epoch = 0"
+             "event = rule_graph rule = %s status = active activation_epoch = 0"
              name
          | Rule_graph.Prior, None ->
            Log.info "init"
@@ -627,7 +601,7 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
            exit_error ()
          | Rule_graph.Active, Some activation ->
            Log.info "init"
-             "event = rule_graph rule = %s status = bound anchor_epoch = %d activation_epoch = %d"
+             "event = rule_graph rule = %s status = active anchor_epoch = %d activation_epoch = %d"
              name
              activation.anchor_epoch
              activation.activation_epoch
@@ -838,11 +812,11 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       epoch_env;
     } = start in
 
+    let epoch_id = !current_epoch in
     let* preverify =
       match
-        Octra_core.Preverify_commit.gate_of_strings
-          ~required:consensus_mode
-          preverify_receipts_json
+        Result.bind (Rule_graph.host_names_at ~rules ~chain_id:epoch_env.chain_id (Int64.of_int epoch_id))
+          (fun hosts -> Octra_core.Preverify_commit.gate_of_strings ?hosts ~required:consensus_mode preverify_receipts_json)
       with
       | Ok None -> Lwt.return_none
       | Ok (Some gate) ->
@@ -864,7 +838,6 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       | Error reason ->
         failwith ("finalized preverify receipt parse failed: " ^ reason)
     in
-    let epoch_id = !current_epoch in
     let voting_set =
       match override_validator_set with
       | Some set -> Some (epoch_id, set)
@@ -1350,14 +1323,24 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       (Octra_core.Head_manifest.get_cached ()) in
     let duty_parent = Octra_node_runtime.Consensus_parent_commit.create ~rules
       ~chain_id ~data_dir ~chaindata Sys.getenv_opt in
+    let module Relay = Octra_node_runtime.Submit_relay in
+    let confirmed addr = Option.fold ~none:0 ~some:(fun a -> a.Ledger.nonce) (Ledger.find_opt ledger addr) in
+    let route = Relay.{
+      mode = (fun () -> role);
+      available = (fun () -> Relay.following ~recovery:recovery_mode
+        ~quarantine:(Octra_node_runtime.Consensus_runtime_state.quarantine_active consensus_state)
+        ~head:(duty_height ()) ~finalized:(Consensus_finality_state.latest finality_state)
+        ~queued:(Octra_node_runtime.Consensus_catchup_queue.furthest catchup_queue)
+        ~linked:(fun () -> Option.fold ~none:false ~some:Octra_net.P2p_swarm.has_voter !swarm_ref));
+      offer = Staging.Notices.submit ~confirmed;
+    } in
+    let reward_read = Octra_node_runtime.Reward_pool.head_reader ~rules ~history:ready_root ~policy:closing_quorum
+      closing_parent ~store ~head:Octra_core.Head_manifest.get_cached ~chain_id in
     let rest_runtime =
       Rest.{
         swarm_ref;
         signing = (fun () ->
-          let epoch = match Octra_core.Head_manifest.get_cached () with
-            | Some head -> Int64.succ (Int64.of_int head.epoch_id)
-            | None -> Int64.of_int !current_epoch in
-          Octra_core.Tx_signature.at_graph rules ~epoch);
+          Octra_core.Tx_signature.of_graph rules);
         check_ingress = Rest.check_ingress rules ~head:(fun () ->
           Option.map (fun head -> head.Octra_core.Head_manifest.epoch_id)
             (Octra_core.Head_manifest.get_cached ()));
@@ -1370,10 +1353,9 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
           (Octra_core.Head_manifest.get_cached ()));
         proof_mode = Octra_core.Resource_lanes.queue_after (Some rules) ~chain_id;
         reward_state = (fun () ->
-          let head = Octra_core.Head_manifest.get_cached in
           Rest.run_s (match !pending with
-            | Some (_, frame) -> Octra_node_runtime.Opening_frame.reward frame ~rules ~head store
-            | None -> Octra_node_runtime.Reward_pool.read_with ~rules ~history:ready_root closing_parent ~store ~head ~chain_id));
+            | Some (_, frame) -> Octra_node_runtime.Opening_frame.reward frame ~rules ~head:Octra_core.Head_manifest.get_cached store
+            | None -> reward_read ()));
         preverify_admit;
         save_drops;
         find_drop = Tx_drop.find drop_db;
@@ -2147,9 +2129,19 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         }
         ~provider:compute_provider ~history:compute_history in
 
-    let orders = Rest.program_pool rest_runtime ~opening:opening_fees ~rules ~fees ~ledger store in
+    let orders ~rpc = Rest.program_pool ~rpc ~route rest_runtime ~opening:opening_fees ~rules ~fees ~ledger store in
+    let relay_task () = Relay.run ~available:route.available
+      ~confirmed
+      ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep ~drift:Rest.max_timestamp_drift
+      ~duty:(fun now -> match rest_runtime.duty (), rest_runtime.check_ingress [] with
+        | Ok state, Ok at ->
+          let timed = Octra_node_runtime.Reward_pool.timed (rest_runtime.reward_state ()) in
+          Octra_node_runtime.Tx_view.duty_retry ?at ~timed ~now ~duty:state.point ~bft_mode:consensus_mode
+        | _ -> fun _ -> false)
+      ~send:(fun hashes -> match !swarm_ref with None -> Lwt.return_false
+        | Some swarm -> Octra_net.P2p_swarm.announce_to_voters swarm hashes) in
     let rpc_task =
-      Rest.start_task rest_runtime ~orders ~snapshot ~opening_frame
+      Rest.start_task rest_runtime ~route ~orders:(orders ~rpc:true) ~snapshot ~opening_frame
         ~port:api_port ~grpc ~data_dir ~store ~ledger ~tree_ref:tree ~wallet
         ~chain_id ~consensus_config_hash_ref ~consensus_validator_set_ref
         ~scheduled_validator_set_ref ~current_epoch ~total_tx_count
@@ -2162,7 +2154,8 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         ~wallet_duty:(Wallet_duty.activity reward_sender)
         ~validator_enrollment:(fun () -> fst !enrollment_ref)
     in
-    Startup_node_launch_shell.run ?orders
+    let relay = if observer_mode && not recovery_mode then Some (Relay.reply_budget (), orders ~rpc:true) else None in
+    Startup_node_launch_shell.run ?relay ?orders:(orders ~rpc:false)
       ~exit_refused
       ~shutdown:(fun () ->
         duty_running := false;
@@ -2187,7 +2180,8 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
         rpc = rpc_task;
         services = (fun () -> Lwt.bind (term ()) (fun () ->
           Option.fold ~none:Lwt.return_unit ~some:Octra_consensus.C_driver.stop !driver_ref))
-          :: (if recovery_mode then [] else [sync_task;
+          :: (if observer_mode && not recovery_mode then [relay_task] else [])
+          @ (if recovery_mode then [] else [sync_task;
           Octra_node_runtime.Staging_expiry.run
             ~confirmed_nonce:(fun address -> Option.map (fun (account : Ledger.account) -> account.nonce)
               (Ledger.find_opt ledger address))
@@ -2242,16 +2236,13 @@ let irmin_get_head_hash store = Rest.run_s (Store_irmin.get_head_hash store)
       require_wal (Wal_start.recover ~data_dir (fun () ->
         Octra_node_runtime.Opening_start.with_node ~env:env_opt ~dir:data_dir source (fun first -> start (Some first) None)))
     end else
-      match opening with
-      | None -> start None None
-      | Some trust ->
-        let wait = float_of_int lock_wait in
-        let resumed = require_wal (Wal_start.recover ~data_dir (fun () ->
-          Octra_node_runtime.Opening_start.restart ~env:env_opt ~dir:data_dir ~wait trust (fun first -> start (Some first) None))) in
-        match resumed with
-        | Some closed -> closed
-        | None ->
-          let grant = require_wal (Wal_start.recover ~data_dir (fun () ->
-            Startup_store_shell.reserve_restart ~trust ~env:env_opt ~lock_wait:wait data_dir)) in
-          start None (Some grant) in
+      let wait = float_of_int lock_wait in
+      let resumed = require_wal (Wal_start.recover ~data_dir (fun () ->
+        Octra_node_runtime.Opening_start.restart ~env:env_opt ~dir:data_dir ~wait opening (fun first -> start (Some first) None))) in
+      match resumed with
+      | Some closed -> closed
+      | None ->
+        let grant = require_wal (Wal_start.recover ~data_dir (fun () ->
+          Startup_store_shell.reserve_restart ~trust:opening ~env:env_opt ~lock_wait:wait data_dir)) in
+        start None (Some grant) in
     if closed then Log.info "init" "event = node_stop status = closed")

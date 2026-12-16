@@ -18,6 +18,7 @@ type t = {
   policy : policy;
   origin : string option;
   remaining : Z.t;
+  retired : Z.t;
   credit : Z.t;
   period : period option;
 }
@@ -77,11 +78,15 @@ let decode_policy ~clock raw =
 
 let free state = Z.sub (Z.mul state.policy.scale state.remaining) state.credit
 
-let ceiling state = Z.sub Denomination.max_supply state.remaining
+let ceiling state = Z.sub Denomination.max_supply (Z.add state.remaining state.retired)
+let matches_retired state = function
+  | None -> Z.equal state.retired Z.zero
+  | Some raw -> raw = Z.to_string state.retired
 let total state = match state.origin with None -> Some (ceiling state) | Some _ -> None
 let counters state =
   Option.fold ~none:[] ~some:(fun value -> ["total_supply", Z.to_string value]) (total state)
   @ ["emission_remaining", Z.to_string state.remaining]
+  @ (if Z.equal state.retired Z.zero then [] else ["supply_retired", Z.to_string state.retired])
 
 let issue_room ~prior ~burned ~issued =
   let available = Z.add prior burned in
@@ -95,7 +100,7 @@ let period_quota policy stake capacity =
   Z.min (rate (Z.mul stake policy.scale) policy.stake_rate) (rate capacity policy.capacity_rate)
 
 let validate ?(saved = false) state =
-  if Z.sign state.remaining < 0 || Z.sign (ceiling state) < 0 then
+  if Z.sign state.remaining < 0 || Z.sign state.retired < 0 || Z.sign (ceiling state) < 0 then
     Error "reward supply sum differs"
   else if Z.sign state.credit < 0 || Z.geq state.credit state.policy.scale
     || Z.sign (free state) < 0 then Error "reward credit exceeds capacity"
@@ -120,12 +125,12 @@ let validate ?(saved = false) state =
 
 let create policy ~supply ~remaining ~credit =
   if not (Z.equal (Z.add supply remaining) Denomination.max_supply) then Error "reward supply sum differs"
-  else validate {policy; origin = None; remaining; credit; period = None}
+  else validate {policy; origin = None; remaining; retired = Z.zero; credit; period = None}
 
 let observed policy origin =
   if String.length origin <> 64 || not (String.for_all (function '0'..'9' | 'a'..'f' -> true | _ -> false) origin)
   then Error "invalid reward issuance origin"
-  else validate {policy; origin = Some origin; remaining = Z.zero; credit = Z.zero; period = None}
+  else validate {policy; origin = Some origin; remaining = Z.zero; retired = Z.zero; credit = Z.zero; period = None}
 
 let start_period state ~id ~stake =
   if id < 0L || Z.sign stake < 0 || Z.gt stake (ceiling state) then
@@ -165,6 +170,10 @@ let close_windows state ~period_id ~through ~eligible =
 let burn state amount =
   if Z.sign amount < 0 || Z.gt amount (ceiling state) then Error "invalid reward burn"
   else validate {state with remaining = Z.add state.remaining amount}
+
+let retire state amount =
+  if Z.sign amount <= 0 || Z.gt amount (ceiling state) then Error "invalid retired amount"
+  else validate {state with retired = Z.add state.retired amount}
 
 let fees amount =
   if Z.sign amount < 0 || Z.gt amount Denomination.max_supply then
@@ -217,13 +226,13 @@ let encode state =
       "active", `Int period.active;
       "opening", `String period.opening;
     ] in
-  Yojson.Safe.to_string (`Assoc [
+  Yojson.Safe.to_string (`Assoc ([
     "policy", `String state.policy.identity;
     (match state.origin with None -> "supply", `String (Z.to_string (ceiling state)) | Some id -> "origin", `String id);
     "remaining", `String (Z.to_string state.remaining);
     "credit", `String (Z.to_string state.credit);
     "period", period;
-  ])
+  ] @ if Z.equal state.retired Z.zero then [] else ["retired", `String (Z.to_string state.retired)]))
 
 let commitment state = Digestif.SHA256.(to_hex (digest_string (encode state)))
 
@@ -271,6 +280,12 @@ let decode ?origin policy raw =
   else try
     match Yojson.Safe.from_string raw with
     | `Assoc fields ->
+      let* retired, fields = match List.assoc_opt "retired" fields with
+        | None -> Ok (Z.zero, fields)
+        | Some value ->
+          let* amount = decimal value in
+          if Z.equal amount Z.zero then Error "unexpected zero retired amount"
+          else Ok (amount, List.remove_assoc "retired" fields) in
       let name = if Option.is_some origin then "origin" else "supply" in
       begin match List.assoc_opt name fields,
         List.sort (fun (a, _) (b, _) -> String.compare a b) (List.remove_assoc name fields) with
@@ -279,11 +294,11 @@ let decode ?origin policy raw =
         let* credit = decimal credit in
         let* remaining = decimal remaining in
         let* opening = match origin with
-          | None -> let* supply = decimal basis in create policy ~supply ~remaining ~credit
+          | None -> let* supply = decimal basis in create policy ~supply:(Z.add supply retired) ~remaining ~credit
           | Some id when basis = `String id -> observed policy id
           | Some _ -> Error "reward issuance origin differs" in
         let* period = decode_period period in
-        validate ~saved:true {opening with remaining; credit; period}
+        validate ~saved:true {opening with remaining; retired; credit; period}
       | _ -> Error "reward state fields or policy differ"
       end
     | _ -> Error "invalid reward state encoding"

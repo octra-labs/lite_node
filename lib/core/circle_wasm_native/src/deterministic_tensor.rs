@@ -8,7 +8,7 @@ pub const ONE: i64 = 1_i64 << FRAC_BITS;
 pub const HALF: i64 = ONE / 2;
 
 const LN_2: i64 = 11_629_080;
-const EXP_BOUND: i64 = 16 * ONE;
+const EXP_LIMIT: i64 = 16 * ONE;
 const RMS_EPSILON_Q48: u128 = ((1_u128 << 48) + 50_000) / 100_000;
 const PI: i64 = 52_707_179;
 const TWO_PI: i64 = 105_414_357;
@@ -548,10 +548,10 @@ fn exp_polynomial(value: i64) -> Result<i64, &'static str> {
 }
 
 pub fn exp(value: i64) -> Result<i64, &'static str> {
-    if value <= -EXP_BOUND {
+    if value <= -EXP_LIMIT {
         return Ok(0);
     }
-    if value >= EXP_BOUND {
+    if value >= EXP_LIMIT {
         return Err("exponential input exceeds bound");
     }
     let power = checked_i64(rounded_div(i128::from(value), i128::from(LN_2))?)?;

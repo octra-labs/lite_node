@@ -14,7 +14,7 @@ type delivery_key = (string * Octra_core.Circle_key_state.t) option
 type locator = {
   field : string;
   value : string;
-  canonical_path : string;
+  asset_path : string;
   path_key : string;
 }
 
@@ -26,7 +26,7 @@ type view_call = {
 
 type asset_path = {
   circle_id : string;
-  canonical_path : string;
+  asset_path : string;
   path_key : string;
 }
 
@@ -99,10 +99,10 @@ let asset_path_params params =
   | Ok circle_id, Ok raw_path ->
     match Octra_core.Circles.path_key_of_raw_path raw_path with
     | Error e -> Error (Rpc.invalid_params e)
-    | Ok (canonical_path, path_key) ->
+    | Ok (asset_path, path_key) ->
       Ok {
         circle_id;
-        canonical_path;
+        asset_path;
         path_key;
       }
 
@@ -195,11 +195,11 @@ let slot_locator slot_ref =
   match Octra_core.Circles.path_key_of_slot_ref slot_ref with
   | Error e ->
     Error e
-  | Ok (_, canonical_path, path_key) ->
+  | Ok (_, asset_path, path_key) ->
     Ok {
       field = "slot_ref";
       value = slot_ref;
-      canonical_path;
+      asset_path;
       path_key;
     }
 
@@ -207,17 +207,17 @@ let state_locator state_ref =
   match Octra_core.Circles.path_key_of_state_ref state_ref with
   | Error e ->
     Error e
-  | Ok (_, canonical_path, path_key) ->
+  | Ok (_, asset_path, path_key) ->
     Ok {
       field = "state_ref";
       value = state_ref;
-      canonical_path;
+      asset_path;
       path_key;
     }
 
 let locator_policy
     ~circle_id
-    ~canonical_path
+    ~asset_path
     ~path_key
     ~locator_field
     ~locator_value
@@ -227,14 +227,14 @@ let locator_policy
     ([
       "circle_id", `String circle_id;
       locator_field, `String locator_value;
-      "canonical_path", `String canonical_path;
+      "asset_path", `String asset_path;
       "path_key", `String path_key;
     ] @ policy_fields policy delivery_key)
 
 let locator_policy_of ~circle_id (locator : locator) policy delivery_key =
   locator_policy
     ~circle_id
-    ~canonical_path:locator.canonical_path
+    ~asset_path:locator.asset_path
     ~path_key:locator.path_key
     ~locator_field:locator.field
     ~locator_value:locator.value
@@ -243,14 +243,14 @@ let locator_policy_of ~circle_id (locator : locator) policy delivery_key =
 
 let state_descriptor
     ~circle_id
-    ~canonical_path
+    ~asset_path
     ~path_key
     ~state_ref
     descriptor_opt =
   `Assoc [
     "circle_id", `String circle_id;
     "state_ref", `String state_ref;
-    "canonical_path", `String canonical_path;
+    "asset_path", `String asset_path;
     "path_key", `String path_key;
     "materialized", `Bool (Option.is_some descriptor_opt);
     "descriptor", descriptor_json descriptor_opt;
@@ -611,7 +611,7 @@ let outbox_status_of_state
 let private_state
     ~circle_id
     ~state_ref
-    ~canonical_path
+    ~asset_path
     ~path_key
     ~ciphertext_b64
     ~(meta : Octra_core.Circles.asset_meta)
@@ -624,7 +624,7 @@ let private_state
   `Assoc [
     "circle_id", `String circle_id;
     "state_ref", `String state_ref;
-    "canonical_path", `String canonical_path;
+    "asset_path", `String asset_path;
     "path_key", `String path_key;
     "ciphertext_b64", `String ciphertext_b64;
     "content_type", `String meta.content_type;
@@ -669,7 +669,7 @@ let asset_effective_key_id policy (meta : Octra_core.Circles.asset_meta) =
   | None, None -> None
 
 let asset_state_descriptor_path_key (meta : Octra_core.Circles.asset_meta) =
-  match Octra_core.Circles.state_ref_of_canonical_path meta.canonical_path with
+  match Octra_core.Circles.state_ref_of_asset_path meta.asset_path with
   | Some _ -> Some meta.path_key
   | None -> None
 
@@ -678,7 +678,7 @@ let asset_meta_sensitive_fields meta =
     "slot_ref", opt_string meta.Octra_core.Circles.slot_ref;
     "state_ref",
     begin
-      match Octra_core.Circles.state_ref_of_canonical_path meta.canonical_path with
+      match Octra_core.Circles.state_ref_of_asset_path meta.asset_path with
       | Some state_ref -> `String state_ref
       | None -> `Null
     end;
@@ -691,7 +691,7 @@ let asset_meta_sensitive_fields meta =
 
 let asset_plaintext
     ~circle_id
-    ~canonical_path
+    ~asset_path
     ~path_key
     ~browser_mode
     ~resource_mode
@@ -699,7 +699,7 @@ let asset_plaintext
     ~body_b64 =
   `Assoc [
     "circle_id", `String circle_id;
-    "canonical_path", `String canonical_path;
+    "asset_path", `String asset_path;
     "path_key", `String path_key;
     "content_type", `String meta.content_type;
     "encoding", `String meta.encoding;
@@ -714,7 +714,7 @@ let asset_plaintext
 let asset_ciphertext
     ~circle_id
     ~ciphertext_b64
-    ~canonical_path
+    ~asset_path
     ~path_key
     ~browser_mode
     ~resource_mode
@@ -731,7 +731,7 @@ let asset_ciphertext
     match meta.metadata_mode with
     | Octra_core.Circles.Metadata_reveal ->
       ([
-         "canonical_path", `String canonical_path;
+         "asset_path", `String asset_path;
          "path_key", `String path_key;
          "blob_hash", `String meta.blob_hash;
          "resource_key", `String meta.resource_key;

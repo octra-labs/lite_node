@@ -45,6 +45,8 @@ val snapshot :
   activate_epoch:int64 ->
   entry list ->
   (snapshot, string) result
+val leader_hash : seed:string -> epoch_id:int64 -> round:int -> Z.t
+
 val leader :
   snapshot ->
   seed:string ->

@@ -13,6 +13,8 @@ import sys
 import uuid
 from urllib.parse import urlsplit
 from test_rule_start import release_inputs
+from archive_pin.check import inventory as store_files, roster, stores
+from snapshot_observer import observer_env, ports
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "controls" / "lib"))
 from validator_common import FORBIDDEN_KEYS, JOIN_EPOCH
@@ -67,7 +69,7 @@ def check_direct(root, node, store, network, host):
         "STEALTH_MIN_OU", "STEALTH_FEE_JITTER_MIN", "STEALTH_FEE_JITTER_MAX", "STEALTH_MAX_PER_EPOCH",
         "STEALTH_MAX_DEFER", "STEALTH_INLINE_VERIFY", "FHE_MAX_PER_EPOCH", "MULTI_EXEC_MAX_CALLS",
         "FEE_RECIPIENT", "PREVERIFY_RECEIPT_ACTIVATION_EPOCH", "PROPOSAL_PROTOCOL_ACTIVATION_EPOCH",
-        "PVAC_MIGRATION_ROOT")
+        "PVAC_MIGRATION_ROOT", "VALIDATOR_FUTURE_ACTIVATION_EPOCH")
     settings = ["OCTRA_" + name for name in local_inputs]
     settings.extend(sorted(key for key in FORBIDDEN_KEYS if key.startswith("OCTRA_SKIP_")))
     settings.extend("OCTRA_" + name + "_FUTURE" for name in ("SKIP", "REPLAY", "CHAOS", "P2P_UPGRADE", "P2P_ROLLBACK"))
@@ -87,10 +89,31 @@ def check_direct(root, node, store, network, host):
         for raw in (value, ""):
             refused({key: raw}, prefix + "mainnet rejects " + key + '"')
     refused({**profiles, "OCTRA_CHAIN_ID": "octra-devnet-9871-cluster", "OCTRA_GRPC_ENABLE": "invalid"},
-        "event = config status = rejected reason = OCTRA_GRPC_ENABLE is invalid")
+        "event = rule_plan status = rejected reason = opening release network differs")
 
-def check(root, start, node, store, worker, prepare, child_program, package, seal):
+def check_grpc(root, node, package, archive):
+    work = root / "archive"
+    work.mkdir()
+    stores(archive, work)
+    data = work / "opening-start-first"
+    plan = json.loads(package.read_bytes())
+    roster(plan, work / "old", data)
+    assert json.loads((data / "HEAD.json").read_bytes())["epoch_id"] == json.loads(plan["head"])["epoch_id"] + 1
+    before = store_files(data)
+    values = {"OCTRA_CHAIN_ID": plan["chain"], "OCTRA_GRPC_ENABLE": "invalid",
+        "OCTRA_CONSENSUS_CONFIG_HASH": plan["config"], "OCTRA_VALIDATORS": json.loads((work / "voters").read_bytes())["entries"]}
+    run = subprocess.run([node, "--observer"], cwd = work, env = observer_env(data, values, *ports()),
+        stdin = subprocess.DEVNULL, capture_output = True, text = True, timeout = 30)
+    output = run.stdout + run.stderr
+    assert run.returncode == 1 and "event = config status = rejected reason = OCTRA_GRPC_ENABLE is invalid" in output, output
+    assert "event = storage_ready" not in output and "event = pvac_worker" not in output, output
+    after = store_files(data)
+    assert after == before, sorted(str(path) for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+
+def check(root, start, node, store, worker, prepare, child_program, package, seal, archive):
     has_plan, pinned = release_inputs(package, seal)
+    assert has_plan and pinned
+    check_grpc(root, node, package, archive)
     release = root / "release"
     bins = release / "bin"
     bins.mkdir(parents = True)
@@ -116,13 +139,17 @@ def check(root, start, node, store, worker, prepare, child_program, package, sea
     write_env(network, net)
     write_env(host, local)
     files = {"node_sha256": node, "worker_sha256": worker, "store_sha256": store}
+    installed = {"node_sha256": bins / "octra_node.exe", "worker_sha256": bins / "octra_pvac_worker.exe",
+        "store_sha256": bins / "check_store.exe"}
     hashes = {"network_sha256": digest(network)}
     for key, path in files.items():
-        shutil.copy(path, bins / path.name)
+        shutil.copy(path, installed[key])
         hashes[key] = digest(path)
     put(pins, json.dumps(hashes))
     serve = "OCTRA_STATE_SYNC_ENABLE"
-    env = {"PATH": os.defpath, "OCTRA_FEE_RECIPIENT": "not from host", "OCTRA_CHAIN_ID": "other", serve: "1"}
+    program_keys = "OCTRA_PROGRAM_RELEASE_KEYS"
+    env = {"PATH": os.defpath, "OCTRA_FEE_RECIPIENT": "not from host", "OCTRA_CHAIN_ID": "other",
+        program_keys: "not from host", serve: "1"}
     cmd = ["sh", str(start)]
     def run(flags, code, reason, directory = release):
         got = subprocess.run([*cmd, *flags, directory], cwd = root, env = env,
@@ -137,7 +164,7 @@ def check(root, start, node, store, worker, prepare, child_program, package, sea
     in_build = root / "_build" / "release"
     in_build.mkdir(parents = True, mode = 0o700)
     run(["--check"], 78, "release must not run from a build tree", in_build)
-    check_direct(root, bins / node.name, bins / store.name, net, local)
+    check_direct(root, installed["node_sha256"], installed["store_sha256"], net, local)
     boot_reason = "mainnet requires a committed HEAD" if has_plan else "mainnet rule plan missing"
     run(["--check"], 2, boot_reason)
     denied = run([], 2, boot_reason)
@@ -157,8 +184,17 @@ def check(root, start, node, store, worker, prepare, child_program, package, sea
     assert inventory() == before, "missing peers changed the copy"
     write_env(network, net)
     put(pins, json.dumps(hashes))
+    for value in ("", "release=+kg0FH9uaQw2k+/2EzYEZAPNiuKhTzGzxAc1hWkjlWU="):
+        write_env(host, {**local, program_keys: value})
+        run(["--check"], 78, "unsupported env key")
+        write_env(host, local)
+        write_env(network, {**net, program_keys: value})
+        put(pins, json.dumps({**hashes, "network_sha256": digest(network)}))
+        run(["--check"], 78, "unsupported env key")
+        write_env(network, net)
+        put(pins, json.dumps(hashes))
     for key in ("OCTRA_EMISSION_ACTIVATION_EPOCH", "OCTRA_EMISSION_GUARD", "OCTRA_EMISSION_PROFILE",
-        "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH"):
+        "OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH", "OCTRA_SKIP_INDEX_MATCH"):
         write_env(host, {**local, key: "1"})
         run([], 78, "unsupported env key")
         write_env(host, local)
@@ -197,7 +233,7 @@ def check(root, start, node, store, worker, prepare, child_program, package, sea
         run([], 78, "program hash differs: " + key)
     put(pins, json.dumps(hashes)[:-1] + ', "node_sha256": "' + hashes["node_sha256"] + '"}')
     run([], 78, "duplicate release field")
-    checker = bins / store.name
+    checker = installed["store_sha256"]
     checker.unlink()
     shutil.copy(child_program, checker)
     put(pins, json.dumps({**hashes, "store_sha256": digest(checker)}))
@@ -207,7 +243,7 @@ def check(root, start, node, store, worker, prepare, child_program, package, sea
     assert inventory() == before, "node plan refusal changed the copy"
     checker.unlink()
     shutil.copy(store, checker)
-    program = bins / node.name
+    program = installed["node_sha256"]
     program.unlink()
     shutil.copy(child_program, program)
     put(pins, json.dumps({**hashes, "node_sha256": digest(program)}))
@@ -220,8 +256,15 @@ def check(root, start, node, store, worker, prepare, child_program, package, sea
     child = dict(line.split("=", 1) for line in output.splitlines())
     assert "checked " in child and child["checked "] != child["pid "], "preflight did not finish before start"
     assert "OCTRA_FEE_RECIPIENT" not in child and child["OCTRA_CHAIN_ID"] == net["OCTRA_CHAIN_ID"], child
+    assert program_keys not in child, "program release keys inherited from parent"
     assert child["OCTRA_BINARY_HASH"] == digest(program), child
     assert serve not in child, "snapshot serving inherited from parent"
+    publish = "OCTRA_STATE_SYNC_FORCE_PUBLISH"
+    write_env(host, {**local, publish: "0"})
+    stopped = run([], 0, publish + "=0").stdout.splitlines()
+    assert stopped.count(publish + "=0") == 1
+    write_env(host, {**local, publish: "2"})
+    run([], 78, "snapshot publishing requires serving")
     write_env(host, {**local, serve: "1"})
     served = run([], 0, serve + "=1").stdout.splitlines()
     assert served.count(serve + "=1") == 1 and not any(row.startswith("OCTRA_STATE_SYNC_EXPORTERS=") for row in served)
@@ -247,36 +290,37 @@ def check(root, start, node, store, worker, prepare, child_program, package, sea
                 process.kill()
     assert inventory() == before, "launcher changed store or wallet"
     put(release / "wait.check", "")
-    with subprocess.Popen([*cmd, release], cwd = root, env = env,
-        stdin = subprocess.DEVNULL, stdout = subprocess.PIPE) as process:
-        try:
-            with selectors.DefaultSelector() as poll:
-                poll.register(process.stdout, selectors.EVENT_READ)
-                assert poll.select(15), "preflight start timed out"
-            name, pid = process.stdout.readline().decode().split(" = ")
-            assert name == "checking", "expected running preflight"
-            process.terminate()
-            assert process.wait(timeout = 4) == 128 + signal.SIGTERM, "preflight cancellation failed"
-            assert process.stdout.read() == b"", "cancelled preflight started node"
+    for requested, expected in [(True, 0), (False, 128 + signal.SIGTERM)]:
+        with subprocess.Popen([*cmd, release], cwd = root, env = env,
+            stdin = subprocess.DEVNULL, stdout = subprocess.PIPE) as process:
             try:
-                os.kill(int(pid), 0)
-            except ProcessLookupError:
-                pass
-            else:
-                raise AssertionError("cancelled preflight retained child")
-        finally:
-            if process.poll() is None:
-                process.kill()
+                with selectors.DefaultSelector() as poll:
+                    poll.register(process.stdout, selectors.EVENT_READ)
+                    assert poll.select(15), "preflight start timed out"
+                name, pid = process.stdout.readline().decode().split(" = ")
+                assert name == "checking", "expected running preflight"
+                os.kill(process.pid if requested else int(pid), signal.SIGTERM)
+                assert process.wait(timeout = 4) == expected, "preflight exit status differs"
+                assert process.stdout.read() == b"", "cancelled preflight started node"
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    raise AssertionError("cancelled preflight retained child")
+            finally:
+                if process.poll() is None:
+                    process.kill()
 
 if __name__ == "__main__":
-    start, node, store, worker, prepare, child_program, package, seal = [Path(v).resolve() for v in sys.argv[1:]]
+    start, node, store, worker, prepare, child_program, package, seal, archive = [Path(v).resolve() for v in sys.argv[1:]]
     source = Path(os.environ.get("DUNE_SOURCEROOT", os.getcwd())).resolve(strict = True)
     if "_build" in source.parts or ("DUNE_SOURCEROOT" in os.environ and not (source / "dune-project").is_file()):
         raise ValueError("expected installation outside the build tree")
     root = source / "runtime_data" / "tests" / ("operator-" + uuid.uuid4().hex)
     root.mkdir(parents = True, mode = 0o700)
     try:
-        check(root, start, node, store, worker, prepare, child_program, package, seal)
+        check(root, start, node, store, worker, prepare, child_program, package, seal, archive)
     finally:
         shutil.rmtree(root)
     print("status = pass test = mainnet_start")

@@ -53,10 +53,10 @@ let view ?bft_rules ?(epoch = 20) ?(cipher = cipher) ?(mode = Octra_core.Rule_gr
     ~math ~owner_migration_mode:mode ~cipher_mode ~proof_mode status checks
 
 let check_missing name reason response =
-  let replay = field "legacy_public_replay" response in
+  let replay = field "history_replay" response in
   check "missing history is not poisoned"
     (field "audit_class" replay = `String "unavailable");
-  check "missing admission status" (field "admission_status" replay = `String name);
+  check "missing record status" (field "record_status" replay = `String name);
   check "missing reason" (field "reason" replay = `String reason);
   check "incomplete history" (field "complete" replay = `Bool false);
   check "no public migration" (field "can_public_migrate" replay = `Bool false);
@@ -70,13 +70,13 @@ let check_errors () =
   check "prior arithmetic visible" (field "proof_math" (view ~math:false enabled) = `String "prior");
   let cases = [
     "unavailable", "migration records unavailable", A.disabled ~chain_id, 20, cipher,
-      "migration entitlement artifact unavailable";
+      "migration record artifact unavailable";
     "not_active", "migration records not active", enabled, 19, cipher,
-      "migration entitlement is not active";
+      "migration record is not active";
     "not_found", "migration record not found", records [], 20, cipher,
-      "migration entitlement not found";
+      "migration record not found";
     "cipher_mismatch", "migration record ciphertext mismatch", enabled, 20, cipher ^ "changed",
-      "migration entitlement source ciphertext mismatch";
+      "migration record source ciphertext mismatch";
   ] in
   List.iter (fun (name, note, checks, epoch, cipher, reason) ->
     let response = view ~epoch ~cipher checks in
@@ -84,7 +84,7 @@ let check_errors () =
     let record = field "migration_record" response in
     check "record status" (field "status" record = `String name);
     check "record count" (field "count" record = `Int (A.entry_count checks));
-    check "record root compatibility" (field "root" record = field "entitlement_root" response);
+    check "record root compatibility" (field "root" record = Option.fold ~none:`Null ~some:(fun v -> `String v) (A.root checks));
     check "find compatibility"
       (A.find checks ~epoch ~address ~cipher = Error reason);
     let denied = A.decision checks ~epoch ~address ~cipher in
@@ -103,8 +103,8 @@ let check_entries () =
   } in
   List.iter (fun decision ->
     let response = view (records [entry decision]) in
-    let replay = field "legacy_public_replay" response in
-    check "admission found" (field "admission_status" replay = `String "ready");
+    let replay = field "history_replay" response in
+    check "record found" (field "record_status" replay = `String "ready");
     check "complete decision" (field "complete" replay = `Bool true);
     check "recorded class preserved"
       (field "audit_class" replay = `String (R.string_of_audit_class decision.audit_class));
@@ -115,12 +115,12 @@ let check_entries () =
   ) [clean; poisoned];
   let graph = Octra_core.Rule_graph.create ~chain_id ~root_at:(fun _ -> Missing) in
   let answer = view ~bft_rules:graph (records [entry clean]) in
-  let replay = field "legacy_public_replay" answer in
+  let replay = field "history_replay" answer in
   check "BFT permission differs from public history action"
     (field "can_public_migrate" replay = field "key_switch_admitted" answer);
   let status = M.status_of_classes M.Empty M.Current in
   check "empty balance needs no history"
-    (view ~status (A.disabled ~chain_id) |> field "legacy_public_replay" = `Null)
+    (view ~status (A.disabled ~chain_id) |> field "history_replay" = `Null)
 
 let check_owner () =
   let commitment = Pvac_ffi.pedersen_identity () |> Bytes.to_string |> Base64.encode_exn in
@@ -136,9 +136,9 @@ let check_owner () =
       let response = view ~mode (records [entry verdict]) in
       let expected = mode = Octra_core.Rule_graph.Active
         && verdict.R.audit_class <> R.Poisoned in
-      check "owner admission rule preserved"
+      check "owner record rule preserved"
         (field "can_owner_proof_migrate" response = `Bool expected);
-      let replay = field "legacy_public_replay" response in
+      let replay = field "history_replay" response in
       check "public migration remains forbidden"
         (field "can_public_migrate" replay = `Bool false);
       check "recorded commitment preserved"
@@ -176,7 +176,7 @@ let check_cipher () =
        M.Legacy_hfhe, M.Historical; M.Empty, M.Historical]
   ) [Prior, Prior; Prior, Active; Active, Prior; Active, Active]
 
-external archived_key : Pvac_ffi.pubkey -> bytes = "caml_pvac_serialize_pubkey_legacy_v2"
+external archived_key : Pvac_ffi.pubkey -> bytes = "caml_pvac_serialize_pubkey_historical"
 
 let check_stored_keys files =
   let module P = Pvac_ffi in
@@ -192,7 +192,7 @@ let check_stored_keys files =
     check "source layer count differs" (P.cipher_base_layers ct = layers);
     check "source amount changed" (P.dec_value key owner ct = 17L)) [eight, 8; ten, 10];
   check "native prover accepted the long source"
-    (match P.make_zero_proof_bound_historical_migration ~keyed:false ~math:true key owner ten 17L (Bytes.make 32 'h') with
+    (match P.make_zero_proof_amount_historical_migration ~keyed:false ~math:true key owner ten 17L (Bytes.make 32 'h') with
     | _ -> false
     | exception Failure reason -> reason = "pvac: key-bound proof shape rejected");
   let examine blob expected =
@@ -240,7 +240,7 @@ let check_recovery () =
     check "missing key history gate" (field "history_recovery" result = `Bool (mode = Active));
     check "missing key record gate" (if mode = Active then
         field "status" (field "migration_record" result) = `String "ready"
-      else field "legacy_public_replay" result = `Null);
+      else field "history_replay" result = `Null);
     check "missing key cannot use cipher proof"
       (field "can_cipher_proof_migrate" result = `Bool false)
   ) [Prior; Active];
@@ -318,7 +318,7 @@ let check_opening path sha256 =
     let result = V.pvac_migration_status ~bft_rules:(Some rules) ~keyed:(key = G.Active) ~addr ~cipher ~epoch
       ~math:(math = G.Active) ~owner_migration_mode ~cipher_mode ~proof_mode
       (M.status_of_classes M.Legacy_hfhe M.Missing) history in
-    let record = field "migration_record" result and replay = field "legacy_public_replay" result in
+    let record = field "migration_record" result and replay = field "history_replay" result in
     check "public history evidence was lost" (field "status" record = `String "ready"
       && field "audit_class" replay = `String "public_clean" && field "complete" replay = `Bool true
       && field "public_net" replay = `String (string_of_int amount));

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2023-2026 Octra Labs <dev@octra.org>
 
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -16,7 +17,7 @@ from check import applied, ensure_wallet, inventory, observed, read_head, refuse
 from member import binding, daemon, saved_choice
 from quorum import advance, joined
 from roster_start import records, wallet
-from snapshot_observer import node_process
+from snapshot_observer import node_process, observer_env, reserve_ports
 
 def install_area():
     root = Path(os.environ.get("DUNE_SOURCEROOT", os.getcwd())).resolve(strict = True)
@@ -66,17 +67,37 @@ def release_check(start, root, node, worker, store, data, env, *, endpoints = No
     put("pins.json", json.dumps(hashes))
     return ["sh", str(start), str(root)], int(values["OCTRA_API_PORT"])
 
-def pending_restart(binary, plain, worker, inspector, start, package, set_hash, old, env, expected, work):
+def restart_release(start, root, node, worker, store, data, env, peer):
+    def endpoints(held):
+        ports = [sock.getsockname()[1] for sock in reserve_ports(held, 3)]
+        return observer_env(data, env, *ports, peer)
+    with ExitStack() as held:
+        command, _ = release_check(start, root, node, worker, store, data, env, endpoints = endpoints(held))
+    def next_api():
+        with ExitStack() as held:
+            fresh = endpoints(held)
+            host = root / "host.env"
+            lines = host.read_bytes().splitlines(keepends = True)
+            for key in ("OCTRA_API_PORT", "OCTRA_P2P_PORT", "OCTRA_CONSENSUS_PORT", "OCTRA_ADVERTISE_ENDPOINT"):
+                matches = [i for i, line in enumerate(lines) if line.startswith((key + "=").encode())]
+                if len(matches) != 1:
+                    raise ValueError(("expected one host port setting", key, len(matches)))
+                lines[matches[0]] = f"{key}='{fresh[key]}'\n".encode()
+            host.write_bytes(b"".join(lines))
+            return int(fresh["OCTRA_API_PORT"])
+    return command, next_api
+
+def pending_restart(binary, plain, worker, inspector, start, package, set_hash, old, env, expected, work, peer):
     data = work / "pending-restart" / "data"
     shutil.copytree(old, data)
     signer = wallet(data, 0)
-    command, api_port = release_check(start, work / "release", binary, worker, inspector, data, env)
+    command, next_api = restart_release(start, work / "release", binary, worker, inspector, data, env, peer)
     initial = inventory(data)
     binding(start, Path(command[-1]), data, work, hashlib.sha256(package.read_bytes()).hexdigest())
     if inventory(data) != initial:
         raise ValueError("signer binding changed the ledger")
-    daemon(start, Path(command[-1]), data, work, hashlib.sha256(package.read_bytes()).hexdigest(), api_port)
-    saved_choice(start, Path(command[-1]), data, work, hashlib.sha256(package.read_bytes()).hexdigest(), api_port)
+    daemon(start, Path(command[-1]), data, work, hashlib.sha256(package.read_bytes()).hexdigest(), next_api)
+    saved_choice(start, Path(command[-1]), data, work, hashlib.sha256(package.read_bytes()).hexdigest(), next_api)
     def inspect(code, expected, case = "inspection"):
         before = inventory(data)
         result = subprocess.run([*command[:-1], "--check", command[-1]], env = {"PATH": os.defpath}, cwd = data.parent,
@@ -107,7 +128,7 @@ def pending_restart(binary, plain, worker, inspector, start, package, set_hash, 
     wallet(data, 1)
     denial("opening pending signer differs")
     previous.replace(local)
-    with node_process(command, {"PATH": os.defpath}, data, api_port, "prevote-only") as (_, proc, log):
+    with node_process(command, {"PATH": os.defpath}, data, next_api(), "prevote-only") as (_, proc, log):
         end = time.monotonic() + 30
         while proc.poll() is None and time.monotonic() < end:
             if "vote log bootstrap required" in log.read_text():
@@ -170,7 +191,7 @@ def pending_restart(binary, plain, worker, inspector, start, package, set_hash, 
         or (inventory(data), behind.read_bytes()) != unchanged):
         raise ValueError("signer behind pending precommit did not refuse before startup")
     for attempt in range(2):
-        with node_process(command if attempt else attached, {"PATH": os.defpath}, data, api_port, f"pending-{attempt}") as (api, proc, log):
+        with node_process(command if attempt else attached, {"PATH": os.defpath}, data, next_api(), f"pending-{attempt}") as (api, proc, log):
             end = time.monotonic() + 30
             height = expected[0]
             round_id = json.loads(saved[record])["round"]
@@ -241,7 +262,10 @@ def check(binary, plain, worker, package, pins, source, writer, reader, inspecto
         names.append(wallet(path, i))
     peer, name = paths[0], names[0]
     member = {**env, "OCTRA_CONSENSUS_MODE": "bft"}
-    pending_restart(binary, plain, worker, inspector, start, package, voters["digest"], data, member, expected, work)
+    with ExitStack() as held:
+        dummy, = reserve_ports(held, 1)
+        pending_restart(binary, plain, worker, inspector, start, package, voters["digest"], data, member, expected, work,
+            dummy.getsockname()[1])
     with running(binary, peer, member, "held-first", observer = False, archive = True) as (api, proc, log):
         end = time.monotonic() + 30
         while proc.poll() is None and time.monotonic() < end:

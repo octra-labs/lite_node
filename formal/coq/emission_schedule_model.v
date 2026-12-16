@@ -76,7 +76,7 @@ Theorem curve_weight_strictly_increases :
     curve_weight duration elapsed
     < curve_weight duration (elapsed + 1).
 Proof.
-  intros duration elapsed duration_positive elapsed_nonnegative elapsed_bound.
+  intros duration elapsed duration_positive elapsed_nonnegative elapsed_below.
   pose proof (curve_weight_increment duration elapsed).
   lia.
 Qed.
@@ -132,13 +132,13 @@ Proof.
   lia.
 Qed.
 
-Theorem curve_reward_bounded :
+Theorem curve_reward_capped :
   forall initial issued elapsed,
     issued elapsed <= issued (elapsed + 1) ->
     issued (elapsed + 1) <= initial ->
     curve_reward issued elapsed <= initial - issued elapsed.
 Proof.
-  intros initial issued elapsed monotone bounded.
+  intros initial issued elapsed monotone capped.
   unfold curve_reward.
   lia.
 Qed.
@@ -150,7 +150,7 @@ Theorem reserve_conserved :
     next_supply supply reward + next_remaining remaining reward
     = supply + remaining.
 Proof.
-  intros supply remaining reward reward_nonnegative reward_bounded.
+  intros supply remaining reward reward_nonnegative reward_capped.
   unfold next_supply, next_remaining.
   lia.
 Qed.
@@ -162,7 +162,7 @@ Theorem hard_cap_preserved :
     reward <= remaining ->
     next_supply supply reward <= cap.
 Proof.
-  intros supply remaining reward cap bounded reward_nonnegative reward_bounded.
+  intros supply remaining reward cap capped reward_nonnegative reward_capped.
   unfold next_supply.
   lia.
 Qed.
@@ -234,7 +234,7 @@ Lemma residual_range pool den weights :
         (if Nat.eqb (length weights) 0 then 1 else 0).
 Proof.
   intros positive. induction weights as [|weight more ih]; simpl; [lia|].
-  pose proof (Z.mod_pos_bound (pool * weight) den positive).
+  pose proof (Z_mod_lt (pool * weight) den (Z.lt_gt _ _ positive)).
   destruct more; simpl in *; nia.
 Qed.
 

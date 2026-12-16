@@ -847,7 +847,7 @@ let state_descriptor ?snapshot store ~circle_id ~(locator : Circle_view.locator)
   ok
     (Circle_view.state_descriptor
        ~circle_id
-       ~canonical_path:locator.canonical_path
+       ~asset_path:locator.asset_path
        ~path_key:locator.path_key
        ~state_ref:locator.value
        descriptor_opt)
@@ -898,7 +898,7 @@ let asset_state_descriptor_fields ?snapshot store ~circle_id meta =
   | None ->
     Lwt.return (Circle_view.asset_descriptor_fields None)
 
-let asset_plaintext ?snapshot store ~circle_id ~path_key ~canonical_path =
+let asset_plaintext ?snapshot store ~circle_id ~path_key ~asset_path =
   let open Lwt.Syntax in
   let* info_opt = Octra_core.Store_irmin.get_circle_info ?snapshot store circle_id in
   match info_opt with
@@ -926,7 +926,7 @@ let asset_plaintext ?snapshot store ~circle_id ~path_key ~canonical_path =
           ok
             (Circle_view.asset_plaintext
                ~circle_id
-               ~canonical_path
+               ~asset_path
                ~path_key
                ~browser_mode:info.browser_mode
                ~resource_mode:info.resource_mode
@@ -948,14 +948,14 @@ let asset_plaintext_params store params =
         store
         ~circle_id:path.Circle_view.circle_id
         ~path_key:path.path_key
-        ~canonical_path:path.canonical_path)
+        ~asset_path:path.asset_path)
 
 let asset_ciphertext
     ?snapshot
     store
     ~circle_id
     ~path_key
-    ~canonical_path
+    ~asset_path
     ~current_epoch
     ~reveal_sensitive_fields =
   let open Lwt.Syntax in
@@ -998,7 +998,7 @@ let asset_ciphertext
           (Circle_view.asset_ciphertext
              ~circle_id
              ~ciphertext_b64
-             ~canonical_path
+             ~asset_path
              ~path_key
              ~browser_mode:info.browser_mode
              ~resource_mode:info.resource_mode
@@ -1019,7 +1019,7 @@ let asset_ciphertext_params store params ~current_epoch:_ ~reveal_sensitive_fiel
         store
         ~circle_id:path.Circle_view.circle_id
         ~path_key:path.path_key
-        ~canonical_path:path.canonical_path
+        ~asset_path:path.asset_path
         ~current_epoch
         ~reveal_sensitive_fields)
 
@@ -1052,7 +1052,7 @@ let asset_ciphertext_by_resource_key
         store
         ~circle_id
         ~path_key
-        ~canonical_path:meta.canonical_path
+        ~asset_path:meta.asset_path
         ~current_epoch
         ~reveal_sensitive_fields
 
@@ -1089,7 +1089,7 @@ let asset_ciphertext_by_locator_params
         store
         ~circle_id:parsed.Circle_view.circle_id
         ~path_key:parsed.locator.Circle_view.path_key
-        ~canonical_path:parsed.locator.Circle_view.canonical_path
+        ~asset_path:parsed.locator.Circle_view.asset_path
         ~current_epoch
         ~reveal_sensitive_fields)
 
@@ -1130,14 +1130,14 @@ let asset_ciphertext_auth_params store params ~current_epoch:_ =
         params
         ~circle_id:path.Circle_view.circle_id
         ~op:"octra_circle_asset_ciphertext"
-        ~subject:(Circle_view.asset_subject ~kind:"path" ~subject:path.canonical_path)
+        ~subject:(Circle_view.asset_subject ~kind:"path" ~subject:path.asset_path)
         (fun () ->
           asset_ciphertext
             ~snapshot
             store
             ~circle_id:path.Circle_view.circle_id
             ~path_key:path.path_key
-            ~canonical_path:path.canonical_path
+            ~asset_path:path.asset_path
             ~current_epoch
             ~reveal_sensitive_fields:true))
 
@@ -1186,7 +1186,7 @@ let asset_ciphertext_by_locator_auth_params
             store
             ~circle_id:parsed.Circle_view.circle_id
             ~path_key:parsed.locator.Circle_view.path_key
-            ~canonical_path:parsed.locator.Circle_view.canonical_path
+            ~asset_path:parsed.locator.Circle_view.asset_path
             ~current_epoch
             ~reveal_sensitive_fields:true))
 
@@ -1266,7 +1266,7 @@ let private_state_cell
         (Circle_view.private_state
            ~circle_id
            ~state_ref:locator.value
-           ~canonical_path:locator.canonical_path
+           ~asset_path:locator.asset_path
            ~path_key:locator.path_key
            ~ciphertext_b64
            ~meta

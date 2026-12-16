@@ -24,6 +24,7 @@ type deps = {
 
 val run :
   ?duty_head:(unit -> (int64 * Octra_core.Rule_graph.mode) option) ->
+  ?relay:((voter:bool -> P2p_tx_handler.reply) * P2p_tx_handler.orders option) ->
   ?orders:P2p_tx_handler.orders ->
   ?ingress:Octra_core.Tx_envelope.ingress ->
   ?bft_mode:bool ->

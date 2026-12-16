@@ -2,7 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 type action =
-  | Request of string list
+  | Request of { missing : string list; held : string list }
   | Serve of string list
   | Receive of {
       hash : string;
@@ -22,12 +22,6 @@ type tx_check =
       advertised : string;
       actual : string;
     }
-
-val plan_inv :
-  ?cfg:Octra_net.P2p_tx_gossip_guard.cfg ->
-  has:(string -> bool) ->
-  string list ->
-  string list
 
 val plan_get :
   ?cfg:Octra_net.P2p_tx_gossip_guard.cfg ->

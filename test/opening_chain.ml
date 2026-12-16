@@ -204,7 +204,15 @@ let check_copy tool dir chain profile record expected unopened ~head ~funded ~ac
     no_cipher db; extra 600000 db) (Ok ());
   invalid "no-ciphers" no_cipher "opening encrypted amount has no account";
   invalid "zero-field" (fun db -> run (S.set_encrypted_balance db right "0")) "opening encrypted amount has no account";
-  invalid "unread-cipher" (fun db -> run (S.set_encrypted_balance db right "hfhe_v1|?")) "opening account cipher unreadable";
+  let field = Octra_core.Crypto.FheBalance.prefix ^ Base64.encode_exn (History_images.field_alias ()) in
+  let module M = Octra_core.Pvac_migration in
+  let status = M.status_of_state ~cap:true ~cipher:field ~pubkey:None in
+  require "field alias route differs" (status.route = M.Blocked &&
+    match status.cipher_class with M.Malformed _ -> true | _ -> false);
+  populated "field-alias" (fun db ->
+    run (S.set_encrypted_balance db right field);
+    require "opening changed account cipher" (run (S.get_encrypted_balance db right) = field)) (Ok ());
+  invalid "foreign-cipher" (fun db -> run (S.set_encrypted_balance db right "hfhe_v1/other")) "opening account cipher unreadable";
   invalid "above-supply" (extra 600001) "reward origin public exceeds total";
   let module Notes = Octra_core.Crypto.StealthAddress in
   let secret, ephemeral = Notes.generate_ephemeral () in

@@ -1,6 +1,8 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
+type reply = peer:string -> now:float -> hash:string -> bytes:int -> bool
+
 type orders = {
   find : string -> Octra_core.Transaction.fee_order option;
   stage : Submit_rpc.program;
@@ -18,7 +20,7 @@ type io = {
   find_account : string -> Octra_core.Ledger.account option;
   add_tx : Octra_core.Transaction.t -> (string, string) result Lwt.t;
   send_payload : string -> unit;
-  send_batch : (unit -> string option) list -> unit;
+  send_batch : (unit -> (string * string) option) list -> unit;
   broadcast_payload : string -> unit;
   report_bad_peer : string -> unit;
   close_peer : unit -> unit;
@@ -134,11 +136,12 @@ let handle_legacy ?duty ?ingress ?bft_mode io =
 
 let refused_key io hash = "refused:" ^ io.peer_id ^ ":" ^ hash
 
-let handle_plan ?orders ?duty ?ingress ?bft_mode io =
+let handle_plan ?reply ?known ?orders ?duty ?ingress ?bft_mode io =
   let order hash = Option.bind orders (fun source -> source.find hash) in
   let has hash = io.has_tx hash || Option.is_some (order hash) in
   match P2p_tx_plan.plan ~has io.payload with
-  | P2p_tx_plan.Request missing ->
+  | P2p_tx_plan.Request { missing; held } ->
+    Option.iter (fun stop -> List.iter stop held) known;
     let now = io.now () in
     let missing = List.filter (fun hash ->
       not (Octra_net.P2p_tx_gossip_guard.recent io.guard ~now hash)
@@ -159,8 +162,10 @@ let handle_plan ?orders ?duty ?ingress ?bft_mode io =
             Log.warn "p2p" "event = tx_reply_refused hash = %s reason = json_size bytes = %d"
               (Text.hash_short hash) (String.length tx_json);
             None
-          end else
-            Some (Octra_net.P2p_tx_gossip.encode (Octra_net.P2p_tx_gossip.Tx {hash; tx_json})))
+          end else if not (Option.fold ~none:true ~some:(fun allow ->
+            allow ~peer:io.peer_id ~now:(io.now ()) ~hash ~bytes:(String.length tx_json + 128)) reply) then None
+          else
+            Some (hash, Octra_net.P2p_tx_gossip.encode (Octra_net.P2p_tx_gossip.Tx {hash; tx_json})))
       hits);
     Lwt.return_unit
   | P2p_tx_plan.Receive { hash; tx_json } ->
@@ -197,7 +202,7 @@ let handle_plan ?orders ?duty ?ingress ?bft_mode io =
     Lwt.return_unit
   | P2p_tx_plan.Legacy -> handle_legacy ?duty ?ingress ?bft_mode io
 
-let handle ?orders ?duty ?ingress ?bft_mode io =
+let handle ?reply ?known ?orders ?duty ?ingress ?bft_mode io =
   match Octra_net.P2p_tx_gossip_guard.admit io.guard
     ~now:(io.now ())
     ~peer:io.peer_id
@@ -211,7 +216,7 @@ let handle ?orders ?duty ?ingress ?bft_mode io =
     Lwt.return_unit
   | Octra_net.P2p_tx_gossip_guard.Accept ->
     Lwt.catch
-      (fun () -> handle_plan ?orders ?duty ?ingress ?bft_mode io)
+      (fun () -> handle_plan ?reply ?known ?orders ?duty ?ingress ?bft_mode io)
       (function
         | Lwt.Canceled as error -> Lwt.fail error
         | exn ->

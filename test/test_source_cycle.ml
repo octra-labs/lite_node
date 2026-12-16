@@ -46,7 +46,7 @@ let () =
         ~operation:(if payment then T.Standard else T.ProgramExec)
         ~payload:(member "method" action |> to_string) ~params:(member "params" action) in
       let tx = if payment then {tx with T.amount = Z.one; encrypted_data = None; message = None} else tx in
-      sign ~at key tx) actions in
+      sign key tx) actions in
     List.iter (fun tx ->
       need "signed action bundle refused" (Result.is_ok (bundle ledger env [tx]));
       List.iter (fun changed ->
@@ -62,7 +62,7 @@ let () =
       | first :: _ ->
         let remaining = List.map (fun tx ->
           if C.Tx_staging.find_by_hash (T.hash tx) <> None then tx
-          else sign ~at key {tx with T.timestamp = Float.floor (Unix.gettimeofday ())}) remaining in
+          else sign key {tx with T.timestamp = Float.floor (Unix.gettimeofday ())}) remaining in
         let index = first.T.nonce - first_nonce in
         let action = List.nth actions index in
         let minimum = member "epoch" action |> to_int in
@@ -141,7 +141,7 @@ let () =
       let env = {env with E.epoch_id = at; epoch_ts = env.epoch_ts +. float_of_int (index * 10)} in
       let tx = transaction ~timestamp:(Float.floor (Unix.gettimeofday ())) ~public ~sender:owner ~target:pool ~nonce:(account.nonce + 1)
         ~fee:1_000_000 ~operation:T.ProgramExec ~payload:(member "method" action |> to_string)
-        ~params:(member "params" action) |> sign ~at key in
+        ~params:(member "params" action) |> sign key in
       let reason = match member "name" action |> to_string with
         | "batch_proof" -> "execution reverted [batch proof invalid]"
         | "deposit_replay" | "cancel_replay" -> "execution reverted [deposit already decided]"

@@ -29,7 +29,7 @@ let devnet = "octra-devnet-9871-cluster"
 let forbid _ = failwith "signing is not part of the pinned test"
 
 let member index =
-  T.{address = "v" ^ string_of_int index; pubkey = String.make 32 (Char.chr (index + 1))}
+  T.{address = "val" ^ string_of_int index; pubkey = String.make 32 (Char.chr (index + 1))}
 
 let range first last = List.init (max 0 (last - first + 1)) (fun index -> first + index)
 
@@ -208,12 +208,12 @@ let signers () =
   List.iter (fun rule -> noted ("vote set " ^ rule_name rule)) [P.Capped; P.Stake];
   let vs = List.nth raw_sets 30 in
   expect "unknown signer was counted"
-    (vs.n = 5 && T.signed_weight vs ["v0"; "absent"] = None
+    (vs.n = 5 && T.signed_weight vs ["val0"; "absent"] = None
       && not (T.has_quorum_at ~policy:planned ~chain_id ~epoch_id:9L vs
-        ["v0"; "v1"; "v2"; "v3"; "v4"; "absent"]));
+        ["val0"; "val1"; "val2"; "val3"; "val4"; "absent"]));
   expect "repeated signer was counted twice"
-    (Option.equal Z.equal (T.signed_weight vs ["v0"; "v0"; "v1"]) (Some (Z.of_int 2))
-      && T.unique_signer_count ["v0"; "v0"; "v1"] = 2)
+    (Option.equal Z.equal (T.signed_weight vs ["val0"; "val0"; "val1"]) (Some (Z.of_int 2))
+      && T.unique_signer_count ["val0"; "val0"; "val1"] = 2)
 
 let grid () =
   List.iter (fun (vs : T.validator_set) ->

@@ -36,7 +36,7 @@ let rules ?private_work ?(first = 8L) ?(public = true) ?(entry = false) dir =
   graph, (get (C.Reward_profile.decode ~chain_id:A.chain profile)).context.validators
 
 let row store id = Option.get (run (S.get_stealth_output_by_id store id))
-let signed owner height tx = T.sign_with_privkey {tx with T.timestamp = stamp height; signature = ""} owner.Pay.signing
+let signed owner height tx = C.Tx_signature.sign (Network A.chain) {tx with T.timestamp = stamp height; signature = ""} owner.Pay.signing
 
 let denied graph store height preview tx reason =
   let before = root store and epoch = Int64.of_int height in
@@ -79,7 +79,7 @@ let balances store members height =
 let commit ?worker dir graph store members parent cert tx wire =
   let h = Int64.to_int cert.V.certificate.header.epoch_id in
   let charges txs = require "signed output fees differ" (txs = [tx] && tx.T.ou = Z.of_int 5000); 5000,1000 in
-  get (C.Tx_signature.check Historical tx);
+  get (C.Tx_signature.check (Network A.chain) tx);
   let after, _, _ = Opening_cipher.commit_block ?worker ~charges dir graph store members h parent cert [tx] wire in
   run (S.tag_epoch store h);
   balances store members h;
@@ -117,7 +117,8 @@ let save_work dir graph other members parent (cert : V.parent_commit) txs wire =
     persist_finality_certificate = J.prepare ~rules:graph base ~chain_id:A.chain;
     persist_finality_bundle = J.persist_bundle ~rules:graph base;
     store_proposer = ignore; chaos_after_finality_log = (fun () -> ());
-    cached_bundle_data = node.saved_members; wait_bundle = node.wait_members;
+    cached_bundle_data = node.saved_members; checked_bundle_data = node.checked_members;
+    wait_bundle = node.wait_members;
     header_has_empty_bundle = node.header_has_empty_bundle; store_empty_bundle = node.store_empty_bundle;
     driver = (fun () -> failwith "cached work requested from peers");
     set_proposal = (fun _ _ -> failwith "cached work changed proposal"); store_proposal_bundle = node.restore_members;
@@ -242,12 +243,44 @@ let cold dir =
         saved in
       if height = 14 then begin
         let old = get (T.of_yojson (Yojson.Safe.from_file (path "old-output-claim"))) in
-        get (C.Tx_signature.check Historical old);
+        get (C.Tx_signature.check (Network A.chain) old);
         require "cold replay admitted old claim" (C.Tx_envelope.check_outcome ~rules:graph ~chain_id:A.chain
           ~epoch:14L ~receipts:[] [old] = Error "claim predates wallet opening")
       end;
       ignore (commit dir graph store members parent cert tx wire);
       cert) parent [12; 13; 14; 15]))
+
+let moving_wallet graph store address (first : C.Head_record.t) (next : C.Head_record.t) =
+  let module W = N.Wallet_pool in
+  let check ?(rules = graph) ?(owner = address) target =
+    let attempts = ref 0 and current = ref first in
+    let read expected =
+      incr attempts;
+      let parent = !current in
+      let epoch = Int64.succ (Int64.of_int parent.epoch_id) in
+      let head () = let seen = !current in current := target; Some seen in
+      let rules = if !attempts = 1 then graph else rules in
+      let open Lwt_result.Syntax in
+      let* status = W.pin ?expected store ~head ~rules ~epoch owner in
+      match status with
+      | `Advanced _ as moved -> Lwt.return_ok moved
+      | `Pinned valid -> Lwt.return_ok (`Done (valid (graph, 13L) && not (valid (graph, 12L)))) in
+    let result = run (W.with_retries read) in
+    result, !attempts in
+  require "wallet did not reread the advanced parent" (check next = (Ok true, 2));
+  require "wallet retried same-height replacement"
+    (check {first with generation = first.generation + 1} = (Error W.unavailable, 1));
+  require "wallet retried absent key"
+    (check ~owner:"absent" next = (Error "wallet public key not registered", 1));
+  require "wallet accepted a different table"
+    (check ~rules:(G.create ~chain_id:A.chain ~root_at:(fun _ -> G.Missing)) next = (Error W.unavailable, 2));
+  List.iter (fun parent -> require "wallet accepted a mismatched retry snapshot"
+    (check parent = (Error W.unavailable, 2)))
+    [{next with irmin_commit = first.irmin_commit}; {next with state_root = first.state_root};
+     {next with ledger_state_root = first.ledger_state_root}];
+  let tries = ref 0 in
+  let moving = run (W.with_retries (fun _ -> incr tries; Lwt.return_ok (`Advanced next))) in
+  require "wallet retry count differs" (moving = Error W.unavailable && !tries = 3)
 
 let prepare graph store members parent height tx =
   let ledger = C.Ledger.create store in
@@ -262,10 +295,14 @@ let prepare graph store members parent height tx =
     Opening_ingress.with_head head (fun () ->
       Opening_ingress.relay ~refused:N.Wallet_pool.unavailable moved ledger now tx);
     require "payment from an old parent entered staging" (C.Tx_staging.staging_size () = 0);
-    Opening_ingress.with_head head (fun () -> Opening_ingress.submit runtime ledger now tx);
-    C.Tx_staging.clear ();
+    Opening_ingress.with_head head (fun () -> Opening_ingress.roles runtime ledger tx);
     Opening_ingress.with_head head (fun () -> Opening_ingress.relay runtime ledger now tx);
-    require "signed wallet operation not staged" (C.Tx_staging.find_by_hash (T.hash tx) = Some tx));
+    require "signed wallet operation not staged" (C.Tx_staging.find_by_hash (T.hash tx) = Some tx);
+    let unread = {runtime with reward_state = (fun () -> Ok None)} in
+    Opening_ingress.with_head head (fun () ->
+      require "staged wallet operation reached the wallet pin"
+        (run (N.Node_rest_facade.stage_tx ~relay:false ~bft_mode:true unread ledger tx)
+          = Error "duplicate nonce (fee rate bump < 10%)")));
   let term = N.Set_rule.policy graph height |> get in
   let mode f = f graph ~epoch:height |> Result.map_error G.fault_message |> get in
   let fields = mode C.Private_ledger.fields_at in
@@ -310,7 +347,7 @@ let before_claim dir graph store tx =
   let before = root prior and current = root store in
   require "wrong parent for withdrawal" (A.raw before = cert.certificate.header.proposed_state_root
     && run (S.get_meta prior "last_epoch") = Some "13" && current <> before);
-  get (C.Tx_signature.check Historical tx);
+  get (C.Tx_signature.check (Network A.chain) tx);
   let fields = C.Private_ledger.fields_at graph ~epoch:15 |> Result.map_error G.fault_message |> get in
   let result = run (C.Preverify_worker.run ~registered:true ~keyed:true ~math:true ~strict:true
     ~field_policy:fields ~ledger:(C.Ledger.create prior) tx) in
@@ -464,7 +501,7 @@ let check key_path dir opening certify =
   disk_key dir graph opening a.address;
   status_rules dir graph opening a.address;
   let old = signed b 14 (Wallet_opening.claim b (row opening 7)) in
-  get (C.Tx_signature.check Historical old);
+  get (C.Tx_signature.check (Network A.chain) old);
   require "old claim accepted by wallet rules" (C.Tx_envelope.check_block_payments ~rules:graph
     ~chain_id:A.chain ~epoch:14 [old] = Error "claim predates wallet opening");
   require "output scope active before opening" (G.wallet_outputs graph ~epoch:10 = None);
@@ -475,13 +512,14 @@ let check key_path dir opening certify =
     let ledger = C.Ledger.create store in
     let first = Opening_pending.first_block graph store ledger members origin certify in
     Opening_chain.save (path (prefix 11)) first [];
+    let opening_head = Opening_ingress.point store 11 in
     ignore (List.fold_left (fun parent height ->
       let before = root store and ts = stamp height in
       let preview tx receipts = run (A.proposed ~receipts graph store (C.Ledger.create store) members
         (Some parent) height ts before [tx]) in
       let accepted tx = C.Tx_envelope.permits_tx ~rules:graph ~chain_id:A.chain ~epoch:(Int64.of_int height) tx in
       let tx = match height with
-        | 12 -> Pay.deposit ~fee:5000 ~timestamp:ts a (Pay.seed 'e') (Pay.seed 'i')
+        | 12 -> signed a height (Pay.deposit ~fee:5000 ~timestamp:ts a (Pay.seed 'e') (Pay.seed 'i'))
         | 13 ->
           let cipher = run (S.get_encrypted_balance store a.address) |> C.Crypto.FheBalance.decode_cipher ~strict:true |> get in
           signed a height (Wallet_opening.send a ~address:b.address ~public:b.public ~opening:cipher)
@@ -495,11 +533,13 @@ let check key_path dir opening certify =
         | 15 ->
           let opening = run (S.get_encrypted_balance store b.address) |> C.Crypto.FheBalance.decode_cipher ~strict:true |> get in
           let tx = Pay.withdraw ~public:true ~fee:5000 ~timestamp:ts ~nonce:2 b ~opening ~balance:600000L 600000L 'f' 'g' 'h' in
+          let tx = signed b height tx in
           before_claim dir graph store tx;
           tx
         | _ -> invalid_arg "unknown signed output" in
       require "wallet operation refused" (accepted tx);
       if height = 12 then payment_input dir graph store members parent key tx;
+      if height = 13 then moving_wallet graph store a.address opening_head (Opening_ingress.point store 12);
       let worker, wire = prepare graph store members parent height tx in
       let receipts = C.Preverify_commit.receipts_of_strings wire |> get in
       stored_key key graph store members parent height tx receipts;
@@ -523,7 +563,7 @@ let check key_path dir opening certify =
         let other = signed b height {tx with encrypted_data = Some data} in
         denied graph store height preview other "claim output number is invalid";
         let not_owner = signed a height {tx with from = a.address; to_ = a.address; public_key = Some a.public; nonce = 3} in
-        get (C.Tx_signature.check Historical not_owner);
+        get (C.Tx_signature.check (Network A.chain) not_owner);
         let result = run (C.Preverify_worker.run ~registered:true ~keyed:true ~strict:true ~math:true
           ~field_policy:C.Private_ledger.Unique_fields ~ledger:(C.Ledger.create store) not_owner) in
         require "other wallet collected output" (result = C.Preverify_worker.Skip "invalid_claim_secret" && root store = before)
@@ -540,7 +580,7 @@ let check key_path dir opening certify =
       require "wallet live root differs" (commit ~worker dir graph store members parent cert tx wire = after);
       if height = 14 then begin
         let again = signed b 15 {tx with nonce = 2} in
-        get (C.Tx_signature.check Historical again);
+        get (C.Tx_signature.check (Network A.chain) again);
         let result = run (C.Preverify_worker.run ~registered:true ~keyed:true ~math:true ~strict:true
           ~field_policy:C.Private_ledger.Unique_fields ~ledger:(C.Ledger.create store) again) in
         require "second claim changed funds" (result = C.Preverify_worker.Skip "already_claimed" && root store = after)

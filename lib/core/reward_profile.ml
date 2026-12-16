@@ -70,7 +70,7 @@ let load ~rules ~read ~chain_id ~epoch =
 let pending_with ?authority ?signing ~least ~work ~context ~time ~epoch tx =
   let chain_id = Reward_time.chain_id context.Reward_ready.clock in
   let* () = Reward_ready.check_envelope ~context ~chain_id ~least
-    ~signing:(Option.value signing ~default:(Tx_signature.at ~chain_id ~epoch)) tx in
+    ~signing:(Option.value signing ~default:(Tx_signature.Network chain_id)) tx in
   if Reward_close.is_close tx.Transaction.message then
     Reward_close.pending ?authority ~state:time ~votes:[] tx |> Result.map (fun _ -> ())
   else

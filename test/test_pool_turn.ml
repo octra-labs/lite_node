@@ -85,8 +85,10 @@ let classes required =
     need ("mark eviction before the table differs: " ^ shown (order ()))
       (List.length kept = 1 && order () = List.map name (mark :: kept)))
 
-let row ?(duty = false) turn (tx : T.t) = {Q.tx = Q.fixed tx; ou = tx.ou; key = tx.from ^ string_of_int tx.nonce; added_at = 0.;
-  hash = T.hash tx; bytes = 100; usage = Octra_core.Staging_bytes.{regular = 100; duty = 0}; turn; duty; preview = None}
+let row ?(duty = false) turn (tx : T.t) =
+  let wire_size = lazy (String.length (T.request_bytes (T.Exact tx))) in
+  {Q.tx = Q.fixed tx; ou = tx.ou; key = tx.from ^ string_of_int tx.nonce; added_at = 0.;
+   hash = T.hash tx; bytes = 100; wire_size; usage = Octra_core.Staging_bytes.{regular = 100; duty = 0}; turn; duty; preview = None}
 
 let plan required =
   Fun.protect ~finally:Q.clear (fun () ->

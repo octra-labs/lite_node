@@ -95,8 +95,8 @@ let override_guard root =
          Fun.protect ~finally:(fun () -> close_out channel)
            (fun () -> output_string channel "{"))])
     [["OCTRA_SKIP_RECOVERY"];
-     ["OCTRA_SKIP_RECONCILE"];
-     ["OCTRA_SKIP_RECOVERY"; "OCTRA_SKIP_RECONCILE"]]
+     ["OCTRA_SKIP_INDEX_MATCH"];
+     ["OCTRA_SKIP_RECOVERY"; "OCTRA_SKIP_INDEX_MATCH"]]
 
 let override_policy () =
   List.iter (fun consensus_mode ->

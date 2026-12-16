@@ -98,6 +98,7 @@ type fold_ctx = {
   wasm_float : Rule_graph.mode;
   math : bool;
   cap_mode : Set_fold.cap_mode;
+  bond_order : bool;
   ready_config_hash : string option;
   start : int64;
   profile_start : int64;
@@ -337,6 +338,7 @@ let prior_fold _ =
     wasm_float = Rule_graph.Prior;
     math = false;
     cap_mode = Set_fold.Reject;
+    bond_order = false;
     ready_config_hash = None;
     start = 0L;
     profile_start = 0L;
@@ -599,14 +601,14 @@ let net_reward_credits plan credits =
       Error "reward burn distribution mismatch"
     else Ok credits
 
-let canonical_reward_validators (validators : reward_validator list) =
+let sorted_reward_validators (validators : reward_validator list) =
   List.sort
     (fun (left : reward_validator) (right : reward_validator) ->
       String.compare left.address right.address)
     validators
 
 let reward_credits (reward : reward_attribution) plan =
-  let validators = canonical_reward_validators reward.validators in
+  let validators = sorted_reward_validators reward.validators in
   let addresses =
     List.map
       (fun (validator : reward_validator) -> validator.address)
@@ -952,8 +954,7 @@ let parse_circle_deploy_payload ?(resource_errors = false) tx =
         | Ok payload -> Stdlib.Ok payload
         | Error e -> Stdlib.Error ("malformed_transaction", e)
       with
-      | (Out_of_memory | Stack_overflow | Lwt.Canceled | Exec_resource.Unavailable _) as error
-          when resource_errors -> raise error
+      | error when resource_errors && Exec_resource.local_failure error -> raise (Exec_resource.typed_failure error)
       | e ->
         Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
     end
@@ -971,8 +972,7 @@ let parse_circle_program_update_payload ?(resource_errors = false) tx =
         | Ok payload -> Stdlib.Ok payload
         | Error e -> Stdlib.Error ("malformed_transaction", e)
       with
-      | (Out_of_memory | Stack_overflow | Lwt.Canceled | Exec_resource.Unavailable _) as error
-          when resource_errors -> raise error
+      | error when resource_errors && Exec_resource.local_failure error -> raise (Exec_resource.typed_failure error)
       | e ->
         Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
     end
@@ -985,9 +985,9 @@ let circle_update_input ?at ~resource_errors store tx =
   | Some (graph, epoch) when Rule_graph.table_started graph ~epoch:(Int64.of_int epoch) ->
     let* info = target () in
     begin match info with
-    | Some {Circles.privacy_class = Public; _} ->
+    | Some _ ->
       Lwt.return (Result.map (fun payload -> payload, info) (parse ()))
-    | _ -> Lwt.return_error Tx_envelope.update_refusal
+    | None -> Lwt.return_error ("circle_not_found", "circle does not exist")
     end
   | _ ->
     match parse () with
@@ -996,239 +996,18 @@ let circle_update_input ?at ~resource_errors store tx =
       let* info = target () in
       Lwt.return_ok (payload, info)
 
-let parse_circle_asset_put_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_asset_put requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.asset_put_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
+let input_failure resource_errors error =
+  if resource_errors && Exec_resource.local_failure error then raise (Exec_resource.typed_failure error);
+  Stdlib.Error ("malformed_transaction_exception", Printexc.to_string error)
 
-let parse_circle_asset_put_encrypted_payload tx =
+let circle_input ~resource_errors read tx =
   match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_asset_put_encrypted requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.encrypted_asset_put_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_sealed_slot_put_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_sealed_slot_put requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.sealed_slot_put_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_slot_policy_put_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_slot_policy_put requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.slot_policy_put_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_state_descriptor_put_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_state_descriptor_put requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.state_descriptor_put_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_balance_cell_put_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_balance_cell_put requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circle_balance_cell.put_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_register_cell_put_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_register_cell_put requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circle_register_cell.put_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_transport_policy_put_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_transport_policy_put requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.transport_policy_put_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_hfhe_policy_put_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_hfhe_policy_put requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.hfhe_policy_put_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_key_policy_put_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_key_policy_put requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.key_policy_put_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_key_grant_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_key_grant requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.key_grant_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_key_extend_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_key_extend requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.key_extend_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_key_revoke_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_key_revoke requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.key_revoke_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_key_erase_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_key_erase requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.key_erase_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_outbox_open_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_outbox_open requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.outbox_open_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_relay_claim_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_relay_claim requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.relay_claim_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_relay_cancel_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_relay_cancel requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.relay_cancel_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
-
-let parse_circle_ingress_commit_payload tx =
-  match tx.Transaction.message with
-  | None -> Stdlib.Error ("malformed_transaction", "circle_ingress_commit requires message payload")
-  | Some payload_json ->
-    begin
-      try
-        match Circles.ingress_commit_payload_of_yojson (Json_tree.read payload_json) with
-        | Ok payload -> Stdlib.Ok payload
-        | Error e -> Stdlib.Error ("malformed_transaction", e)
-      with e ->
-        Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
-    end
+  | None -> Stdlib.Error ("malformed_transaction", Transaction.op_type_to_string tx.op_type ^ " requires message payload")
+  | Some raw ->
+    try
+      Chaos.fail_at_phase "circle_write_payload";
+      Result.map_error (fun reason -> "malformed_transaction", reason) (read (Json_tree.read raw))
+    with error -> input_failure resource_errors error
 
 let resolve_encrypted_circle_locator circle_id (payload : Circles.encrypted_asset_put_payload) =
   match payload.Circles.path, payload.Circles.slot_ref, payload.Circles.state_ref with
@@ -1241,24 +1020,24 @@ let resolve_encrypted_circle_locator circle_id (payload : Circles.encrypted_asse
   | Some raw_path, None, None ->
     begin
       match Circles.path_key_of_raw_path raw_path with
-      | Ok (canonical_path, path_key) ->
-        Stdlib.Ok (canonical_path, path_key, Circles.resource_key_of_path ~circle_id ~canonical_path, Circles.Path_locator, None)
+      | Ok (asset_path, path_key) ->
+        Stdlib.Ok (asset_path, path_key, Circles.resource_key_of_path ~circle_id ~asset_path, Circles.Path_locator, None)
       | Error e ->
         Stdlib.Error ("invalid_circle_path", e)
     end
   | None, Some raw_slot_ref, None ->
     begin
       match Circles.path_key_of_slot_ref raw_slot_ref with
-      | Ok (slot_ref, canonical_path, path_key) ->
-        Stdlib.Ok (canonical_path, path_key, Circles.resource_key_of_slot_ref ~circle_id ~slot_ref, Circles.Slot_locator, Some slot_ref)
+      | Ok (slot_ref, asset_path, path_key) ->
+        Stdlib.Ok (asset_path, path_key, Circles.resource_key_of_slot_ref ~circle_id ~slot_ref, Circles.Slot_locator, Some slot_ref)
       | Error e ->
         Stdlib.Error ("invalid_circle_slot_ref", e)
     end
   | None, None, Some raw_state_ref ->
     begin
       match Circles.path_key_of_state_ref raw_state_ref with
-      | Ok (_state_ref, canonical_path, path_key) ->
-        Stdlib.Ok (canonical_path, path_key, Circles.resource_key_of_state_ref ~circle_id ~state_ref:raw_state_ref, Circles.State_locator, None)
+      | Ok (_state_ref, asset_path, path_key) ->
+        Stdlib.Ok (asset_path, path_key, Circles.resource_key_of_state_ref ~circle_id ~state_ref:raw_state_ref, Circles.State_locator, None)
       | Error e ->
         Stdlib.Error ("invalid_circle_state_ref", e)
     end
@@ -1268,16 +1047,16 @@ let resolve_sealed_object_locator circle_id (payload : Circles.sealed_slot_put_p
   | Some raw_slot_ref, None ->
     begin
       match Circles.path_key_of_slot_ref raw_slot_ref with
-      | Ok (slot_ref, canonical_path, path_key) ->
-        Stdlib.Ok (canonical_path, path_key, Circles.resource_key_of_slot_ref ~circle_id ~slot_ref, Circles.Slot_locator, Some slot_ref)
+      | Ok (slot_ref, asset_path, path_key) ->
+        Stdlib.Ok (asset_path, path_key, Circles.resource_key_of_slot_ref ~circle_id ~slot_ref, Circles.Slot_locator, Some slot_ref)
       | Error e ->
         Stdlib.Error ("invalid_circle_slot_ref", e)
     end
   | None, Some raw_state_ref ->
     begin
       match Circles.path_key_of_state_ref raw_state_ref with
-      | Ok (state_ref, canonical_path, path_key) ->
-        Stdlib.Ok (canonical_path, path_key, Circles.resource_key_of_state_ref ~circle_id ~state_ref, Circles.State_locator, None)
+      | Ok (state_ref, asset_path, path_key) ->
+        Stdlib.Ok (asset_path, path_key, Circles.resource_key_of_state_ref ~circle_id ~state_ref, Circles.State_locator, None)
       | Error e ->
         Stdlib.Error ("invalid_circle_state_ref", e)
     end
@@ -1349,7 +1128,7 @@ let validate_epoch_window name activate_after_epoch expire_after_epoch =
   | _ ->
     Stdlib.Ok ()
 
-let decode_circle_body_b64 tx =
+let decode_circle_body_b64 ~resource_errors tx =
   match tx.Transaction.encrypted_data with
   | None -> Stdlib.Error ("malformed_transaction", "circle asset body missing")
   | Some body_b64 ->
@@ -1358,9 +1137,9 @@ let decode_circle_body_b64 tx =
     else
       begin
         try
+          Chaos.fail_at_phase "circle_write_body";
           Stdlib.Ok (body_b64, Base64.decode_exn body_b64)
-        with e ->
-          Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e)
+        with error -> input_failure resource_errors error
       end
 
 let pay ?(amount = Z.zero) ~(backend : backend) (tx : Transaction.t) =
@@ -1372,6 +1151,7 @@ let debit_fee ~(backend : backend) (tx : Transaction.t) =
   Result.map_error (fun err -> "insufficient_balance", err) (pay ~backend tx)
 
 let process_circle_deploy_tx
+    ?compiled
     ?(calls = false)
     ?(wasm_profile=Circle_wasm_host.Standard)
     ?(float_mode=Rule_graph.Prior)
@@ -1390,6 +1170,7 @@ let process_circle_deploy_tx
     else
       let* checked =
         Circle_deploy.check_available
+          ?compiled
           ~resource_errors:calls
           ~execution_profile:wasm_profile
           ~float_mode
@@ -1412,6 +1193,7 @@ let process_circle_deploy_tx
           | Stdlib.Ok _ -> Lwt.return (Stdlib.Ok fee)
 
 let process_circle_program_update_tx
+    ?compiled
     ~epoch
     ?(calls = false)
     ?(wasm_profile=Circle_wasm_host.Standard)
@@ -1437,7 +1219,13 @@ let process_circle_program_update_tx
           begin
             try
               Chaos.fail_at_phase "circle_update";
-              let code_raw = Base64.decode_exn payload.Circles.code_b64 in
+              let image = match info.runtime with
+                | Circles.Octb -> Circle_deploy.compiled_image compiled payload.Circles.code_b64
+                  |> Result.map (fun image -> image.Circle_deploy.envelope, Some image)
+                | Circles.Wasm -> Ok (Base64.decode_exn payload.code_b64, None) in
+              match image with
+              | Error error -> Lwt.return_error error
+              | Ok (code_raw, verified) ->
               let code_size = Int64.of_int (String.length code_raw) in
               if Int64.compare code_size info.limits.max_wasm_bytes > 0 then
                 Lwt.return (Stdlib.Error ("circle_code_too_large", "circle code exceeds declared max_wasm_bytes"))
@@ -1489,24 +1277,27 @@ let process_circle_program_update_tx
                           tx.to_
                           ~version:next_version
                           ~code_hash
-                          ~code_b64:payload.code_b64 in
-                      let* () = if calls then
+                          ~code_b64:(if info.runtime = Circles.Octb then Base64.encode_exn code_raw
+                            else payload.code_b64) in
+                      let* () = match verified with
+                        | Some image -> Circle_deploy.write_source backend.store
+                            {info with version = next_version; code_hash} image
+                        | None -> Lwt.return_unit in
+                      let* () = if calls && info.privacy_class = Circles.Public then
                         Circle_deploy.allow_calls backend.store {info with code_hash}
                       else Lwt.return_unit in
                       Lwt.return (Stdlib.Ok fee)
                 end
             with
-            | (Out_of_memory | Stack_overflow | Lwt.Canceled | Exec_resource.Unavailable _) as error ->
-              if calls then raise error else
-                Lwt.return (Stdlib.Error ("malformed_transaction_exception", Printexc.to_string error))
+            | error when calls && Exec_resource.local_failure error -> Lwt.fail (Exec_resource.typed_failure error)
             | e ->
               Lwt.return (Stdlib.Error ("malformed_transaction_exception", Printexc.to_string e))
           end
     end
 
-let process_circle_asset_put_tx ~(backend : backend) (tx : Transaction.t) =
+let process_circle_asset_put_tx ~resource_errors ~(backend : backend) (tx : Transaction.t) =
   let open Lwt.Syntax in
-  match parse_circle_asset_put_payload tx, decode_circle_body_b64 tx with
+  match circle_input ~resource_errors Circles.asset_put_payload_of_yojson tx, decode_circle_body_b64 ~resource_errors tx with
   | Stdlib.Error e, _ -> Lwt.return (Stdlib.Error e)
   | _, Stdlib.Error e -> Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload, Stdlib.Ok (body_b64, raw_body) ->
@@ -1524,7 +1315,7 @@ let process_circle_asset_put_tx ~(backend : backend) (tx : Transaction.t) =
           match Circles.path_key_of_raw_path payload.path with
           | Stdlib.Error e ->
             Lwt.return (Stdlib.Error ("invalid_circle_path", e))
-          | Stdlib.Ok (canonical_path, path_key) ->
+          | Stdlib.Ok (asset_path, path_key) ->
             let size_bytes = Int64.of_int (String.length raw_body) in
             if Int64.compare size_bytes info.limits.max_assets_bytes > 0 then
               Lwt.return (Stdlib.Error ("circle_asset_too_large", "asset exceeds circle asset limit"))
@@ -1547,7 +1338,7 @@ let process_circle_asset_put_tx ~(backend : backend) (tx : Transaction.t) =
                 | Stdlib.Ok fee ->
                     let meta = {
                       Circles.path_key;
-                      canonical_path;
+                      asset_path;
                       content_type = payload.content_type;
                       encoding = Option.value ~default:"identity" payload.encoding;
                       size_bytes;
@@ -1556,7 +1347,7 @@ let process_circle_asset_put_tx ~(backend : backend) (tx : Transaction.t) =
                     plaintext_hash = Some (Circles.sha256_hex raw_body);
                     key_id = None;
                     padding_class = None;
-                    resource_key = Circles.resource_key_of_path ~circle_id:tx.to_ ~canonical_path;
+                    resource_key = Circles.resource_key_of_path ~circle_id:tx.to_ ~asset_path;
                     locator_mode = Circles.Path_locator;
                     slot_ref = None;
                     activate_after_epoch = None;
@@ -1575,9 +1366,9 @@ let process_circle_asset_put_tx ~(backend : backend) (tx : Transaction.t) =
                   Lwt.return (Stdlib.Ok fee)
     end
 
-let process_circle_asset_put_encrypted_tx ~(backend : backend) (tx : Transaction.t) =
+let process_circle_asset_put_encrypted_tx ~resource_errors ~(backend : backend) (tx : Transaction.t) =
   let open Lwt.Syntax in
-  match parse_circle_asset_put_encrypted_payload tx, decode_circle_body_b64 tx with
+  match circle_input ~resource_errors Circles.encrypted_asset_put_payload_of_yojson tx, decode_circle_body_b64 ~resource_errors tx with
   | Stdlib.Error e, _ -> Lwt.return (Stdlib.Error e)
   | _, Stdlib.Error e -> Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload, Stdlib.Ok (ciphertext_b64, ciphertext_raw) ->
@@ -1595,7 +1386,7 @@ let process_circle_asset_put_encrypted_tx ~(backend : backend) (tx : Transaction
           match resolve_encrypted_circle_locator tx.to_ payload with
           | Stdlib.Error e ->
             Lwt.return (Stdlib.Error e)
-          | Stdlib.Ok (canonical_path, path_key, resource_key, locator_mode, slot_ref) ->
+          | Stdlib.Ok (asset_path, path_key, resource_key, locator_mode, slot_ref) ->
             let size_bytes = Int64.of_int (String.length ciphertext_raw) in
             let metadata_mode = Option.value ~default:Circles.Metadata_reveal payload.metadata_mode in
             if Int64.compare size_bytes info.limits.max_assets_bytes > 0 then
@@ -1631,7 +1422,7 @@ let process_circle_asset_put_encrypted_tx ~(backend : backend) (tx : Transaction
                 | Stdlib.Ok fee ->
                   let meta = {
                     Circles.path_key;
-                    canonical_path;
+                    asset_path;
                     content_type = payload.content_type;
                     encoding = Option.value ~default:"identity" payload.encoding;
                     size_bytes;
@@ -1659,9 +1450,9 @@ let process_circle_asset_put_encrypted_tx ~(backend : backend) (tx : Transaction
                   Lwt.return (Stdlib.Ok fee)
     end
 
-let process_circle_sealed_slot_put_tx ~(backend : backend) (tx : Transaction.t) =
+let process_circle_sealed_slot_put_tx ~resource_errors ~(backend : backend) (tx : Transaction.t) =
   let open Lwt.Syntax in
-  match parse_circle_sealed_slot_put_payload tx, decode_circle_body_b64 tx with
+  match circle_input ~resource_errors Circles.sealed_slot_put_payload_of_yojson tx, decode_circle_body_b64 ~resource_errors tx with
   | Stdlib.Error e, _ -> Lwt.return (Stdlib.Error e)
   | _, Stdlib.Error e -> Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload, Stdlib.Ok (ciphertext_b64, ciphertext_raw) ->
@@ -1679,7 +1470,7 @@ let process_circle_sealed_slot_put_tx ~(backend : backend) (tx : Transaction.t) 
           match resolve_sealed_object_locator tx.to_ payload with
           | Stdlib.Error e ->
             Lwt.return (Stdlib.Error e)
-          | Stdlib.Ok (canonical_path, path_key, resource_key, locator_mode, slot_ref) ->
+          | Stdlib.Ok (asset_path, path_key, resource_key, locator_mode, slot_ref) ->
             let metadata_mode = Option.value ~default:Circles.Metadata_opaque payload.metadata_mode in
             let size_bytes = Int64.of_int (String.length ciphertext_raw) in
             if Int64.compare size_bytes info.limits.max_assets_bytes > 0 then
@@ -1715,7 +1506,7 @@ let process_circle_sealed_slot_put_tx ~(backend : backend) (tx : Transaction.t) 
                 | Stdlib.Ok fee ->
                   let meta = {
                     Circles.path_key;
-                    canonical_path;
+                    asset_path;
                     content_type = payload.content_type;
                     encoding = Option.value ~default:"identity" payload.encoding;
                     size_bytes;
@@ -1743,10 +1534,10 @@ let process_circle_sealed_slot_put_tx ~(backend : backend) (tx : Transaction.t) 
                   Lwt.return (Stdlib.Ok fee)
     end
 
-let process_circle_slot_policy_put_tx ~(backend : backend) (tx : Transaction.t) ~(current_epoch : int) =
+let process_circle_slot_policy_put_tx ~resource_errors ~(backend : backend) (tx : Transaction.t) ~(current_epoch : int) =
   let open Lwt.Syntax in
   ignore current_epoch;
-  match parse_circle_slot_policy_put_payload tx with
+  match circle_input ~resource_errors Circles.slot_policy_put_payload_of_yojson tx with
   | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload ->
     let* info_opt = Store_irmin.get_circle_info backend.store tx.to_ in
@@ -1776,7 +1567,7 @@ let process_circle_slot_policy_put_tx ~(backend : backend) (tx : Transaction.t) 
                   } with
           | Stdlib.Error e ->
             Lwt.return (Stdlib.Error e)
-          | Stdlib.Ok (_canonical_path, path_key, _resource_key, locator_mode, _slot_ref) ->
+          | Stdlib.Ok (_asset_path, path_key, _resource_key, locator_mode, _slot_ref) ->
             if
               match payload.delivery_key_id with
               | Some key_id -> String.length key_id = 0
@@ -1818,9 +1609,9 @@ let process_circle_slot_policy_put_tx ~(backend : backend) (tx : Transaction.t) 
                 end
     end
 
-let process_circle_state_descriptor_put_tx ~(backend : backend) (tx : Transaction.t) =
+let process_circle_state_descriptor_put_tx ~resource_errors ~(backend : backend) (tx : Transaction.t) =
   let open Lwt.Syntax in
-  match parse_circle_state_descriptor_put_payload tx with
+  match circle_input ~resource_errors Circles.state_descriptor_put_payload_of_yojson tx with
   | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload ->
     let* info_opt = Store_irmin.get_circle_info backend.store tx.to_ in
@@ -1843,7 +1634,7 @@ let process_circle_state_descriptor_put_tx ~(backend : backend) (tx : Transactio
                 match Circles.path_key_of_state_ref payload.state_ref with
                 | Stdlib.Error e ->
                   Lwt.return (Stdlib.Error ("invalid_circle_state_ref", e))
-                | Stdlib.Ok (_state_ref, _canonical_path, path_key) ->
+                | Stdlib.Ok (_state_ref, _asset_path, path_key) ->
                   match debit_fee ~backend tx with
                   | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
                   | Stdlib.Ok fee ->
@@ -1903,7 +1694,7 @@ let process_private_state_cell_write
       match Circles.path_key_of_state_ref resolved#state_ref with
       | Stdlib.Error e ->
         Lwt.return (Stdlib.Error ("invalid_circle_state_ref", e))
-      | Stdlib.Ok (_, canonical_path, path_key) ->
+      | Stdlib.Ok (_, asset_path, path_key) ->
         begin
           match debit_fee ~backend tx with
           | Stdlib.Error e ->
@@ -1932,7 +1723,7 @@ let process_private_state_cell_write
             else
               let meta = {
                 Circles.path_key;
-                canonical_path;
+                asset_path;
                 content_type = resolved#content_type;
                 encoding = Option.value ~default:"identity" resolved#encoding;
                 size_bytes;
@@ -2013,13 +1804,14 @@ let process_private_state_cell_write
               end
         end
 
-let circle_cell_plan ~backend ~current_epoch ~expected_transition_hash tx =
+let circle_cell_plan ~resource_errors ~backend ~current_epoch ~expected_transition_hash tx =
   let open Lwt.Syntax in
   match expected_transition_hash with
   | None -> Lwt.return_error "circle cell preverify receipt is required"
   | Some expected ->
     let* plan =
       Circle_cell_transition.prepare
+        ~resource_errors
         ~store:backend.store
         ~ledger:backend.ledger
         ~current_epoch
@@ -2054,6 +1846,7 @@ let circle_cell_plan ~backend ~current_epoch ~expected_transition_hash tx =
     end
 
 let process_circle_balance_cell_put_tx
+    ~resource_errors
     ~(backend : backend)
     ~current_epoch
     ?expected_transition_hash
@@ -2061,6 +1854,7 @@ let process_circle_balance_cell_put_tx
   let open Lwt.Syntax in
   let* plan =
     circle_cell_plan
+      ~resource_errors
       ~backend
       ~current_epoch
       ~expected_transition_hash
@@ -2094,6 +1888,7 @@ let process_circle_balance_cell_put_tx
         Circle_balance_cell.write_snapshot storage_tbl path_key request.cell)
 
 let process_circle_register_cell_put_tx
+    ~resource_errors
     ~(backend : backend)
     ~current_epoch
     ?expected_transition_hash
@@ -2101,6 +1896,7 @@ let process_circle_register_cell_put_tx
   let open Lwt.Syntax in
   let* plan =
     circle_cell_plan
+      ~resource_errors
       ~backend
       ~current_epoch
       ~expected_transition_hash
@@ -2133,9 +1929,9 @@ let process_circle_register_cell_put_tx
       ~write_cell_snapshot:(fun storage_tbl path_key ->
         Circle_register_cell.write_snapshot storage_tbl path_key request.cell)
 
-let process_circle_transport_policy_put_tx ~(backend : backend) (tx : Transaction.t) =
+let process_circle_transport_policy_put_tx ~resource_errors ~(backend : backend) (tx : Transaction.t) =
   let open Lwt.Syntax in
-  match parse_circle_transport_policy_put_payload tx with
+  match circle_input ~resource_errors Circles.transport_policy_put_payload_of_yojson tx with
   | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload ->
     let* info_opt = Store_irmin.get_circle_info backend.store tx.to_ in
@@ -2179,9 +1975,9 @@ let process_circle_transport_policy_put_tx ~(backend : backend) (tx : Transactio
           end
     end
 
-let process_circle_hfhe_policy_put_tx ~(backend : backend) (tx : Transaction.t) =
+let process_circle_hfhe_policy_put_tx ~resource_errors ~(backend : backend) (tx : Transaction.t) =
   let open Lwt.Syntax in
-  match parse_circle_hfhe_policy_put_payload tx with
+  match circle_input ~resource_errors Circles.hfhe_policy_put_payload_of_yojson tx with
   | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload ->
     let* info_opt = Store_irmin.get_circle_info backend.store tx.to_ in
@@ -2299,9 +2095,9 @@ let materialize_circle_delivery_key_shutdown
           end)
       intent_ids
 
-let process_circle_key_policy_put_tx ~(backend : backend) ~(current_epoch : int) (tx : Transaction.t) =
+let process_circle_key_policy_put_tx ~resource_errors ~(backend : backend) ~(current_epoch : int) (tx : Transaction.t) =
   let open Lwt.Syntax in
-  match parse_circle_key_policy_put_payload tx with
+  match circle_input ~resource_errors Circles.key_policy_put_payload_of_yojson tx with
   | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload ->
     let* info_opt = Store_irmin.get_circle_info backend.store tx.to_ in
@@ -2439,8 +2235,8 @@ let process_circle_key_transition_tx
             end
         end
 
-let process_circle_key_grant_tx ~(backend : backend) ~(current_epoch : int) (tx : Transaction.t) =
-  match parse_circle_key_grant_payload tx with
+let process_circle_key_grant_tx ~resource_errors ~(backend : backend) ~(current_epoch : int) (tx : Transaction.t) =
+  match circle_input ~resource_errors Circles.key_grant_payload_of_yojson tx with
   | Stdlib.Error e ->
     Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload ->
@@ -2452,8 +2248,8 @@ let process_circle_key_grant_tx ~(backend : backend) ~(current_epoch : int) (tx 
       ~apply:(fun ~current_epoch policy ->
         Circle_key_transition.grant ~current_epoch policy payload)
 
-let process_circle_key_extend_tx ~(backend : backend) ~(current_epoch : int) (tx : Transaction.t) =
-  match parse_circle_key_extend_payload tx with
+let process_circle_key_extend_tx ~resource_errors ~(backend : backend) ~(current_epoch : int) (tx : Transaction.t) =
+  match circle_input ~resource_errors Circles.key_extend_payload_of_yojson tx with
   | Stdlib.Error e ->
     Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload ->
@@ -2465,8 +2261,8 @@ let process_circle_key_extend_tx ~(backend : backend) ~(current_epoch : int) (tx
       ~apply:(fun ~current_epoch policy ->
         Circle_key_transition.extend ~current_epoch policy payload)
 
-let process_circle_key_revoke_tx ~(backend : backend) ~(current_epoch : int) (tx : Transaction.t) =
-  match parse_circle_key_revoke_payload tx with
+let process_circle_key_revoke_tx ~resource_errors ~(backend : backend) ~(current_epoch : int) (tx : Transaction.t) =
+  match circle_input ~resource_errors Circles.key_revoke_payload_of_yojson tx with
   | Stdlib.Error e ->
     Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload ->
@@ -2478,8 +2274,8 @@ let process_circle_key_revoke_tx ~(backend : backend) ~(current_epoch : int) (tx
       ~apply:(fun ~current_epoch:_ policy ->
         Circle_key_transition.revoke policy)
 
-let process_circle_key_erase_tx ~(backend : backend) ~(current_epoch : int) (tx : Transaction.t) =
-  match parse_circle_key_erase_payload tx with
+let process_circle_key_erase_tx ~resource_errors ~(backend : backend) ~(current_epoch : int) (tx : Transaction.t) =
+  match circle_input ~resource_errors Circles.key_erase_payload_of_yojson tx with
   | Stdlib.Error e ->
     Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload ->
@@ -2491,9 +2287,9 @@ let process_circle_key_erase_tx ~(backend : backend) ~(current_epoch : int) (tx 
       ~apply:(fun ~current_epoch:_ policy ->
         Circle_key_transition.erase policy)
 
-let process_circle_outbox_open_tx ~(backend : backend) (tx : Transaction.t) ~(current_epoch : int) =
+let process_circle_outbox_open_tx ~resource_errors ~(backend : backend) (tx : Transaction.t) ~(current_epoch : int) =
   let open Lwt.Syntax in
-  match parse_circle_outbox_open_payload tx with
+  match circle_input ~resource_errors Circles.outbox_open_payload_of_yojson tx with
   | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload ->
     let* info_opt = Store_irmin.get_circle_info backend.store tx.to_ in
@@ -2541,9 +2337,9 @@ let process_circle_outbox_open_tx ~(backend : backend) (tx : Transaction.t) ~(cu
                 Lwt.return (Stdlib.Ok fee)
     end
 
-let process_circle_relay_claim_tx ~(backend : backend) (tx : Transaction.t) ~(current_epoch : int) =
+let process_circle_relay_claim_tx ~resource_errors ~(backend : backend) (tx : Transaction.t) ~(current_epoch : int) =
   let open Lwt.Syntax in
-  match parse_circle_relay_claim_payload tx with
+  match circle_input ~resource_errors Circles.relay_claim_of_yojson tx with
   | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
   | Stdlib.Ok claim ->
     let* info_opt = Store_irmin.get_circle_info backend.store tx.to_ in
@@ -2615,9 +2411,9 @@ let process_circle_relay_claim_tx ~(backend : backend) (tx : Transaction.t) ~(cu
           end
     end
 
-let process_circle_relay_cancel_tx ~(backend : backend) (tx : Transaction.t) ~(current_epoch : int) =
+let process_circle_relay_cancel_tx ~resource_errors ~(backend : backend) (tx : Transaction.t) ~(current_epoch : int) =
   let open Lwt.Syntax in
-  match parse_circle_relay_cancel_payload tx with
+  match circle_input ~resource_errors Circles.relay_cancel_payload_of_yojson tx with
   | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
   | Stdlib.Ok cancel ->
     let* info_opt = Store_irmin.get_circle_info backend.store tx.to_ in
@@ -2679,9 +2475,9 @@ let process_circle_relay_cancel_tx ~(backend : backend) (tx : Transaction.t) ~(c
           end
     end
 
-let process_circle_ingress_commit_tx ~(backend : backend) (tx : Transaction.t) ~(current_epoch : int) =
+let process_circle_ingress_commit_tx ~resource_errors ~(backend : backend) (tx : Transaction.t) ~(current_epoch : int) =
   let open Lwt.Syntax in
-  match parse_circle_ingress_commit_payload tx with
+  match circle_input ~resource_errors Circles.ingress_commit_payload_of_yojson tx with
   | Stdlib.Error e -> Lwt.return (Stdlib.Error e)
   | Stdlib.Ok payload ->
     let* info_opt = Store_irmin.get_circle_info backend.store tx.to_ in
@@ -2781,13 +2577,18 @@ let set_fold_cfg ctx =
 let set_fold_start ctx =
   std_value ctx ctx.start ctx.profile_start
 
-let next_set_fold ~backend ~env ctx state =
+let duty_order ctx registry =
+  if not ctx.bond_order then ctx.cap_mode else
+  Set_fold.by_bond (fun () -> Validator_registry.entries registry |> List.map
+    (fun (entry : Validator_entry.entry) -> entry.address, entry.bond))
+
+let next_set_fold ~backend ~env ~cap_mode ctx state =
   let ( let* ) = Result.bind in
   let cfg = set_fold_cfg ctx in
   let* prepared = match backend.fold_parent with
     | None -> Ok None | Some value -> Result.map Option.some value in
   let* next, reason, changed = Set_fold.advance ?rules:backend.rules ?prepared
-    ~cap_mode:ctx.cap_mode ~marks:(ctx.duty_marks = Rule_graph.Active)
+    ~cap_mode ~marks:(ctx.duty_marks = Rule_graph.Active)
     cfg ~chain_id:env.chain_id ~start:(set_fold_start ctx)
     ~at:(Int64.of_int env.epoch_id) ~parent:ctx.parent state in
   let* next, locked = match ctx.seat_mode with
@@ -2809,9 +2610,14 @@ let apply_set_fold ~backend ~env =
       | Ok state -> state
       | Error error -> failwith ("validator set fold state corrupt: " ^ error)
     in
+    let* cap_mode = if not ctx.bond_order then Lwt.return ctx.cap_mode else
+      let+ registry = load_validator_registry backend in
+      match registry with
+      | Ok registry -> duty_order ctx registry
+      | Error error -> failwith ("validator duty registry corrupt: " ^ error) in
     begin
       match
-        next_set_fold ~backend ~env ctx state
+        next_set_fold ~backend ~env ~cap_mode ctx state
       with
       | Error error -> failwith ("validator set fold update rejected: " ^ error)
       | Ok (next, reason, changed) ->
@@ -2885,10 +2691,10 @@ let check_registry_change ?fold ~backend ~(env : env) (policy : Validator_policy
       (pending_addresses @ List.map (fun (entry : Validator_entry.entry) -> entry.address) entries) in
     Lwt.return (let ( let* ) = Result.bind in
       let* base = stored in
-      let* state, _, _ = next_set_fold ~backend ~env ctx base in
+      let* state, _, _ = next_set_fold ~backend ~env ~cap_mode:(duty_order ctx before) ctx base in
       let* next = match fold with
         | None -> Ok state
-        | Some changed -> next_set_fold ~backend ~env ctx changed
+        | Some changed -> next_set_fold ~backend ~env ~cap_mode:(duty_order ctx after) ctx changed
           |> Result.map (fun (state, _, _) -> state) in
       let* pending = pending in
       let* active = current_voting_set ~backend ~env in
@@ -3004,7 +2810,7 @@ let process_validator_bond_tx ~backend ~env tx =
   | Validator_policy.Inactive ->
     Lwt.return
       (Stdlib.Error
-         ("validator_bond_rejected", "validator admission is inactive"))
+         ("validator_bond_rejected", "validator entry is inactive"))
   | Validator_policy.Bonded policy ->
     if not (String.equal tx.Transaction.to_ Validator_registry.escrow_address) then
       Lwt.return
@@ -3091,7 +2897,7 @@ let process_validator_exit_tx ~backend ~env tx =
   | Validator_policy.Inactive ->
     Lwt.return
       (Stdlib.Error
-         ("validator_exit_rejected", "validator admission is inactive"))
+         ("validator_exit_rejected", "validator entry is inactive"))
   | Validator_policy.Bonded policy ->
     if Z.sign tx.Transaction.amount <> 0 then
       Lwt.return
@@ -3142,7 +2948,7 @@ let process_validator_withdraw_tx ~backend ~env tx =
   | Validator_policy.Inactive ->
     Lwt.return
       (Stdlib.Error
-         ("validator_withdraw_rejected", "validator admission is inactive"))
+         ("validator_withdraw_rejected", "validator entry is inactive"))
   | Validator_policy.Bonded policy ->
     if Z.sign tx.Transaction.amount <> 0 then
       Lwt.return
@@ -3236,10 +3042,8 @@ let load_slash_supply backend ~epoch registry =
       Emission_schedule.retired_key
   in
   let timed = Option.is_some backend.reward_policy in
-  let sink = if timed then
-      if retired = None || retired = Some "0" then Ok Z.zero
-      else Error "reward epoch requires supply migration"
-    else parse_nonnegative_meta ~exact:false "retired supply" retired in
+  let sink = if timed && retired = None then Ok Z.zero
+    else parse_nonnegative_meta ~exact:timed "retired supply" retired in
   match Opening_funds.basis backend.rules with
   | Some (Opening_funds.Fees_and_bonds, origin) ->
     let read = Store_irmin.get_meta backend.store in
@@ -3252,15 +3056,17 @@ let load_slash_supply backend ~epoch registry =
       Z.zero (Validator_registry.entries registry) in
     Lwt.return (let ( let* ) = Result.bind in
       let* policy = Option.to_result ~none:"bond retirement requires the reward profile" backend.reward_policy in
-      let* _ = sink in
+      let* retired_amount = sink in
       let* bytes = Option.to_result ~none:"bond retirement reward state missing" cash in
       let* money = Reward_cycle.decode ~origin policy bytes in
       let* room = parse_nonnegative_meta ~exact:true "emission remaining" remaining in
       if total <> None || saved <> Some origin || cursor <> Some (Int64.to_string (Int64.pred epoch))
-        || Z.gt room Denomination.max_supply || room <> Z.add money.remaining (Validator_registry.burned_at registry ~epoch)
+        || not (Reward_cycle.matches_retired money retired)
+        || Z.gt (Z.add room retired_amount) Denomination.max_supply
+        || room <> Z.add money.remaining (Validator_registry.burned_at registry ~epoch)
       then Error "bond retirement reserve differs"
       else if Z.lt held bonded then Error "bond retirement escrow is below registry"
-      else Ok {counted = None; available = Z.sub Denomination.max_supply room; sink = "emission_remaining"; prior = room})
+      else Ok {counted = None; available = Z.sub Denomination.max_supply (Z.add room retired_amount); sink = "emission_remaining"; prior = room})
   | _ -> match
     parse_nonnegative_meta ~exact:timed "total supply" total,
     parse_nonnegative_meta ~exact:timed "emission remaining" remaining,
@@ -3297,7 +3103,7 @@ let process_validator_evidence_tx ~backend ~env tx =
   | Validator_policy.Inactive ->
     Lwt.return
       (Stdlib.Error
-         ("validator_evidence_rejected", "validator admission is inactive"))
+         ("validator_evidence_rejected", "validator entry is inactive"))
   | Validator_policy.Bonded policy ->
     let current_epoch = Int64.of_int env.epoch_id in
     let ctx = fold_at backend env.epoch_id in
@@ -3305,7 +3111,7 @@ let process_validator_evidence_tx ~backend ~env tx =
       Lwt.return
         (Stdlib.Error
            ("validator_evidence_rejected",
-            "validator admission is not active"))
+            "validator entry is not active"))
     else if Z.sign tx.Transaction.amount <> 0 then
       Lwt.return
         (Stdlib.Error
@@ -3483,7 +3289,7 @@ let prior_ready_reference ~env ~head_epoch ~state_root =
   if ready_head > current_head then
     Lwt.return (Error "head_epoch is in the future")
   else if env.ready_max_lag >= 0 && current_head - ready_head > env.ready_max_lag then
-    Lwt.return (Error "head_epoch too stale")
+    Lwt.return (Error "head_epoch lag exceeds limit")
   else
     let* expected_root_opt = root_for_ready_head ready_head in
     match expected_root_opt with
@@ -3561,7 +3367,7 @@ let validate_validator_ready_policy ~env ctx
         end
     end
 
-let update_ready_fold ~backend ~env ~head_epoch ~address proof =
+let update_ready_fold ~backend ~env ~registry ~head_epoch ~address proof =
   let open Lwt.Syntax in
   let ctx = fold_at backend env.epoch_id in
   match ctx.mode with
@@ -3574,11 +3380,12 @@ let update_ready_fold ~backend ~env ~head_epoch ~address proof =
       | Error _ as error -> Lwt.return error
       | Ok state ->
         let active = List.mem address ctx.members in
+        let cap_mode = duty_order ctx registry in
         let* result =
           match proof with
           | Set_fold.Pulse ->
             Lwt.return (Set_fold.note_pulse
-              ~cap_mode:ctx.cap_mode
+              ~cap_mode
               ?credit:(match ctx.ready_exec_mode with
                 | Rule_graph.Prior -> None
                 | Rule_graph.Active -> Some (Int64.succ head_epoch))
@@ -3593,7 +3400,7 @@ let update_ready_fold ~backend ~env ~head_epoch ~address proof =
                   (Set_fold.find_final proof.vote.epoch_id state) then
               Lwt.return_error "validator duty commit replaced by marks"
             else Lwt.return (Set_fold.apply_proof ?rules:backend.rules
-              ~cap_mode:ctx.cap_mode
+              ~cap_mode
               cfg
               ~chain_id:env.chain_id
               ~epoch:(Int64.of_int env.epoch_id)
@@ -3608,7 +3415,7 @@ let update_ready_fold ~backend ~env ~head_epoch ~address proof =
             | Ok () ->
               let* sets = Lwt_list.filter_map_s (fun (claim : Set_fold.mark_claim) ->
                 Compute_input.retained_set backend.store claim.epoch) claims in
-              Lwt.return (Set_fold.apply_mark_claims ~cap_mode:ctx.cap_mode cfg
+              Lwt.return (Set_fold.apply_mark_claims ~cap_mode cfg
                 ~chain_id:env.chain_id ~epoch ~active ~address ~sets claims state)
             end
         in
@@ -3697,6 +3504,7 @@ let process_bonded_validator_ready_tx ~backend ~env ~ctx ~policy tx
                       update_ready_fold
                         ~backend
                         ~env
+                        ~registry
                         ~head_epoch:ready.head_epoch
                         ~address:tx.from
                         proof
@@ -3973,6 +3781,7 @@ let process_validator_ready_tx ~backend ~env tx =
       end
 
 let process_circle_operation_tx
+    ?compiled
     ?(wasm_profile=Circle_wasm_host.Standard)
     ?(inspect_mode = Rule_graph.Prior)
     ?expected_transition_hash
@@ -3981,61 +3790,64 @@ let process_circle_operation_tx
   match Tx_envelope.circle_write backend.rules ~epoch:current_epoch tx with
   | Error error -> Lwt.return_error error
   | Ok () ->
+  let resource_errors = (fold_at backend current_epoch).proof_exec = Rule_graph.Active in
   match tx.op_type with
   | CircleDeploy ->
-    process_circle_deploy_tx ~wasm_profile ~inspect_mode
+    process_circle_deploy_tx ?compiled ~wasm_profile ~inspect_mode
       ~table_mode:(fold_at backend current_epoch).proof_key
       ~calls:((fold_at backend current_epoch).proof_exec = Rule_graph.Active)
       ~float_mode:(fold_at backend current_epoch).wasm_float ~backend tx
   | CircleProgramUpdate ->
-    process_circle_program_update_tx ~epoch:current_epoch ~wasm_profile ~inspect_mode
+    process_circle_program_update_tx ?compiled ~epoch:current_epoch ~wasm_profile ~inspect_mode
       ~table_mode:(fold_at backend current_epoch).proof_key
       ~calls:((fold_at backend current_epoch).proof_exec = Rule_graph.Active)
       ~float_mode:(fold_at backend current_epoch).wasm_float ~backend tx
   | CircleAssetPut ->
-    process_circle_asset_put_tx ~backend tx
+    process_circle_asset_put_tx ~resource_errors ~backend tx
   | CircleAssetPutEncrypted ->
-    process_circle_asset_put_encrypted_tx ~backend tx
+    process_circle_asset_put_encrypted_tx ~resource_errors ~backend tx
   | CircleSealedSlotPut ->
-    process_circle_sealed_slot_put_tx ~backend tx
+    process_circle_sealed_slot_put_tx ~resource_errors ~backend tx
   | CircleSlotPolicyPut ->
-    process_circle_slot_policy_put_tx ~backend tx ~current_epoch
+    process_circle_slot_policy_put_tx ~resource_errors ~backend tx ~current_epoch
   | CircleStateDescriptorPut ->
-    process_circle_state_descriptor_put_tx ~backend tx
+    process_circle_state_descriptor_put_tx ~resource_errors ~backend tx
   | CircleBalanceCellPut ->
     process_circle_balance_cell_put_tx
+      ~resource_errors
       ~backend
       ~current_epoch
       ?expected_transition_hash
       tx
   | CircleRegisterCellPut ->
     process_circle_register_cell_put_tx
+      ~resource_errors
       ~backend
       ~current_epoch
       ?expected_transition_hash
       tx
   | CircleTransportPolicyPut ->
-    process_circle_transport_policy_put_tx ~backend tx
+    process_circle_transport_policy_put_tx ~resource_errors ~backend tx
   | CircleHfhePolicyPut ->
-    process_circle_hfhe_policy_put_tx ~backend tx
+    process_circle_hfhe_policy_put_tx ~resource_errors ~backend tx
   | CircleKeyPolicyPut ->
-    process_circle_key_policy_put_tx ~backend ~current_epoch tx
+    process_circle_key_policy_put_tx ~resource_errors ~backend ~current_epoch tx
   | CircleKeyGrant ->
-    process_circle_key_grant_tx ~backend ~current_epoch tx
+    process_circle_key_grant_tx ~resource_errors ~backend ~current_epoch tx
   | CircleKeyExtend ->
-    process_circle_key_extend_tx ~backend ~current_epoch tx
+    process_circle_key_extend_tx ~resource_errors ~backend ~current_epoch tx
   | CircleKeyRevoke ->
-    process_circle_key_revoke_tx ~backend ~current_epoch tx
+    process_circle_key_revoke_tx ~resource_errors ~backend ~current_epoch tx
   | CircleKeyErase ->
-    process_circle_key_erase_tx ~backend ~current_epoch tx
+    process_circle_key_erase_tx ~resource_errors ~backend ~current_epoch tx
   | CircleOutboxOpen ->
-    process_circle_outbox_open_tx ~backend tx ~current_epoch
+    process_circle_outbox_open_tx ~resource_errors ~backend tx ~current_epoch
   | CircleRelayClaim ->
-    process_circle_relay_claim_tx ~backend tx ~current_epoch
+    process_circle_relay_claim_tx ~resource_errors ~backend tx ~current_epoch
   | CircleRelayCancel ->
-    process_circle_relay_cancel_tx ~backend tx ~current_epoch
+    process_circle_relay_cancel_tx ~resource_errors ~backend tx ~current_epoch
   | CircleIngressCommit ->
-    process_circle_ingress_commit_tx ~backend tx ~current_epoch
+    process_circle_ingress_commit_tx ~resource_errors ~backend tx ~current_epoch
   | _ ->
     Lwt.return (Stdlib.Error ("malformed_transaction", "unsupported circle operation"))
 
@@ -4240,6 +4052,81 @@ let process_compute_effect ~backend ~env tx =
   | Ok Rule_graph.Prior ->
     Lwt.map (Result.map (fun fee -> Confirmed fee)) (apply_compute_tx ~inputs:false ~backend ~env tx)
 
+let process_owner_effect ~backend ~(env : env) (tx : Transaction.t) =
+  let open Lwt.Syntax in
+  let reject reason = Lwt.return_error ("owner_change_refused", reason) in
+  match backend.rules with
+  | None -> reject "owner change is not active"
+  | Some graph when Rule_graph.chain_id graph <> env.chain_id -> reject "owner change network differs"
+  | Some graph ->
+    match Code_owner.active graph ~epoch:env.epoch_id tx.op_type with
+    | Error _ -> Lwt.fail (Exec_resource.Unavailable Host)
+    | Ok false -> reject "owner change is not active"
+    | Ok true ->
+      let checked =
+        let ( let* ) = Result.bind in
+        let* signing = Tx_signature.assigned backend.rules ~chain_id:env.chain_id ~epoch:(Int64.of_int env.epoch_id) in
+        let* () = Tx_signature.check signing tx in
+        let* action = Code_owner.parse tx in
+        let floor = match Fee_state.threshold backend.prices tx with
+          | Ok floor -> floor | Error _ -> raise (Exec_resource.Unavailable Host) in
+        if Z.lt tx.ou floor then Error "owner fee is insufficient" else Ok action in
+      match checked with
+      | Error why -> reject why
+      | Ok action ->
+        match debit_fee ~backend tx with
+        | Error _ as error -> Lwt.return error
+        | Ok fee ->
+          let* result = Code_owner.prepare backend.store graph ~epoch:env.epoch_id tx action in
+          match result with
+          | Error reason -> Lwt.return_ok (Rejected_after_fee {fee; error_type = Code_owner.state_refusal; reason})
+          | Ok save -> let+ () = save () in Ok (Confirmed fee)
+
+let burn_public ~backend ~policy (tx : Transaction.t) =
+  let module R = Reward_cycle in
+  let open Lwt.Syntax in
+  let read = Store_irmin.get_meta backend.store in
+  let origin = Opening_funds.assigned backend.rules in
+  let* raw = read Reward_payout.money_key in
+  let* retired = read Emission_schedule.retired_key in
+  let* room = read "emission_remaining" in
+  let* total = read "total_supply" in
+  let* saved = read Opening_funds.origin in
+  let before = R.decode ?origin policy (Reward_payout.present raw) |> Reward_payout.unwrap in
+  let available = Reward_epoch.number "emission_remaining" room in
+  let supply = Option.map (fun value -> Reward_epoch.number "total_supply" (Some value)) total in
+  let limit = Z.sub Denomination.max_supply (Z.add before.retired available) in
+  if saved <> origin || not (R.matches_retired before retired) || Z.lt available before.remaining
+    || Z.sign limit < 0 || Option.map (fun _ -> limit) (R.total before) <> supply then
+    Lwt.fail (Exec_resource.Unavailable Host)
+  else if Z.gt tx.amount limit then Lwt.return_error ("burn_refused", "amount exceeds supply")
+  else
+    let next = R.burn before tx.amount |> Reward_payout.unwrap in
+    match pay ~amount:tx.amount ~backend tx with
+    | Error why -> Lwt.return_error ("burn_refused", why)
+    | Ok fee ->
+      let* () = backend.set_meta Reward_payout.money_key (R.encode next) in
+      let* () = backend.set_meta "emission_remaining" (Z.to_string (Z.add available tx.amount)) in
+      let* () = match supply with
+        | None -> Lwt.return_unit
+        | Some prior -> backend.set_meta "total_supply" (Z.to_string (Z.sub prior tx.amount)) in
+      Lwt.return_ok fee
+
+let process_burn ~backend ~(env : env) (tx : Transaction.t) =
+  let epoch = Int64.of_int env.epoch_id in
+  let checked =
+    let ( let* ) = Result.bind in
+    let* () = Ledger.check_burn tx in
+    let* signing = Tx_signature.assigned backend.rules ~chain_id:env.chain_id ~epoch in
+    let* () = Tx_signature.check signing tx in
+    let* floor = Fee_state.threshold backend.prices tx in
+    if Z.lt tx.ou floor then Error "burn fee is insufficient" else Ok () in
+  match checked, backend.reward_policy with
+  | Error reason, _ -> Lwt.return_error ("burn_refused", reason)
+  | Ok (), Some policy when Tx_envelope.permits ?rules:backend.rules ~chain_id:env.chain_id ~epoch Transaction.Burn ->
+    burn_public ~backend ~policy tx
+  | _ -> Lwt.return_error ("burn_refused", "burn is not active")
+
 let process_standard_tx_with_wasm_profile
     ~wasm_profile
     ~(backend : backend)
@@ -4247,6 +4134,8 @@ let process_standard_tx_with_wasm_profile
     (tx : Transaction.t) =
   let open Transaction in
   match tx.op_type with
+  | Burn -> process_burn ~backend ~env tx
+  | ProgramOwner | CircleOwner -> Lwt.return_error ("owner_change_refused", "owner change requires a receipt")
   | ComputeFund | ComputeReturn | ComputeSettle -> process_compute_tx ~backend ~env tx
   | Standard ->
     (match pay ~amount:tx.amount ~backend tx with
@@ -4260,7 +4149,7 @@ let process_standard_tx_with_wasm_profile
           Lwt.return (Stdlib.Error ("supply_violation", err))
         | Ok () ->
           Lwt.return (Stdlib.Ok fee)))
-  | LegacyDeploy | ProgramDeploy | LegacyCall | ProgramExec | MultiExec
+  | LegacyDeploy | ProgramDeploy | ProgramUpgrade | LegacyCall | ProgramExec | MultiExec
   | LegacyUpgrade | CircleCall ->
     Lwt.return (debit_fee ~backend tx)
   | CircleDeploy | CircleProgramUpdate | CircleAssetPut | CircleAssetPutEncrypted
@@ -4916,6 +4805,7 @@ let run_core ~reward ~preverify ~backend ~env ~txs ~process_tx =
 let confirmed_process process_tx ~backend ~env tx =
   let open Lwt.Syntax in
   match tx.Transaction.op_type with
+  | ProgramOwner | CircleOwner -> process_owner_effect ~backend ~env tx
   | ComputeFund | ComputeReturn | ComputeSettle when
       Option.fold ~none:false ~some:Rule_graph.has_table backend.rules
       || (fold_at backend env.epoch_id).vm_bytes = Rule_graph.Active ->

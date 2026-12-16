@@ -31,12 +31,14 @@ let run runtime ~pre_state_hash ~pre_state_root tx =
     | Ok () ->
     match
       Rule_graph.account_pack runtime.rules ~epoch:env.epoch_id,
-      Rule_graph.standard runtime.rules ~epoch:env.epoch_id
+      Rule_graph.standard runtime.rules ~epoch:env.epoch_id,
+      Rule_graph.proof_exec runtime.rules ~epoch:env.epoch_id
     with
-    | Error fault, _
-    | _, Error fault ->
+    | Error fault, _, _
+    | _, Error fault, _
+    | _, _, Error fault ->
       Lwt.return_error (`Unavailable (Rule_graph.fault_message fault))
-    | Ok account_mode, Ok proof_mode ->
+    | Ok account_mode, Ok proof_mode, Ok proof_exec ->
     match Rule_graph.proof_key runtime.rules ~epoch:env.epoch_id with
     | Error fault -> Lwt.return_error (`Unavailable (Rule_graph.fault_message fault))
     | Ok key_mode ->
@@ -55,7 +57,7 @@ let run runtime ~pre_state_hash ~pre_state_root tx =
           ~math
           ~fold:(fun epoch ->
             Result.map
-              (fun ctx -> { ctx with Epoch_exec.account_mode; proof_key = key_mode })
+              (fun ctx -> { ctx with Epoch_exec.account_mode; proof_key = key_mode; proof_exec })
               (Set_rule.key_fold runtime.rules epoch))
           ~epoch_id:env.epoch_id
           ~proposal_id
@@ -66,6 +68,7 @@ let run runtime ~pre_state_hash ~pre_state_root tx =
               (fun () ->
                 let* plan =
                   Transition.prepare
+                    ~resource_errors:(proof_exec = Rule_graph.Active)
                     ~store:backend.store
                     ~ledger:backend.ledger
                     ~current_epoch:env.epoch_id

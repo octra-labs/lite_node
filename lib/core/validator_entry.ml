@@ -243,7 +243,7 @@ let snapshot ?floor ?(incumbents=[]) (parameters : parameters) ~activate_epoch
 
 let leader_hash ~seed ~epoch_id ~round =
   let buffer = Buffer.create 128 in
-  put_string buffer "octra:validator_leader:v1";
+  put_string buffer "octra:validator_leader";
   put_string buffer seed;
   put_int64 buffer epoch_id;
   put_string buffer (string_of_int round);

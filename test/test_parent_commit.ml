@@ -118,11 +118,11 @@ let test_roundtrip () =
   let encoded = Parent.encode value in
   let decoded = Parent.decode encoded in
   expect "roundtrip hash" (Parent.hash decoded = Parent.hash value);
-  expect "canonical participants"
+  expect "sorted participants"
     (Parent.participants decoded = ["octA"; "octB"; "octC"]);
   expect "signed weight"
     (Parent.signed_weight decoded = Some (Z.of_int 9));
-  expect "canonical wire"
+  expect "sorted wire"
     (Parent.encode (parent ["octA"; "octB"; "octC"]) = encoded);
   expect "trailing bytes rejected"
     (try
@@ -429,7 +429,7 @@ let test_parent_suffix () =
         Source.create ~chain_id:"parent-test" ~data_dir:base ~chaindata
           (function
             | "OCTRA_PROPOSAL_PROTOCOL_ACTIVATION_EPOCH" -> Some "0"
-            | "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH" -> Some "99"
+            | "OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH" -> Some "99"
             | _ -> None)
         |> Result.get_ok
       in

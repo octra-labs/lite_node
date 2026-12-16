@@ -62,6 +62,8 @@ let check_refetch ?(via_range = false) base validator_set (cert : Types.finalize
     persist_finality_bundle = Journal.persist_bundle base;
     chaos_after_finality_log = (fun () -> ());
     cached_bundle_data = (fun _ -> !stored);
+    checked_bundle_data = (fun ~rules:_ _ -> None);
+    check_bundle = Octra_node_runtime.Consensus_finality_journal.validate_bundle;
     header_has_empty_bundle = (fun _ -> false);
     store_empty_bundle = (fun _ -> failwith "unexpected empty bundle");
     query_bundle = (fun header ~validate ->
@@ -121,6 +123,8 @@ let check_bundle_deadline ?(done_early = false) validator_set (cert : Types.fina
     persist_finality_bundle = (fun _ _ -> ());
     chaos_after_finality_log = (fun () -> ());
     cached_bundle_data = (fun _ -> None);
+    checked_bundle_data = (fun ~rules:_ _ -> None);
+    check_bundle = Octra_node_runtime.Consensus_finality_journal.validate_bundle;
     header_has_empty_bundle = (fun _ -> false);
     store_empty_bundle = (fun _ -> failwith "unexpected empty bundle");
     query_bundle = (fun _ ~validate:_ ->
@@ -746,6 +750,8 @@ let check_live_round ?(reverse = false) ?(worker = false)
     store_proposer = ignore;
     chaos_after_finality_log = (fun () -> ());
     cached_bundle_data = (fun _ -> None);
+    checked_bundle_data = (fun ~rules:_ _ -> None);
+    check_bundle = Octra_node_runtime.Consensus_finality_journal.validate_bundle;
     header_has_empty_bundle = (fun _ -> false);
     store_empty_bundle = (fun _ -> failwith "unexpected empty data");
     query_bundle = (fun _ ~validate:_ -> Fetch.join ~ready query);
@@ -1016,9 +1022,13 @@ let check_hashes () =
     Types.{ address = "member" ^ string_of_int i;
       pubkey = Mirage_crypto_ec.Ed25519.pub_to_octets pub }, key) in
   let validator_set = Types.make_validator_set (List.map fst keys) in
-  let tx = Tx.{ from = "sender"; to_ = "receiver"; amount = Z.one;
-    nonce = 1; ou = Z.of_int 1_000; timestamp = 1.; signature = "signature";
-    public_key = None; message = None; op_type = Standard; encrypted_data = None } in
+  let member, key = List.hd keys in
+  let public = Base64.encode_exn member.Types.pubkey in
+  let tx = Octra_core.Tx_signature.sign (Network "journal-hash")
+    Tx.{ from = Octra_core.Crypto.Address.address_from_pubkey public; to_ = "receiver"; amount = Z.one;
+      nonce = 1; ou = Z.of_int 1_000; timestamp = 1.; signature = "";
+      public_key = Some public; message = None; op_type = Standard; encrypted_data = None }
+    (Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets key)) in
   let hash = Tx.hash tx in
   let raw = Digestif.SHA256.(to_raw_string (of_hex hash)) in
   let header = Types.{

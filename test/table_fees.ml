@@ -86,7 +86,7 @@ let charged graph store (head : H.t) (owner : Cipher_payment.wallet) other =
     && state () = (Z.sub balance (z (37 + raised)), nonce + 1) && fst (Fee_pay_case.funds backend other) = Z.add held (z 37)
     && taken () = [owner.address, z (37 + raised), nonce + 1])
 
-let sign (owner : Cipher_payment.wallet) (tx : T.t) fee = K.Tx_signature.sign Historical {tx with T.ou = z fee} owner.signing
+let sign (owner : Cipher_payment.wallet) (tx : T.t) fee = K.Tx_signature.sign (Network A.chain) {tx with T.ou = z fee} owner.signing
 
 let bonded (owner : Cipher_payment.wallet) (head : H.t) =
   let epoch = string_of_int head.epoch_id and hex = String.make 64 'a' in

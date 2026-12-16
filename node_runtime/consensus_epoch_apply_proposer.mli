@@ -9,11 +9,11 @@ type source =
   | Pending
   | Finalized_header
   | Epochlog_disk
-  | Round_robin_fallback
+  | Round_robin
 
 type missing =
   | Missing_consensus_proposer
-  | Missing_fallback_validator
+  | Missing_round_robin_validator
 
 type selected = {
   source : source;

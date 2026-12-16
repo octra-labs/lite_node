@@ -42,6 +42,7 @@ type node_queue = {
 type deps = {
   catchup_active : unit -> bool;
   set_catchup_active : bool -> unit;
+  set_target : int64 option -> unit;
   queue_target : target_epoch:int64 -> reason:string -> string;
   committed_head_epoch : unit -> int;
   start_height : int64 -> unit Lwt.t;
@@ -890,7 +891,7 @@ let bind_finality validated finalized =
                 finalized
                 validated.reward
             with
-            | Ok _ as bound -> bound
+            | Ok _ as attributed -> attributed
             | Error error -> Error ("catchup " ^ error)
           end
       in
@@ -1397,6 +1398,7 @@ let run (deps : deps) ~run_one ~target_epoch ~reason =
   let open Lwt.Syntax in
   let wake = ref false in
   let release () =
+    deps.set_target None;
     deps.clear_queue ();
     deps.set_catchup_active false in
   let rec finish_success finish =
@@ -1434,6 +1436,7 @@ let run (deps : deps) ~run_one ~target_epoch ~reason =
       match deps.take_queued_after ~head with
       | Some queued -> run_queued queued
       | None ->
+        deps.set_target None;
         deps.set_catchup_active false;
         wake := not deps.observer;
         Lwt.return_unit
@@ -1442,6 +1445,7 @@ let run (deps : deps) ~run_one ~target_epoch ~reason =
     deps.mark_quarantine quarantine_tag;
     Lwt.return_unit
   and run_queued queued =
+    deps.set_target (Some queued.target_epoch);
     Lwt.catch
       (fun () ->
         let* () = deps.drain_pending_finalized () in
@@ -1466,7 +1470,7 @@ let run (deps : deps) ~run_one ~target_epoch ~reason =
     deps.set_catchup_active true;
     let* () = Lwt.catch (fun () -> run_queued { target_epoch; reason }) (function
       | Lwt.Canceled -> release (); Lwt.fail Lwt.Canceled
-      | exn -> Lwt.fail exn) in
+      | exn -> release (); Lwt.fail exn) in
     if not !wake then Lwt.return_unit else
     Lwt.catch deps.wake_ready (function
       | Lwt.Canceled -> Lwt.fail Lwt.Canceled
@@ -1542,6 +1546,7 @@ let target_of_wiring ?rules ?(head = fun () -> None) (wiring : target_wiring) =
 let node_deps (wiring : node_deps_wiring) =
   {
     catchup_active = (fun () -> !(wiring.catchup_active));
+    set_target = Consensus_catchup_queue.set_active_target wiring.queue;
     set_catchup_active = (fun active ->
       wiring.catchup_active := active);
     queue_target = (fun ~target_epoch ~reason ->

@@ -45,8 +45,8 @@ let components folder sample =
   let proof = input folder sample "proof" in
   let point = input folder sample "point" in
   let key, parse = timed "parse_key" (fun () -> P.deserialize_pubkey (Bytes.of_string raw)) in
-  let valid, check = timed "check_key" (fun () -> C.Pvac_registry.check_key ~keyed:true key) in
-  need "key check failed" (valid = Ok ());
+  let valid, check = timed "check_key" (fun () -> C.Pvac_registry.check_key ~keyed:true raw) in
+  need "key check failed" (Result.is_ok valid);
   let encoded, encode = timed "write_key" (fun () -> P.serialize_pubkey key |> Bytes.to_string) in
   need "key encoding differs" (encoded = raw);
   let image, metadata = timed "key_metadata" (fun () -> Image.{data = encoded;
@@ -59,7 +59,7 @@ let components folder sample =
   let decoded_proof, parse_proof = timed "parse_proof" (fun () ->
     P.deserialize_zero_proof (Bytes.of_string proof)) in
   let accepted, verify = timed "verify_proof" (fun () ->
-    P.verify_zero_bound ~keyed:true ~math:true key cipher decoded_proof (Bytes.of_string point)) in
+    P.verify_zero_amount ~keyed:true ~math:true key cipher decoded_proof (Bytes.of_string point)) in
   need "native proof refused" accepted;
   let request = proof_request raw ct proof point in
   let direct, total = timed "direct_request" (fun () -> C.Pvac_verify_direct.execute ~keyed:true ~math:true request) in
@@ -174,7 +174,7 @@ let () =
     let cipher = input folder sample "cipher" in
     let proof = input folder sample "proof" in
     let point = input folder sample "point" in
-    let request = C.Circle_wasm_codec.encode_request ~method_name:"fhe_verify_bound"
+    let request = C.Circle_wasm_codec.encode_request ~method_name:"fhe_verify_keyed"
       [`String (Base64.encode_exn key);
        `String (C.Crypto.FheBalance.prefix ^ Base64.encode_exn cipher);
        `String (C.Crypto.FheBalance.zero_proof_prefix ^ Base64.encode_exn proof);

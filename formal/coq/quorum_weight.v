@@ -632,7 +632,7 @@ Lemma seat_ratio total weight :
 Proof.
   intros positive. rewrite quota_floor by lia.
   pose proof (Z.div_mod (2 * total) 3 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (2 * total) 3 ltac:(lia)). lia.
+  pose proof (Z_mod_lt (2 * total) 3 ltac:(lia)). lia.
 Qed.
 
 Corollary seat_delta_cap before after :

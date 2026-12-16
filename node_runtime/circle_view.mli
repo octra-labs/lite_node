@@ -14,7 +14,7 @@ type delivery_key = (string * Octra_core.Circle_key_state.t) option
 type locator = {
   field : string;
   value : string;
-  canonical_path : string;
+  asset_path : string;
   path_key : string;
 }
 
@@ -26,7 +26,7 @@ type view_call = {
 
 type asset_path = {
   circle_id : string;
-  canonical_path : string;
+  asset_path : string;
   path_key : string;
 }
 
@@ -115,7 +115,7 @@ val state_locator :
 
 val locator_policy :
   circle_id:string ->
-  canonical_path:string ->
+  asset_path:string ->
   path_key:string ->
   locator_field:string ->
   locator_value:string ->
@@ -132,7 +132,7 @@ val locator_policy_of :
 
 val state_descriptor :
   circle_id:string ->
-  canonical_path:string ->
+  asset_path:string ->
   path_key:string ->
   state_ref:string ->
   Octra_core.Circle_state_descriptor.t option ->
@@ -283,7 +283,7 @@ val outbox_status_of_state :
 val private_state :
   circle_id:string ->
   state_ref:string ->
-  canonical_path:string ->
+  asset_path:string ->
   path_key:string ->
   ciphertext_b64:string ->
   meta:Octra_core.Circles.asset_meta ->
@@ -314,7 +314,7 @@ val asset_state_descriptor_path_key :
 
 val asset_plaintext :
   circle_id:string ->
-  canonical_path:string ->
+  asset_path:string ->
   path_key:string ->
   browser_mode:Octra_core.Circles.browser_mode ->
   resource_mode:Octra_core.Circles.resource_mode ->
@@ -325,7 +325,7 @@ val asset_plaintext :
 val asset_ciphertext :
   circle_id:string ->
   ciphertext_b64:string ->
-  canonical_path:string ->
+  asset_path:string ->
   path_key:string ->
   browser_mode:Octra_core.Circles.browser_mode ->
   resource_mode:Octra_core.Circles.resource_mode ->

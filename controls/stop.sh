@@ -3,6 +3,10 @@
 
 set -eu
 
+if [ "$#" -eq 1 ] && [ "$1" = "--systemd" ]; then
+  exec /usr/bin/systemctl --no-ask-password stop octra-node.service
+fi
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CONFIG=${OCTRA_OPERATOR_CONFIG:-"$ROOT/.keys/validator/node.env"}
 

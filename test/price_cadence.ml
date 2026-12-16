@@ -79,8 +79,10 @@ let check dir profile original members certify =
   let opening = run (S.state_hash original) and start = amount original "total_supply" in
   let expected_commit = run (S.get_commit_hash original) |> Option.get in
   let a, b = Opening_cipher.owners () in
-  let txs = List.map (fun w -> Cipher_payment.deposit ~fee:1301 ~timestamp:0.25 w
-    (Cipher_payment.seed 'e') (Cipher_payment.seed 'i')) [a; b] |> K.Transaction.consensus_order in
+  let signing = K.Tx_signature.of_graph graph in
+  let txs = List.map (fun w ->
+    let tx = Cipher_payment.deposit ~fee:1301 ~timestamp:0.25 w (Cipher_payment.seed 'e') (Cipher_payment.seed 'i') in
+    K.Tx_signature.sign signing tx w.signing) [a; b] |> K.Transaction.consensus_order in
   let branch name groups =
     let dir = Filename.concat dir name in
     Unix.mkdir dir 0o700;

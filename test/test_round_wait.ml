@@ -201,8 +201,13 @@ end)
 
 let test_delayed_quorum ?(relief = false) ?(ahead = false) offset =
   let count = 23 in
+  let online = Array.init count (fun i -> "v" ^ string_of_int (i + offset)) in
+  if relief then begin
+    let first = (C.leader_of members ~epoch_id:1L ~round:0).address in
+    if not (Array.mem first online) then online.(count - 1) <- first
+  end;
   let engines = Array.init count (fun i ->
-    E.create_for_policy policy ~chain_id:"octra-test-round-wait" ~my_addr:("v" ^ string_of_int (i + offset))
+    E.create_for_policy policy ~chain_id:"octra-test-round-wait" ~my_addr:online.(i)
       ~validator_set:members ~start_height:1L ~can_vote:(fun () -> true)) in
   let awake = Array.make count false in
   let start = Array.init count (fun i -> if relief || ahead then 0 else i * 12_000) in

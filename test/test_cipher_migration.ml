@@ -63,11 +63,13 @@ let state_check math old_key source new_key target old_proof new_proof commitmen
     "source_cipher_hash", `String (Digestif.SHA256.(digest_string source |> to_hex));
     "new_cipher", `String target; "old_zero_proof", `String old_proof;
     "new_range_proof", `String new_proof; "amount_commitment", `String commitment] in
-  let tx ?(nonce = 1) fields = T.sign_with_privkey T.{from = address; to_ = address;
+  let chain_id = "octra-devnet-9871-cluster" in
+  let domain = Octra_core.Tx_signature.Network chain_id in
+  let tx ?(nonce = 1) fields = Octra_core.Tx_signature.sign domain T.{from = address; to_ = address;
     amount = Z.zero; nonce; ou = Z.of_int 3000; timestamp = 1.;
     signature = ""; public_key = Some public_key; message = None; op_type = KeySwitch;
     encrypted_data = Some (Yojson.Safe.to_string (`Assoc fields))} private_key in
-  check "signed migration" (T.verify (tx fields) public_key);
+  check "signed migration" (Octra_core.Tx_signature.verify domain (tx fields) public_key);
   check "migration fits payload limit" (Octra_core.Tx_payload.admit (tx fields) = Ok ());
   Test_workspace.with_dir "cipher_migration" (fun path ->
     let store = run (S.open_store (Filename.concat path "store")) in
@@ -122,7 +124,7 @@ let state_check math old_key source new_key target old_proof new_proof commitmen
           ~legacy_replay:(fun ~epoch:_ ~address:_ ~cipher:_ ->
             failwith "cipher proof read migration records")
           ~limits:A.{max_fhe = 1; max_stealth = 1} in
-        let env : E.env = {chain_id = "octra-devnet-9871-cluster"; epoch_id = 1;
+        let env : E.env = {chain_id; epoch_id = 1;
           proposer_addr = proposer; validator_addrs = [proposer]; validator_pubkeys = [];
           prev_state_root = run (L.hash ledger); epoch_ts = 1.;
           ready_state_root_at = None; ready_max_lag = 0} in
@@ -245,10 +247,10 @@ let test_pair ?(deep = false) math =
   let blind = seed '\055' in
   let commitment = point 3L blind in
   let old_proof = timed "old_proof" (fun () ->
-    P.make_zero_proof_bound_historical_migration ~keyed:false
+    P.make_zero_proof_amount_historical_migration ~keyed:false
       ~math old_pk old_sk old_ct 3L blind |> F.encode_zero_proof) in
   let new_proof = timed "new_proof" (fun () ->
-    P.make_zero_proof_bound_range ~keyed:false
+    P.make_zero_proof_amount_range ~keyed:false
       ~math new_pk new_sk new_ct 3L blind |> F.encode_keyed_range_proof) in
   Printf.printf "event = cipher_migration old_bytes = %d new_bytes = %d\n%!"
     (String.length old_proof) (String.length new_proof);
@@ -267,7 +269,7 @@ let test_pair ?(deep = false) math =
     (verify math (old_request ~cipher:(F.encode_cipher other_ct) ()));
   rejected "old key replacement" (verify math (old_request ~pubkey:(key new_pk) ()));
   rejected "new key replacement" (verify math (new_request ~pubkey:(key old_pk) ()));
-  let plain = P.make_zero_proof_bound ~keyed:false ~math new_pk new_sk new_ct 3L blind in
+  let plain = P.make_zero_proof_amount ~keyed:false ~math new_pk new_sk new_ct 3L blind in
   rejected "missing range proof"
     (verify math (new_request ~proof:(F.encode_zero_proof plain) ()));
   if math then timed "state" (fun () -> state_check math (key old_pk) (F.encode_cipher old_ct)

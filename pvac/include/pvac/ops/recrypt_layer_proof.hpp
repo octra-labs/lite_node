@@ -111,8 +111,8 @@ struct NativeResetLayerTraceProof {
     size_t sha_slots = 0;
     bool base_binding_relation = false;
     bool product_binding_relation = false;
-    bool message_bound = false;
-    bool digest_bound = false;
+    bool message_linked = false;
+    bool digest_linked = false;
     bool sha_transition = false;
     bool field_transition = false;
     bool hides_witness = false;

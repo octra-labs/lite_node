@@ -172,7 +172,8 @@ def rehearse(node, worker, store, verify, start, archive, package, pins, work, *
                 raise ValueError("validator wallet with an unlisted device was not refused before voting")
         command = [sys.executable, "-IB", channel, "--first", signer, data, release, pin] if i < 5 else cmd
         sites[i] = data, api, command
-    funding = None if resume or cut or switch else roster_funds.prepare(verify, "--fund-member" if signing or join else "--fund-wallet")
+    funding = None if resume or cut or switch else roster_funds.prepare(verify,
+        "--fund-member" if signing or join else "--fund-wallet", package, pins)
     nodes = {}
     with ExitStack() as group:
         member = group.enter_context(ExitStack())
@@ -245,6 +246,12 @@ def rehearse(node, worker, store, verify, start, archive, package, pins, work, *
             cut_round, saved, position, withheld = interrupt(sites[4][2], height)
             journal = sites[4][0].parent / "signer"
             retained = journal.with_name("signer.first")
+        if cold_store and not paid:
+            from prior_peer import version
+            for i, expected in ((0, False), (1, True)):
+                profile = wait_for(nodes, lambda: version(sites[i][1]), "no stable opening profile")
+                if any(plan["from_epoch"] == change["epoch"] for plan in profile["runtime_profiles"]) != expected:
+                    raise ValueError("unexpected plan before the cold vote")
         launch(4, restart = cut)
         def committed(i, at):
             data, api, _ = sites[i]
@@ -318,7 +325,7 @@ def rehearse(node, worker, store, verify, start, archive, package, pins, work, *
                     print("event = operator_snapshot epoch =", at, "root =", restored["state_root"], flush = True)
                     if receive:
                         from snapshot_join import follow
-                        follow(target, env, ports_used[2::3], (start, node, worker, store, verify), payment, nodes, group, wait_for,
+                        follow(target, env, ports_used[2::3], (start, node, worker, store, verify, package, pins), payment, nodes, group, wait_for,
                             certificate = (sites[0][0], package, pin) if signing else None)
                     return
                 heights = wait_for(nodes, lambda: [roster_funds.confirmed(api, payment, height, through)
@@ -326,7 +333,7 @@ def rehearse(node, worker, store, verify, start, archive, package, pins, work, *
                 if len(set(heights)) != 1:
                     raise ValueError("operator funding height differs between nodes")
                 funded_at = heights[0]
-                deposit = roster_funds.bond(verify, sites[0][1], payment[2])
+                deposit = roster_funds.bond(verify, sites[0][1], payment[2], package, pins)
                 def included():
                     heights = [roster_funds.bonded(api, deposit, payment[3]) for _, api, _ in sites.values()]
                     if None in heights:

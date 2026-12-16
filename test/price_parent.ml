@@ -116,6 +116,7 @@ let check ~package ~for_head (sample : H.t) =
       let deposit = Cipher_payment.deposit ~fee:1300 ~timestamp:1. wallet (Cipher_payment.seed 'e') (Cipher_payment.seed 'i') in
       let first = B.batch store (fun () -> Price_queue.funds store wallet; B.finish store sample.epoch_id sample.ts) in
       let graph = for_head first in
+      let deposit = K.Tx_signature.sign (K.Tx_signature.of_graph graph) deposit wallet.signing in
       let book = K.Fee_opening.read graph |> B.ok |> Option.get in
       let at p = reader graph store (fun () -> Some p) in
       let unavailable read = B.need "RPC quoted without its parent" (B.run (read claim) = Error K.Rpc.service_unavailable) in

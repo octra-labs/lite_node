@@ -13,7 +13,7 @@ type finalized_state =
 type action =
   | Wait
   | Apply
-  | Clear_stale_trigger
+  | Clear_headerless_trigger
   | Store_empty_bundle_and_apply
   | Queue_missing_bundle of {
       target_epoch : int64;

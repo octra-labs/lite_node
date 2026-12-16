@@ -38,7 +38,7 @@ let member_keys_from_storage_tbl storage_tbl =
   |> List.sort_uniq String.compare
   |> Array.of_list
 
-let lower_bound values target =
+let first_at_least values target =
   let rec find low high =
     if low >= high then
       low
@@ -65,7 +65,7 @@ let member_refs_from_keys keys object_ref =
       else
         List.rev refs |> Array.of_list
   in
-  collect (lower_bound keys prefix) []
+  collect (first_at_least keys prefix) []
 
 let member_refs_from_storage_tbl storage_tbl object_ref =
   Hashtbl.fold

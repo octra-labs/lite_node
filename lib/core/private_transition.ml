@@ -5,7 +5,7 @@ module P = Private_ledger
 module T = Transaction
 module Senders = Set.Make (String)
 
-let consensus_id = "private_receipt:verify_apply:retry_tx:amount_link_v1"
+let consensus_id = "private_receipt:verify_apply:retry_tx:amount_link"
 
 type limits = {
   max_fhe : int;
@@ -170,7 +170,7 @@ let verification t tx =
           | None ->
             Error
               ("preverify_transition_missing",
-               "private transition receipt is not state-bound")
+               "private transition receipt has no state link")
         end
     end
 
@@ -777,7 +777,8 @@ let process t ~backend ~env tx =
     | Error reason -> Lwt.return_error reason
     | Ok (expected, rules) ->
       let open Lwt.Syntax in
-      let+ paid = Wallet_renewal.apply ~ledger:t.ledger ~epoch:t.epoch_id ~expected ~rules ~fee tx in
+      let prepared = Option.bind t.preverify (fun gate -> Preverify_commit.key_for_tx gate tx) in
+      let+ paid = Wallet_renewal.apply ?prepared ~ledger:t.ledger ~epoch:t.epoch_id ~expected ~rules ~fee tx in
       Result.map (fun fee -> mark_key t; fee) paid)
   | T.KeySwitch -> key_switch t ~fee tx
   | T.RecryptOp ->

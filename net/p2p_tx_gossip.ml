@@ -89,8 +89,9 @@ type parse_kind = Direct | Encrypted | Program
 
 let parse_kind = function
   | "encrypt" | "decrypt" | "key_switch" | "stealth" | "claim" -> Some Encrypted
-  | "program_deploy" -> Some Program
+  | "program_deploy" | "program_upgrade" -> Some Program
   | "standard" | "private" | "deploy" | "call" | "program_exec" | "multi_exec"
+  | "circle_owner" | "program_owner" | "burn"
   | "upgrade" | "deploy_circle" | "circle_program_update" | "circle_asset_put"
   | "circle_asset_put_encrypted" | "circle_sealed_slot_put" | "circle_slot_policy_put"
   | "circle_state_descriptor_put" | "circle_balance_cell_put" | "circle_register_cell_put"
@@ -102,8 +103,11 @@ let parse_kind = function
   | "op01_burn" | "compute_fund" | "compute_return" | "compute_settle" -> Some Direct
   | _ -> None
 
+let light_limit = 16_384
+let body_overhead = String.length (encode (Tx {hash = String.make 64 '0'; tx_json = ""}))
+
 let is_light payload =
-  String.length payload <= 16_384 &&
+  String.length payload <= light_limit &&
   try
     let raw = match decode payload with
       | Tx {tx_json; _} -> tx_json

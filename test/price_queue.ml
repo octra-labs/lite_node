@@ -27,15 +27,15 @@ let check graph fees store (parent : K.Head_record.t) tx secret premium =
   let state = N.Reward_pool.Unopened (profile.context, epoch, fun ~automatic:_ ~address:_ ~pubkey:_ -> failwith "unexpected bond") in
   let checks = ref 0 and ledger = K.Ledger.create store in
   let stable () = Some parent.epoch_id in
-  let runtime = R.{signing = (fun () -> K.Tx_signature.Historical); swarm_ref = ref None;
+  let runtime = R.{signing = (fun () -> (K.Tx_signature.Network chain_id)); swarm_ref = ref None;
     duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false}); pin_duty = Test_workspace.no_duty_read;
     reward_state = (fun () -> Ok (Some state)); proof_mode = K.Resource_lanes.queue_after (Some graph) ~chain_id;
     check_ingress = R.check_ingress graph ~head:stable; queue_head = (fun () -> Some (Int64.pred epoch));
     preverify_admit = (fun _ -> incr checks; Ok ()); save_drops = (function [] -> () | _ -> failwith "unexpected drop");
     find_drop = (fun _ -> None); drops_by_addr = (fun _ ~limit:_ ~offset:_ -> [])} in
   let offer fee =
-    let tx = K.Tx_signature.sign Historical {tx with T.ou = Z.of_int fee} secret in
-    K.Tx_signature.check Historical tx |> B.ok; tx in
+    let tx = K.Tx_signature.sign (Network chain_id) {tx with T.ou = Z.of_int fee} secret in
+    K.Tx_signature.check (Network chain_id) tx |> B.ok; tx in
   let exact = offer (1300 + premium) and low = offer (1299 + premium) in
   let now () = tx.timestamp in
   let env = List.map (fun name -> name, Sys.getenv_opt name) ["OCTRA_CONSENSUS_MODE"; "OCTRA_STEALTH_MIN_OU"] in

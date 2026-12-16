@@ -20,7 +20,7 @@ let names = ["standard"; "encrypt"; "decrypt"; "private"; "deploy"; "program_dep
   "circle_key_revoke"; "circle_key_erase"; "circle_outbox_open"; "circle_relay_claim"; "circle_relay_cancel";
   "circle_ingress_commit"; "circle_call"; "validator_set_update"; "validator_ready"; "validator_bond"; "validator_exit";
   "validator_withdraw"; "validator_evidence"; "stealth"; "claim"; "recrypt"; "key_switch"; "op01_burn"; "compute_fund";
-  "compute_return"; "compute_settle"]
+  "compute_return"; "compute_settle"; "program_upgrade"; "program_owner"; "circle_owner"; "burn"]
 
 let index = function
   | T.Standard -> 0 | EncryptOp -> 1 | DecryptOp -> 2 | PrivateOp -> 3 | LegacyDeploy -> 4 | ProgramDeploy -> 5
@@ -32,7 +32,7 @@ let index = function
   | CircleRelayCancel -> 28 | CircleIngressCommit -> 29 | CircleCall -> 30 | ValidatorSetUpdate -> 31 | ValidatorReady -> 32
   | ValidatorBond -> 33 | ValidatorExit -> 34 | ValidatorWithdraw -> 35 | ValidatorEvidence -> 36 | StealthOp -> 37
   | ClaimOp -> 38 | RecryptOp -> 39 | KeySwitch -> 40 | Op01Burn -> 41 | ComputeFund -> 42 | ComputeReturn -> 43
-  | ComputeSettle -> 44
+  | ComputeSettle -> 44 | ProgramUpgrade -> 45 | ProgramOwner -> 46 | CircleOwner -> 47 | Burn -> 48
 
 let all_ops () =
   let count = List.length names in
@@ -48,7 +48,7 @@ let all_ops () =
   require "unknown operation name read" (List.for_all (fun name -> Result.is_error (T.op_type_of_string name))
     [""; "Standard"; "program"; "circle_compute"; "keyswitch"; "standard "])
 
-let permitted = T.[Standard; EncryptOp; DecryptOp; CircleDeploy; CircleProgramUpdate; CircleCall; ValidatorSetUpdate;
+let permitted = T.[Standard; Burn; EncryptOp; DecryptOp; CircleDeploy; CircleProgramUpdate; CircleCall; ValidatorSetUpdate;
   ValidatorReady; ValidatorBond; ValidatorExit; ValidatorWithdraw; ValidatorEvidence; StealthOp; ClaimOp; KeySwitch; ComputeReturn]
 
 let proof_ops = T.[EncryptOp; DecryptOp; CircleCall; StealthOp; ClaimOp; KeySwitch]
@@ -139,7 +139,7 @@ let table_ops source =
   require "permitted operations follow the release profile"
     (List.for_all (( = ) ops) (under (fun () -> K.Tx_envelope.table_ops graph ~epoch:(first graph))));
   require "permitted operations before the table" (K.Tx_envelope.table_ops graph ~epoch:(Int64.pred (first graph))
-    |> List.for_all (fun op -> op <> T.EncryptOp && op <> T.CircleCall && op <> T.KeySwitch));
+    |> List.for_all (fun op -> op <> T.Burn && op <> T.EncryptOp && op <> T.CircleCall && op <> T.KeySwitch));
   let keyed ~entry ~renew = List.mem T.KeySwitch (K.Tx_envelope.table_ops (ok (opening ~entry ~renew source (rows full)))
     ~epoch:(first graph)) in
   require "key switch permission differs" (keyed ~entry:true ~renew:false && keyed ~entry:false ~renew:true
@@ -148,6 +148,7 @@ let table_ops source =
   require "full table lost a lane" (List.map (fun (t : F.tariff) -> K.Resource_lanes.to_string t.priced.lane) held.tariffs
     = List.map fst full);
   require "full table needs differ" (sorted (B.needs held ops) = sorted permitted && B.covers held ops = Ok ());
+  require "burn price differs" (quote held T.Burn = quote held T.Standard);
   require "table quotes differ" (quotes held full && quote held T.Standard = (Ok (Z.of_int 1000), Ok (Z.of_int 100000))
     && quote held T.ValidatorReady = (Ok (Z.of_int 900), Ok (Z.of_int 900))
     && quote held T.ValidatorEvidence = (Ok (Z.of_int 1100), Ok (Z.of_int 1100))
@@ -345,7 +346,7 @@ let check path =
   require "full table did not assign the check price"
     (B.call_rate ~rules:graph ~chain_id:(G.chain_id graph) (first graph) = Ok (K.Resource_lanes.Signed {capacity = None}));
   require ("signed check profile differs = " ^ standard)
-    (standard = "b5dd6bfa979b33727d0a5ee687687825e2f6ccef9830fe23f55b135b5305c50a"
+    (standard = "8aff84cbc66a95ef6b8dc134a1ae7ca97b64cf44fa4a1718140ac8b1d683658b"
       && K.Resource_lanes.check_work = 148_201);
   Printf.printf "event = circle_checks_profile digest = %s work = %d\n%!" standard K.Resource_lanes.check_work;
   charges source graph;
@@ -357,34 +358,3 @@ let check path =
   let lanes = windows source graph in
   Printf.printf "event = table_cover lanes = %d permitted = %d refused = %d digests = %d windows = %d profiles = %d status = passed\n"
     (List.length full) (List.length permitted) refusals changes lanes (List.length profiles)
-
-let rehearsal path =
-  if path = "" then failwith "line opening package missing";
-  let raw = In_channel.with_open_bin path In_channel.input_all in
-  let sha256 = Opening_chain.digest raw in
-  let head = J.(Util.to_string (Util.member "head" (from_string raw))) in
-  let rules = ok (Octra_node_runtime.Opening_release.stopped ~sha256 ~head raw) in
-  let held = book rules in
-  require "rehearsal capacity exceeds deployment lane" (lane_room rules);
-  require "rehearsal opening differs" (sha256 = "706a4aadf0c2439db2761d6590bb2a56da2bb0f77dca6e3283272d1ff1c8f7f5"
-    && G.table_hash rules = Some "ce089594862b0c887af8b95b651f561b2c87ddab88b580e2940b80f99de56e90"
-    && G.balance_record rules = Some "454efd6d115176cf2ab63170ded428746d7fbd147d79f42695ff1df9bbecdc7f"
-    && List.map (fun (t : F.tariff) -> t.priced.id) held.tariffs = [
-      "40041fc88b5021d652cff9b1aa87a473a86ed944919163d0c03f1e51fac3f87e";
-      "a510d99315a4efbdfbac45daa655da1c97f7448fc4ca882abd122190aa43eef3";
-      "33a509e899c563b6b858e3bc66ff29b847c3f216374ea11430633114086ba406"]);
-  let ops = K.Tx_envelope.table_ops rules ~epoch:(first rules) in
-  require "rehearsal permitted operations differ" (sorted ops = sorted permitted);
-  require "rehearsal cover differs" (sorted (B.needs held ops) = sorted proof_ops && B.covers held ops = Error "operation has no price: standard"
-    && B.covers held (B.needs held ops) = Ok ());
-  require "rehearsal quotes differ" (B.least held T.EncryptOp = Ok (Z.of_int 3000) && B.limit held T.EncryptOp = Ok (Z.of_int 6000)
-    && B.least held T.CircleCall = Ok (Z.of_int 1000000) && B.limit held T.CircleCall = Ok (Z.of_int 2000000)
-    && B.least held T.Standard = Error "operation has no price");
-  let at = Some (rules, first rules) and ready = draft T.ValidatorReady in
-  require "rehearsal table counts as full" (not (B.full held) && B.limit_at at ready = Ok (T.ou_cost ready)
-    && B.least_at at ready = Ok (T.ou_cost ready) && B.limit_at at (draft T.EncryptOp) = Ok (Z.of_int 3000)
-    && B.least_at at (draft T.EncryptOp) = Ok (Z.of_int 3000));
-  let standard = profile rules in
-  require ("rehearsal profile differs = " ^ standard) (standard = "73c3c6523d592e1a2459e41f9c5e32ed3207d4627af4b67154ea03f9ec39f5ae");
-  Printf.printf "event = table_rehearsal sha256 = %s permitted = %d priced = %d profile = %s status = passed\n" sha256 (List.length ops)
-    (List.length (B.needs held ops)) standard

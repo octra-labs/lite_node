@@ -621,12 +621,12 @@ inline Fe25519 rist_d_minus_one_sq() {
 }
 
 inline std::pair<bool, Fe25519> fe_invsqrt(const Fe25519& u, const Fe25519& v) {
-    Fe25519 v3 = fe_mul(fe_sq(v), v);
-    Fe25519 v7 = fe_mul(fe_sq(v3), v);
+    Fe25519 v_cube = fe_mul(fe_sq(v), v);
+    Fe25519 v_pow7 = fe_mul(fe_sq(v_cube), v);
 
-    Fe25519 uv7 = fe_mul(u, v7);
+    Fe25519 u_v_pow7 = fe_mul(u, v_pow7);
 
-    Fe25519 r = fe_mul(fe_mul(u, v3), fe_pow2523(uv7));
+    Fe25519 r = fe_mul(fe_mul(u, v_cube), fe_pow2523(u_v_pow7));
 
     Fe25519 check = fe_mul(v, fe_sq(r));
 

@@ -66,14 +66,87 @@ let cache () =
 
 let chain_id = "octra-mainnet"
 
+let circle_meter_module key value_size =
+  let byte n = String.make 1 (Char.chr n) in
+  let rec size n =
+    if n < 128 then byte n else byte ((n land 127) lor 128) ^ size (n lsr 7) in
+  let text value = size (String.length value) ^ value in
+  let vector values = size (List.length values) ^ String.concat "" values in
+  let section tag value = byte tag ^ text value in
+  let const n = "\065" ^ size n in
+  let export name kind index = text name ^ byte kind ^ size index in
+  let body instructions = text ("\000" ^ instructions ^ "\011") in
+  let manifest = "{\"methods\":[{\"name\":\"read\",\"view\":false}]}" in
+  let response = "OCWS1\000\000\000\000\000" in
+  let data = manifest ^ response ^ key in
+  let respond offset length = const offset ^ const length ^ "\016\000\026" ^ const 0 in
+  let read = const (String.length manifest + String.length response)
+    ^ const (String.length key) ^ const 4096 ^ const value_size ^ "\016\001\026" in
+  String.concat "" [
+    "\000asm\001\000\000\000";
+    section 1 (vector ["\096\002\127\127\001\127";
+      "\096\004\127\127\127\127\001\127"; "\096\001\127\001\127"]);
+    section 2 (vector [text "octra" ^ text "host_response_write" ^ "\000\000";
+      text "octra" ^ text "host_kv_get" ^ "\000\001"]);
+    section 3 (vector [size 2; size 0; size 0]);
+    section 5 (vector ["\000\001"]);
+    section 7 (vector [export "memory" 2 0; export "octra_alloc" 0 2;
+      export "octra_query" 0 3; export "octra_update" 0 3;
+      export "octra_manifest" 0 4]);
+    section 10 (vector [body (const (String.length data));
+      body (read ^ respond (String.length manifest) (String.length response));
+      body (respond 0 (String.length manifest))]);
+    section 11 (vector ["\000" ^ const 0 ^ "\011" ^ text data]);
+  ]
+
+let circle_meter_call launch no_batch =
+  Test_workspace.with_dir "circle-meter-call" (fun dir ->
+    let module S = C.Store_irmin in
+    let module Circles = C.Circles in
+    let circle = "octCIRCLEMETER" and owner = "octMETEROWNER" in
+    let value = String.make 37 'v' and key = "meter" in
+    let code = circle_meter_module key (String.length value) in
+    let store = run (S.open_store (Filename.concat dir "ledger")) in
+    Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
+      let info = Circles.{circle_id = circle; runtime = Wasm; version = 1L; owner;
+        code_hash = sha256_hex code; stable_root = zero_hash_hex;
+        assets_root = zero_hash_hex; privacy_class = Public;
+        browser_mode = Native_sealed; resource_mode = Public_resources;
+        policy_hash = None; members_root = None; export_policy = None;
+        limits = default_limits} in
+      run (S.deploy_circle store info);
+      run (S.save_circle_program_code_b64 store circle (Base64.encode_exn code));
+      run (S.set_circle_asset_usage_bytes store circle 0L);
+      let ctx = {Vm.default_ctx with current_epoch = 43; proof_exec = R.Active;
+        scalar_work = true; tx_hash = "circle-meter-call"} in
+      let cost ctx rules stored_key =
+        let storage = Hashtbl.create 1 in
+        Hashtbl.add storage stored_key value;
+        ignore (run (S.save_circle_stable_storage store circle storage));
+        let result = run (Octra_circle_runtime.Circle_exec.execute_call ~rules ~ctx
+          ~limit:2_000_000 store circle "read" [] owner Z.zero) in
+        need "Circle meter call refused" result.receipt.success;
+        result.receipt.effort_used in
+      List.iter (fun mode ->
+        let ctx = {ctx with proof_key = mode} in
+        let copied rules =
+          let hit = cost ctx rules key in
+          hit - cost ctx rules "other" in
+        need "prior Circle guest write was charged" (copied no_batch = 0);
+        need "Circle guest write work was not charged"
+          (copied launch = String.length value + 64))
+        [R.Prior; R.Active]))
+
 let assigned ?(circle_code = false) ?(circle_calls = false) ?(shared_calls = false)
+    ?(circle_batch = true)
     ?(program_calls = false) ?tx_domain ?capacity () =
   let stamp = V.Source_stamp.id in
   let plan = R.{anchor_epoch = 42; anchor_state_root = String.make 64 'a'; activation_epoch = 43} in
   let root_at epoch = if epoch = 42 then R.Root plan.anchor_state_root else R.Missing in
   let old = R.create ~chain_id ~root_at in
   let rows = R.startup_checks old |> List.map (fun (row : R.check) ->
-    row.name, if row.name = "set_fold" || row.name = "tx_network" && Option.is_none tx_domain
+    row.name, if row.name = "set_fold" || row.name = "circle_batch" && not circle_batch
+      || row.name = "tx_network" && Option.is_none tx_domain
       || Option.is_some capacity && List.mem row.name ["epoch_time"; "settle"] then None else Some plan) in
   let wire ?(code = circle_code) ?(shared = shared_calls) ?(entries = rows) ?(cap = capacity) stamp =
     let module W = Octra_net.Oce1 in
@@ -169,6 +242,44 @@ let assigned ?(circle_code = false) ?(circle_calls = false) ?(shared_calls = fal
     match read bytes with Ok graph -> graph | Error reason -> failwith reason in
   (if Option.is_some capacity then opened () else rules), absent, wrong
 
+let proof_prior_circle_profile () =
+  let module W = Octra_net.Oce1 in
+  let plan = R.{anchor_epoch = 42; anchor_state_root = String.make 64 'a'; activation_epoch = 43} in
+  let root_at epoch = if epoch = 42 then R.Root plan.anchor_state_root else R.Missing in
+  let prior = R.create ~chain_id ~root_at in
+  let active = ["validator_quorum"; "stake"; "seatless"; "standard"; "math";
+    "proof_key"; "cipher_migration"; "circle"; "circle_batch"; "vm_bytes"] in
+  let rows = R.startup_checks prior |> List.map (fun (row : R.check) ->
+    row.name, if List.mem row.name active then Some plan else None) |> List.sort compare in
+  let wire = W.encode (fun buf ->
+    W.put_string buf chain_id;
+    W.put_u64 buf 42L;
+    W.put_string buf plan.anchor_state_root;
+    W.put_u64 buf 43L;
+    W.put_u8 buf 1;
+    W.put_u64 buf 43L;
+    W.put_u32_int buf (List.length rows);
+    List.iter (fun (name, value) -> W.put_string buf name; W.put_bool buf (value <> None)) rows;
+    W.put_string buf "circle_calls") in
+  let table_hash = Octra_net.Hash_domain.hash_hex "octra:continuation_rules" wire in
+  let graph = match R.open_table ~circle_calls:true ~table_hash ~chain_id ~root_at rows
+    ~round_epoch:(Some 43L) with
+    | Ok value -> value
+    | Error reason -> failwith ("proof-prior Circle table: " ^ reason) in
+  need "proof-prior Circle table differs"
+    (R.circle_calls graph ~epoch:43 = Ok R.Active
+     && R.circle_batch graph ~epoch:43 = Ok R.Active
+     && R.proof_exec graph ~epoch:43 = Ok R.Prior);
+  let profile = Consensus_profile.assigned_profile (Some graph) ~chain_id ~height:43L (fun _ -> None)
+    |> Result.get_ok |> Option.get in
+  let hash, _, _ = Consensus_profile.report (Some profile) ~chain_id ~epoch:43 (fun _ -> None) in
+  let hex = String.to_seq hash |> Seq.map (fun c -> Printf.sprintf "%02x" (Char.code c))
+    |> List.of_seq |> String.concat "" in
+  Printf.printf "event = circle_prior_proof_profile hash = %s\n%!" hex;
+  need "proof-prior Circle profile differs"
+    (hex = "a20c6fba9d370d39735bad7c9dedf858b49bb2d1583bb62be664a2f97fb86dfe");
+  hex
+
 let compile_routes rules epoch =
   let module Rpc = Program_read_rpc in
   let unused _ = failwith "unexpected Program route" in
@@ -236,17 +347,20 @@ let durable path engine deploy =
       failwith "assigned Program bundle refused");
     if not deploy then begin
       let closed, _, _ = assigned ~tx_domain:domain () in
-      need "missing Program table was not refused" (match bundle ledger env [tx] with
+      need "table signature accepted without its table" (bundle ledger env [tx]
+        = Error (Consensus_proposal.Invalid_tx_envelope "transaction network signature is invalid"));
+      let network_tx = C.Tx_signature.sign (C.Tx_signature.Network chain_id) tx key in
+      need "missing Program table was not refused" (match bundle ledger env [network_tx] with
         | Error (Consensus_proposal.Disabled_operation {op_type = "program_exec"; _}) -> true | _ -> false);
       need "unassigned Program call was not refused" (bundle ~rules:closed ledger env [tx]
         = Error (Consensus_proposal.Invalid_tx_envelope "program calls not assigned"))
     end;
-    List.iter (fun mode ->
-      let wrong = C.Tx_signature.sign mode tx key in
+    let wrong mode = C.Tx_signature.sign mode tx key in
+    List.iter (fun wrong ->
       need "stored Program signing domain not checked" (bundle ~rules ledger env [wrong]
         = Error (Consensus_proposal.Invalid_tx_envelope "transaction network signature is invalid")))
-      [C.Tx_signature.Historical; C.Tx_signature.Network chain_id;
-       C.Tx_signature.for_domain ~chain_id ~domain:"other-rehearsal"];
+      [T.sign_with_privkey tx key; wrong (C.Tx_signature.Network chain_id);
+       wrong (C.Tx_signature.for_domain ~chain_id ~domain:"other-rehearsal")];
     need "Program bundle verification wrote to the store" (run (S.state_hash store) = before);
     run (backend.begin_batch R.Prior);
     let (ok, reason), _ = if engine = "live" then sender ~rules path backend env tx else validator backend env tx in
@@ -359,7 +473,7 @@ let saved_source path engine padding raw =
       let before = (C.Ledger.find ledger owner).balance in
       let tx = transaction ~timestamp:env.epoch_ts ~public ~sender:owner ~target ~nonce ~fee
         ~operation:T.LegacyUpgrade ~payload ~params:`Null in
-      let signing = C.Tx_signature.at ~chain_id ~epoch:43L in
+      let signing = C.Tx_signature.Network chain_id in
       let tx = C.Tx_signature.sign signing {tx with message = Some (text "message")} key in
       need "source offer signature differs" (Result.is_ok (bundle ledger env [tx]));
       run (backend.begin_batch R.Prior);
@@ -566,7 +680,7 @@ let priced ?name body =
       run (backend.flush_dirty ()); run (backend.commit_batch ());
       member "effort" json |> to_int)) in
   let trial dir fee expected live = funded dir (fun store ledger backend ->
-      let tx = C.Tx_signature.sign (C.Tx_signature.at ~chain_id ~epoch:43L) (input fee) key in
+      let tx = C.Tx_signature.sign (C.Tx_signature.Network chain_id) (input fee) key in
       if live && expected = "confirmed" then begin
         C.Tx_staging.clear ();
         let picked = select ~rules ~now:(fun () -> env.epoch_ts) ~at:43 ledger tx in
@@ -574,7 +688,7 @@ let priced ?name body =
         C.Tx_staging.clear ()
       end;
       need "priced signature refused" (Result.is_ok (bundle ~rules ledger env [tx]));
-      let second = C.Tx_signature.sign (C.Tx_signature.at ~chain_id ~epoch:43L) {tx with nonce = 2;
+      let second = C.Tx_signature.sign (C.Tx_signature.Network chain_id) {tx with nonce = 2;
         to_ = V.Program.addr_from_code raw owner 2; signature = ""} key in
       need "priced lane not enforced" (C.Tx_envelope.check_block_payments ~rules ~chain_id ~epoch:43 [tx; second]
         = Error "program deployment lane full");
@@ -600,7 +714,82 @@ let priced ?name body =
     [prep - 1, "Program compilation work exceeds limit"; minimum - 1, "program creation work refused";
      measured, "confirmed"; measured - 1, "constructor failed"; minimum + 100000, "confirmed"]
 
+let circle_update_budget graph epoch =
+  let code = Octra_circle_runtime.Circle_exec.update_code_limit ~proof_exec:R.Active in
+  List.iter (fun fuel ->
+    let capped = min fuel 20_000_000 in
+    need "OCTB update work changed before activation" (code ~enhanced_update:false Octb fuel = fuel);
+    need "OCTB update exceeded its code limit" (code ~enhanced_update:true Octb fuel = capped);
+    need "Wasm update lost its assigned work" (code ~enhanced_update:true Wasm fuel = fuel);
+    let nested active wasm =
+      let wasm_target target =
+        need "unexpected nested target read" (active && fuel > 20_000_000 && target = "target");
+        Lwt.return wasm in
+      run (Octra_circle_runtime.Wasm_call.target_limit ~enhanced_update:active ~wasm_target "target" fuel) in
+    need "prior subcall lost work" (nested false false = fuel);
+    need "nested Program exceeded its code limit" (nested true false = capped);
+    need "nested Wasm lost its assigned work" (nested true true = fuel))
+    [17; 20_000_000; 20_000_001; 154_000_000];
+  let calls = R.shared_calls graph ~epoch |> Result.get_ok in
+  let enhanced_update = R.circle_update graph ~epoch |> Result.get_ok in
+  let expected = C.Resource_lanes.block_budget ~enhanced_update calls C.Resource_lanes.Circle_compute in
+  let input = Consensus_profile.circle_update_input ~calls ~enhanced_update in
+  let cursor = Octra_net.Oce1.make_cursor input in
+  let open Octra_net.Oce1 in
+  need "Circle update profile component differs" (get_string cursor = "circle_guest_write_work");
+  need "Circle update work binding differs"
+    (get_string cursor = Consensus_profile.circle_update_hash ~active:enhanced_update
+      ~write_work:"byte_plus_64" ~max_ou:expected.max_ou
+      ~input_bytes:C.Circle_wasm_native.max_update_input_bytes);
+  need "Circle update profile lane differs" (get_string cursor = "circle_compute");
+  need "Circle update profile budget differs" (get_u32_int cursor = expected.max_txs
+    && get_u32_int cursor = expected.max_bytes
+    && get_string cursor = Z.to_string expected.max_ou
+    && get_u32_int cursor = expected.max_proof);
+  need "Circle update profile input differs" (get_string cursor = string_of_int C.Circle_wasm_native.max_update_input_bytes
+    && remaining cursor = 0)
+
 let suite () =
+  ignore (proof_prior_circle_profile ());
+  let launch, _, _ = assigned ~circle_code:true ~circle_calls:true ~capacity:16_000_000 () in
+  let no_batch, _, _ = assigned ~circle_code:true ~circle_calls:true ~circle_batch:false ~capacity:16_000_000 () in
+  let shared, _, _ = assigned ~circle_code:true ~circle_calls:true ~shared_calls:true ~capacity:16_000_000 () in
+  let old, _, _ = assigned ~circle_code:true ~capacity:16_000_000 () in
+  circle_update_budget launch 43;
+  circle_update_budget shared 43;
+  let metered graph mode = Octra_circle_runtime.Circle_exec.metered_update
+    (Some graph) ~epoch:43 ~proof_exec:mode in
+  need "Circle update metering missed the launch table" (metered launch R.Active);
+  need "Circle update metering missed shared calls" (metered shared R.Active);
+  need "Circle update metering changed prior execution" (not (metered launch R.Prior));
+  need "Circle update metering ignored Circle call rights" (not (metered old R.Active));
+  let module Profile = Consensus_profile in
+  let budget = C.Resource_lanes.block_budget R.Prior C.Resource_lanes.Circle_compute in
+  let input_bytes = C.Circle_wasm_native.max_update_input_bytes in
+  let binding write_work max_ou input_bytes =
+    Profile.circle_update_hash ~active:false ~write_work ~max_ou ~input_bytes in
+  let standard = binding "byte_plus_64" budget.max_ou input_bytes in
+  need "active Circle storage work omitted from profile"
+    (standard <> Profile.circle_update_hash ~active:true ~write_work:"byte_plus_64"
+      ~max_ou:budget.max_ou ~input_bytes);
+  need "Circle write rate missing from profile" (standard <> binding "byte_plus_65" budget.max_ou input_bytes);
+  need "Circle work cap missing from profile" (standard <> binding "byte_plus_64" (Z.succ budget.max_ou) input_bytes);
+  need "Circle update input cap missing from profile" (standard <> binding "byte_plus_64" budget.max_ou (input_bytes + 1));
+  let launch_profile = Profile.assigned_profile (Some launch) ~chain_id ~height:43L (fun _ -> None)
+    |> Result.get_ok |> Option.get in
+  let launch_hash, _, _ = Profile.report (Some launch_profile) ~chain_id ~epoch:43 (fun _ -> None) in
+  need "launch Circle profile differs" (String.length launch_hash = 32);
+  let no_batch_profile = Profile.assigned_profile (Some no_batch) ~chain_id ~height:43L (fun _ -> None)
+    |> Result.get_ok |> Option.get in
+  let no_batch_hash, _, _ = Profile.report (Some no_batch_profile) ~chain_id ~epoch:43 (fun _ -> None) in
+  let hex raw = String.to_seq raw |> Seq.map (fun c -> Printf.sprintf "%02x" (Char.code c))
+    |> List.of_seq |> String.concat "" in
+  Printf.printf "event = circle_launch_profile hash = %s no_batch = %s\n%!" (hex launch_hash) (hex no_batch_hash);
+  need "launch Circle profile differs"
+    (hex launch_hash = "ab33183151cb08423ab297ec2d4a662059ed9d771df8e4713ec6bc01379779f4");
+  need "Circle batch missing from launch profile"
+    (hex no_batch_hash = "98e71d48d2e13fb24e5b0f728fa27dd0c2ff1566042d0c32decf1e494ad11655");
+  circle_meter_call launch no_batch;
   let loop = "for i in 0..1 { if i < a { k = k + 1 } }" in
   let unary = "a: u128" and pair = "a: u128, b: u128" in
   Test_workspace.with_dir "flow-slots" (fun dir ->
@@ -635,6 +824,34 @@ let suite () =
   Test_workspace.with_dir "flow-wait" record_wait;
   print_endline "status = pass test = flow_slots"
 
+let circle_launch_case path expected =
+  let raw = In_channel.with_open_bin path In_channel.input_all in
+  let graph = match Result.bind (Opening_release.read raw) (fun trust ->
+    Option.to_result ~none:"launch table missing" trust.rules) with
+    | Ok graph -> graph | Error reason -> failwith ("launch packet: " ^ reason) in
+  let epoch = 13 in
+  let mode rule = match rule graph ~epoch with
+    | Ok mode -> mode | Error reason -> failwith ("launch rule: " ^ R.fault_message reason) in
+  need "launch packet assigned shared calls" (mode R.shared_calls = R.Prior);
+  need "launch packet omitted Circle calls" (mode R.circle_calls = R.Active);
+  need "launch packet omitted ordered Circle execution" (mode R.circle_batch = R.Active);
+  need "launch packet omitted proof execution" (mode R.proof_exec = R.Active);
+  need "launch packet disabled Circle update work"
+    (Octra_circle_runtime.Circle_exec.metered_update (Some graph)
+      ~epoch ~proof_exec:R.Active);
+  circle_update_budget graph epoch;
+  let profile = match Consensus_profile.assigned_profile (Some graph) ~chain_id ~height:(Int64.of_int epoch)
+    (fun _ -> None) with
+    | Ok (Some profile) -> profile
+    | Ok None -> failwith "launch profile absent"
+    | Error reason -> failwith ("launch profile: " ^ reason) in
+  let standard, _, _ = Consensus_profile.report (Some profile) ~chain_id ~epoch (fun _ -> None) in
+  need "launch Circle profile missing" (String.length standard = 32);
+  let hex = String.to_seq standard |> Seq.map (fun c -> Printf.sprintf "%02x" (Char.code c))
+    |> List.of_seq |> String.concat "" in
+  need "launch packet profile differs" (hex = expected);
+  Printf.printf "event = circle_launch_profile hash = %s\n%!" hex
+
 let () = match Array.to_list Sys.argv with
   | [_; "child-calls"; factory; vault] ->
     let rules, _, _ = assigned ~circle_code:true ~circle_calls:true ~capacity:16_000_000 () in
@@ -650,6 +867,8 @@ let () = match Array.to_list Sys.argv with
     let rules, _, _ = assigned ~circle_code:true ~capacity:16_000_000 () in
     let closed, _, _ = assigned ~circle_calls:true ~capacity:16_000_000 () in
     Circle_price.check ~closed rules path
+  | [_; "circle-launch-case"; path] ->
+    circle_launch_case path "d370cf568b565b4fb1c380e58b0f05e0105185913f0bd624d3d9d31daef9d4e2"
   | [_; "priced"; file] -> priced ~name:(Filename.basename file) (In_channel.with_open_bin file In_channel.input_all)
   | [_; "stored"; path; engine] -> durable path engine false
   | [_; "record"; path; padding; target; hash; root] -> reopen_source path (int_of_string padding) target hash root

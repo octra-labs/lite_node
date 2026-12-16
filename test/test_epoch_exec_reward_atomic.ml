@@ -79,11 +79,22 @@ let with_store f =
       rm_tree root)
     (fun () -> f store)
 
+let identity seed =
+  let raw = String.make 32 seed in
+  let secret = Mirage_crypto_ec.Ed25519.priv_of_octets raw |> function
+    | Ok secret -> secret | Error _ -> fail "signing key refused" in
+  let public = Mirage_crypto_ec.Ed25519.pub_of_priv secret
+    |> Mirage_crypto_ec.Ed25519.pub_to_octets |> Base64.encode_exn in
+  Base64.encode_exn raw, public, Octra_core.Crypto.Address.address_from_pubkey public
+
+let proposer = identity 'p'
+let _, proposer_public, proposer_addr = proposer
+
 let env =
   {
     X.chain_id = "reward-atomic-test";
     epoch_id = 4;
-    proposer_addr = "octRewardProposer";
+    proposer_addr;
     validator_addrs = [];
     validator_pubkeys = [];
     prev_state_root = "";
@@ -119,6 +130,7 @@ let fold standard_mode =
     wasm_float = Octra_core.Rule_graph.Prior;
     math = false;
     cap_mode = Octra_core.Set_fold.Prune;
+    bond_order = false;
     ready_config_hash = Some "ready";
     start = 1_334_000L;
     profile_start = 1_500_000L;
@@ -367,7 +379,7 @@ let test_reward_finality_binding () =
           ~validator_set
           { finalize with parent_commit = None }
           supplied));
-  expect "forged reward source rejected"
+  expect "altered reward source rejected"
     (Result.is_error
        (R.bind_finality
           ~validator_set
@@ -586,7 +598,7 @@ let test_consensus_standard () =
   expect "compat hash golden"
     (String.equal
        (raw_hex compat)
-       "cf3813dc7d75a9df5b696817677f7aafc94cbbb737cef9f9a64edb1b2d04006b");
+       "4cdd751ed8ed2684c52f001c6a4c4c9cacc3306850f7f60a6ee69ff2f8871ed9");
   expect "consensus standard hash is stable" (String.equal first repeated);
   expect "consensus standard binds chain" (not (String.equal first other));
   expect "activation graph binds chain"
@@ -1217,20 +1229,21 @@ let test_kat_journal () =
     expect "kat replacement abort" (L.abort_journal ledger = Ok ());
     expect "kat replacement restored" (L.get_pvac_kat ledger "octKat" = Some "kept"))
 
-let atomic_tx nonce =
-  {
-    T.from = env.X.proposer_addr;
+let atomic_tx ?(sender = proposer) nonce =
+  let secret, public, from = sender in
+  Octra_core.Tx_signature.sign (Octra_core.Tx_signature.Network env.X.chain_id) {
+    T.from;
     to_ = "octAtomicTarget";
     amount = Z.one;
     nonce;
     ou = Z.one;
     timestamp = 40.;
-    signature = "sig";
-    public_key = Some "pub";
+    signature = "";
+    public_key = Some public;
     message = None;
     op_type = T.Standard;
     encrypted_data = None;
-  }
+  } secret
 
 let atomic_backend ?sender_key_activation_epoch store ledger =
   X.make_live_backend
@@ -1498,7 +1511,7 @@ let test_sender_key_activation () =
       (L.find ledger env.X.proposer_addr).L.public_key)
   in
   expect "sender key inactive" (run 3 4 = None);
-  expect "sender key active" (run 4 4 = Some "pub")
+  expect "sender key active" (run 4 4 = Some proposer_public)
 
 let test_sender_key_preview_parity () =
   let run epoch local assigned expected =
@@ -1550,8 +1563,8 @@ let test_sender_key_preview_parity () =
             ((L.find ledger env.X.proposer_addr).L.public_key = expected)))) in
   with_env "OCTRA_LEGACY_TOTAL_SUPPLY_RAW" "100" (fun () ->
     run 3 "0" (Some 4) None;
-    run 4 "100" (Some 4) (Some "pub");
-    run 4 "4" None (Some "pub"))
+    run 4 "100" (Some 4) (Some proposer_public);
+    run 4 "4" None (Some proposer_public))
 
 let test_preview_clean_ledger () =
   with_store (fun store ->
@@ -1723,7 +1736,7 @@ let test_preview_senders () =
   List.iter (fun resource -> List.iter (fun failed ->
     let execute partial = with_store (fun store ->
       let ledger = L.create store in
-      let healthy = {(atomic_tx 1) with T.from = "octZHealthy"} in
+      let healthy = atomic_tx ~sender:(identity 'h') 1 in
       List.iter (fun address ->
         expect "sender account added" (L.add_account ledger address (Z.of_int 50) = Ok ()))
         [env.X.proposer_addr; healthy.from];
@@ -2221,7 +2234,7 @@ let test_burn_guards () =
   expect "burn prepared twice" (Result.is_error (prepare epoch_id registry plan));
   expect "burn raw footer plan accepted"
     (Result.is_error (X.reward_credits_at ~chain_id ~epoch_id ~registry ~reward raw));
-  expect "burn forged amount accepted"
+  expect "burn altered amount accepted"
     (Result.is_error (X.reward_credits reward {plan with reward_burned = Z.succ plan.reward_burned}));
   expect "burn future slash applied"
     (prepare epoch_id (burn_registry (epoch_id + 1) [reward.proposer_addr]) raw = Ok raw);
@@ -2250,13 +2263,7 @@ let test_burn_dust () =
   expect "burn fee only supply differs" ((Option.get plan.new_total_supply) = Z.of_int 963);
   check_burn_values reward plan [0; 0; 0; 0]
 
-let burn_signer () =
-  let raw = String.make 32 '\090' in
-  let secret = Mirage_crypto_ec.Ed25519.priv_of_octets raw |> function
-    | Ok secret -> secret | Error _ -> fail "burn signing key refused" in
-  let public = Mirage_crypto_ec.Ed25519.pub_of_priv secret
-    |> Mirage_crypto_ec.Ed25519.pub_to_octets |> Base64.encode_exn in
-  Base64.encode_exn raw, public, Octra_core.Crypto.Address.address_from_pubkey public
+let burn_signer () = identity '\090'
 
 let seed_burn ?(durable = false) store ledger registry =
   let set key value = Lwt_main.run (S.set_meta store key value) in
@@ -2370,7 +2377,7 @@ let run_burn_path node store ledger (reward : X.reward_attribution) epoch_id =
   let tx = {(atomic_tx 1) with T.from = payer; to_ = reward.proposer_addr;
     public_key = Some public; amount = Z.zero; ou = Z.of_int 37} in
   let tx = Octra_core.Tx_signature.sign
-    (Octra_core.Tx_signature.at ~chain_id:env.chain_id ~epoch:(Int64.of_int epoch_id)) tx secret in
+    (Octra_core.Tx_signature.Network env.chain_id) tx secret in
   let charge () = L.debit ledger payer tx.ou tx.nonce |> expect_ok "burn fee debit" in
   let open Lwt.Syntax in
   let* () = if node then begin

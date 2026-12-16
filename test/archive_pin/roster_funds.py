@@ -22,8 +22,8 @@ def ready_height(row, owner, bond, pulse):
         raise ValueError("effective readiness is outside the certified interval")
     return height
 
-def prepare(tool, action):
-    return json.loads(subprocess.check_output([tool, action], timeout = 60))
+def prepare(tool, action, package, pins):
+    return json.loads(subprocess.check_output([tool, action, package, pins], timeout = 60))
 
 def offer(prepared, api, members, *, signing = False):
     tx, digest = prepared
@@ -54,8 +54,8 @@ def confirmed(api, payment, first, last, *, bonded = False):
         raise ValueError("finalized operator funding differs")
     return row["epoch"]
 
-def bond(tool, api, owner):
-    tx, digest = prepare(tool, "--bond-wallet")
+def bond(tool, api, owner, package, pins):
+    tx, digest = prepare(tool, "--bond-wallet", package, pins)
     if tx["from"] != owner:
         raise ValueError("bond owner differs from funded wallet")
     reply = rpc(api, "octra_submit", [tx])

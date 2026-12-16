@@ -13,7 +13,7 @@ let method_op = function
 
 let wire_size op params =
   let cell = match op with T.CircleBalanceCellPut | T.CircleRegisterCellPut -> true | _ -> false in
-  if not (F.sized op || op = T.ProgramDeploy) then Ok 0 else
+  if not (F.sized op || T.compiles_program op) then Ok 0 else
   let size = match params with
     | `List [_; `Assoc [("asset_wire_bytes" | "encrypted_data_len"), value]] -> Rest_view.read_nonnegative_int value
     | `List [_; value] -> Rest_view.read_nonnegative_int value
@@ -37,18 +37,21 @@ let levels (parent : K.Head_record.t) op basis (base, surcharge) (minimum, recom
     "parent_epoch", `Int parent.epoch_id; "parent_root", `String parent.state_root;
     "lane", `String (K.Resource_lanes.to_string (K.Resource_lanes.of_op op))]
 
-let rate_fields lane rate = List.map (fun (name, value) -> name, `String value) (K.Resource_lanes.rate_terms lane rate)
+let rate_fields ?(enhanced_update = false) lane rate =
+  List.map (fun (name, value) -> name, `String value)
+    (K.Resource_lanes.rate_terms ~enhanced_update lane rate)
 
 let terms op rate = function
   | `Assoc fields when K.Resource_lanes.rated op -> `Assoc (fields @ rate_fields K.Resource_lanes.Program rate)
   | json -> json
 
-let circle_terms rate json = match rate, json with
-  | K.Resource_lanes.Signed _, `Assoc fields -> `Assoc (fields @ rate_fields K.Resource_lanes.Circle_compute rate)
+let circle_terms ~enhanced_update rate json = match rate, json with
+  | K.Resource_lanes.Signed _, `Assoc fields ->
+    `Assoc (fields @ rate_fields ~enhanced_update K.Resource_lanes.Circle_compute rate)
   | _ -> json
 
 let deploy_terms op rate least = function
-  | `Assoc fields when op = T.ProgramDeploy ->
+  | `Assoc fields when T.compiles_program op ->
     let cap = K.Resource_lanes.deploy_grant rate ~ou:least ~minimum:least in
     `Assoc (fields @ Option.fold ~none:[] ~some:(fun work -> ["work_cap", `String (Z.to_string work)]) cap)
   | json -> json
@@ -99,6 +102,9 @@ let estimate ~opening_fees ~trust ~validator ~head ~rules ~store ~ledger (parent
 let call_rate rules (parent : K.Head_record.t) =
   K.Fee_opening.call_rate ~rules ~chain_id:(K.Rule_graph.chain_id rules) (Int64.of_int (parent.epoch_id + 1))
 
+let circle_update rules (parent : K.Head_record.t) =
+  K.Rule_graph.circle_update rules ~epoch:(parent.epoch_id + 1)
+
 let program_info ~opening_fees ~trust ~validator ~head ~rules ~store ~ledger params =
   let open Lwt.Syntax in
   let* reply = Octra_vm.Program_rpc.program_info_params ~rules ~store ~ledger params in
@@ -131,8 +137,8 @@ let circle_info ~opening_fees ~trust ~validator ~head ~rules ~store ~ledger ~pri
   let open Lwt.Syntax in
   match R.param_json params 1, R.param_string params 0, head () with
   | Some (`String "call_work"), Some circle_id, Some parent when Work_estimate.asks params ->
-    begin match call_rate rules parent with
-    | Ok (K.Resource_lanes.Signed _ as rate) ->
+    begin match call_rate rules parent, circle_update rules parent with
+    | Ok (K.Resource_lanes.Signed _ as rate), Ok enhanced_update ->
       let* info = K.Store_irmin.get_circle_info store circle_id in
       begin match info, Work_estimate.ask T.CircleCall ~target:circle_id params with
       | Some info, Ok ask when Circle_auth.public_info_allowed info ->
@@ -143,12 +149,14 @@ let circle_info ~opening_fees ~trust ~validator ~head ~rules ~store ~ledger ~pri
           let+ found = estimate ~opening_fees ~trust ~validator ~head ~rules ~store ~ledger parent ask in
           Result.map (fun (cost, ou) -> `Assoc (["circle_id", `String circle_id] @ Work_estimate.fields ask ou cost
             @ ["amount", `String (Z.to_string ask.amount); "parent_epoch", `Int parent.epoch_id;
-              "parent_root", `String parent.state_root] @ rate_fields K.Resource_lanes.Circle_compute rate @ checks)) found
+              "parent_root", `String parent.state_root]
+            @ rate_fields ~enhanced_update K.Resource_lanes.Circle_compute rate @ checks)) found
         end
       | Some info, Error error when Circle_auth.public_info_allowed info -> Lwt.return_error error
       | _ -> prior params
       end
-    | Ok K.Resource_lanes.Declared | Error _ -> prior params
+    | Ok K.Resource_lanes.Declared, Ok _ -> prior params
+    | _ -> Lwt.return_error R.service_unavailable
     end
   | _ -> prior params
 
@@ -173,9 +181,12 @@ let read_levels ~opening_fees ~head store book parent op ~wire_len =
     |> Result.map_error R.invalid_params
 
 let circle_levels ~rules ~opening_fees ~head store book (parent : K.Head_record.t) op ~wire_len =
-  match K.Fee_opening.book_rate ~rules ~chain_id:(K.Rule_graph.chain_id rules) (Int64.of_int (parent.epoch_id + 1)) (Some book) with
-  | Error _ -> Lwt.return_error R.service_unavailable
-  | Ok rate -> Lwt.map (Result.map (circle_terms rate)) (read_levels ~opening_fees ~head store book parent op ~wire_len)
+  match K.Fee_opening.book_rate ~rules ~chain_id:(K.Rule_graph.chain_id rules)
+      (Int64.of_int (parent.epoch_id + 1)) (Some book), circle_update rules parent with
+  | Ok rate, Ok enhanced_update ->
+    Lwt.map (Result.map (circle_terms ~enhanced_update rate))
+      (read_levels ~opening_fees ~head store book parent op ~wire_len)
+  | _ -> Lwt.return_error R.service_unavailable
 
 let program_budget op params =
   let read target n =

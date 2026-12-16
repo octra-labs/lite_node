@@ -879,7 +879,7 @@ let load_runtime_hfhe_ctx ?snapshot ?(receipt_linked = false)
       | Fhe_verify_bound_cap ->
         key_policy_satisfied
         && proof_binding_satisfied
-        && Octra_core.Circle_hfhe_policy.verify_bound_allowed
+        && Octra_core.Circle_hfhe_policy.verify_amount_allowed
           policy
           ~owner
           ~caller
@@ -966,7 +966,7 @@ let wasm_hfhe_caps_of_runtime_ctx ?(has_active_keypair = false) (ctx : ProgramVM
     (ctx.allow_fhe_capability ProgramVM.Fhe_verify_bound_cap
      && ctx.allow_fhe_capability ProgramVM.Fhe_pubkey_serde_cap
      && ctx.allow_fhe_capability ProgramVM.Fhe_cipher_serde_cap)
-    "fhe_verify_bound";
+    "fhe_verify_keyed";
   List.rev !caps
 
 let wasm_pubkeys
@@ -1151,12 +1151,25 @@ let run_octb ?running state fixed =
       | error -> Lwt.fail error)
 
 let wasm_fuel_limit limit =
-  max 0 (min limit 20_000_000)
+  max 0 (min limit Octra_core.Resource_lanes.circle_code_limit)
+
+let wasm_update_fuel_limit ~active limit =
+  if active then
+    let cap = Octra_core.Resource_lanes.circle_update_max_ou in
+    max 0 (min limit (Z.to_int cap))
+  else wasm_fuel_limit limit
 
 let wasm_compute_fuel_limit limit =
   max 0 (min limit 2_000_000_000)
 
-let execute_wasm_view
+let update_code_limit ~enhanced_update ~proof_exec runtime limit =
+  match runtime with
+  | Octra_core.Circles.Wasm when enhanced_update -> wasm_update_fuel_limit ~active:true limit
+  | Wasm when proof_exec = Octra_core.Rule_graph.Active -> wasm_fuel_limit limit
+  | Octb when enhanced_update -> min limit Octra_core.Resource_lanes.circle_code_limit
+  | Wasm | Octb -> limit
+
+let execute_wasm_view ~host_name
     execution
     ~inspect_mode
     ~table_mode
@@ -1183,7 +1196,7 @@ let execute_wasm_view
   let execution_profile, fuel_limit = match execution with
     | Circle_program.Standard -> Octra_core.Circle_wasm_host.Standard, wasm_fuel_limit fuel_limit
     | Circle_program.Compute -> Octra_core.Circle_wasm_host.Compute, wasm_compute_fuel_limit fuel_limit in
-  Octra_core.Circle_wasm_host.execute_with_profile
+  Octra_core.Circle_wasm_host.execute_with_profile ~host_name
     ~table_mode
     ~code_mode:table_mode
     ~memory_bytes:None
@@ -1419,7 +1432,7 @@ let rec execute_view_call_with_execution execution ?origin ?snapshot ?running ?(
                         finish (rejected "wasm public read effort exceeds limit")
                       else
                         let* wasm_result =
-                          execute_wasm_view
+                          execute_wasm_view ~host_name:(Octra_core.Circle_origin.host origin ~address:circle_id ~code:wasm.code_b64)
                             execution
                             ~inspect_mode
                             ~table_mode:runtime_hfhe.exec_ctx.proof_key
@@ -1676,6 +1689,7 @@ let execute_compute_view_call ?origin ?snapshot ?(trusted = []) ?(ctx = ProgramV
     caller
 
 let execute_call_body ?origin ?(trusted = []) ?journal ?(ctx = ProgramVM.default_ctx) ?(depth = 0)
+    ?(enhanced_update = false)
     ?(limit = 1_000_000)
     ?(hfhe_strict = false)
     ?(hfhe_mode = Octra_core.Circle_hfhe_transcript.Direct)
@@ -1707,10 +1721,7 @@ let execute_call_body ?origin ?(trusted = []) ?journal ?(ctx = ProgramVM.default
     if declared_execution = Circle_program.Compute then
       Lwt.return (failed_call_result "circle compute method cannot execute as update")
     else
-    let limit = match loaded.code with
-      | Circle_program.Wasm _ when ctx.proof_exec = Octra_core.Rule_graph.Active ->
-        wasm_fuel_limit limit
-      | _ -> limit in
+    let limit = update_code_limit ~enhanced_update ~proof_exec:ctx.proof_exec loaded.info.runtime limit in
     let staged = match journal, ctx.proof_exec with
       | Some journal, Octra_core.Rule_graph.Active ->
         Octra_vm.Program_journal.find_circle journal circle_id
@@ -1722,8 +1733,18 @@ let execute_call_body ?origin ?(trusted = []) ?journal ?(ctx = ProgramVM.default
       | None -> false
       | Some used -> read_effort := used; true) in
     let* storage_result = match staged with
+      | Some storage when enhanced_update ->
+        let entries = Octra_core.Circle_storage_work.entry_cost
+            (Hashtbl.length storage) in
+        let prepaid = match charge with
+          | Some charge -> charge (Z.mul (Z.of_int 2) entries)
+          | None -> false in
+        Lwt.return (if prepaid then Ok storage
+          else Error "circle storage effort exceeds limit")
       | Some storage -> Lwt.return (Ok storage)
-      | None -> Octra_core.Store_irmin.load_circle_stable_storage ?charge store circle_id in
+      | None -> Octra_core.Store_irmin.load_circle_stable_storage
+          ?charge ~enhanced_update
+          ~precharge_table_entries:enhanced_update store circle_id in
     begin
       match storage_result with
       | Error e ->
@@ -1737,7 +1758,10 @@ let execute_call_body ?origin ?(trusted = []) ?journal ?(ctx = ProgramVM.default
             Octra_vm.Program_journal.circle_storage journal circle_id storage_tbl
           | _ -> storage_tbl in
         let work = if priced then
-          Z.mul (Z.of_int 2) (Octra_vm.Program_journal.storage_effort storage_tbl)
+          let storage_work = if enhanced_update then
+            Octra_core.Circle_storage_work.table_bytes storage_tbl
+          else Octra_vm.Program_journal.storage_effort storage_tbl in
+          Z.mul (Z.of_int 2) storage_work
         else Z.zero in
         begin match Octra_vm.Cost.charge_z ~used:!read_effort ~cost:work
             ~limit:(if priced then limit else max_int) with
@@ -1791,7 +1815,10 @@ let execute_call_body ?origin ?(trusted = []) ?journal ?(ctx = ProgramVM.default
                     let limit = grant limit in
                     let receipt = if not priced then receipt else
                       let work = if receipt.Program.success then
-                        Z.add (Octra_vm.Program_journal.storage_effort storage_tbl)
+                        let storage_work = if enhanced_update then
+                          Octra_core.Circle_storage_work.table storage_tbl
+                        else Octra_vm.Program_journal.storage_effort storage_tbl in
+                        Z.add storage_work
                           (Octra_vm.Program_journal.write_effort storage_tbl)
                       else Z.zero in
                       let work = Z.add work (Z.of_int spent) in
@@ -1839,8 +1866,8 @@ let execute_call_body ?origin ?(trusted = []) ?journal ?(ctx = ProgramVM.default
                 | Error e ->
                   Lwt.return (failed_call_result e)
                 | Ok runtime_hfhe ->
-                  let limit = if runtime_hfhe.exec_ctx.proof_exec = Octra_core.Rule_graph.Active
-                    then wasm_fuel_limit limit else limit in
+                  let limit = if enhanced_update
+                    then wasm_update_fuel_limit ~active:true limit else limit in
                   let* keys = wasm_keys ~limit:(limit - spent) ~view:false ~circle_id runtime_hfhe caller in
                   begin match keys with
                   | Error error -> Lwt.return (failed_call_result error)
@@ -1887,8 +1914,12 @@ let execute_call_body ?origin ?(trusted = []) ?journal ?(ctx = ProgramVM.default
                             Octra_core.Circle_deploy.calls_enabled store loaded.info
                           else Lwt.return_false in
                           let nested = ref [] in
-                          let call = if calls then Some (Wasm_call.dispatch
-                            ~ctx ~depth ~address:circle_id ~value ~storage:storage_tbl ~events:nested)
+                          let wasm_target target =
+                            let+ info = Octra_core.Store_irmin.get_circle_info store target in
+                            Option.fold ~none:false ~some:(fun (i : Octra_core.Circles.circle_info) ->
+                              i.runtime = Octra_core.Circles.Wasm) info in
+                          let call = if calls then Some (Wasm_call.dispatch ~wasm_target
+                            ~ctx ~enhanced_update ~depth ~address:circle_id ~value ~storage:storage_tbl ~events:nested)
                             else None in
                           let call = match ctx.checks with
                             | None -> call
@@ -1909,6 +1940,8 @@ let execute_call_body ?origin ?(trusted = []) ?journal ?(ctx = ProgramVM.default
                             bind_refusal ~program_result ~checks:ctx.checks linked transcript (rejected effort error) in
                           let* wasm_result =
                             Octra_core.Circle_wasm_host.execute_checked
+                              ~enhanced_update
+                              ~host_name:(Octra_core.Circle_origin.host origin ~address:circle_id ~code:wasm.code_b64)
                               ~check:(Option.map Circle_checks.budget ctx.checks)
                               ~inspect_mode
                               ~table_mode:runtime_hfhe.exec_ctx.proof_key
@@ -1932,7 +1965,9 @@ let execute_call_body ?origin ?(trusted = []) ?journal ?(ctx = ProgramVM.default
                               ~hfhe_strict
                               ~hfhe_mode
                               ~public_reads:public_reads.snapshots
-                              ~fuel_limit:(wasm_fuel_limit wasm_limit)
+                              ~fuel_limit:(wasm_update_fuel_limit
+                                ~active:enhanced_update
+                                wasm_limit)
                               ~is_view:false
                               ~update_policy:(update_policy || calls) in
                           let limit = grant limit in
@@ -1973,16 +2008,20 @@ let execute_call_body ?origin ?(trusted = []) ?journal ?(ctx = ProgramVM.default
                                   | Some value -> ProgramVM.output_work ctx ~used ~limit value) in
                                 let events = if Option.is_none event_work then []
                                   else Wasm_call.merge_events own_events !nested in
-                                if result.success && priced then begin
-                                  Hashtbl.reset storage_tbl;
-                                  Hashtbl.iter (Hashtbl.replace storage_tbl) result.storage_tbl
-                                end;
                                 let work = if priced && result.success then
-                                  Z.add (Octra_vm.Program_journal.storage_effort result.storage_tbl)
+                                  let storage_work = if enhanced_update then
+                                    Octra_core.Circle_storage_work.table result.storage_tbl
+                                  else Octra_vm.Program_journal.storage_effort result.storage_tbl in
+                                  Z.add storage_work
                                     (Octra_vm.Program_journal.write_effort result.storage_tbl)
                                 else Z.zero in
                                 let effort = Option.bind output (fun used ->
                                   Octra_vm.Cost.charge_z ~used ~cost:work ~limit) in
+                                if result.success && priced
+                                    && (not enhanced_update || Option.is_some effort) then begin
+                                  Hashtbl.reset storage_tbl;
+                                  Hashtbl.iter (Hashtbl.replace storage_tbl) result.storage_tbl
+                                end;
                                 let receipt = {
                                   Program.success = result.success && Option.is_some effort;
                                   return_value = if Option.is_some output then return_value else None;
@@ -2044,6 +2083,15 @@ let child_outcome rules epoch result =
     end
   | _ -> result
 
+let metered_update rules ~epoch ~proof_exec =
+  match rules with
+  | None -> false
+  | Some graph ->
+    let active = match Octra_core.Rule_graph.circle_update graph ~epoch with
+      | Ok active -> active
+      | Error fault -> raise (Execution_unavailable (Octra_core.Rule_graph.fault_message fault)) in
+    active && proof_exec = Octra_core.Rule_graph.Active
+
 let execute_call ?rules ?origin ?trusted ?journal ?(ctx = ProgramVM.default_ctx) ?depth
     ?(limit = 1_000_000) ?hfhe_strict ?hfhe_mode ?update_policy ?manifest_profile ?inspect_mode
     ?program_result
@@ -2054,13 +2102,14 @@ let execute_call ?rules ?origin ?trusted ?journal ?(ctx = ProgramVM.default_ctx)
     let result = failed_call_result "circle input effort exceeds limit" in
     Lwt.return {result with receipt = {result.receipt with effort_used = limit}}
   | Some input_work ->
+    let enhanced_update = metered_update rules ~epoch:ctx.current_epoch ~proof_exec:ctx.proof_exec in
     let origin = match rules with
       | None -> origin
       | Some graph -> match Octra_core.Circle_origin.at graph ~epoch:ctx.current_epoch with
         | Ok reader -> reader
         | Error fault -> raise (Execution_unavailable (Octra_core.Rule_graph.fault_message fault)) in
     let* result = Circle_checks.with_receipt ctx.tx_hash (fun () ->
-      execute_call_body ?origin ?trusted ?journal ~ctx ?depth ~limit:(limit - input_work)
+      execute_call_body ?origin ?trusted ?journal ~ctx ~enhanced_update ?depth ~limit:(limit - input_work)
       ?hfhe_strict ?hfhe_mode ?update_policy ?manifest_profile ?inspect_mode ?program_result
       store circle_id method_name params caller value) in
     let result = child_outcome rules ctx.current_epoch result in
@@ -2273,7 +2322,7 @@ let commit_call_result
                           path_key,
                           Octra_core.Circles.resource_key_of_path
                             ~circle_id:target
-                            ~canonical_path:path,
+                            ~asset_path:path,
                           Octra_core.Circles.Path_locator,
                           None )
                     | Error e -> Error e
@@ -2367,7 +2416,7 @@ let commit_call_result
                               Hashtbl.replace usage_tbl target next_usage;
                               let meta = {
                                 Octra_core.Circles.path_key;
-                                canonical_path = path;
+                                asset_path = path;
                                 content_type = asset.content_type;
                                 encoding = Option.value ~default:"identity" asset.encoding;
                                 size_bytes;
@@ -2379,7 +2428,7 @@ let commit_call_result
                                 resource_key =
                                   Octra_core.Circles.resource_key_of_path
                                     ~circle_id:target
-                                    ~canonical_path:path;
+                                    ~asset_path:path;
                                 locator_mode = Octra_core.Circles.Path_locator;
                                 slot_ref = None;
                                 activate_after_epoch = None;
@@ -2466,7 +2515,7 @@ let commit_call_result
                               Hashtbl.replace usage_tbl target next_usage;
                               let meta = {
                                 Octra_core.Circles.path_key;
-                                canonical_path = path;
+                                asset_path = path;
                                 content_type = asset.content_type;
                                 encoding = Option.value ~default:"identity" asset.encoding;
                                 size_bytes;

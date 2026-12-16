@@ -10,11 +10,13 @@ let need reason ok = if not ok then failwith reason
 let check () =
   let a, b = Opening_cipher.owners () in
   let first = First_wallet.entry a and second = First_wallet.entry b in
-  let payment = T.sign_with_privkey {first with op_type = T.Standard; nonce = 2; to_ = b.address;
+  let mode = Octra_core.Tx_signature.Network Opening_payment.chain in
+  let payment = Octra_core.Tx_signature.sign mode {first with op_type = T.Standard; nonce = 2; to_ = b.address;
     amount = Z.one; message = None; encrypted_data = None; signature = ""} a.signing in
-  let later = T.sign_with_privkey {payment with from = b.address; to_ = a.address;
+  let later = Octra_core.Tx_signature.sign mode {payment with from = b.address; to_ = a.address;
     public_key = Some b.public; signature = ""} b.signing in
-  List.iter (fun tx -> need "wallet signature differs" (T.verify tx (Option.get tx.T.public_key))) [first; second; payment; later];
+  List.iter (fun tx -> need "wallet signature differs" (Octra_core.Tx_signature.verify mode tx (Option.get tx.T.public_key)))
+    [first; second; payment; later];
   let env = N.Startup_runtime_limits.{int_value = (fun _ default -> default); opt = (fun _ -> None)} in
   let limits = N.Startup_runtime_limits.proposal_limits env ~default_max_ou:(Z.of_int 20_000_000) in
   let bytes tx = String.length (Yojson.Safe.to_string (T.to_yojson tx)) in

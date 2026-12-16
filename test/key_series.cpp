@@ -136,6 +136,48 @@ void sample(const char* path) {
     for (size_t i = 1; i < changed.powg_B.size(); ++i)
         changed.powg_B[i] = fp_mul(changed.powg_B[i - 1], fp_from_u64(3));
     write(pvac_ser::serialize_pubkey(changed));
+    const auto historical = [](PubKey value) {
+        auto raw = pvac_ser::serialize_pubkey_raw(value);
+        raw[4] = pvac_ser::WIRE_COMMITTED;
+        raw.resize(raw.size() - 33);
+        return pvac::compress::pack(raw);
+    };
+    Params tiny;
+    tiny.B = 7;
+    tiny.m_bits = 8;
+    tiny.n_bits = 2;
+    tiny.h_col_wt = 2;
+    tiny.x_col_wt = 2;
+    tiny.err_wt = 2;
+    const uint8_t tiny_seed[32] = {84};
+    keygen_from_seed(tiny, key, secret, tiny_seed);
+    check(pubkey_powers_ok(key), "tiny key refused");
+    changed = key;
+    for (size_t i = 0; i < changed.powg_B.size(); ++i)
+        changed.powg_B[i] = fp_from_u64(i * i + 3);
+    check(!pubkey_powers_ok(changed), "listed series accepted");
+    write(historical(changed));
+    write(pvac_ser::serialize_pubkey(key));
+    const uint8_t old_seed[32] = {85};
+    keygen_from_seed(Params{}, key, secret, old_seed);
+    legacy_matrix(key);
+    check(pubkey_powers_ok(key), "old profile key refused");
+    write(historical(key));
+    check(supports_alias_rejection(key) && !balance_key(key), "other matrix key accepted");
+    write(pvac_ser::serialize_pubkey(key));
+    const u128 order = (u128{1} << 127) - 2;
+    const auto shortened = static_cast<uint64_t>(order / static_cast<u128>(key.prm.B));
+    auto truncated = key;
+    truncated.omega_B = fp_from_u64(1);
+    for (uint64_t step = 0; ct::fp_is_one(truncated.omega_B); ++step)
+        truncated.omega_B = fp_pow_u64(fp_from_words(0x9e3779b97f4a7c15ull + step, 0x2545f4914f6cdd1dull & MASK63),
+            shortened);
+    check(!ct::fp_is_one(fp_pow_u64(truncated.omega_B, static_cast<uint64_t>(truncated.prm.B))),
+        "shortened exponent closed the order");
+    write(historical(truncated));
+    set_circuit_prf_profile(truncated, secret, CircuitPrfProfile::MIMC_X3);
+    write(pvac_ser::serialize_pubkey(truncated));
+    write(pvac_ser::serialize_seckey(secret));
     output.close();
     check(output.good(), "sample write failed");
 }

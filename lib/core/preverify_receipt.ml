@@ -22,6 +22,7 @@ and state = {
 }
 
 and circle_state = {
+  host : Circle_host_names.row option;
   snapshot_hash : string;
   circle_id : string;
   code_hash : string;
@@ -32,7 +33,7 @@ and circle_state = {
 }
 
 let schema = "octra_preverify_receipt_v1"
-let bound_schema = "octra_preverify_receipt_v2"
+let state_schema = "octra_preverify_receipt_v2"
 let circle_schema = "octra_preverify_receipt_v3"
 let transition_schema = "octra_private_transition_receipt"
 
@@ -68,7 +69,7 @@ let engine_of_lane = function
   | Resource_lanes.Circle_metadata
   | Resource_lanes.Circle_assets -> "unsupported_preverify_lane"
 
-let bound_engine_of_lane = function
+let state_engine_of_lane = function
   | Resource_lanes.Pvac -> "pvac_preverify_v2"
   | Resource_lanes.Fhe -> "fhe_preverify_v2"
   | Resource_lanes.Standard
@@ -100,7 +101,7 @@ let valid_lane r =
 let expected_engine r =
   match r.state, r.circle with
   | None, None -> engine_of_lane r.lane
-  | Some { transition_hash = None; _ }, None -> bound_engine_of_lane r.lane
+  | Some { transition_hash = None; _ }, None -> state_engine_of_lane r.lane
   | Some { transition_hash = Some _; _ }, None ->
     transition_engine_of_lane r.lane
   | None, Some _ -> circle_engine
@@ -135,7 +136,7 @@ let to_yojson r =
   | None, None -> `Assoc (base_fields r schema)
   | Some ({ transition_hash = None; _ } as state), None ->
     `Assoc
-      (base_fields r bound_schema @ [
+      (base_fields r state_schema @ [
         "pre_state_hash", `String state.pre_state_hash;
         "source_cipher_hash", `String state.source_cipher_hash;
         "pvac_key_hash", `String state.pvac_key_hash;
@@ -163,20 +164,20 @@ let to_yojson r =
   | Some _, Some _ ->
     `Assoc []
 
-let canonical r =
+let receipt_text r =
   Yojson.Safe.to_string (to_yojson r)
 
 let schema_of r =
   match r.state, r.circle with
   | None, None -> schema
-  | Some { transition_hash = None; _ }, None -> bound_schema
+  | Some { transition_hash = None; _ }, None -> state_schema
   | Some { transition_hash = Some _; _ }, None -> transition_schema
   | None, Some _ -> circle_schema
   | Some _, Some _ -> "invalid"
 
 let hash r =
   let parsed_schema = schema_of r in
-  Digestif.SHA256.digest_string (parsed_schema ^ "\000" ^ canonical r)
+  Digestif.SHA256.digest_string (parsed_schema ^ "\000" ^ receipt_text r)
   |> Digestif.SHA256.to_hex
 
 let get name fields =
@@ -229,7 +230,7 @@ let parse_cost = function
 let parse_state parsed_schema fields =
   if parsed_schema = schema then
     Ok None
-  else if parsed_schema = bound_schema then
+  else if parsed_schema = state_schema then
     bind (string_field "pre_state_hash" fields) (fun pre_state_hash ->
     bind (string_field "source_cipher_hash" fields) (fun source_cipher_hash ->
     bind (string_field "pvac_key_hash" fields) (fun pvac_key_hash ->
@@ -257,10 +258,10 @@ let parse_state parsed_schema fields =
   else
     Error "invalid_schema"
 
-let parse_circle parsed_schema fields =
+let parse_circle ?hosts parsed_schema fields =
   if
     parsed_schema = schema
-    || parsed_schema = bound_schema
+    || parsed_schema = state_schema
     || parsed_schema = transition_schema
   then
     Ok None
@@ -272,12 +273,14 @@ let parse_circle parsed_schema fields =
     bind (string_field "public_reads_hash" fields) (fun public_reads_hash ->
     bind (string_field "context_hash" fields) (fun context_hash ->
     bind (get "transcript" fields) (fun transcript_json ->
+    let host = Option.bind hosts (fun names -> Circle_host_names.find names ~address:circle_id ~image:code_hash) in
+    let host_name = Circle_host_names.method_for host ~address:circle_id ~image:code_hash in
     bind
-      (Circle_hfhe_transcript.entries_of_json transcript_json)
+      (Circle_hfhe_transcript.entries_of_json ?host_name transcript_json)
       (fun transcript ->
         Ok
           (Some {
-             snapshot_hash = pre_state_hash;
+             host; snapshot_hash = pre_state_hash;
              circle_id;
              code_hash;
              stable_root;
@@ -288,7 +291,7 @@ let parse_circle parsed_schema fields =
   else
     Error "invalid_schema"
 
-let of_yojson = function
+let of_yojson ?hosts = function
   | `Assoc fields ->
     bind (string_field "schema" fields) (fun parsed_schema ->
     bind (string_field "tx_hash" fields) (fun tx_hash ->
@@ -302,7 +305,7 @@ let of_yojson = function
     bind (get "cost" fields) (fun cost_json ->
     bind (parse_cost cost_json) (fun cost ->
     bind (parse_state parsed_schema fields) (fun state ->
-    bind (parse_circle parsed_schema fields) (fun circle ->
+    bind (parse_circle ?hosts parsed_schema fields) (fun circle ->
       Ok {
         tx_hash;
         lane;
@@ -317,8 +320,8 @@ let of_yojson = function
       })))))))))))))
   | _ -> Error "receipt_invalid"
 
-let of_string raw =
-  try Yojson.Safe.from_string raw |> of_yojson
+let of_string ?hosts raw =
+  try Yojson.Safe.from_string raw |> of_yojson ?hosts
   with _ -> Error "receipt_json_invalid"
 
 let valid_cost cost =
@@ -357,7 +360,9 @@ let validate r =
       || not (hex64 circle.public_reads_hash)
       || not (hex64 circle.context_hash)
       || Result.is_error
-           (Circle_hfhe_transcript.validate circle.transcript)
+           (Circle_hfhe_transcript.validate
+             ?host_name:(Circle_host_names.method_for circle.host ~address:circle.circle_id ~image:circle.code_hash)
+             circle.transcript)
   then Error "invalid_circle_binding"
   else if r.ok && r.reason <> "" then Error "ok_reason_not_empty"
   else if (not r.ok) && r.reason = "" then Error "fail_reason_empty"
@@ -400,7 +405,7 @@ let for_state ?private_work ~input_hash ~output_hash ~state ~ok ~reason tx =
     engine =
       begin
         match state.transition_hash with
-        | None -> bound_engine_of_lane lane
+        | None -> state_engine_of_lane lane
         | Some _ -> transition_engine_of_lane lane
       end;
     input_hash;
@@ -415,7 +420,7 @@ let for_state ?private_work ~input_hash ~output_hash ~state ~ok ~reason tx =
   | Ok () -> Ok r
   | Error e -> Error e
 
-let for_tx_bound ~input_hash ~output_hash ~state ~ok ~reason tx =
+let for_tx_state ~input_hash ~output_hash ~state ~ok ~reason tx =
   for_state ~input_hash ~output_hash ~state ~ok ~reason tx
 
 let make_circle ~tx_hash ~input_hash ~output_hash ~circle ~ok ~reason ~cost =

@@ -142,9 +142,9 @@ inline NativeResetChosenPolicy rk_policy(size_t queries) {
     NativeResetChosenPolicy policy;
     policy.reusable = true;
     policy.hidden_output = true;
-    policy.statement_bound = true;
-    policy.transcript_bound = true;
-    policy.material_bound = true;
+    policy.statement_linked = true;
+    policy.transcript_linked = true;
+    policy.material_linked = true;
     policy.no_basis_oracle = true;
     policy.native_backend = true;
     policy.max_queries = queries;
@@ -322,9 +322,9 @@ inline std::array<uint8_t, 32> rku_view(const PubKey& pk, const Rku& rk) {
     sha256_acc_u64(h, rk.policy.max_queries);
     sha256_acc_u64(h, rk.policy.reusable ? 1 : 0);
     sha256_acc_u64(h, rk.policy.hidden_output ? 1 : 0);
-    sha256_acc_u64(h, rk.policy.statement_bound ? 1 : 0);
-    sha256_acc_u64(h, rk.policy.transcript_bound ? 1 : 0);
-    sha256_acc_u64(h, rk.policy.material_bound ? 1 : 0);
+    sha256_acc_u64(h, rk.policy.statement_linked ? 1 : 0);
+    sha256_acc_u64(h, rk.policy.transcript_linked ? 1 : 0);
+    sha256_acc_u64(h, rk.policy.material_linked ? 1 : 0);
     sha256_acc_u64(h, rk.policy.no_basis_oracle ? 1 : 0);
     sha256_acc_u64(h, rk.policy.native_backend ? 1 : 0);
     sha256_acc_u64(h, static_cast<uint8_t>(rk.policy.cert));
@@ -529,8 +529,8 @@ inline NativeRuntimeHiddenCarrier rku_recrypt_unsafe(const PubKey& pk, const Rku
     if (!reusable.admitted)
         throw std::runtime_error("pvac: reusable recrypt budget rejected");
     auto out = rku_bind(rk, chain.output);
-    auto bound = decide_native_runtime_reusable(out, rk.budget);
-    if (!bound.admitted)
+    auto out_reusable = decide_native_runtime_reusable(out, rk.budget);
+    if (!out_reusable.admitted)
         throw std::runtime_error("pvac: reusable recrypt bound output rejected");
     return out;
 }

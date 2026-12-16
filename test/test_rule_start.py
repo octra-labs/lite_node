@@ -28,7 +28,7 @@ def release_inputs(package, seal):
     assert "funding" in opening and pins["package_sha256"] == hashlib.sha256(raw).hexdigest()
     return True, True
 
-def check(binary, chain, mode, flags, root, pinned, program_keys = None):
+def check(binary, chain, mode, flags, root, pinned):
     assert not root.exists()
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("OCTRA_")}
@@ -37,8 +37,6 @@ def check(binary, chain, mode, flags, root, pinned, program_keys = None):
         "OCTRA_PVAC_VERIFY_WORKER": str(root / "worker"),
         "OCTRA_CONSENSUS_PORT": "0",
     })
-    if program_keys is not None:
-        env["OCTRA_PROGRAM_RELEASE_KEYS"] = program_keys
     if chain is not None:
         env["OCTRA_CHAIN_ID"] = chain
     if mode is not None:
@@ -48,16 +46,10 @@ def check(binary, chain, mode, flags, root, pinned, program_keys = None):
         text = True, timeout = 15,
     )
     output = result.stdout + result.stderr
-    denied = "event = rule_plan status = rejected reason = unsupported_chain"
     assert result.returncode == 1, output
     assert not root.exists(), "startup wrote before validation"
-    if program_keys is not None:
-        assert "invalid program release key entry" in output and "event = pvac_worker" not in output, output
-    elif chain == "octra-devnet-9871-cluster":
-        assert denied not in output, output
-        assert "event = pvac_worker status = rejected" in output, output
-    elif not chain:
-        assert "chain id is required" in output and denied not in output, output
+    if not chain:
+        assert "chain id is required" in output, output
     elif chain == "octra-mainnet":
         if "--init" in flags:
             reason = "mainnet cannot initialize a new chain"
@@ -65,11 +57,10 @@ def check(binary, chain, mode, flags, root, pinned, program_keys = None):
             reason = "mainnet requires a committed HEAD" if pinned else "mainnet requires an explicit validator set"
         else:
             reason = "mainnet requires a BFT role"
-        assert reason in output and denied not in output, output
-        assert "event = pvac_worker" not in output, output
+        assert reason in output and "event = rule_plan status = rejected" not in output, output
     else:
-        assert denied in output, (chain, mode, flags, output)
-        assert "event = pvac_worker" not in output, output
+        assert "event = rule_plan status = rejected reason = opening release network differs" in output, output
+    assert "event = pvac_worker" not in output, output
 
 def node_stop(binary, cwd, env, root, signum, fault):
     process = subprocess.Popen([binary, "--observer"], cwd = cwd, env = env,
@@ -109,7 +100,7 @@ def node_stop(binary, cwd, env, root, signum, fault):
             os.killpg(process.pid, signal.SIGKILL)
             process.wait(timeout = 5)
 
-def anchor_case(binary, worker, prepare, mode, offset, work, stop = False):
+def anchor_case(binary, worker, prepare, mode, offset, work):
     root = work / ".keys" / f"{mode}_{offset}"
     root.mkdir(parents = True, mode = 0o700)
     setup = subprocess.run([prepare, "--rule-store", str(root), mode, str(offset)],
@@ -130,61 +121,22 @@ def anchor_case(binary, worker, prepare, mode, offset, work, stop = False):
         "OCTRA_CONSENSUS_PORT": "0", "OCTRA_API_PORT": "0", "OCTRA_P2P_PORT": "0",
         "OCTRA_PEERS": "", "OCTRA_CONSENSUS_ALLOW_DYNAMIC_PEERS": "0",
         "OCTRA_VALIDATORS": sample["validators"], "OCTRA_CONSENSUS_CONFIG_HASH": sample["config_hash"]})
-    if stop:
-        for signum, fault in [(signal.SIGTERM, None), (signal.SIGINT, None),
-            (signal.SIGTERM, "wal"), (signal.SIGTERM, "marker")]:
-            node_stop(binary, cwd, env, root, signum, fault)
-            assert before == {path: path.read_bytes() if path.exists() else None for path in paths}
-        print("status = pass test = node_stop boots = 4")
-        return
-    process = subprocess.Popen([binary, "--observer"], cwd = cwd, env = env, stdout = subprocess.PIPE,
-        stderr = subprocess.STDOUT, start_new_session = True)
-    output = bytearray()
-    completed = False
-    try:
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                for key, _ in selector.select(0.1):
-                    chunk = os.read(key.fd, 65536)
-                    if chunk:
-                        output.extend(chunk)
-                if b"event = rule_graph rule = seatless status = awaiting_anchor" in output:
-                    completed = True
-                    break
-                if b"node version = " in output or b"event = profile_switch" in output:
-                    break
-                if process.poll() is not None:
-                    break
-    finally:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            rest, _ = process.communicate(timeout = 5)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            rest, _ = process.communicate(timeout = 5)
-        output.extend(rest)
-    text = output.decode(errors = "replace")
-    assert "event = pvac_worker status = ready" in text, text
-    assert "event = circle_worker status = ready" in text, text
-    assert f"starting epoch = {sample['epoch']}" in text, text
+    run = subprocess.run([binary, "--observer"], cwd = cwd, env = env, capture_output = True,
+        text = True, timeout = 30)
+    output = run.stdout + run.stderr
+    assert run.returncode == 1 and "event = rule_plan status = rejected reason = opening release network differs" in output, output
+    assert "event = storage_ready" not in output and "event = pvac_worker" not in output, output
+    result = subprocess.run([prepare, "--read-rules", root, "circle", "seatless"], cwd = cwd,
+        capture_output = True, text = True, check = True, timeout = 30)
+    state = json.loads(result.stdout.splitlines()[-1])
+    assert state["epoch"] == sample["epoch"], state
     if mode == "before":
-        assert completed, text
-        assert "event = rule_graph rule = circle status = bound" in text, text
-        assert "event = rule_graph rule = circle status = rejected" not in text, text
+        assert state["circle"] == "active" and "awaiting" in state["seatless"], state
     else:
         reason = f"rule anchor missing epoch = {sample['anchor_epoch']}" if mode == "missing" else (
             f"rule anchor mismatch epoch = {sample['anchor_epoch']} expected = {sample['expected']} actual = {sample['actual']}")
-        assert f"event = rule_graph rule = circle status = rejected reason = {reason}" in text, (
-            mode, sample["epoch"], "expected anchor refusal missing", text)
-        assert process.returncode == 1, text
-        assert "event = profile_switch" not in text, text
-        assert "event = epoch_processing" not in text, text
-    assert before == {path: path.read_bytes() if path.exists() else None for path in paths}, text
+        assert state["circle"] == {"error": reason}, state
+    assert before == {path: path.read_bytes() if path.exists() else None for path in paths}, state
     print(f"status = pass test = rule_anchor mode = {mode} epoch = {sample['epoch']}")
 
 def mainnet_inputs(binary, prepare, work, has_plan, pinned):
@@ -206,7 +158,7 @@ def mainnet_inputs(binary, prepare, work, has_plan, pinned):
             if path.is_file() else "directory" for path in work.rglob("*")}
     before = inventory()
     configured = None if pinned else members
-    next_check = "invalid program release key entry" if has_plan else "reason = mainnet rule plan missing"
+    next_check = "program release keys are not permitted" if has_plan else "reason = mainnet rule plan missing"
     cases = [
         (data, "  ", "requires an explicit validator set"),
         (data, members + ",", "validator set is invalid"),
@@ -250,13 +202,36 @@ def mainnet_inputs(binary, prepare, work, has_plan, pinned):
         assert inventory() == before, "mainnet refusal changed the copy"
     print(f"status = pass test = mainnet_inputs cases = {len(checks)}")
 
+def assigned_anchor(binary, worker, package, archive, work):
+    from archive_pin.check import observed, roster, stores
+    from snapshot_observer import running
+    from validator_common import ensure_wallet
+    work.mkdir(parents = True)
+    stores(archive, work)
+    data = work / "opening-start-first"
+    plan = json.loads(package.read_bytes())
+    roster(plan, work / "old", data)
+    ensure_wallet(data / "wallet.json")
+    path = data / "HEAD.json"
+    before = path.read_bytes()
+    head = json.loads(before)
+    assert head["epoch_id"] == json.loads(plan["head"])["epoch_id"] + 1
+    env = {"OCTRA_CHAIN_ID": plan["chain"], "OCTRA_CONSENSUS_CONFIG_HASH": plan["config"],
+        "OCTRA_VALIDATORS": json.loads((work / "voters").read_bytes())["entries"], "OCTRA_PVAC_VERIFY_WORKER": str(worker)}
+    with running(binary, data, env, "assigned-rules") as instance:
+        observed(instance, (head["epoch_id"], head["state_root"], head["txid_hi"]))
+        output = instance[2].read_text()
+        for marker in ("event = pvac_worker status = ready", "event = circle_worker status = ready",
+            "event = storage_ready", "observer mode = true local_account_creation = skipped",
+            f"event = rule_graph rule = validator_quorum status = active anchor_epoch = {head['epoch_id'] - 1} activation_epoch = {head['epoch_id']}"):
+            assert marker in output, (marker, output)
+        assert any("event = driver_start " in line and f" height = {head['epoch_id'] + 1} " in line
+            for line in output.splitlines()), output
+    assert path.read_bytes() == before, "observer changed certified HEAD"
+    print("status = pass test = assigned_rule_start height =", head["epoch_id"])
+
 def main():
-    stop = sys.argv[4:] == ["--stop"]
-    assert len(sys.argv) == 6 or stop, "node, worker, preparer, opening and pins required"
-    binary = str(Path(sys.argv[1]).resolve())
-    worker = str(Path(sys.argv[2]).resolve())
-    prepare = str(Path(sys.argv[3]).resolve())
-    assert all(Path(path).is_file() and os.access(path, os.X_OK) for path in [binary, worker, prepare])
+    binary, empty, worker, prepare, package, seal, archive = (Path(name).resolve(strict = True) for name in sys.argv[1:])
     chains = [
         None, "", "octra-mainnet", "octra-test", "octra-test-4node",
         "octra-devnet", "OCTRA-DEVNET-9871-CLUSTER",
@@ -270,21 +245,27 @@ def main():
     ]
     work = Path.cwd() / "runtime_data" / "rule_start" / uuid.uuid4().hex
     try:
-        if stop:
-            anchor_case(binary, worker, prepare, "before", 0, work, stop = True)
-            return
-        has_plan, pinned = release_inputs(Path(sys.argv[4]), Path(sys.argv[5]))
+        has_plan, pinned = release_inputs(package, seal)
+        assert has_plan and pinned
         for chain in chains:
             for mode, flags in roles:
                 check(binary, chain, mode, flags, work, pinned)
-        check(binary, "octra-devnet-9871-cluster", "observer", [], work, pinned, program_keys = "unreadable")
-        mainnet_inputs(binary, prepare, work, has_plan, pinned)
+        mainnet_inputs(binary, prepare, work / "assigned", has_plan, pinned)
+        mainnet_inputs(empty, prepare, work / "no-plan", False, False)
         for mode, offset in [("missing", 0), ("wrong", 0), ("missing", 1), ("wrong", 1), ("before", 0)]:
             anchor_case(binary, worker, prepare, mode, offset, work)
+        assigned_anchor(binary, worker, package, archive, work / ".keys" / "assigned")
     finally:
         if work.exists():
             shutil.rmtree(work)
     print(f"status = pass gate = rule_start cases = {len(chains) * len(roles) + 6}")
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--certified"]:
+        from tempfile import TemporaryDirectory
+        node, worker, package, seal, archive = (Path(arg).resolve(strict = True) for arg in sys.argv[2:])
+        assert release_inputs(package, seal) == (True, True)
+        with TemporaryDirectory(prefix = "rules.", dir = ".") as directory:
+            assigned_anchor(node, worker, package, archive, Path(directory).resolve() / ".keys")
+    else:
+        main()

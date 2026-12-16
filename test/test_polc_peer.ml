@@ -44,10 +44,10 @@ let peer_snapshot node =
   proofs, engine.pending_finalized
 
 let vote_probe exchange peers bad good =
-  let forged = decode C_codec.decode_vote bad in
+  let altered = decode C_codec.decode_vote bad in
   let valid = decode C_codec.decode_vote good in
-  need "probe statements differ" ({forged with C.signature = valid.C.signature} = valid
-    && forged.signature <> valid.signature);
+  need "probe statements differ" ({altered with C.signature = valid.C.signature} = valid
+    && altered.signature <> valid.signature);
   let address, node = List.find (fun (address, _) -> address <> valid.validator) peers in
   let engine = node.D.engine in
   need "probe context differs" (valid.chain_id = engine.E.chain_id
@@ -58,9 +58,9 @@ let vote_probe exchange peers bad good =
   let count = engine.prevotes.count_total in
   need "probe vote count differs" (count = 1);
   ignore (exchange node valid.validator [F.{msg_type = msg_cons_vote;
-    payload = C_codec.encode_vote forged}]);
+    payload = C_codec.encode_vote altered}]);
   let rejected = engine.prevotes.count_total in
-  need "driver accepted forged vote" (peer_snapshot node = before);
+  need "driver accepted altered vote" (peer_snapshot node = before);
   ignore (exchange node valid.validator [F.{msg_type = msg_cons_vote;
     payload = C_codec.encode_vote valid}]);
   let accepted = engine.prevotes.count_total in

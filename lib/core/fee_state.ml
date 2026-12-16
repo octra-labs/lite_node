@@ -198,7 +198,7 @@ let full block = Fee_opening.full block.book
 let full_book = function Some block -> full block | None -> false
 
 let tariff_for block op =
-  List.find_opt (fun ((tariff : F.tariff), _) -> List.mem_assoc op tariff.floors) block.prices
+  List.find_opt (fun (tariff, _) -> Option.is_some (F.floor tariff op)) block.prices
 
 let order_quote block (tx : Transaction.fee_order) =
   match tariff_for block tx.op_type with
@@ -295,7 +295,7 @@ let program_terms ?target block ~rules op ~work =
         | None when op = LegacyCall -> Error "call target required"
         | None -> Tx_envelope.program_call rules epoch in
       Ok terms.call_floor
-    | ProgramDeploy ->
+    | ProgramDeploy | ProgramUpgrade ->
       let* limit = Rule_graph.deploy_capacity ~rules ~chain_id epoch in
       if Option.is_some limit then Ok terms.deploy_floor else Error "program deployment capacity not assigned"
     | _ -> Error "fee order is not a Program" in
@@ -309,7 +309,7 @@ let signed_reserve block ~rules scope wire =
   let* order = Tx_signature.read_order scope wire in
   let* () = Tx_payload.decode_message order in
   if order.nonce <= 0 then Error "Program fee order terms differ"
-  else if order.op_type = Transaction.ProgramDeploy && not (Z.equal order.amount Z.zero)
+  else if Transaction.compiles_program order.op_type && not (Z.equal order.amount Z.zero)
   then Error "Program deployment value must be zero"
   else
     let* terms, offer = program_terms ~target:order.to_ block ~rules order.op_type ~work:order.ou.vm_budget in
@@ -439,8 +439,8 @@ let measured ~rules ~height ~parent_root txs receipts =
   let network = Rule_graph.chain_id rules in
   if network = "octra-mainnet" && not (Rule_graph.table_started rules ~epoch:height) then
     Error "fee work needs the active opening" else
-  let* calls, private_work, rate = Fee_opening.gate_terms ~rules ~chain_id:network height in
-  let gate = Preverify_commit.create ~calls ?private_work ~rate receipts in
+  let* calls, private_work, rate, enhanced_update = Fee_opening.gate_terms ~rules ~chain_id:network height in
+  let gate = Preverify_commit.create ~calls ?private_work ~rate ~enhanced_update receipts in
   let payment tx = network = "octra-mainnet" && Tx_envelope.wallet_payment (Some rules) ~epoch:(Int64.to_int height) tx in
   if network = "octra-mainnet" && Option.is_none private_work && List.exists (fun tx -> Resource_lanes.private_unit tx.Transaction.op_type) txs
   then Error "private verification work is not assigned" else
@@ -450,7 +450,8 @@ let measured ~rules ~height ~parent_root txs receipts =
 let demand ~rules ~height ~parent_root ~confirmed receipts =
   let ( let* ) = Result.bind in
   let* rows = Tx_outcome.decode_final ~confirmed receipts in
-  let* receipts = Preverify_commit.receipts_of_strings rows.preverify |> Result.map_error (fun reason -> "receipt_parse:" ^ reason) in
+  let* hosts = Rule_graph.host_names_at ~rules ~chain_id:(Rule_graph.chain_id rules) height in
+  let* receipts = Preverify_commit.receipts_of_strings ?hosts rows.preverify |> Result.map_error (fun reason -> "receipt_parse:" ^ reason) in
   measured ~rules ~height ~parent_root (Tx_outcome.executed ~confirmed rows.rejections) receipts
 
 let with_checks demand count =

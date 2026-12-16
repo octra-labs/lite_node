@@ -57,10 +57,10 @@ inline std::array<uint8_t, 32> native_recrypt_tag(const PubKey& pk, const Cipher
 inline bool native_recrypt_spec_eq(const NativeResetPublicSpec& a, const NativeResetPublicSpec& b) {
     return
         a.bind == b.bind &&
-        a.stmt_bound == b.stmt_bound &&
-        a.output_bound == b.output_bound &&
-        a.material_bound == b.material_bound &&
-        a.relation_bound == b.relation_bound &&
+        a.stmt_linked == b.stmt_linked &&
+        a.output_linked == b.output_linked &&
+        a.material_linked == b.material_linked &&
+        a.relation_linked == b.relation_linked &&
         a.no_basis_oracle == b.no_basis_oracle &&
         a.native_backend == b.native_backend;
 }

@@ -1,6 +1,8 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
+let signing_scope = Octra_core.Tx_signature.Network "queue-test"
+
 let fail msg = failwith ("test_node_runtime_p2p_tx_handler: " ^ msg)
 
 let h c =
@@ -32,7 +34,7 @@ let tx ~from ~to_ ~timestamp =
   }
 
 let signed ~priv tx =
-  Octra_core.Transaction.sign_with_privkey tx priv
+  Octra_core.Tx_signature.sign signing_scope tx priv
 
 let io ?(payload="") ?(has_tx=fun _ -> false) ?(find_tx=fun _ -> None)
     ?(sender_pk=fun _ -> None) ?(add_tx=fun _ -> Error "reject")
@@ -52,14 +54,14 @@ let io ?(payload="") ?(has_tx=fun _ -> false) ?(find_tx=fun _ -> None)
     find_account;
     add_tx = (fun item -> Lwt.return (add_tx item));
     send_payload = (fun payload -> sent := payload :: !sent);
-    send_batch = (List.iter (fun build -> Option.iter (fun payload -> sent := payload :: !sent) (build ())));
+    send_batch = (List.iter (fun build -> Option.iter (fun (_, payload) -> sent := payload :: !sent) (build ())));
     broadcast_payload = (fun payload -> broadcast := payload :: !broadcast);
     report_bad_peer = (fun reason -> reported := reason :: !reported);
     close_peer = (fun () -> closed := true);
     now = (fun () -> 1000.0);
     max_drift;
     timed = (fun () -> false);
-    signing = (fun () -> Octra_core.Tx_signature.Historical);
+    signing = (fun () -> signing_scope);
   } in
   io, sent, broadcast, reported, closed
 
@@ -79,6 +81,22 @@ let test_inv_sends_get () =
       | _ -> fail "unexpected get payload"
     end
   | _ -> fail "expected one get payload"
+
+let test_held_notice () =
+  let module H = Octra_node_runtime.P2p_tx_handler in
+  let module G = Octra_net.P2p_tx_gossip in
+  let a = h 'a' and b = h 'b' and c = h 'c' in
+  let payload = G.encode (G.Inv [a; b; b; c; a]) in
+  let source, sent, _, _, _ = io ~payload ~has_tx:(fun hash -> hash <> a) () in
+  let exception Notice_failed in
+  let known _ = raise Notice_failed in
+  assert_true "notice failure became legacy"
+    (try Lwt_main.run (H.handle_plan ~known source); false with Notice_failed -> true);
+  assert_true "sent before processing notices" (!sent = []);
+  let held = ref [] in
+  Lwt_main.run (H.handle_plan ~known:(fun hash -> held := hash :: !held) source);
+  assert_true "held order or count differs" (List.rev !held = [b; c]);
+  assert_true "missing hashes differ" (List.map G.decode !sent = [G.Get [a]])
 
 let test_get_sends_tx () =
   let from, priv, _pub = key () in
@@ -197,7 +215,7 @@ let test_prior_relay () =
     let hash = T.hash item in
     let json = T.to_yojson item in
     assert_true "prior relay case no longer decodes" (T.of_yojson json = Ok item);
-    assert_true "prior relay case is not signed" (T.verify item pub);
+    assert_true "prior relay case is not signed" (Octra_core.Tx_signature.verify signing_scope item pub);
     let tx_json = Yojson.Safe.to_string json in
     invoke "prior-a" (G.encode (G.Tx {hash; tx_json}));
     assert_true "rejected advertised hash poisoned shared cache"
@@ -245,13 +263,13 @@ let test_payload_relay () =
         T.op_type = ProgramExec; nonce; amount = Z.zero; ou = Z.of_int 10000;
         public_key = Some pub; message = Some "[\"echo\",\"<b>value</b>\"]"}
         |> signed ~priv in
-      assert_true "relay case signature invalid" (T.verify item pub);
+      assert_true "relay case signature invalid" (Octra_core.Tx_signature.verify signing_scope item pub);
       assert_true "relay case exceeds payload size"
         (V.payload_size_check ~limits:V.payload_limits item = Ok ());
       assert_true "relay case passed local parameter check" (not (V.call_params_ok item));
       assert_true "relay case did not reach payload refusal"
         (Lwt_main.run (Octra_node_runtime.P2p_tx_admit.admit
-          ~signing:Octra_core.Tx_signature.Historical ~now:!clock ~max_drift:300.
+          ~signing:signing_scope ~now:!clock ~max_drift:300.
           ~sender_pk:(Some pub) item) = Octra_node_runtime.P2p_tx_admit.Invalid_payload);
       let hash = T.hash item in
       let tx_json = Yojson.Safe.to_string (T.to_yojson item) in
@@ -523,7 +541,7 @@ let test_duty_wire_retry () =
     clock := 1663.;
     Lwt_main.run (Handler.handle ~duty:(Some (100L, Rule.Prior)) ~bft_mode:true base);
     assert_true "Prior never inherits active exception" (List.length !calls = 2);
-    assert_true "admission refusal does not punish peer" (!reported = [] && not !closed))
+    assert_true "pool refusal keeps peer" (!reported = [] && not !closed))
     [Gossip.encode (Gossip.Tx { hash; tx_json }); legacy]
 
 let test_nested_message () =
@@ -663,7 +681,7 @@ let direct_ops = Octra_core.Transaction.[
   CircleKeyGrant; CircleKeyExtend; CircleKeyRevoke; CircleKeyErase; CircleOutboxOpen;
   CircleRelayClaim; CircleRelayCancel; CircleIngressCommit; CircleCall;
   ValidatorSetUpdate; ValidatorReady; ValidatorBond; ValidatorExit; ValidatorWithdraw;
-  ValidatorEvidence; RecryptOp; Op01Burn; ComputeFund; ComputeReturn; ComputeSettle]
+  ValidatorEvidence; RecryptOp; Op01Burn; ComputeFund; ComputeReturn; ComputeSettle; ProgramOwner; CircleOwner; Burn]
 
 let test_parse_kinds () =
   let module P = Octra_core.Tx_payload in
@@ -671,7 +689,7 @@ let test_parse_kinds () =
   let module G = Octra_net.P2p_tx_gossip in
   let expected = function
     | T.EncryptOp | T.DecryptOp | T.KeySwitch | T.StealthOp | T.ClaimOp -> P.Encrypted
-    | T.ProgramDeploy -> P.Program
+    | T.ProgramDeploy | T.ProgramUpgrade -> P.Program
     | T.Standard | T.PrivateOp | T.LegacyDeploy | T.LegacyCall | T.ProgramExec
     | T.MultiExec | T.LegacyUpgrade | T.CircleDeploy | T.CircleProgramUpdate
     | T.CircleAssetPut | T.CircleAssetPutEncrypted | T.CircleSealedSlotPut
@@ -681,7 +699,8 @@ let test_parse_kinds () =
     | T.CircleKeyErase | T.CircleOutboxOpen | T.CircleRelayClaim | T.CircleRelayCancel
     | T.CircleIngressCommit | T.CircleCall | T.ValidatorSetUpdate | T.ValidatorReady
     | T.ValidatorBond | T.ValidatorExit | T.ValidatorWithdraw | T.ValidatorEvidence
-    | T.RecryptOp | T.Op01Burn | T.ComputeFund | T.ComputeReturn | T.ComputeSettle -> P.Direct in
+    | T.RecryptOp | T.Op01Burn | T.ComputeFund | T.ComputeReturn | T.ComputeSettle
+    | T.ProgramOwner | T.CircleOwner | T.Burn -> P.Direct in
   let check kind op =
     let name = T.op_type_to_string op in
     assert_true "parse operation roundtrip differs" (T.op_type_of_string name = Ok op);
@@ -692,9 +711,9 @@ let test_parse_kinds () =
     let legacy = Octra_net.Oce1.encode (fun buffer -> Octra_net.Oce1.put_string buffer json) in
     List.iter (fun payload -> assert_true "parse lane differs"
       (G.is_light payload = (kind = P.Direct))) [payload; legacy] in
-  let ops = direct_ops @ T.[EncryptOp; DecryptOp; KeySwitch; StealthOp; ClaimOp; ProgramDeploy] in
-  assert_true "parse enum coverage differs" (List.length ops = 45
-    && List.length (List.sort_uniq compare ops) = 45);
+  let ops = direct_ops @ T.[EncryptOp; DecryptOp; KeySwitch; StealthOp; ClaimOp; ProgramDeploy; ProgramUpgrade] in
+  assert_true "parse enum coverage differs" (List.sort compare ops = List.sort compare T.all_ops
+    && List.length (List.sort_uniq compare ops) = 49);
   List.iter (fun op -> check (expected op) op) ops;
   assert_true "unknown parse operation accepted" (G.parse_kind "unknown" = None)
 
@@ -960,8 +979,9 @@ let test_get_transport () =
       ~peer_id:"reader" ~addr:"local" ~direction:N.Inbound in
     let deadline, wake = Lwt.wait () in
     let pending = ref [] in
+    let written = ref [] in
     let source = {source with Octra_node_runtime.P2p_tx_handler.send_batch = (fun builders ->
-      let job = N.send_batch ~wait:(fun () -> Lwt.protected deadline) conn
+      let job = N.send_batch ~on_sent:(fun h -> written := h :: !written) ~wait:(fun () -> Lwt.protected deadline) conn
         ~msg_type:F.msg_tx_gossip builders in
       pending := job :: !pending)} in
     let handle () = Octra_node_runtime.P2p_tx_handler.handle_plan source in
@@ -978,6 +998,7 @@ let test_get_transport () =
         assert_true "transaction deadline removed queued frame" (conn.tx_bytes > 0);
         let* () = N.close conn in
         let* () = Lwt.join !pending in
+        assert_true "closed link marked a reply sent" (!written = []);
         assert_true "closed Get retained bytes" (conn.tx_bytes = 0 && conn.tx_writes = []);
         assert_true "closed Get retained batches" (conn.tx_batches = 0);
         assert_true "closed Get retained queue" (Lwt_mvar.is_empty conn.write_queue);
@@ -999,6 +1020,7 @@ let test_get_transport () =
         Lwt.return_unit) (hashes @ hashes) in
       let* () = Lwt.join !pending in
       let* () = sent in
+      assert_true "written replies differ from requested hashes" (List.rev !written = hashes @ hashes);
       assert_true "honest batch lost replies" (!reads = 128 && conn.tx_batches = 0);
       assert_true "honest batch retained bytes" (conn.tx_bytes = 0 && conn.tx_batches = 0);
       let* () = N.close conn in let* () = writer in Lwt_unix.close remote)
@@ -1069,6 +1091,7 @@ let test_tx_deadline () =
 let () =
   Mirage_crypto_rng_unix.use_default ();
   test_inv_sends_get ();
+  test_held_notice ();
   test_get_sends_tx ();
   test_get_transport ();
   test_get_errors ();

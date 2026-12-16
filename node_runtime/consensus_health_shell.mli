@@ -73,7 +73,7 @@ val repair_empty_fork :
   bool Lwt.t
 
 val run :
-  ?stale_retries:int ->
+  ?moved_retries:int ->
   ?repair:(
     target_epoch:int64 ->
     target_root:string ->

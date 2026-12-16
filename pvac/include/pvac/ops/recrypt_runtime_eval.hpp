@@ -64,7 +64,7 @@ struct NativeRuntimeHiddenDecision {
     bool rejects_materialized_cipher = false;
     bool rejects_visible = false;
     bool rejects_raw = false;
-    bool rejects_unbound = false;
+    bool rejects_unlinked = false;
     bool rejects_basis_oracle = false;
     bool rejects_query_budget = false;
     bool rejects_wide = false;
@@ -81,9 +81,9 @@ struct NativeRuntimeOpening {
     bool one_shot = false;
     bool reusable = false;
     bool intermediate = false;
-    bool hidden_bound = false;
-    bool cipher_bound = false;
-    bool material_bound = false;
+    bool hidden_linked = false;
+    bool cipher_linked = false;
+    bool material_linked = false;
     bool no_basis_oracle = false;
     bool native_backend = false;
 };
@@ -101,9 +101,9 @@ struct NativeRuntimeEqProof {
     std::array<uint8_t, 32> proof_digest = {};
     bool one_shot = false;
     bool final_only = false;
-    bool hidden_bound = false;
-    bool cipher_bound = false;
-    bool coeff_bound = false;
+    bool hidden_linked = false;
+    bool cipher_linked = false;
+    bool coeff_linked = false;
     bool value_commit = false;
     bool no_basis_oracle = false;
     bool native_backend = false;
@@ -135,7 +135,7 @@ struct NativeRuntimeEqDecision {
     bool privacy = false;
     bool rejects_raw = false;
     bool rejects_reusable = false;
-    bool rejects_unbound = false;
+    bool rejects_unlinked = false;
     bool rejects_basis_oracle = false;
     bool rejects_hidden_mismatch = false;
     bool rejects_cipher_mismatch = false;
@@ -155,7 +155,7 @@ struct NativeRuntimeResetHandoffDecision {
     bool basis_closed = false;
     bool rejects_input_mismatch = false;
     bool rejects_output_mismatch = false;
-    bool rejects_unbound = false;
+    bool rejects_unlinked = false;
     bool rejects_basis_open = false;
 };
 
@@ -179,7 +179,7 @@ struct NativeRuntimeOpeningDecision {
     bool privacy = false;
     bool rejects_reusable = false;
     bool rejects_intermediate = false;
-    bool rejects_unbound = false;
+    bool rejects_unlinked = false;
     bool rejects_basis_oracle = false;
     bool rejects_hidden_mismatch = false;
     bool rejects_cipher_mismatch = false;
@@ -437,9 +437,9 @@ inline std::array<uint8_t, 32> native_runtime_opening_digest(const NativeRuntime
     sha256_acc_u64(h, opening.one_shot ? 1 : 0);
     sha256_acc_u64(h, opening.reusable ? 1 : 0);
     sha256_acc_u64(h, opening.intermediate ? 1 : 0);
-    sha256_acc_u64(h, opening.hidden_bound ? 1 : 0);
-    sha256_acc_u64(h, opening.cipher_bound ? 1 : 0);
-    sha256_acc_u64(h, opening.material_bound ? 1 : 0);
+    sha256_acc_u64(h, opening.hidden_linked ? 1 : 0);
+    sha256_acc_u64(h, opening.cipher_linked ? 1 : 0);
+    sha256_acc_u64(h, opening.material_linked ? 1 : 0);
     sha256_acc_u64(h, opening.no_basis_oracle ? 1 : 0);
     sha256_acc_u64(h, opening.native_backend ? 1 : 0);
     std::array<uint8_t, 32> out{};
@@ -488,9 +488,9 @@ inline std::array<uint8_t, 32> native_runtime_eq_proof_digest(const NativeRuntim
     h.update(proof.value_proof.proof_digest.data(), proof.value_proof.proof_digest.size());
     sha256_acc_u64(h, proof.one_shot ? 1 : 0);
     sha256_acc_u64(h, proof.final_only ? 1 : 0);
-    sha256_acc_u64(h, proof.hidden_bound ? 1 : 0);
-    sha256_acc_u64(h, proof.cipher_bound ? 1 : 0);
-    sha256_acc_u64(h, proof.coeff_bound ? 1 : 0);
+    sha256_acc_u64(h, proof.hidden_linked ? 1 : 0);
+    sha256_acc_u64(h, proof.cipher_linked ? 1 : 0);
+    sha256_acc_u64(h, proof.coeff_linked ? 1 : 0);
     sha256_acc_u64(h, proof.value_commit ? 1 : 0);
     sha256_acc_u64(h, proof.no_basis_oracle ? 1 : 0);
     sha256_acc_u64(h, proof.native_backend ? 1 : 0);
@@ -1023,7 +1023,7 @@ inline NativeRuntimeHiddenDecision decide_native_runtime_hidden_reset_chain(cons
     decision.rejects_materialized_cipher = chain.source.materialized_cipher || chain.output.materialized_cipher;
     decision.rejects_visible = stage.rejects_visible || chain.source.out.visible_beta || chain.output.out.visible_beta;
     decision.rejects_raw = stage.rejects_raw;
-    decision.rejects_unbound = stage.rejects_unbound;
+    decision.rejects_unlinked = stage.rejects_unlinked;
     decision.rejects_basis_oracle = stage.rejects_basis_oracle || !chain.source.no_basis_oracle || !chain.output.no_basis_oracle;
     decision.rejects_query_budget = stage.rejects_query_budget;
     decision.rejects_wide = stage.rejects_wide;
@@ -1034,7 +1034,7 @@ inline NativeRuntimeHiddenDecision decide_native_runtime_hidden_reset_chain(cons
         !decision.rejects_materialized_cipher &&
         !decision.rejects_visible &&
         !decision.rejects_raw &&
-        !decision.rejects_unbound &&
+        !decision.rejects_unlinked &&
         !decision.rejects_basis_oracle &&
         !decision.rejects_query_budget &&
         !decision.rejects_wide;
@@ -1058,9 +1058,9 @@ inline NativeRuntimeOpening make_native_runtime_sealed_opening(const PubKey& pk,
     opening.materialized_cipher = true;
     opening.final_only = true;
     opening.one_shot = true;
-    opening.hidden_bound = true;
-    opening.cipher_bound = true;
-    opening.material_bound = true;
+    opening.hidden_linked = true;
+    opening.cipher_linked = true;
+    opening.material_linked = true;
     opening.no_basis_oracle = true;
     opening.native_backend = true;
     opening.opening_digest = native_runtime_opening_digest(opening);
@@ -1081,10 +1081,10 @@ inline NativeRuntimeOpeningDecision decide_native_runtime_sealed_opening(const P
     decision.rejects_cipher_mismatch = !native_chosen_digest_eq(opening.cipher_digest, cipher_digest);
     decision.rejects_reusable = opening.reusable || opening.kind == NativeRuntimeOpeningKind::REUSABLE_CIPHER;
     decision.rejects_intermediate = opening.intermediate || opening.kind == NativeRuntimeOpeningKind::INTERMEDIATE_CIPHER;
-    decision.rejects_unbound =
-        !opening.hidden_bound ||
-        !opening.cipher_bound ||
-        !opening.material_bound ||
+    decision.rejects_unlinked =
+        !opening.hidden_linked ||
+        !opening.cipher_linked ||
+        !opening.material_linked ||
         !opening.materialized_cipher ||
         !opening.final_only ||
         !opening.one_shot ||
@@ -1105,7 +1105,7 @@ inline NativeRuntimeOpeningDecision decide_native_runtime_sealed_opening(const P
         !decision.rejects_intermediate;
     decision.privacy =
         decision.finality &&
-        !decision.rejects_unbound &&
+        !decision.rejects_unlinked &&
         !decision.rejects_basis_oracle;
     decision.admitted = decision.privacy;
     return decision;
@@ -1140,9 +1140,9 @@ inline NativeRuntimeEqProof make_native_runtime_eq_proof(const PubKey& pk, const
     }
     proof.one_shot = true;
     proof.final_only = true;
-    proof.hidden_bound = true;
-    proof.cipher_bound = true;
-    proof.coeff_bound = true;
+    proof.hidden_linked = true;
+    proof.cipher_linked = true;
+    proof.coeff_linked = true;
     proof.value_commit = false;
     proof.no_basis_oracle = true;
     proof.native_backend = true;
@@ -1186,12 +1186,12 @@ inline NativeRuntimeEqDecision decide_native_runtime_eq_proof(const PubKey& pk, 
     decision.rejects_cipher_mismatch = !native_chosen_digest_eq(proof.cipher_digest, cipher_digest);
     decision.rejects_raw = proof.has_raw_rows;
     decision.rejects_reusable = proof.reusable;
-    decision.rejects_unbound =
+    decision.rejects_unlinked =
         !proof.one_shot ||
         !proof.final_only ||
-        !proof.hidden_bound ||
-        !proof.cipher_bound ||
-        !proof.coeff_bound ||
+        !proof.hidden_linked ||
+        !proof.cipher_linked ||
+        !proof.coeff_linked ||
         !proof.native_backend;
     decision.rejects_basis_oracle = !proof.no_basis_oracle;
     decision.shape =
@@ -1225,7 +1225,7 @@ inline NativeRuntimeEqDecision decide_native_runtime_eq_proof(const PubKey& pk, 
         !decision.rejects_cipher_mismatch &&
         !decision.rejects_raw &&
         !decision.rejects_reusable &&
-        !decision.rejects_unbound &&
+        !decision.rejects_unlinked &&
         !decision.rejects_basis_oracle;
     decision.admitted = decision.privacy;
     return decision;
@@ -1298,7 +1298,7 @@ inline NativeRuntimeResetHandoffDecision decide_native_runtime_reset_handoff(con
     decision.basis_closed = handoff.basis_closed;
     decision.rejects_input_mismatch = !decision.input || !decision.stmt;
     decision.rejects_output_mismatch = !decision.output || !decision.output_eq;
-    decision.rejects_unbound = !decision.one_shot || !decision.native;
+    decision.rejects_unlinked = !decision.one_shot || !decision.native;
     decision.rejects_basis_open = !decision.basis_closed;
     decision.admitted =
         decision.source &&
@@ -1357,7 +1357,7 @@ inline NativeRuntimeClaim decide_native_runtime_claim(const NativeRuntimeEqDecis
         !eq.rejects_basis_oracle &&
         !eq.rejects_reusable &&
         !eq.rejects_raw &&
-        !eq.rejects_unbound;
+        !eq.rejects_unlinked;
     claim.reusable = false;
     claim.rejects_reusable_gate = true;
     claim.production = false;

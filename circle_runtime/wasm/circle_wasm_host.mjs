@@ -230,8 +230,8 @@ const normalizeStateRef = (rawValue) => {
 
 const statePathKey = (rawStateRef) => {
   const stateRef = normalizeStateRef(rawStateRef)
-  const canonicalPath = `/_state/${stateRef}`
-  return h256Hex('octra:asset_state_path:v1', [utf8.encode(canonicalPath)])
+  const assetPath = `/_state/${stateRef}`
+  return h256Hex('octra:asset_state_path:v1', [utf8.encode(assetPath)])
 }
 
 const parseManifestResponse = (rawBytes) => {
@@ -493,7 +493,7 @@ const hfheCapabilityName = (method) => {
     case 'fhe_sub_const':
       return 'fhe_cipher_arithmetic'
     case 'fhe_commit':
-    case 'fhe_bound_commitment':
+    case 'fhe_keyed_commitment':
       return 'fhe_commit'
     case 'fhe_pedersen':
       return 'fhe_pedersen'
@@ -501,15 +501,19 @@ const hfheCapabilityName = (method) => {
       return 'fhe_verify_zero'
     case 'fhe_verify_range':
       return 'fhe_verify_range'
-    case 'fhe_verify_bound':
-      return 'fhe_verify_bound'
+    case 'fhe_verify_keyed':
+      return 'fhe_verify_keyed'
     default:
       return null
   }
 }
 
+const hostMethod = (name, method) =>
+  Array.isArray(name) && name.length === 2 && name[0] === method &&
+    name[1] === 'fhe_verify_keyed' && !hfheCapabilityName(method) ? name[1] : method
+
 const isHfheVerifyMethod = (method) =>
-  ['fhe_verify_zero', 'fhe_verify_range', 'fhe_verify_bound'].includes(method)
+  ['fhe_verify_zero', 'fhe_verify_range', 'fhe_verify_keyed'].includes(method)
 
 const hfheReceiptHash = (domain, value) =>
   createHash('sha256')
@@ -528,9 +532,9 @@ const hfheResponseBool = (response) => {
   return null
 }
 
-const hfheReceiptEntry = (method, request, response) => {
-  const result = isHfheVerifyMethod(method) ? hfheResponseBool(response) : null
-  if (isHfheVerifyMethod(method) && result === null) {
+const hfheReceiptEntry = (method, request, response, isVerify) => {
+  const result = isVerify ? hfheResponseBool(response) : null
+  if (isVerify && result === null) {
     throw new Error('invalid hfhe verifier response')
   }
   return {
@@ -541,7 +545,7 @@ const hfheReceiptEntry = (method, request, response) => {
   }
 }
 
-const validHfheReceiptEntry = (entry) =>
+const validHfheReceiptEntry = (entry, verify) =>
   entry
   && typeof entry.method === 'string'
   && entry.method.length > 0
@@ -550,10 +554,12 @@ const validHfheReceiptEntry = (entry) =>
   && /^[0-9a-f]{64}$/.test(entry.request_hash)
   && typeof entry.response_hash === 'string'
   && /^[0-9a-f]{64}$/.test(entry.response_hash)
-  && (isHfheVerifyMethod(entry.method) === (typeof entry.result === 'boolean'))
-  && (isHfheVerifyMethod(entry.method) || entry.result === null)
+  && (verify(entry.method) === (typeof entry.result === 'boolean'))
+  && (verify(entry.method) || entry.result === null)
 
 const makeHfheReceiptState = (payload) => {
+  const resolve = (method) => hostMethod(payload.host_name, method)
+  const verify = (method) => isHfheVerifyMethod(resolve(method))
   const mode = payload.hfhe_receipt_mode || 'direct'
   const expected = Array.isArray(payload.hfhe_receipt_entries)
     ? payload.hfhe_receipt_entries.map((entry) => ({...entry}))
@@ -567,15 +573,17 @@ const makeHfheReceiptState = (payload) => {
   if (mode !== 'consume' && expected.length !== 0) {
     throw new Error('hfhe receipt entries require consume mode')
   }
-  if (expected.filter((entry) => isHfheVerifyMethod(entry.method)).length > maxHfheVerifierEntries) {
+  if (expected.filter((entry) => verify(entry.method)).length > maxHfheVerifierEntries) {
     throw new Error('hfhe verifier entry limit exceeded')
   }
-  if (!expected.every(validHfheReceiptEntry)) {
+  if (!expected.every((entry) => validHfheReceiptEntry(entry, verify))) {
     throw new Error('invalid hfhe receipt entry')
   }
   return {
     mode,
     expected,
+    resolve,
+    verify,
     captured: [],
     index: 0
   }
@@ -599,14 +607,9 @@ const consumeHfheReceiptEntry = (state, entry) => {
   state.captured.push(entry)
 }
 
-const executeHfheDirect = (math, hfheCaps, hfhePubkeys, hfheActiveKey, reqBytes) => {
-  const request = parseRequestFrame(reqBytes)
-  const capability = hfheCapabilityName(request.method)
-  if (!capability || !hfheCaps.has(capability)) {
-    throw new Error(`hfhe capability denied: ${request.method}`)
-  }
+const executeHfheDirect = (math, hfhePubkeys, hfheActiveKey, request, method) => {
   const params = request.params
-  switch (request.method) {
+  switch (method) {
     case 'fhe_load_pk': {
       const requestedAddr = parseStringParam(params, 0, 'requested_addr')
       const pubkeyB64 = hfhePubkeys.get(requestedAddr)
@@ -700,11 +703,11 @@ const executeHfheDirect = (math, hfheCaps, hfhePubkeys, hfheActiveKey, reqBytes)
       const value = callHfheHelper(math, 'commit_cipher', {pubkey_b64: pubkeyB64, ciphertext})
       return responseString(String(value))
     }
-    case 'fhe_bound_commitment': {
+    case 'fhe_keyed_commitment': {
       const pubkeyB64 = parseStringParam(params, 0, 'pubkey_b64')
       const ciphertext = parseStringParam(params, 1, 'ciphertext')
       const amount = parseIntParam(params, 2, 'amount')
-      const value = callHfheHelper(math, 'bound_commitment', {pubkey_b64: pubkeyB64, ciphertext, amount: amount.toString()})
+      const value = callHfheHelper(math, 'keyed_commitment', {pubkey_b64: pubkeyB64, ciphertext, amount: amount.toString()})
       return responseString(String(value))
     }
     case 'fhe_verify_zero': {
@@ -722,12 +725,12 @@ const executeHfheDirect = (math, hfheCaps, hfhePubkeys, hfheActiveKey, reqBytes)
       const value = callHfheHelper(math, 'verify_range', {pubkey_b64: pubkeyB64, ciphertext, proof, amount_commitment: amountCommitment})
       return responseBool(Boolean(value))
     }
-    case 'fhe_verify_bound': {
+    case 'fhe_verify_keyed': {
       const pubkeyB64 = parseStringParam(params, 0, 'pubkey_b64')
       const ciphertext = parseStringParam(params, 1, 'ciphertext')
       const proof = parseStringParam(params, 2, 'proof')
       const amountCommitment = parseStringParam(params, 3, 'amount_commitment')
-      const value = callHfheHelper(math, 'verify_bound', {pubkey_b64: pubkeyB64, ciphertext, proof, amount_commitment: amountCommitment})
+      const value = callHfheHelper(math, 'verify_keyed', {pubkey_b64: pubkeyB64, ciphertext, proof, amount_commitment: amountCommitment})
       return responseBool(Boolean(value))
     }
     default:
@@ -737,18 +740,19 @@ const executeHfheDirect = (math, hfheCaps, hfhePubkeys, hfheActiveKey, reqBytes)
 
 const executeHfheInvoke = (math, hfheCaps, hfhePubkeys, hfheActiveKey, isView, receiptState, reqBytes) => {
   const request = parseRequestFrame(reqBytes)
-  const capability = hfheCapabilityName(request.method)
+  const method = receiptState.resolve(request.method)
+  const capability = hfheCapabilityName(method)
   if (!capability || !hfheCaps.has(capability)) {
     throw new Error(`hfhe capability denied: ${request.method}`)
   }
-  const isVerify = isHfheVerifyMethod(request.method)
+  const isVerify = isHfheVerifyMethod(method)
   if (receiptState.mode === 'capture' && receiptState.captured.length >= maxHfheReceiptEntries) {
     throw new Error('hfhe receipt entry limit exceeded')
   }
   if (
     receiptState.mode === 'capture'
     && isVerify
-    && receiptState.captured.filter((entry) => isHfheVerifyMethod(entry.method)).length >= maxHfheVerifierEntries
+    && receiptState.captured.filter((entry) => receiptState.verify(entry.method)).length >= maxHfheVerifierEntries
   ) {
     throw new Error('hfhe verifier entry limit exceeded')
   }
@@ -765,15 +769,15 @@ const executeHfheInvoke = (math, hfheCaps, hfhePubkeys, hfheActiveKey, isView, r
       const response = responseBool(expected.result)
       consumeHfheReceiptEntry(
         receiptState,
-        hfheReceiptEntry(request.method, reqBytes, response)
+        hfheReceiptEntry(request.method, reqBytes, response, isVerify)
       )
       return response
     }
   } else if (!isView && isVerify && receiptState.mode !== 'capture') {
     throw new Error(`hfhe proof verification requires a preverified receipt: ${request.method}`)
   }
-  const response = executeHfheDirect(math, hfheCaps, hfhePubkeys, hfheActiveKey, reqBytes)
-  const entry = hfheReceiptEntry(request.method, reqBytes, response)
+  const response = executeHfheDirect(math, hfhePubkeys, hfheActiveKey, request, method)
+  const entry = hfheReceiptEntry(request.method, reqBytes, response, isVerify)
   if (receiptState.mode === 'capture') {
     receiptState.captured.push(entry)
   } else if (receiptState.mode === 'consume') {

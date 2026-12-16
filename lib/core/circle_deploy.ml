@@ -17,12 +17,47 @@ type source =
       payload_json : string;
     }
 
+type compiled = { package : string; envelope : string; slots : bool }
+
 type prepared = {
   circle_id : string;
   owner : string;
   code_raw : string;
   info : Circles.circle_info;
+  compiled : compiled option;
 }
+
+let source_path address = ["circles"; address; "program"; "source_package"]
+let receipt_path address = ["circles"; address; "program"; "source_receipt"]
+let source_author_path address = ["circles"; address; "program"; "source_author"]
+
+let receipt (info : Circles.circle_info) ~author package slots =
+  let flag = if slots then "1" else "0" in
+  flag ^ Circles.h256_hex "octra:circle_source_receipt"
+    [info.circle_id; author; Int64.to_string info.version; info.code_hash;
+     Circles.sha256_hex package; flag]
+
+let write_source store (info : Circles.circle_info) image =
+  let* () = Store_irmin.write store (source_path info.circle_id) image.package in
+  let* () = Store_irmin.write store (source_author_path info.circle_id) info.owner in
+  Store_irmin.write store (receipt_path info.circle_id) (receipt info ~author:info.owner image.package image.slots)
+
+let source_slots ?snapshot store (info : Circles.circle_info) =
+  let* source = Store_irmin.read ?snapshot store (source_path info.circle_id) in
+  let* mark = Store_irmin.read ?snapshot store (receipt_path info.circle_id) in
+  let* author = Store_irmin.read ?snapshot store (source_author_path info.circle_id) in
+  Lwt.return (match source, mark, author with
+    | None, None, None -> Ok None
+    | Some package, Some tag, Some author when String.length tag = 65 ->
+      let slots = tag.[0] = '1' in
+      if String.equal tag (receipt info ~author package slots) then Ok (Some slots)
+      else Error "stored Circle source receipt differs"
+    | _ -> Error "stored Circle source receipt missing or malformed")
+
+let compiled_image proof package =
+  match proof with
+  | Some image when String.equal image.package package -> Ok image
+  | _ -> Error ("circle_program_invalid", "verified Circle source package required")
 
 let spawn_payload_json_cap = 2 * 1024 * 1024
 
@@ -63,8 +98,7 @@ let decode_payload_json ?check ?(resource_errors = false) payload_json =
     | Ok payload -> Ok payload
     | Error e -> Error ("malformed_transaction", e)
   with
-  | (Out_of_memory | Stack_overflow | Lwt.Canceled | Exec_resource.Unavailable _) as error
-      when strict -> raise error
+  | error when strict && Exec_resource.local_failure error -> raise (Exec_resource.typed_failure error)
   | _ ->
     Error ("malformed_transaction", "circle deploy payload is invalid")
 
@@ -114,10 +148,9 @@ let prepare ?(resource_errors = false) source (payload : Circles.deploy_payload)
           export_policy = payload.export_policy;
           limits = payload.limits;
         } in
-        Ok { circle_id; owner; code_raw; info }
+        Ok { circle_id; owner; code_raw; info; compiled = None }
   with
-  | (Out_of_memory | Stack_overflow | Lwt.Canceled | Exec_resource.Unavailable _) as error
-      when resource_errors -> raise error
+  | error when resource_errors && Exec_resource.local_failure error -> raise (Exec_resource.typed_failure error)
   | _ ->
     Error ("malformed_transaction", "circle deploy input is invalid")
 
@@ -162,6 +195,7 @@ let validate_runtime
     end
 
 let check_available
+    ?compiled
     ?(resource_errors = false)
     ?(execution_profile=Circle_wasm_host.Standard)
     ?(float_mode=Rule_graph.Prior)
@@ -170,7 +204,17 @@ let check_available
     store
     source
     (payload : Circles.deploy_payload) =
-  match prepare ~resource_errors source payload with
+  let prepared =
+    match payload.runtime, payload.code_b64, source with
+    | Circles.Octb, Some package, _ ->
+      Result.bind (compiled_image compiled package) (fun verified ->
+        let image = {payload with code_b64 = Some (Base64.encode_exn verified.envelope)} in
+        Result.map (fun p ->
+          let circle_id = circle_id_of_source source payload in
+          {p with circle_id; info = {p.info with circle_id}; compiled = Some verified})
+          (prepare ~resource_errors source image))
+    | _ -> prepare ~resource_errors source payload in
+  match prepared with
   | Error e ->
     Lwt.return (Error e)
   | Ok prepared ->
@@ -207,11 +251,23 @@ let calls_enabled ?snapshot store (info : Circles.circle_info) =
   Lwt.return (code = Some info.code_hash)
 
 let write_prepared ?(calls = false) store source prepared (payload : Circles.deploy_payload) =
+  let valid = match prepared.info.runtime, payload.runtime, payload.code_b64, prepared.compiled with
+    | Circles.Octb, Circles.Octb, Some package, Some image ->
+      String.equal package image.package && String.equal prepared.code_raw image.envelope
+    | Circles.Octb, Circles.Octb, None, None -> prepared.code_raw = ""
+    | Circles.Wasm, Circles.Wasm, _, None -> true
+    | _ -> false in
+  if not valid then Lwt.return_error ("circle_program_invalid", "verified Circle image required")
+  else
   let* () = Store_irmin.deploy_circle store prepared.info in
   let* () =
-    match payload.Circles.code_b64 with
-    | Some code_b64 -> Store_irmin.save_circle_program_code_b64 store prepared.circle_id code_b64
-    | None -> Lwt.return_unit
+    match payload.Circles.code_b64, prepared.compiled with
+    | Some _, Some image ->
+      let* () = Store_irmin.save_circle_program_code_b64 store prepared.circle_id
+          (Base64.encode_exn prepared.code_raw) in
+      write_source store prepared.info image
+    | Some code_b64, None -> Store_irmin.save_circle_program_code_b64 store prepared.circle_id code_b64
+    | None, _ -> Lwt.return_unit
   in
   let* () = Store_irmin.set_circle_asset_usage_bytes store prepared.circle_id 0L in
   let* () = save_origin store source prepared.circle_id in

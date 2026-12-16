@@ -90,11 +90,11 @@ let validate_validator_schedule validator_policy schedule =
   | Octra_core.Validator_policy.Inactive, _ -> Ok ()
   | Octra_core.Validator_policy.Bonded _,
     None ->
-    Error "bonded validator admission requires security_curve emission"
+    Error "bonded validator entry requires security_curve emission"
   | Octra_core.Validator_policy.Bonded validator,
     Some at ->
     if at > validator.activation_epoch then
-      Error "validator admission activation precedes emission activation"
+      Error "validator entry activation precedes emission activation"
     else
       Ok ()
 
@@ -163,10 +163,10 @@ let validate ?chain_id getenv =
 let crypto_engine () =
   Octra_core.Pvac_registry.expected_kat ()
 
-let circle_hfhe_abi = "bound_range_commitment_v2"
-let program_fhe_abi = "proof_verify_view_only_v1"
+let circle_hfhe_abi = "keyed_range_commitment"
+let program_fhe_abi = "proof_verify_view_only"
 let standard = "octra_consensus"
-let compat_wire_domain = "octra:consensus_profile:v16"
+let compat_wire_domain = "octra:consensus_profile:finalized_rejection"
 let compat_wire_profile = 16
 let compat_wire_rules_id = "finalized_rejection_commitment"
 
@@ -268,12 +268,11 @@ let result_env ?rules ~chain_id env =
   | _ -> Ok env
 
 let ready_inputs ?rules ~chain_id env =
-  let module Keys = Octra_vm.Program_trust in
   let ( let* ) = Result.bind in
   let* env = result_env ?rules ~chain_id env in
-  let* program_trust = Keys.of_env env |> Result.map_error Keys.error_message in
+  let* program_trust = Program_launch.trust env in
   try
-    let digest read = Octra_consensus.C_config.network_hash ~chain_id ?program_trust_hash:(Keys.config_hash program_trust)
+    let digest read = Octra_consensus.C_config.network_hash ~chain_id
       ~runtime_profile_hash:(compat_hash read) () |> Text.raw_to_hex in
     let prior = digest env in
     let ready = match rules with
@@ -291,6 +290,33 @@ let ready_inputs ?rules ~chain_id env =
 let put_standard_component buf name value =
   Octra_net.Oce1.put_string buf name;
   Octra_net.Oce1.put_string buf value
+
+let circle_update_hash ~active ~write_work ~max_ou ~input_bytes =
+  Octra_net.Hash_domain.hash_encoded_hex "octra:circle_update_work" (fun buf ->
+    Octra_net.Oce1.put_string buf write_work;
+    Octra_net.Oce1.put_string buf (Z.to_string max_ou);
+    Octra_net.Oce1.put_u32_int buf input_bytes;
+    if active then begin
+      Octra_net.Oce1.put_string buf "load:initial:exchange_in:exchange_out:final:commit:byte_sum_round_once:journal_write_effort:octb_and_nested_program_limit";
+      Octra_net.Oce1.put_u32_int buf Octra_core.Resource_lanes.circle_code_limit;
+      Octra_net.Oce1.put_u32_int buf Octra_core.Circle_storage_work.entry_work;
+      Octra_net.Oce1.put_u32_int buf Octra_core.Circle_storage_work.byte_work;
+      Octra_net.Oce1.put_u32_int buf Octra_core.Circle_storage_work.byte_chunk
+    end)
+
+let put_circle_update buf ~calls ~enhanced_update =
+  let limits = Octra_core.Resource_lanes.block_budget ~enhanced_update calls in
+  let max_ou = (limits Circle_compute).max_ou in
+  let input_bytes = Octra_core.Circle_wasm_native.max_update_input_bytes in
+  put_standard_component buf "circle_guest_write_work"
+    (circle_update_hash ~write_work:"byte_plus_64" ~max_ou ~input_bytes ~active:enhanced_update);
+  put_budget ~limits buf Circle_compute;
+  put_int buf input_bytes
+
+let circle_update_input ~calls ~enhanced_update =
+  let buf = Buffer.create 256 in
+  put_circle_update buf ~calls ~enhanced_update;
+  Buffer.contents buf
 
 let time_components = function
   | Octra_consensus.Epoch_time.Ready -> [
@@ -329,16 +355,30 @@ let encode_standard ?(circle_record = Assigned_rights) ?assignment ?policy ?(rat
       | Ok value -> value | Error fault -> raise (Profile_rule fault)) in
     let compat = if Option.is_some slots then count_env getenv else getenv in
     put_standard_component buf "runtime_compatibility" (compat_hash compat);
-    Option.iter (fun (_, graph, _) -> match Octra_core.Rule_graph.shared_calls graph ~epoch with
+    Option.iter (fun (_, graph, _) ->
+      let active rule = match rule graph ~epoch with
+        | Ok value -> value = Octra_core.Rule_graph.Active
+        | Error fault -> raise (Profile_rule fault) in
+      let calls_and_batch = active Octra_core.Rule_graph.circle_calls
+        && active Octra_core.Rule_graph.circle_batch in
+      let metered_circle = calls_and_batch
+        && active Octra_core.Rule_graph.proof_exec in
+      let circle_update calls =
+        if metered_circle then begin
+          let enhanced_update = match Octra_core.Rule_graph.circle_update graph ~epoch with
+            | Ok value -> value
+            | Error fault -> raise (Profile_rule fault) in
+          Buffer.add_string buf (circle_update_input ~calls ~enhanced_update)
+        end in
+      match Octra_core.Rule_graph.shared_calls graph ~epoch with
       | Ok Active ->
         put_standard_component buf "shared_calls" "reserved_vm_work";
         put_int buf Octra_core.Resource_lanes.vm_floor;
-        put_budget ~limits:(Octra_core.Resource_lanes.block_budget Active) buf Circle_compute
+        circle_update Active
       | Ok Prior ->
-        let active rule = match rule graph ~epoch with
-          | Ok value -> value = Octra_core.Rule_graph.Active | Error fault -> raise (Profile_rule fault) in
-        if active Octra_core.Rule_graph.circle_calls && active Octra_core.Rule_graph.circle_batch then
-          put_standard_component buf "circle_work" "single_call_receipt"
+        if calls_and_batch then
+          put_standard_component buf "circle_work" "single_call_receipt";
+        circle_update Prior
       | Error fault -> raise (Profile_rule fault)) assignment;
     Option.iter (fun ((limits : Octra_core.Private_slots.limits), keys) ->
       put_standard_component buf "private_work" "receipt_lane_source_debit";
@@ -350,6 +390,10 @@ let encode_standard ?(circle_record = Assigned_rights) ?assignment ?policy ?(rat
       | None -> Octra_core.Rule_graph.consensus_id ~chain_id ~epoch
       | Some (digest, _, _) -> digest);
     Option.iter (fun (_, graph, _) ->
+      (match Octra_core.Rule_graph.bonded_entry graph ~epoch with
+       | Ok Active -> put_standard_component buf "shadow_order" "bond:older_first:address:rejoin_span"
+       | Ok Prior -> ()
+       | Error fault -> raise (Profile_rule fault));
       if circle_record = Assigned_rights && Octra_core.Wallet_material.vm_keys graph ~epoch then
         put_standard_component buf "wallet_key" (Octra_core.Wallet_material.consensus_id ());
       if circle_record = Assigned_rights && Option.is_some (Octra_core.Rule_graph.opening_ledger graph) then
@@ -365,7 +409,7 @@ let encode_standard ?(circle_record = Assigned_rights) ?assignment ?policy ?(rat
     put_standard_component buf "set_fold_participating"
       (Octra_core.Set_fold.consensus_id participating);
     put_standard_component buf "set_fold_rule" Set_rule.consensus_id;
-    put_standard_component buf "validator_admission"
+    put_standard_component buf "validator_entry"
       (Octra_core.Validator_policy.consensus_id validator_policy);
     put_standard_component buf "emission"
       (Octra_core.Emission_schedule.consensus_id schedule);
@@ -420,7 +464,7 @@ let encode_standard ?(circle_record = Assigned_rights) ?assignment ?policy ?(rat
     begin match mode Octra_core.Rule_graph.math Octra_core.Rule_graph.math_at with
     | Octra_core.Rule_graph.Prior -> ()
     | Octra_core.Rule_graph.Active ->
-      put_standard_component buf "math" "scalar65_field_signed_cipher_zero_q16"
+      put_standard_component buf "math" "scalar65_field_signed_cipher_zero_q16:constant_cipher_product"
     end;
     begin match mode Octra_core.Rule_graph.exit Octra_core.Rule_graph.exit_at with
     | Octra_core.Rule_graph.Prior -> ()
@@ -486,14 +530,16 @@ let encode_standard ?(circle_record = Assigned_rights) ?assignment ?policy ?(rat
       put_standard_component buf "proof_exec"
         "fhe_zero_range_commit:groth16_bn254:journal_undo:resource_abort:pure_loop_index:match_scope:if_scope:while_scope:fhe_key_io_16:fhe_key_load_16:circle_key_effort:circle_read_effort:circle_fhe_proofs:circle_value_calls:circle_storage_kinds:typed_call_args:octb_nested:circle_code_optin:circle_storage_io_16:circle_stream_io_16:call_journal_entries_32:circle_batch:circle_nested_optin:circle_spawn_optin:circle_payload_stack:circle_receipt_abort:circle_json_io_16";
       put_standard_component buf "wasm_calls"
-        "suspend_v1:code_optin:update_policy:journal_storage:exchange_bytes_16:exchange_entries_32:circle_delta_v1:shared_fuel:transfer_50:depth_8";
+        "suspend:code_optin:update_policy:journal_storage:exchange_bytes_16:exchange_entries_32:circle_delta:shared_fuel:transfer_50:depth_8";
       put_standard_component buf "wasm_limits"
-        "full_request_v2:receipt_9233:direct_16777216:session_67108864:response_2097152:reply_67108864:guest_refusal:error_utf8_256_v1:hfhe_pairs_v2"
+        "full_request:receipt_9233:direct_16777216:session_67108864:response_2097152:reply_67108864:guest_refusal:error_utf8_256:hfhe_refusals"
     end;
     begin match mode Octra_core.Rule_graph.vm_bytes Octra_core.Rule_graph.vm_bytes_at with
     | Octra_core.Rule_graph.Prior -> ()
     | Octra_core.Rule_graph.Active ->
-      put_standard_component buf "vm_bytes" Octra_vm.Byte_work.consensus_id;
+      let id = Octra_vm.Byte_work.consensus_id in
+      let split = String.index id ':' in
+      put_standard_component buf "vm_bytes" ("bytes" ^ String.sub id split (String.length id - split));
       put_standard_component buf "compute_transfers" Octra_core.Compute_bill.consensus_id
     end;
     begin match mode Octra_core.Rule_graph.settle Octra_core.Rule_graph.settle_at with
@@ -515,14 +561,15 @@ let encode_standard ?(circle_record = Assigned_rights) ?assignment ?policy ?(rat
     begin match mode Octra_core.Rule_graph.seatless Octra_core.Rule_graph.seatless_at with
     | Octra_core.Rule_graph.Prior -> ()
     | Octra_core.Rule_graph.Active ->
-      put_standard_component buf "execution_profile" "octra:execution_profile:1";
+      put_standard_component buf "execution_profile" "octra:execution_profile";
       put_standard_component buf "slash_reward" "burn_source_share";
       put_standard_component buf "slash_set" "exact_source_next"
     end;
     begin match mode Octra_core.Rule_graph.scalar_work Octra_core.Rule_graph.scalar_work_at with
     | Octra_core.Rule_graph.Prior -> ()
     | Octra_core.Rule_graph.Active ->
-      put_standard_component buf "scalar_work" Octra_vm.Scalar_work.consensus_id
+      put_standard_component buf "scalar_work" Octra_vm.Scalar_work.consensus_id;
+      put_standard_component buf "program_code" "compile_source:opening_immutable:owner_offer_accept_renounce:octb_circle:source_author"
     end;
     begin match mode Octra_core.Rule_graph.proof_key Octra_core.Rule_graph.proof_key_at with
     | Octra_core.Rule_graph.Prior -> ()
@@ -545,17 +592,9 @@ let encode_standard ?(circle_record = Assigned_rights) ?assignment ?policy ?(rat
     | Octra_core.Rule_graph.Active ->
       put_standard_component buf "cipher_migration" Octra_core.Private_ledger.cipher_proof_id
     end;
-    begin match mode Octra_core.Rule_graph.tx_network (fun ~chain_id ~epoch ->
-      match Octra_core.Tx_signature.at ~chain_id ~epoch:(Int64.of_int epoch) with
-      | Octra_core.Tx_signature.Historical -> Octra_core.Rule_graph.Prior
-      | Octra_core.Tx_signature.Network _ | Scoped _ -> Octra_core.Rule_graph.Active) with
-    | Octra_core.Rule_graph.Prior -> ()
-    | Octra_core.Rule_graph.Active ->
-      put_standard_component buf "tx_network" Octra_core.Tx_signature.consensus_id;
-      Option.iter (fun (_, graph, _) ->
-        Option.iter (fun (_, domain) -> put_standard_component buf "tx_domain" domain)
-          (Octra_core.Rule_graph.signing_plan graph)) assignment
-    end;
+    put_standard_component buf "tx_network" Octra_core.Tx_signature.consensus_id;
+    let domain = Option.bind assignment (fun (_, graph, _) -> Option.map snd (Octra_core.Rule_graph.signing_plan graph)) in
+    put_standard_component buf "tx_domain" (Option.value ~default:chain_id domain);
     begin match mode Octra_core.Rule_graph.program_inputs Octra_core.Rule_graph.program_inputs_at with
     | Octra_core.Rule_graph.Prior -> ()
     | Octra_core.Rule_graph.Active ->

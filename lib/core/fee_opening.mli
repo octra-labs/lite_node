@@ -22,7 +22,7 @@ val pays_at : (Rule_graph.t * int64) option -> (Transaction.op_type -> bool, str
 val book_rate : ?rules:Rule_graph.t -> chain_id:string -> int64 -> t option -> (Resource_lanes.call_rate, string) result
 val call_rate : ?rules:Rule_graph.t -> chain_id:string -> int64 -> (Resource_lanes.call_rate, string) result
 val gate_terms : ?rules:Rule_graph.t -> chain_id:string -> int64 ->
-  (Rule_graph.mode * int option * Resource_lanes.call_rate, string) result
+  (Rule_graph.mode * int option * Resource_lanes.call_rate * bool, string) result
 val meets_cost : Transaction.t -> (unit, string) result
 val needs : t -> Transaction.op_type list -> Transaction.op_type list
 val limit_at : ?book:t -> (Rule_graph.t * int64) option -> Transaction.t -> (Z.t, string) result

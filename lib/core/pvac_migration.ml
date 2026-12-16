@@ -46,7 +46,7 @@ let key_class_to_string = function
 
 let route_to_string = function
   | Direct_key_switch -> "direct_key_switch"
-  | Keyed_migration -> "bound_migration"
+  | Keyed_migration -> "keyed_migration"
   | History_migration -> "history_migration"
   | Blocked -> "blocked"
 

@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -11,12 +12,27 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
+import join_client
 from validator_common import ValidatorError, write_private_json
 from validator_exit import outbox_path, submit
 
 def check(ok, reason):
     if not ok:
         raise ValueError(reason)
+
+def check_inputs():
+    values = {"OCTRA_CHAIN_ID": "octra-mainnet"}
+    for read, settings, reason in [
+        (join_client.from_operator, values, "missing operator network bundle"),
+        (join_client.environment, dict(values, OCTRA_OPERATOR_SYNC_BINARY = "sync"), "missing operator network bundle"),
+        (join_client.environment, dict(values, OCTRA_OPERATOR_NETWORK_BUNDLE = "network.env"), "incomplete operator network"),
+    ]:
+        try:
+            read(settings)
+        except ValidatorError as error:
+            check(str(error) == reason, str(error))
+        else:
+            raise AssertionError(reason)
 
 def retry(root, binary, url, chain, address, pub, action):
     def prepare(*args):
@@ -68,7 +84,7 @@ def exercise(root, rpc, binary, prior, verifier, opening, pins):
         domain = source.get("domain", chain) if isinstance(source, dict) else chain
     def profile(name):
         rpc.profile = {"chain_id": chain, "profile_epoch": first, "tx_signing": {
-            "mode": ("network" if name == chain else "scoped") if name else "historical", "domain": name}}
+            "mode": "opening", "domain": name or chain}}
     url = f"http://127.0.0.1:{rpc.server_port}/rpc"
     wallet = root / "wallet.json"
     subprocess.run([verifier, "wallet", wallet], check = True, timeout = 10)
@@ -78,7 +94,7 @@ def exercise(root, rpc, binary, prior, verifier, opening, pins):
         args = [signer, "--chain-id", chain, "--rpc", url, "--wallet", wallet, "--nonce", "2",
             "--amount", "1000000", "--op", "validator_bond", "--prepare", *extra]
         record = json.loads(subprocess.check_output(args, timeout = 10))
-        checked = subprocess.check_output([verifier, "verify", name or chain, "network" if name else "prior",
+        checked = subprocess.check_output([verifier, "verify", name or chain, "network",
             "validator_bond", chain], input = json.dumps(record["tx"]), text = True, timeout = 10)
         check(checked.strip() == record["tx_hash"], "prepared payment differs")
         return record
@@ -97,7 +113,8 @@ def exercise(root, rpc, binary, prior, verifier, opening, pins):
         rpc.sent, rpc.expected = [], record["tx_hash"]
         args = [sys.executable, "-B", __file__, sys.argv[1], "--retry", work, binary, url,
             chain, owner["address"], owner["pub"], action]
-        run = subprocess.run(args, text = True, capture_output = True, timeout = 20)
+        run = subprocess.run(args, text = True, capture_output = True, timeout = 20,
+            env = dict(os.environ, OCTRA_JOIN_IDENTITY = "unexpected"))
         check(path.read_bytes() == before, label + ": saved bytes changed")
         if reason:
             check(not rpc.sent, label + ": saved payment reached submit")
@@ -118,6 +135,7 @@ def exercise(root, rpc, binary, prior, verifier, opening, pins):
 if sys.argv[2] == "--retry":
     retry(*sys.argv[3:])
 else:
+    check_inputs()
     binary, prior, verifier, opening, pins = [Path(x).resolve() for x in sys.argv[2:]]
     keys = Path(".keys")
     keys.mkdir(mode = 0o700, exist_ok = True)

@@ -22,7 +22,7 @@ struct NativeResetStageDecision {
     bool privacy = false;
     bool rejects_visible = false;
     bool rejects_raw = false;
-    bool rejects_unbound = false;
+    bool rejects_unlinked = false;
     bool rejects_basis_oracle = false;
     bool rejects_query_budget = false;
     bool rejects_wide = false;
@@ -81,7 +81,7 @@ inline bool native_reset_stage_material_ok(const NativeResetHiddenOutput& source
         return false;
     if (!native_reset_chosen_material_ok(material))
         return false;
-    if (material.coeff.bound.terms != source.target_terms)
+    if (material.coeff.limit.terms != source.target_terms)
         return false;
     if (material.slots != source.slots)
         return false;
@@ -106,7 +106,7 @@ inline NativeResetStageDecision decide_native_reset_stage_link(const NativeReset
         source.visible_beta ||
         chosen.rejects_visible;
     decision.rejects_raw = chosen.rejects_raw;
-    decision.rejects_unbound = chosen.rejects_unbound;
+    decision.rejects_unlinked = chosen.rejects_unlinked;
     decision.rejects_basis_oracle = chosen.rejects_basis_oracle;
     decision.rejects_query_budget = chosen.rejects_query_budget;
     decision.rejects_wide = chosen.rejects_wide;
@@ -116,7 +116,7 @@ inline NativeResetStageDecision decide_native_reset_stage_link(const NativeReset
         chosen.privacy &&
         !decision.rejects_visible &&
         !decision.rejects_raw &&
-        !decision.rejects_unbound &&
+        !decision.rejects_unlinked &&
         !decision.rejects_basis_oracle &&
         !decision.rejects_query_budget &&
         !decision.rejects_wide;

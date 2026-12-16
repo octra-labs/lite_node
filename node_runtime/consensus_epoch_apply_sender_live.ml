@@ -69,14 +69,13 @@ let run ?rules ?compute ?closing deps sender_txs =
   let had_encrypted_debit = ref false in
   let handle_sender_tx (raw_ctx : Sender.tx_context) =
     let open Lwt.Syntax in
+    let fold = match deps.fold (deps.current_epoch ()) with
+      | Ok fold -> fold | Error reason -> failwith reason in
     let proof_mode, program_mode, program_overlap, math, fhe_work, wasm_float, proof_exec, proof_key,
       vm_bytes, program_records, program_inputs, slots, scalar =
-      match deps.fold (deps.current_epoch ()) with
-      | Ok fold ->
         fold.Octra_core.Epoch_exec.standard_mode, fold.program_mode,
         fold.program_overlap, fold.math, fold.fhe_work, fold.wasm_float, fold.proof_exec,
         fold.proof_key, fold.vm_bytes, fold.program_records, fold.registered, fold.slots, fold.scalar_work
-      | Error reason -> failwith reason
     in
     let completed = ref false in
     let accepted = ref false in
@@ -151,7 +150,7 @@ let run ?rules ?compute ?closing deps sender_txs =
     let keyed = proof_key = Octra_core.Rule_graph.Active in
     let scalar_work = Option.value scalar ~default:(Octra_core.Rule_graph.scalar_work_at
       ~chain_id:env.chain_id ~epoch:env.epoch_id = Octra_core.Rule_graph.Active) in
-    let capacity = if raw_ctx.tx.op_type <> ProgramDeploy then None else
+    let capacity = if not (Transaction.compiles_program raw_ctx.tx.op_type) then None else
       match Octra_core.Rule_graph.deploy_capacity ?rules ~chain_id:env.chain_id env.epoch_id with
       | Ok value -> value | Error reason -> failwith reason in
     let vm_tx_deps =
@@ -222,23 +221,22 @@ let run ?rules ?compute ?closing deps sender_txs =
     in
     let handle_circle_tx () =
       let* admitted =
-        Consensus_circle_code_check.admit
+        Consensus_circle_code_check.prepare ~fold
           ?at:(Option.map (fun graph -> graph, deps.current_epoch ()) rules)
           ~scalar_work
           ~resource_errors:(proof_exec = Octra_core.Rule_graph.Active)
-          ~store:deps.store
-          ~program_trust:deps.program_trust
+          ~backend:(epoch_exec_deps.backend ())
           ~point_ops:(proof_mode = Octra_core.Rule_graph.Active)
           tx
       in
       match admitted with
       | Error (tag, reason) ->
         reject_current_tx tag reason
-      | Ok () ->
+      | Ok compiled ->
         Sender.run_circle_epoch_exec
           epoch_exec_deps
           ~process:(fun ~backend ~current_epoch tx ->
-            Octra_core.Epoch_exec.process_circle_operation_tx
+            Octra_core.Epoch_exec.process_circle_operation_tx ?compiled
               ~inspect_mode:vm_bytes
               ~backend
               ~current_epoch
@@ -281,7 +279,7 @@ let run ?rules ?compute ?closing deps sender_txs =
             | CircleKeyRevoke | CircleKeyErase | CircleOutboxOpen
             | CircleRelayClaim | CircleRelayCancel | CircleIngressCommit ->
               handle_circle_tx ()
-            | CircleCall | LegacyDeploy | ProgramDeploy | LegacyCall
+            | CircleCall | LegacyDeploy | ProgramDeploy | ProgramUpgrade | LegacyCall
             | ProgramExec | MultiExec ->
               Consensus_epoch_vm_shell.run_vm_tx vm_tx_deps tx
             | EncryptOp when tx.from = tx.to_ ->
@@ -403,7 +401,16 @@ let run ?rules ?compute ?closing deps sender_txs =
                   confirm = confirm_current_tx;
                 })
                 tx
-            | ValidatorSetUpdate | ValidatorReady
+            | ProgramOwner | CircleOwner ->
+              let* result = Octra_core.Epoch_exec.process_owner_effect
+                ~backend:(epoch_exec_deps.backend ()) ~env:(epoch_exec_deps.standard_env ()) tx in
+              (match result with
+              | Ok (Octra_core.Epoch_exec.Confirmed _) -> confirm_current_tx ()
+              | Ok (Octra_core.Epoch_exec.Rejected_after_fee row) ->
+                Sender.charge ~total:deps.confirmed_fees ~paid:deps.paid_fees row.fee;
+                reject_current_tx ~consume_nonce:true ~persist_state:true row.error_type row.reason
+              | Error (tag, reason) -> reject_current_tx tag reason)
+            | Burn | ValidatorSetUpdate | ValidatorReady
             | ValidatorBond | ValidatorExit | ValidatorWithdraw
             | ValidatorEvidence ->
               Sender.run_standard_epoch_exec
@@ -421,6 +428,7 @@ let run ?rules ?compute ?closing deps sender_txs =
               | Error (tag, reason) -> reject_current_tx tag reason)
             | LegacyUpgrade ->
               Consensus_epoch_vm_shell.run_program_upgrade_tx ~slots
+                ~from_opening:vm_tx_deps.from_opening
                 ~scalar_work
                 ~metered:program_inputs
                 ~records:program_records

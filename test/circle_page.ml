@@ -48,16 +48,18 @@ let verify store owner (first, second) prior author =
 let prepare file ~key ~address ~dir ~rules ~store ~ledger ~(head : K.Head_manifest.t) ~parent set =
   let owner = address 2 and first, second = images file in
   let target = Circle.circle_id_of_deploy ~deployer:owner ~nonce:3 (policy first) in
+  let signing = K.Tx_signature.assigned (Some rules) ~chain_id:(K.Rule_graph.chain_id rules)
+    ~epoch:(Int64.of_int (head.epoch_id + 1)) |> ok in
   let signed nonce op_type code message =
     let signer = key 2 in
     let public = Mirage_crypto_ec.Ed25519.(pub_of_priv signer |> pub_to_octets) in
     let tx = T.{from = owner; to_ = target; nonce; op_type; amount = Z.zero;
       timestamp = head.ts +. 1.; ou = Z.of_int (16 * String.length code); public_key = Some (Base64.encode_exn public);
       signature = ""; encrypted_data = None; message = Some (K.Json_tree.write message)} in
-    K.Tx_signature.sign Historical tx (Mirage_crypto_ec.Ed25519.priv_to_octets signer |> Base64.encode_exn) in
+    K.Tx_signature.sign signing tx (Mirage_crypto_ec.Ed25519.priv_to_octets signer |> Base64.encode_exn) in
   let txs = [signed 3 T.CircleDeploy first (Circle.yojson_of_deploy_payload (policy first));
     signed 4 T.CircleProgramUpdate second (Circle.yojson_of_program_update_payload {code_b64 = second})] in
-  List.iter (fun tx -> K.Tx_signature.check Historical tx |> ok) txs;
+  List.iter (fun tx -> K.Tx_signature.check signing tx |> ok) txs;
   let shell, request = Proof_request.request ~dir rules store ledger set (Some parent) head (head.ts +. 1.) txs in
   let planned = run (N.Consensus_proposal_preview_shell.prepare shell ~catch_exn:true request) |> ok in
   List.iter (fun (row : K.Epoch_exec.tx_reject) -> failwith row.reason) planned.execution.artifacts.rejected;

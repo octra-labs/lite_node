@@ -39,7 +39,7 @@ let check ~scope ~stage ~headless order =
     let tx = Net.{guard; has_tx = (fun _ -> false); find_tx = (fun _ -> None);
       now = (fun () -> order.timestamp); max_drift = 300.; timed = (fun () -> false); signing = (fun () -> scope);
       sender_pk = unused; find_account = unused; add_tx = unused} in
-    let transport = Net.{send_tx_gossip = push; send_batch = List.iter (fun build -> Option.iter push (build ()));
+    let transport = Net.{send_tx_gossip = push; send_batch = List.iter (fun build -> Option.iter (fun (_, p) -> push p) (build ()));
       broadcast_tx_gossip = (fun value -> shared := value :: !shared); report_bad_peer = unused; close_peer = unused} in
     run (Net.handle_frame_with_transport ?orders ~bft_mode:true ~observer:false ~peer_id:"payment-peer" ~tx
       ~transport ~on_consensus:unused ~on_resource_compute:unused (read payload));

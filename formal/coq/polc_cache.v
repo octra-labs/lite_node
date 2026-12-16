@@ -159,7 +159,7 @@ Theorem learning_keeps_vote : forall e s,
   phase (learn e s) = phase s.
 Proof. intros. unfold learn. destruct (quorum e); simpl; auto. Qed.
 
-Theorem learning_never_regresses : forall e s,
+Theorem learning_never_lowers_valid : forall e s,
   valid s <= valid (learn e s).
 Proof.
   intros. unfold learn. destruct (quorum e); simpl; [|lia].
@@ -286,7 +286,7 @@ Theorem restore_preserves_newer_value : forall record executed s,
 Proof.
   intros. unfold restore.
   destruct ((statement record =? LateProof.at_round (certificate record)) && executed).
-  - apply LateProof.learning_never_regresses.
+  - apply LateProof.learning_never_lowers_valid.
   - lia.
 Qed.
 

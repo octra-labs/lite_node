@@ -21,7 +21,7 @@ struct ComResetProof {
     bool native = false;
     bool basis_closed = false;
     bool relation = false;
-    bool bound = false;
+    bool binding = false;
 };
 
 struct ComResetDecision {
@@ -33,8 +33,8 @@ struct ComResetDecision {
     bool native = false;
     bool basis_closed = false;
     bool relation = false;
-    bool bound = false;
-    bool rejects_unbound = false;
+    bool binding = false;
+    bool rejects_unlinked = false;
     bool rejects_basis_open = false;
     bool rejects_nonclosed = false;
 };
@@ -44,10 +44,10 @@ inline std::array<uint8_t, 32> com_reset_spec_digest(const NativeResetPublicSpec
     h.init();
     native_hash_domain(h, "pvac.native.com.reset.spec");
     sha256_acc_u64(h, static_cast<uint8_t>(spec.bind));
-    sha256_acc_u64(h, spec.stmt_bound ? 1 : 0);
-    sha256_acc_u64(h, spec.output_bound ? 1 : 0);
-    sha256_acc_u64(h, spec.material_bound ? 1 : 0);
-    sha256_acc_u64(h, spec.relation_bound ? 1 : 0);
+    sha256_acc_u64(h, spec.stmt_linked ? 1 : 0);
+    sha256_acc_u64(h, spec.output_linked ? 1 : 0);
+    sha256_acc_u64(h, spec.material_linked ? 1 : 0);
+    sha256_acc_u64(h, spec.relation_linked ? 1 : 0);
     sha256_acc_u64(h, spec.no_basis_oracle ? 1 : 0);
     sha256_acc_u64(h, spec.native_backend ? 1 : 0);
     std::array<uint8_t, 32> out{};
@@ -164,7 +164,7 @@ inline ComCell make_com_reset_source(const NativeResetStmt& stmt, const NativeRe
     cell.op = ComOp::SOURCE;
     cell.tag = com_reset_source_tag(stmt, cert, spec);
     cell.digest = com_reset_source_digest(stmt, cert, spec);
-    cell.bound = true;
+    cell.binding = true;
     cell.hiding = true;
     cell.native = true;
     cell.basis_closed = true;
@@ -179,7 +179,7 @@ inline ComCell make_com_reset_output(const NativeResetOutput& out, const NativeR
     cell.op = ComOp::RESET;
     cell.tag = com_reset_output_tag(out, cert, spec);
     cell.digest = com_reset_output_digest(out, cert, spec);
-    cell.bound = true;
+    cell.binding = true;
     cell.hiding = true;
     cell.native = true;
     cell.basis_closed = true;
@@ -203,7 +203,7 @@ inline std::array<uint8_t, 32> com_reset_proof_digest(const ComResetProof& proof
     sha256_acc_u64(h, proof.native ? 1 : 0);
     sha256_acc_u64(h, proof.basis_closed ? 1 : 0);
     sha256_acc_u64(h, proof.relation ? 1 : 0);
-    sha256_acc_u64(h, proof.bound ? 1 : 0);
+    sha256_acc_u64(h, proof.binding ? 1 : 0);
     std::array<uint8_t, 32> out{};
     h.finish(out.data());
     return out;
@@ -223,7 +223,7 @@ inline ComResetProof make_com_reset_proof(const ComCell& source, const ComCell& 
     proof.native = native.admitted;
     proof.basis_closed = source.basis_closed && output.basis_closed && spec.no_basis_oracle;
     proof.relation = native.admitted;
-    proof.bound = source.prebound && output.prebound && spec.stmt_bound && spec.output_bound && spec.relation_bound && spec.material_bound;
+    proof.binding = source.prebound && output.prebound && spec.stmt_linked && spec.output_linked && spec.relation_linked && spec.material_linked;
     proof.proof_digest = com_reset_proof_digest(proof);
     return proof;
 }
@@ -242,7 +242,7 @@ inline bool com_reset_cell_eq(const ComCell& a, const ComCell& b) {
         a.op == b.op &&
         com_digest_eq(a.tag, b.tag) &&
         com_digest_eq(a.digest, b.digest) &&
-        a.bound == b.bound &&
+        a.binding == b.binding &&
         a.hiding == b.hiding &&
         a.native == b.native &&
         a.basis_closed == b.basis_closed &&
@@ -263,7 +263,7 @@ inline bool com_reset_proof_eq(const ComResetProof& a, const ComResetProof& b) {
         a.native == b.native &&
         a.basis_closed == b.basis_closed &&
         a.relation == b.relation &&
-        a.bound == b.bound;
+        a.binding == b.binding;
 }
 
 inline ComResetDecision decide_com_reset_proof(const ComCell& source, const ComCell& output, const ComCell& expr, const NativeResetStmt& stmt, const NativeResetOutput& out, const NativeResetCert& cert, const NativeResetPublicSpec& spec, const NativeResetProofPayload& payload, const ComResetProof& proof) {
@@ -279,7 +279,7 @@ inline ComResetDecision decide_com_reset_proof(const ComCell& source, const ComC
         expr.op == ComOp::RESET &&
         com_digest_eq(expr.tag, expected_expr.tag) &&
         com_digest_eq(expr.digest, expected_expr.digest) &&
-        expr.bound &&
+        expr.binding &&
         expr.hiding &&
         expr.native &&
         expr.basis_closed &&
@@ -289,8 +289,8 @@ inline ComResetDecision decide_com_reset_proof(const ComCell& source, const ComC
     decision.native = proof.native && expected_proof.native;
     decision.basis_closed = proof.basis_closed && source.basis_closed && output.basis_closed && expr.basis_closed;
     decision.relation = proof.relation && expected_proof.relation;
-    decision.bound = proof.bound && source.prebound && output.prebound && expr.prebound;
-    decision.rejects_unbound = !decision.bound;
+    decision.binding = proof.binding && source.prebound && output.prebound && expr.prebound;
+    decision.rejects_unlinked = !decision.binding;
     decision.rejects_basis_open = !decision.basis_closed;
     decision.rejects_nonclosed = !expr.composable || !decision.relation;
     decision.admitted =
@@ -301,7 +301,7 @@ inline ComResetDecision decide_com_reset_proof(const ComCell& source, const ComC
         decision.native &&
         decision.basis_closed &&
         decision.relation &&
-        decision.bound;
+        decision.binding;
     return decision;
 }
 

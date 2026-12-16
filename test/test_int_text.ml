@@ -28,7 +28,7 @@ let check_quota () =
   let accepted = parse st input (VInt Z.zero) in
   let allocated = Gc.allocated_bytes () -. before in
   require (not accepted) "integer parse ignored quota";
-  require (allocated < 100_000.) "integer parse allocated before admission";
+  require (allocated < 100_000.) "integer parse allocated before check";
   require (Hashtbl.length st.memory.data = 0) "refused parse wrote memory"
 
 let check_effort () =
@@ -67,7 +67,7 @@ let check_base () =
   let st = state ~work:(budget ~alloc:128 ()) () in
   let before = Gc.allocated_bytes () in
   require (not (parse st "1" base)) "base conversion ignored quota";
-  require (Gc.allocated_bytes () -. before < 100_000.) "base converted before admission";
+  require (Gc.allocated_bytes () -. before < 100_000.) "base converted before check";
   require (Hashtbl.length st.memory.data = 0) "invalid base wrote memory"
 
 let check_values () =
@@ -234,7 +234,7 @@ let check_number_quota () =
     let before = Gc.allocated_bytes () in
     let accepted = exec_one st op in
     require (Gc.allocated_bytes () -. before < 100_000.)
-      "number parsed before admission";
+      "number parsed before check";
     require (not accepted) "number ignored quota";
     require (st.regs.(2) = VInt (Z.of_int 19)) "number refusal changed output";
     require (Byte_work.available work = alloc) "refused number spent allocation";

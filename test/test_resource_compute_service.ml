@@ -79,10 +79,10 @@ let test_read_scope () =
   let verify epoch value = Read.verify ~chain_id:read.chain_id
     ~node_id:node.address ~epoch value in
   if not (verify 100L read && verify 116L read) then fail "signed read interval";
-  let forged = {read with caller = other.address} in
+  let wrong_caller = {read with caller = other.address} in
   let borrowed = {read with caller_public_key = other.public_key} in
   let impostor = {borrowed with caller_signature = sign other (Read.sign_bytes borrowed)} in
-  let changed = [forged; borrowed; impostor; {read with job_id = raw_hash "another job"};
+  let changed = [wrong_caller; borrowed; impostor; {read with job_id = raw_hash "another job"};
     {read with node_id = other.address}; {read with chain_id = "another chain"};
     {read with epoch_id = 99L}; {read with expires_epoch = 115L};
     {read with expires_epoch = 117L}; {read with caller_signature = String.make 64 '\000'}] in
@@ -1774,8 +1774,8 @@ let test_reveal_send ?(slow = false) ?(drop = false) ?(busy = false) ?(reserve =
       send (Protocol.Reveal foreign)
     end in
     let before = List.length !sent in
-    let forged = {reveal with signature = String.make 64 '\000'} in
-    let* () = send (Protocol.Reveal forged) in
+    let unsigned_reveal = {reveal with signature = String.make 64 '\000'} in
+    let* () = send (Protocol.Reveal unsigned_reveal) in
     if List.length !sent <> before then fail "unsigned reveal forwarded before commitment";
     let* () = send (Protocol.Reveal reveal) in
     if List.length !sent <> before then fail "unverified reveal forwarded before commitment";
@@ -1841,7 +1841,7 @@ let test_reveal_send ?(slow = false) ?(drop = false) ?(busy = false) ?(reserve =
     if List.length (List.filter (( = ) wire) !sent) <> (if drop then 0 else 1) then
       fail "ordered reveal delivery lost";
     let before = List.length !sent in
-    let* () = send (Protocol.Reveal forged) in
+    let* () = send (Protocol.Reveal unsigned_reveal) in
     if List.length !sent <> before then fail "unsigned reveal forwarded after commitment";
     let* () = send (Protocol.Reveal reveal) in
     if List.length !sent <> before then fail "verified reveal sent twice";
@@ -3149,10 +3149,10 @@ let run ?(span = 64L) ?(inject_duplicate_offer = false) ?(cancel_on_offer = fals
     refused fetch.call (context ^ "x");
     let sent = List.length !answers in
     let changed = {fetch.call with coordinator = (identity ()).address} in
-    let forged = {fetch with call = changed} in
-    let forged = {forged with signature = sign coordinator.identity (Protocol.fetch_sign_bytes forged)} in
+    let altered = {fetch with call = changed} in
+    let altered = {altered with signature = sign coordinator.identity (Protocol.fetch_sign_bytes altered)} in
     let* () = Service.on_message peer.service ~source:coordinator.identity.address
-      (Protocol.encode (Protocol.Fetch forged)) in
+      (Protocol.encode (Protocol.Fetch altered)) in
     let* () = Lwt_unix.sleep 0.05 in
     if List.length !answers <> sent then fail "saved read accepted different call";
     if !execution_count <> before then fail "historical read executed work";

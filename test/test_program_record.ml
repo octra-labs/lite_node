@@ -286,7 +286,8 @@ let test_refusals () =
         request ~fee:Z.one 3] in
       List.iter (fun tx ->
         let payer = backend.ops.find_opt tx.T.from |> Option.get in
-        ignore (apply backend tx |> refused);
+        let reason = apply backend tx |> refused in
+        if tx.from = stranger then expect "foreign publication refusal differs" (reason = "only the program owner can publish source");
         let charged = backend.ops.find_opt tx.from |> Option.get in
         expect "refusal did not charge declared fee"
           (Z.equal charged.balance (Z.sub payer.balance tx.ou) && charged.nonce = tx.nonce);
@@ -603,6 +604,161 @@ let read_file path =
   Fun.protect ~finally:(fun () -> close_in_noerr input)
     (fun () -> really_input_string input (in_channel_length input))
 
+let test_upgrade_profiles () =
+  let module P = Octra_vm.Program_package in
+  let module J = Octra_vm.Program_journal in
+  let module V = Octra_vm.Program in
+  let built = P.compile ~main:"main.aml"
+    ~sources:[{path = "main.aml"; body = "Program P { view fn value(): int { return 7 } }"}]
+    |> Result.map_error P.error_message |> ok in
+  let admitted = P.admit_base64 ~point_ops:true (Base64.encode_exn built.package)
+    |> Result.map_error P.error_message |> ok in
+  let signed = Octra_vm.Oct_compile.attest_program ~key_id:"profile-test"
+    ~private_key:(Base64.decode_exn secret) built.result in
+  let binary = Option.get signed.program_envelope in
+  let trusted = [Octra_vm.Program_attestation.{id = "profile-test"; public_key = Base64.decode_exn public_key}] in
+  Test_workspace.with_dir "upgrade-profiles" (fun dir -> with_store (Filename.concat dir "state") (fun store ->
+    install store;
+    let upgrade scalar_work ?admitted journal target caller pin raw =
+      let ctx = {Octra_vm.Program_vm.default_ctx with scalar_work; point_ops = true} in
+      V.upgrade ~ctx ~journal ~trusted ?admitted store ~address:target ~caller
+        ~expected_code_hash:pin ~bytecode_raw:raw in
+    let empty = J.create () in
+    expect "legacy accepted unsigned source" (Result.is_error (upgrade false empty address owner code_hash built.envelope));
+    expect "active accepted signed binary" (upgrade true empty address owner code_hash binary = Error "ProgramUpgrade is required");
+    expect "prior accepted source upgrade" (upgrade false ~admitted empty address owner code_hash built.envelope
+      = Error "ProgramUpgrade is not active");
+    expect "cross-profile refusal staged code" (J.upgrades empty = []);
+    let check submit raw kind version =
+      let journal = J.create () in
+      let call = submit journal in
+      expect "missing address accepted" (call stranger owner code_hash = Error "program not found");
+      expect "wrong owner accepted" (call address stranger code_hash = Error "only the program owner can upgrade");
+      expect "wrong pin accepted" (call address owner (String.make 64 '0') = Error "program upgrade code hash mismatch");
+      expect "refusal staged code" (J.upgrades journal = []);
+      let pending = J.create () in
+      J.add_deploy pending {address; owner; code_hash; ctype = "CUSTOM"; version; check = kind;
+        bytecode_b64 = Base64.encode_exn code; storage = Hashtbl.create 0};
+      expect "staged deploy upgraded" (submit pending address owner code_hash = Error "staged program cannot be upgraded"
+        && J.upgrades pending = [] && J.has_deploy pending address);
+      let result : V.upgrade_result = call address owner code_hash |> ok in
+      let hash = Digestif.SHA256.(digest_string raw |> to_hex) in
+      let row : J.upgrade = {address; owner; expected_code_hash = code_hash; code_hash = hash;
+        ctype = "CUSTOM"; version; check = kind; bytecode_b64 = Base64.encode_exn raw} in
+      expect "upgrade journal metadata differs" (result.old_code_hash = code_hash
+        && result.new_code_hash = hash && J.upgrades journal = [row]);
+      expect "duplicate replaced staged code" (call address owner code_hash = Error "program upgrade already staged"
+        && J.upgrades journal = [row]) in
+    check (fun j a who pin -> upgrade false j a who pin binary) binary "binary" Octra_vm.Oct_compile.lang_version;
+    check (fun j a who pin -> upgrade true ~admitted j a who pin built.envelope)
+      built.envelope "source" built.result.version));
+  print_endline "status = pass test = program_upgrade_profiles"
+
+let test_owner_upgrade () =
+  let module P = Octra_vm.Program_package in
+  let module V = Octra_vm.Program in
+  let module Sig = Octra_core.Tx_signature in
+  let identity digit =
+    let raw = String.make 32 digit in
+    let key = Mirage_crypto_ec.Ed25519.priv_of_octets raw |> Result.get_ok in
+    let pub = Mirage_crypto_ec.Ed25519.pub_of_priv key |> Mirage_crypto_ec.Ed25519.pub_to_octets |> Base64.encode_exn in
+    Octra_core.Crypto.Address.address_from_pubkey pub, (Base64.encode_exn raw, pub) in
+  let owner, owner_key = identity 'o' and stranger, stranger_key = identity 'x' in
+  let signing = Sig.for_domain ~chain_id:env.chain_id ~domain:env.chain_id in
+  let lifecycle store =
+    let body n = Printf.sprintf
+      "Program Counter { state { n: int } constructor() { self.n = 0 } fn inc(): int { self.n = self.n + %d return self.n } view fn read(): int { return self.n } }" n in
+    let build n = P.compile ~main:"main.aml" ~sources:[{path = "main.aml"; body = body n}]
+      |> Result.map_error P.error_message |> ok in
+    let first = build 1 and next = build 2 in
+    let sha raw = Digestif.SHA256.(digest_string raw |> to_hex) in
+    let prior = sha first.envelope and fresh = sha next.envelope in
+    let target = V.addr_from_code first.envelope owner 1 in
+    let fee = Z.of_int 2_000_000 in
+    let ledger = Octra_core.Ledger.create store in
+    List.iter (fun who -> Octra_core.Ledger.add_account ledger who (Z.of_int 50_000_000) |> ok) [owner; stranger];
+    run (Octra_core.Ledger.flush_dirty_lwt ledger);
+    let backend active =
+      let fold at = E.prior_fold at |> Result.map (fun fold ->
+        {fold with E.scalar_work = Some active; program_records = Graph.Active}) in
+      E.make_live_backend ~fold store ledger in
+    let active = backend true and before = backend false in
+    run (active.begin_batch Graph.Prior);
+    let send b who nonce op data message =
+      let key, pub = List.assoc who [owner, owner_key; stranger, stranger_key] in
+      let signed = Sig.sign signing T.{from = who; to_ = target; amount = Z.zero;
+        nonce; ou = fee; timestamp = 170.; signature = ""; public_key = Some pub; message = Some message;
+        op_type = op; encrypted_data = Some data} key in
+      let wire = T.of_yojson (T.to_yojson signed) |> ok in
+      Sig.check signing wire |> ok;
+      apply b wire in
+    let msg pin = Yojson.Safe.to_string (`Assoc ["expected_code_hash", `String pin]) in
+    let image () = let meta = Option.get (run (S.get_program_meta store target)) in
+      meta, run (S.read store ["contracts"; target; "bytecode"]), run (S.read store (R.key target)) in
+    let count () = match (V.execute_view_call store target "read" [] owner).return_value with
+      | Some (Octra_vm.Program_vm.VInt n) -> Z.to_int n | _ -> failwith "missing counter" in
+    let next_data = Base64.encode_exn next.package in
+    confirmed (send active owner 1 ProgramDeploy (Base64.encode_exn first.package) "[]");
+    confirmed (send active owner 2 ProgramExec "inc" "[]");
+    let original = image () and payer = before.ops.find_opt owner in
+    expect "inactive upgrade entered" (match send before owner 3 ProgramUpgrade next_data (msg prior) with
+      | Error (_, "ProgramUpgrade is not active") -> true | _ -> false);
+    expect "inactive upgrade changed state" (before.ops.find_opt owner = payer && image () = original);
+    let reject reasons who nonce op data pin =
+      let message = if op = T.LegacyUpgrade then U.message ~expected_code_hash:pin else msg pin in
+      let funds = (Option.get (active.ops.find_opt who)).balance in
+      expect "upgrade refusal or fee differs" (match send active who nonce op data message with
+        | Ok (E.Rejected_after_fee r) ->
+          r.error_type = "program_upgrade_rejected" && Z.equal r.fee fee && List.mem r.reason reasons
+        | _ -> false);
+      let paid = Option.get (active.ops.find_opt who) in
+      expect "rejected upgrade debit differs" (paid.nonce = nonce && paid.balance = Z.sub funds fee);
+      expect "refusal changed program" (image () = original && count () = 1) in
+    reject ["only the program owner can upgrade"] stranger 1 ProgramUpgrade next_data prior;
+    reject ["program upgrade code hash mismatch"] owner 3 ProgramUpgrade next_data fresh;
+    let changed = Bytes.of_string next.package in
+    let digit = String.index next.package '+' + 2 in
+    expect "source marker differs" (Bytes.get changed digit = '2');
+    Bytes.set changed digit '3';
+    reject ["Program source and envelope mismatch"] owner 4 ProgramUpgrade
+      (Base64.encode_exn (Bytes.to_string changed)) prior;
+    let attested = Octra_vm.Oct_compile.attest_program ~key_id:"local-test"
+      ~private_key:(Base64.decode_exn secret) next.result in
+    let raw = Option.get attested.program_envelope |> Base64.encode_exn in
+    reject ["ProgramUpgrade is required"] owner 5 LegacyUpgrade raw prior;
+    reject ["Program compilation work exceeds limit"] owner 6 ProgramUpgrade raw prior;
+    reject ["program upgrade bytecode unchanged"] owner 7 ProgramUpgrade (Base64.encode_exn first.package) prior;
+    let holdings = active.ops.find_opt target in
+    confirmed (send active owner 8 ProgramUpgrade next_data (msg prior));
+    expect "upgrade changed program account" (holdings = active.ops.find_opt target);
+    let meta, bytes, record = image () in
+    expect "source metadata differs" (meta.owner = owner && meta.check = "source" && meta.code_hash = fresh
+      && bytes = Some (Base64.encode_exn next.envelope)
+      && field "code_hash" (Yojson.Safe.from_string (Option.get record)) = `String fresh);
+    expect "constructor ran again" (count () = 1);
+    confirmed (send active owner 9 ProgramExec "inc" "[]");
+    expect "upgraded code not executed" (count () = 3);
+    let sources = R.{main = "main.aml"; compiler = "package"; loops = false;
+      files = [P.{path = "main.aml"; body = body 2}]} in
+    confirmed (send active owner 10 LegacyUpgrade (Base64.encode_exn (R.encode_sources sources))
+      (U.source_message ~expected_code_hash:fresh));
+    let published, stored, _ = image () in
+    expect "publication replaced code" (published = meta && stored = bytes);
+    run (active.flush_dirty ());
+    run (active.commit_batch ());
+    target, fresh, run (S.state_hash store) in
+  Test_workspace.with_dir "owner-upgrade" (fun dir ->
+    let path = Filename.concat dir "state" in
+    let target, fresh, root = with_store path lifecycle in
+    with_store path (fun restored ->
+      let meta = Option.get (run (S.get_program_meta restored target)) in
+      let record = R.read ~store:restored ~address:target ~code_hash:fresh () |> run |> ok in
+      expect "restored upgrade differs" (run (S.state_hash restored) = root
+        && meta.owner = owner && meta.code_hash = fresh && meta.check = "source" && Option.is_some record);
+      let read = V.execute_view_call restored target "read" [] owner in
+      expect "restored counter differs" (read.success && read.return_value = Some (Octra_vm.Program_vm.VInt (Z.of_int 3)))));
+  print_endline "status = pass test = owner_package_upgrade"
+
 let check_program source_path code_path =
   let source = read_file source_path in
   let json = Yojson.Safe.from_string (read_file code_path) |> field "result" in
@@ -628,7 +784,8 @@ let () =
   | [_] -> test_sources (); test_const_graph (); test_publish (); test_refusals ();
     test_prior (); test_rollback ();
     test_history (); test_publication_rule (); test_publication_wait ();
-    test_deploy (); test_reads (); test_facts ()
+    test_deploy (); test_reads (); test_facts (); test_upgrade_profiles (); test_owner_upgrade ()
+  | [_; "--owner-upgrade"] -> test_upgrade_profiles (); test_owner_upgrade ()
   | [_; "--consts"] -> test_const_graph ()
   | [_; "--facts"] -> test_facts ()
   | [_; source_path; code_path] -> check_program source_path code_path

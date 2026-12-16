@@ -245,10 +245,14 @@ let run_timed ~rules ~paid ~apply deps request =
     match origin with
     | None -> meta ~supply_retired:retired ~emission_remaining:room ~total_supply:total |> Octra_core.Reward_payout.unwrap
     | Some _ ->
-      if total <> None || (retired <> None && retired <> Some "0") then failwith "unexpected numerical supply";
+      if total <> None then failwith "unexpected numerical supply";
+      let supply_retired = match retired with
+        | None -> Z.zero
+        | Some _ -> Octra_core.Reward_epoch.number "supply_retired" retired in
       let emission_remaining = Octra_core.Reward_epoch.number "emission_remaining" room in
-      if Z.gt emission_remaining Octra_core.Denomination.max_supply then failwith "invalid emission_remaining";
-      {prev_supply = None; emission_remaining; supply_retired = Z.zero} in
+      if Z.gt (Z.add supply_retired emission_remaining) Octra_core.Denomination.max_supply then
+        failwith "invalid emission_remaining";
+      {prev_supply = None; emission_remaining; supply_retired} in
   let before = read () in
   let env = env ~chain_id:request.chain_id ~epoch_id:request.epoch_id ~epoch_ts:request.epoch_ts
     ~proposer_addr:request.proposer_addr ~validator_pubkeys:request.validator_pubkeys

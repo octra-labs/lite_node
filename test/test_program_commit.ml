@@ -95,7 +95,7 @@ let prepare dir =
 let refused_tx dir =
   let tx = transaction ~timestamp:(clock dir) ~public ~sender:owner ~target:address ~nonce:2 ~fee:1000
     ~operation:T.ProgramExec ~payload:"refuse" ~params:(`List [`String payee]) in
-  sign ~at:(epoch + 1) key {tx with T.amount = Z.of_int 10}
+  sign key {tx with T.amount = Z.of_int 10}
 
 let begin_apply ~store ~chaindata ~ledger ~head ~env receipts =
   let source = Consensus_epoch_apply_source.{rules = rules ();
@@ -216,7 +216,7 @@ let apply dir phase =
       finalized_by = "paid-test"; finalized_at = env.epoch_ts; proposer;
       confirmed_fees = !fees; plan; reward_recipients;
       reward_source = Consensus_reward_attribution.to_source reward |> unwrap;
-      epoch_receipts_json = receipts; commit_id = "paid-commit"; prev_generation = head.generation;
+      coins_burned = Z.zero; epoch_receipts_json = receipts; commit_id = "paid-commit"; prev_generation = head.generation;
       prior_epoch = head.epoch_id;
       planned_txid_hi = index.planned_txid_hi; epoch_index_hash = index.epoch_index_hash;
       epoch_index_root = index.epoch_index_root; progress = Commit.commit_progress ()} in
@@ -240,7 +240,7 @@ let recover dir accepted =
     let boot_fees = C.Metrics.global_stats.total_fees in
     let recover () =
       let result = run (C.Startup_recovery.recover ~data_dir:dir ~chaindata ~store) in
-      need "paid recovery checks failed" (result.boundary_ok && result.eic_ok && result.eic_errors = []);
+      need "paid recovery checks failed" (result.heads_match && result.eic_ok && result.eic_errors = []);
       let head = Option.get (Head.load dir) in
       need "paid recovery execution profile differs"
         (run (Consensus_profile.check_execution_parent ~chain_id:chain

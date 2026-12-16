@@ -92,6 +92,9 @@ let test_guard_plans () =
   let open Octra_net.P2p_tx_gossip_guard in
   let cfg = { default with max_inv_request = 2; max_get_reply = 1 } in
   let has_hash hash = hash = h 'b' || hash = h 'd' in
+  eq "held inventory after request limit"
+    ([h 'a'; h 'c'], [h 'b'; h 'd'])
+    (inventory ~cfg ~has:has_hash [h 'a'; h 'b'; h 'c'; h 'e'; h 'd'; h 'b']);
   eq "inv plan"
     [h 'a'; h 'c']
     (plan_inv ~cfg ~has:has_hash [h 'a'; h 'a'; h 'b'; h 'c'; h 'd'; h 'e']);

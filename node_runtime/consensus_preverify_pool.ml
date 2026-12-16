@@ -13,7 +13,7 @@ type 'prepared binding =
 type 'artifact verification =
   | Verification_ready of 'artifact
   | Verification_rejected of 'artifact * string
-  | Verification_stale
+  | Verification_source_changed
 
 type ('artifact, 'prepared) deps = {
   eligible : Transaction.t -> bool;
@@ -227,7 +227,7 @@ let apply_result t tx result =
       save_complete t tx_hash (Verified artifact)
     | Ok (Verification_rejected (artifact, reason)) ->
       save_complete t tx_hash (Rejected (artifact, reason))
-    | Ok Verification_stale
+    | Ok Verification_source_changed
     | Error _ -> remove t [tx_hash]
   end;
   trim_complete t
@@ -291,9 +291,9 @@ and complete t tx running result =
             (Transaction.op_type_to_string tx.Transaction.op_type)
             elapsed_ms
             reason
-        | Ok Verification_stale ->
+        | Ok Verification_source_changed ->
           Octra_log.info "consensus"
-            "event = preverify_job tx = %s op = %s status = stale elapsed_ms = %d"
+            "event = preverify_job tx = %s op = %s status = old elapsed_ms = %d"
             (short tx_hash)
             (Transaction.op_type_to_string tx.Transaction.op_type)
             elapsed_ms
@@ -520,7 +520,7 @@ and await_result t tx source_restarts = function
   | Error _ ->
     log_lookup tx "synchronous_retry";
     Lwt.return Availability.Unmanaged
-  | Ok Verification_stale ->
+  | Ok Verification_source_changed ->
     await_binding t tx source_restarts Source_changed
   | Ok (Verification_ready artifact) ->
     let open Lwt.Syntax in
@@ -552,7 +552,7 @@ let rec join t tx =
         complete t tx running result;
         Lwt.return (match result with
           | Ok (Verification_ready artifact) -> Some artifact
-          | Ok (Verification_rejected _ | Verification_stale) | Error _ -> None))
+          | Ok (Verification_rejected _ | Verification_source_changed) | Error _ -> None))
       (function
         | Lwt.Canceled -> Lwt.fail Lwt.Canceled
         | exn -> fail t tx running exn; Lwt.return_none)

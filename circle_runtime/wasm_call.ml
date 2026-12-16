@@ -107,7 +107,12 @@ let error_text text =
   copy 0;
   Buffer.contents output
 
-let dispatch ~(ctx : Vm.exec_ctx) ~depth ~address ~value ~storage ~events json =
+let target_limit ~enhanced_update ~wasm_target target fuel =
+  let limit = Octra_core.Resource_lanes.circle_code_limit in
+  if not enhanced_update || fuel <= limit then Lwt.return fuel
+  else Lwt.map (fun wasm -> if wasm then fuel else limit) (wasm_target target)
+
+let dispatch ~(ctx : Vm.exec_ctx) ~enhanced_update ~wasm_target ~depth ~address ~value ~storage ~events json =
   let checked =
     let ( let* ) = Result.bind in
     let* fuel = integer (field "fuel" json) in
@@ -123,12 +128,24 @@ let dispatch ~(ctx : Vm.exec_ctx) ~depth ~address ~value ~storage ~events json =
       match Octra_vm.Cost.charge_z ~used:0 ~cost ~limit:fuel with
       | None -> Error "circle input work exceeds limit" | Some used -> Ok used in
     let* action = operation ~active:ctx.scalar_work json in
-    let* values = Host.decode_storage_tbl (field "storage_pairs" json) in
-    let cost = Z.add (Octra_vm.Program_journal.storage_effort storage)
-      (Octra_vm.Program_journal.storage_effort values) in
-    let* spent = match Octra_vm.Cost.charge_z ~used:parsed ~cost ~limit:fuel with
+    let storage_json = field "storage_pairs" json in
+    let cost = if enhanced_update then Octra_core.Circle_storage_work.table storage
+      else Octra_vm.Program_journal.storage_effort storage in
+    let* prepaid = if enhanced_update then
+      let* received = Octra_core.Circle_storage_work.encoded storage_json in
+      match Octra_vm.Cost.charge_z ~used:parsed ~cost:(Z.add cost received) ~limit:fuel with
       | None -> Error "circle storage effort exceeds limit"
-      | Some spent -> Ok spent in
+      | Some spent -> Ok (Some (spent, received))
+    else Ok None in
+    let* values = Host.decode_storage_tbl storage_json in
+    let received = if enhanced_update then Octra_core.Circle_storage_work.table values
+      else Octra_vm.Program_journal.storage_effort values in
+    let* spent = match prepaid with
+      | Some (spent, expected) when Z.equal received expected -> Ok spent
+      | Some _ -> Error "circle storage encoding differs"
+      | None -> match Octra_vm.Cost.charge_z ~used:parsed ~cost:(Z.add cost received) ~limit:fuel with
+        | None -> Error "circle storage effort exceeds limit"
+        | Some spent -> Ok spent in
     let* () = Circle_runtime_storage.validate_runtime_storage_delta
       ~proof_mode:Octra_core.Rule_graph.Active storage values
       |> Result.map_error (fun (_, key, _) -> "circle reserved key write: " ^ key) in
@@ -153,7 +170,8 @@ let dispatch ~(ctx : Vm.exec_ctx) ~depth ~address ~value ~storage ~events json =
         if depth >= Vm.call_depth_max then Lwt.return (Error "circle call depth exceeded")
         else if not (Vm.is_valid_addr target) then Lwt.return (Error "circle address invalid")
         else
-          let scope = Vm.{site = None; depth = depth + 1; limit = Some fuel;
+          let* limit = target_limit ~enhanced_update ~wasm_target target fuel in
+          let scope = Vm.{site = None; depth = depth + 1; limit = Some limit;
             memory = ctx.fhe_memory; bytes = ctx.byte_work} in
           let* result = ctx.call_async address target method_name params scope in
           Lwt.return (Result.map (fun (result : Vm.subcall_result) ->
@@ -173,7 +191,14 @@ let dispatch ~(ctx : Vm.exec_ctx) ~depth ~address ~value ~storage ~events json =
       | Some effort ->
       match response value with
       | Error error -> Lwt.return (refused error)
-      | Ok bytes -> Lwt.return (match reply ~id ~bytes ~effort:(spent + effort) storage with
+      | Ok bytes ->
+        let charged = if enhanced_update then
+          Octra_vm.Cost.charge_z ~used:(spent + effort)
+            ~cost:(Octra_core.Circle_storage_work.table storage) ~limit:(fuel + spent)
+        else Some (spent + effort) in
+        Lwt.return (match charged with
+          | None -> refused "circle storage effort exceeds limit"
+          | Some charged -> match reply ~id ~bytes ~effort:charged storage with
           | Ok payload -> payload
           | Error error -> refused error)
 

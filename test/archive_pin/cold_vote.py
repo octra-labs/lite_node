@@ -9,7 +9,7 @@ from snapshot_observer import rpc
 
 def check(at, sites, nodes, member, resume, wait, verify, package, pin, row):
     data, api, _ = sites[0]
-    donor, peer, _ = sites[1]
+    donor, _, _ = sites[1]
     previous = at - 1
     def view(port):
         try:
@@ -28,27 +28,30 @@ def check(at, sites, nodes, member, resume, wait, verify, package, pin, row):
         if int(block) != height or state != root:
             raise ValueError(("cold member certificate differs", height, result.stdout))
         return int(round_id), proposal
-    for height in range(wait(nodes, lambda: view(peer), "no committed peer height"), at):
-        wait(nodes, lambda: all(view(port) >= height for _, port, _ in sites.values()), f"mixed members stalled before {height}")
-    if any(view(port) != previous for _, port, _ in sites.values()):
-        raise ValueError("four updated members passed the switch without a fifth vote")
-    for port, expected in ((api, False), (peer, True)):
-        if any(row["from_epoch"] == at for row in version(port)["runtime_profiles"]) != expected:
-            raise ValueError("unexpected plan before the cold vote")
     journal = data / "vote_log"
     def saved():
         return sorted(journal.glob(f"{at:020d}_*.vote"))
+    first = json.loads((data / "HEAD.json").read_bytes())["epoch_id"] + 1
+    for height in range(first, at):
+        wait(nodes, lambda: (data / f"finality/committed/{height}.json").is_file(), f"signer stalled before {height}")
     wait(nodes, saved, "no local prevote before the cold stop")
     member.close()
     del nodes[0]
     parent = json.loads((data / "HEAD.json").read_bytes())
     root = parent["state_root"]
     if parent["epoch_id"] != previous or int((journal / "floor").read_text()) > previous:
-        raise ValueError("signer head or vote floor crossed the boundary")
+        raise ValueError("signer head or vote floor moved past the previous epoch")
     pending = saved()
     if len(pending) != 1:
         raise ValueError(("cold stop did not leave a single prevote", len(pending)))
     subprocess.run([verify, "--roster-vote", pending[0], "0", str(at), "prevote"], check = True, timeout = 30)
+    ports = [sites[i][1] for i in nodes]
+    def at_parent():
+        heads = [view(port) for port in ports]
+        return heads if all(height >= previous for height in heads) else None
+    heads = wait(nodes, at_parent, "peers did not reach the cold parent")
+    if any(height != previous for height in heads):
+        raise ValueError("four updated members passed the switch without a fifth vote")
     if any((folder / f"finality/committed/{at}.json").exists() for folder, _, _ in sites.values()):
         raise ValueError("switch was already certified")
     proof(donor, previous, root)

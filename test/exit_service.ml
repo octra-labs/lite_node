@@ -92,7 +92,7 @@ let restart node =
   History.close node.history;
   let* store = S.open_store node.database in
   node.store <- store;
-  node.ledger <- L.create store;
+  node.ledger <- read_ledger store;
   node.history <- History.open_chaindata (node.database ^ ".history");
   let* view = view_lwt node.store node.ledger in
   expect "reopened ledger matches committed state" (view = node.view);
@@ -104,7 +104,7 @@ let restart node =
 let create ~data_dir ~database ~loss ~epoch =
   let open Lwt.Syntax in
   let* store = S.open_store database in
-  let ledger = L.create store in
+  let ledger = read_ledger store in
   let* view = view_lwt store ledger in
   let node = {
     data_dir; database; store; ledger; view; loss; identity = identity epoch;
@@ -126,8 +126,15 @@ let close node =
 
 let apply node epoch txs =
   let open Lwt.Syntax in
-  let* artifacts, view = apply_lwt node.store node.ledger (step epoch txs) in
-  expect "operator transactions applied" (List.length artifacts.X.confirmed = List.length txs);
+  let* view = if assigned then begin
+    expect "exit service skipped a block" (epoch = node.head + 1);
+    let* _ = with_parent node.store (fun () -> next_block node.store node.ledger node.history (fun _ _ -> txs)) in
+    view_lwt node.store node.ledger
+  end else begin
+    let+ artifacts, view = apply_lwt node.store node.ledger (step epoch txs) in
+    expect "operator transactions applied" (List.length artifacts.X.confirmed = List.length txs);
+    view
+  end in
   node.view <- view;
   node.head <- epoch;
   Staging.remove_processed (List.map T.hash txs);
@@ -136,17 +143,30 @@ let apply node epoch txs =
 
 let set_value head =
   let members = List.map (fun (key : key) -> Octra_core.Validator_entry.{
-    address = key.address; pubkey = key.public; weight = Z.one;
+    address = key.address; pubkey = key.public; weight = if assigned then P.min_bond else Z.one;
   }) peers in
   Octra_core.Validator_set_update.make_weighted
     ~source_epoch:(Int64.of_int (head - 1)) ~activate_epoch:(Int64.of_int head) members
   |> get "operator set" |> Octra_core.Validator_set_update.to_string
 
+let state_root node =
+  if not assigned then node.view.root else
+  let row = List.hd !(Exit_series.rows) in
+  expect "exit head differs" (row.final.epoch_id = Int64.of_int node.head && row.ledger = node.view.root);
+  Octra_consensus.Finality_log.hex row.final.header.proposed_state_root
+
+let profile node =
+  if not assigned then [] else
+  let read = Octra_node_runtime.Consensus_profile.execution_reader (Some rules) (fun _ -> None)
+    |> get "exit profile" in
+  let raw = read ~chain_id ~epoch:node.head |> Option.get in
+  ["runtime_profile_hash", `String (Octra_consensus.Finality_log.hex raw)]
+
 let enrollment node =
   let open Lwt.Syntax in
   let pubkey = Base64.encode_exn owner.public in
   let snapshot = Status.{
-    head_epoch = node.head; state_root = node.view.root; chain_id; config_hash = "";
+    head_epoch = node.head; state_root = state_root node; chain_id; config_hash = "";
     head_proposal_id = None; recent = [];
     duty = Some Octra_core.Set_fold.{ marked = []; pulse = None };
     entry = bond_entry node.view; sets = Some (set_value node.head), None;
@@ -175,7 +195,7 @@ let accept node tx =
   Lwt.return_unit
 
 let saved node tx =
-  expect "operator signature" (T.verify tx (Base64.encode_exn owner.public));
+  expect "operator signature" (Octra_core.Tx_signature.verify (Network chain_id) tx (Base64.encode_exn owner.public));
   expect "operator operation"
     (tx.op_type = T.ValidatorBond || tx.op_type = T.ValidatorExit || tx.op_type = T.ValidatorWithdraw);
   let operation = T.op_type_to_string tx.op_type in
@@ -202,12 +222,14 @@ let saved node tx =
   if first then Hashtbl.add node.losses operation ();
   first
 
-let admit node =
+let admit node tx =
   let runtime = Rest.{
     proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
     pin_duty = Test_workspace.no_duty_read;
-    check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
-    signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
+    check_ingress = (if assigned then Rest.check_ingress rules ~head:(fun () -> Some node.head)
+      else Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior));
+    signing = (fun () -> if assigned then Octra_core.Tx_signature.of_graph rules else Octra_core.Tx_signature.Network chain_id);
+    queue_head = (fun () -> if assigned then Some (Int64.of_int node.head) else None);
     swarm_ref = ref None;
     reward_state = (fun () -> Ok None);
     duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (Int64.of_int node.head,
@@ -220,7 +242,8 @@ let admit node =
     find_drop = (fun _ -> None);
     drops_by_addr = (fun _ ~limit:_ ~offset:_ -> []);
   } in
-  Rest.validate_and_submit_tx runtime node.ledger
+  let submit () = Rest.validate_and_submit_tx runtime node.ledger tx in
+  if assigned then with_parent node.store submit else submit ()
 
 let submit node params =
   let open Lwt.Syntax in
@@ -232,17 +255,23 @@ let submit node params =
   let* result =
     if first && node.loss = Before then Lwt.return_ok `Null
     else Octra_node_runtime.Submit_rpc.submit ~validate:(admit node) params in
-  expect "operator passes production admission" (Result.is_ok result);
+  expect "operator passes production acceptance" (Result.is_ok result);
   let* () =
     if not first || node.loss = Committed then accept node tx else Lwt.return_unit in
   Lwt.return result
 
 let routes = [
-  "octra_runtimeVersion", (fun _ node -> Lwt.return_ok (`Assoc ["chain_id", `String chain_id;
-    "profile_epoch", `Int node.head; "tx_signing", `Assoc ["mode", `String "historical"; "domain", `String ""]]));
+  "octra_runtimeVersion", (fun _ node -> Lwt.return_ok (`Assoc (profile node @ ["chain_id", `String chain_id;
+    "profile_epoch", `Int node.head; "tx_signing", `Assoc ["mode", `String "opening"; "domain", `String chain_id]])));
+  "octra_validatorSetProof", (fun _ _ ->
+    Status.validator_set_proof ~chain_id ~program_trust_hash:None ~runtime_profile_hash:None
+      ~validator_set_ref:(ref voters) ~scheduled_validator_set_ref:(ref None));
+  "octra_recommendedFee", (fun _ node -> Lwt.return_ok (`Assoc [
+    "parent_epoch", `Int node.head; "parent_root", `String (state_root node);
+    "charge", `String "required"; "limit", `String (Z.to_string fee)]));
   "octra_validatorEnrollment", (fun _ node -> enrollment node);
   "node_status", (fun _ node -> Lwt.return_ok (`Assoc [
-    "head_epoch", `Int node.head; "state_root", `String node.view.root;
+    "head_epoch", `Int node.head; "state_root", `String (state_root node);
   ]));
   "octra_balance", (fun params node ->
     Octra_node_runtime.Account_read_rpc.balance node.ledger ~params);

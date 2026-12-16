@@ -50,9 +50,9 @@ let validate plan =
   else if Option.is_none head.irmin_commit then
     Error "fork repair Irmin commit is missing"
   else if Option.is_none head.txlog_seg || Option.is_none head.txlog_off then
-    Error "fork repair txlog boundary is missing"
+    Error "fork repair txlog offset is missing"
   else if Option.is_none head.epochlog_off then
-    Error "fork repair epochlog boundary is missing"
+    Error "fork repair epochlog offset is missing"
   else if Option.is_none head.epoch_index_hash
           || Option.is_none head.epoch_index_root then
     Error "fork repair epoch commitment is missing"
@@ -60,7 +60,7 @@ let validate plan =
     Error "fork repair next txid is invalid"
   else if Int64.equal head.txid_hi Int64.max_int
           || not (Int64.equal plan.next_txid (Int64.succ head.txid_hi)) then
-    Error "fork repair transaction boundary mismatch"
+    Error "fork repair next txid mismatch"
   else
     Ok plan
 

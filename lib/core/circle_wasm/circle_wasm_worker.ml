@@ -89,7 +89,7 @@ let serve () =
     Fhe_calc.write_frame ("5" ^ string_of_int fuel);
     Yojson.Safe.from_string (read ()) in
   let raw = read () in
-  let key = match raw.[0] with 'M' | 'S' -> Some (ref None) | _ -> None in
+  let key = match raw.[0] with 'M' | 'S' | 'U' -> Some (ref None) | _ -> None in
   Callback.register "octra_circle_wasm_host_hfhe_call_json"
     (Circle_wasm_hfhe_backend.call_json_using ?key ~start ~verify);
   let body = String.sub raw 1 (String.length raw - 1) in
@@ -99,6 +99,8 @@ let serve () =
         Fhe_calc.write_frame ("3" ^ request);
         Lwt.return (read ())) body)
     | 'J' | 'M' -> Native.run_json_classified body
+    | 'A' | 'U' -> Native.run_json_classified ~input_limit:Native.max_update_input_bytes body
+    | 'B' -> Native.run_json_classified ~optional:true ~input_limit:Native.max_update_input_bytes body
     | 'V' -> Native.run_json_classified ~optional:true body
     | _ -> failwith "circle frame mode" in
   Option.iter (fun slot -> slot := None) key;
@@ -107,11 +109,12 @@ let serve () =
     | Error (Native.Rejected reason) -> "1" ^ reason
     | Error (Native.Unavailable reason) -> "2" ^ reason)
 
-let execute ?check ?call ?(optional = false) ?(probe = false) body =
+let execute ?check ?call ?(optional = false) ?(active_update = false) ?(probe = false) body =
   let open Lwt.Syntax in
   let optional = Option.fold ~none:optional ~some:(fun context -> context.optional) (Lwt.get active) in
-  if Option.is_none call && String.length body > Native.max_input_bytes then
-    Lwt.return (Native.run_json_classified ~optional body)
+  let input_limit = if active_update then Native.max_update_input_bytes else Native.max_input_bytes in
+  if Option.is_none call && String.length body > input_limit then
+    Lwt.return (Native.run_json_classified ~optional ~input_limit body)
   else if Option.is_some call && String.length body > Native.max_call_input_bytes then
     Lwt.fail (Exec_resource.Unavailable Exec_resource.Host)
   else match Worker.worker_path () with
@@ -226,16 +229,18 @@ let execute ?check ?call ?(optional = false) ?(probe = false) body =
               end
             | _ -> Lwt.fail (Exec_resource.Unavailable Exec_resource.Host)
             end in
-        let mode = if probe then "P" else match check, call with
+        let mode = if probe then "P" else if active_update && Option.is_none call then
+          (if Option.is_some check then "U" else if optional then "B" else "A") else match check, call with
           | Some _, Some _ -> "S" | Some _, None -> "M"
           | None, Some _ -> "C" | None, None -> if optional then "V" else "J" in
         exchange ~tag:mode body)) cleanup) (function
         | End_of_file | Unix.Unix_error _ -> Lwt.fail (Exec_resource.Unavailable Exec_resource.Host)
         | error -> Lwt.fail error)))
 
-let run_checked ~check ?call ?optional body = execute ?check ?call ?optional body
+let run_checked ~check ?call ?optional ?active_update body =
+  execute ?check ?call ?optional ?active_update body
 
-let run = run_checked ~check:None
+let run ?call ?optional body = run_checked ~check:None ?call ?optional body
 
 let check () =
   Lwt.catch (fun () -> Lwt_unix.with_timeout 5. (fun () ->

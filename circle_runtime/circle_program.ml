@@ -120,6 +120,13 @@ let decode_bytecode ?(view = false) ?(trusted = []) ?(point_ops = false) code_b6
   | (Stack_overflow | Out_of_memory) as error -> raise error
   | e -> Error (Printexc.to_string e)
 
+let installed_octb state ~legacy ~view ~point_ops raw =
+  let module Check = Octra_vm.Code_check in
+  Result.bind state (function
+    | None -> legacy ()
+    | Some slots -> Check.decode_program_source ~slots ~view ~point_ops raw
+      |> Result.map octb |> Result.map_error Check.error_message)
+
 let execution_name = function
   | Standard -> "standard"
   | Compute -> "compute"
@@ -272,8 +279,16 @@ let describe
               match info.runtime with
               | Octra_core.Circles.Octb ->
                 begin
+                  let* state = Octra_core.Circle_deploy.source_slots ?snapshot store info in
                   let* checked = Octra_core.Exec_resource.joined (fun () ->
-                    Octra_vm.Program.methods_checked
+                    match state with
+                    | Error why -> Error why
+                    | Ok (Some slots) -> Octra_vm.Code_check.decode_program_source
+                        ~slots ~view:true ~point_ops:true raw_code
+                      |> Result.map_error Octra_vm.Code_check.error_message
+                      |> Result.map (fun image -> let code = Octra_vm.Code_check.code image in
+                          Octra_vm.Program.extract_methods code, Array.length code)
+                    | Ok None -> Octra_vm.Program.methods_checked
                       ~source:(Octra_vm.Program_envelope.is_program raw_code)
                       ~trusted:[] ~point_ops:true raw_code
                     |> Result.map_error Octra_vm.Code_check.error_message
@@ -392,9 +407,11 @@ let load
               match info.runtime with
               | Octra_core.Circles.Octb ->
                 begin
+                  let* state = Octra_core.Circle_deploy.source_slots ?snapshot store info in
                   let* checked = Octra_core.Exec_resource.joined ?launch
-                    (fun () -> decode_bytecode ~view:optional ~trusted ~point_ops code_b64
-                      |> stored_read origin ~address:circle_id ~view:optional ~point_ops code_b64 raw_code octb) () in
+                    (fun () -> installed_octb state ~view:optional ~point_ops raw_code
+                      ~legacy:(fun () -> decode_bytecode ~view:optional ~trusted ~point_ops code_b64
+                        |> stored_read origin ~address:circle_id ~view:optional ~point_ops code_b64 raw_code octb)) () in
                   match checked with
                   | Ok admitted ->
                     Lwt.return (Ok {

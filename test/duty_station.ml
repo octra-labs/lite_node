@@ -86,7 +86,7 @@ let with_site ?(committed = true) rules head use =
       let source, current = store_parent ~committed dir rules chaindata original parent in
       let tip = ref (Some original) and drops = ref [] in
       let height () = Option.map (fun h -> h.Core.Head_manifest.epoch_id) !tip in
-      let runtime = R.{swarm_ref = ref None; signing = (fun () -> Core.Tx_signature.Historical);
+      let runtime = R.{swarm_ref = ref None; signing = (fun () -> (Core.Tx_signature.Network chain_id));
         duty = (fun () -> N.Duty_rules.read rules ~lifecycle:false (height ()));
         pin_duty = N.Duty_rules.reference ~head:(fun () -> !tip)
           ~current
@@ -111,7 +111,7 @@ let sign ?reference ?(timestamp = 1000.) site extra =
     public_key = Some (Base64.encode_exn member.public); encrypted_data = None;
     message = Some (Yojson.Safe.to_string (`Assoc (fields @ extra)))} in
   let key = Mirage_crypto_ec.Ed25519.priv_to_octets member.secret |> Base64.encode_exn in
-  ok (N.Set_delivery.sign ~at:None ~signing:Core.Tx_signature.Historical ~key draft)
+  ok (N.Set_delivery.sign ~at:None ~signing:(Core.Tx_signature.Network chain_id) ~key draft)
 
 let propose site build limits =
   let node = N.Consensus_driver_wiring.node_standard_adapters ~rules:site.rules

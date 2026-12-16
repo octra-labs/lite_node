@@ -17,9 +17,9 @@ let score_json () =
   ignore (Guard.note_drop guard ~now:5. ~key:"peer" ~reason:"peer_capacity");
   List.iter (fun (now, held, pause) ->
     let row = List.hd (Guard.snapshot ~now guard) in
-    let diag = Octra_net.P2p_peer_diag.make ~connected:[] ~records:[] ~scores:[row] () in
-    let _, scores = View.peer_diag (Some diag) ~now in
-    let json = List.hd scores in
+    let diag = Octra_net.P2p_peer_diag.make ~connected:[] ~records:[] ~scores:[{row with wrong_height_count = 7}] () in
+    let json = View.peer_diag (Some diag) ~now |> snd |> List.hd in
+    require (Yojson.Safe.Util.member "wrong_height_count" json = `Int 7) "height diagnostic differs";
     let get key = Yojson.Safe.Util.member key json in
     List.iter (fun (key, value) -> require (get key = value) ("peer score field: " ^ key))
       ["held_s", `Float held; "pause_until", `Float 15.; "pause_remaining_sec", `Float pause;

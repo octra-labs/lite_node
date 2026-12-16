@@ -16,7 +16,7 @@ type tx_callbacks = {
 
 type transport = {
   send_tx_gossip : string -> unit;
-  send_batch : (unit -> string option) list -> unit;
+  send_batch : (unit -> (string * string) option) list -> unit;
   broadcast_tx_gossip : string -> unit;
   report_bad_peer : string -> unit;
   close_peer : unit -> unit;
@@ -90,7 +90,7 @@ let dispatch_tx_deps
 
 let handle_frame_with_transport
     ?duty_head
-    ?orders ?ingress ?bft_mode
+    ?reply ?known ?orders ?ingress ?bft_mode
     ~observer
     ~peer_id
     ~(tx : tx_callbacks)
@@ -100,7 +100,7 @@ let handle_frame_with_transport
     frame =
   P2p_swarm_dispatch.handle_frame
     ?duty_head
-    ?orders ?ingress ?bft_mode
+    ?reply ?known ?orders ?ingress ?bft_mode
     {
       observer;
       peer_id;
@@ -110,22 +110,34 @@ let handle_frame_with_transport
     }
     frame
 
-let handle_frame ?duty_head ?orders ?ingress ?bft_mode (deps : deps) swarm conn frame =
+let handle_frame ?duty_head ?relay ?orders ?ingress ?bft_mode (deps : deps) swarm conn frame =
   let open Lwt.Syntax in
+  let voter = Option.is_some relay && Octra_net.P2p_swarm.voter_link swarm conn in
+  let known = if voter then Some Octra_core.Tx_staging.Notices.stop else None in
+  let transport = transport_of_peer swarm conn in
+  let reply, orders, transport, tx = match relay with
+    | None -> None, orders, transport, deps.tx
+    | Some (budget, incoming) ->
+      let received hash = Option.iter (fun f -> f hash) known; hash in
+      let orders = if voter then Option.map (fun (pool : P2p_tx_handler.orders) ->
+        {pool with stage = (fun order -> Lwt_result.map received (pool.stage order))}) incoming
+        else orders in
+      let tx = {deps.tx with add_tx = (fun tx -> Lwt_result.map received (deps.tx.add_tx tx))} in
+      Some (budget ~voter), orders, {transport with broadcast_tx_gossip = ignore}, tx in
   let* _ = Octra_net.P2p_conn.until_closed conn (handle_frame_with_transport
     ?duty_head
-    ?orders ?ingress ?bft_mode
+    ?reply ?known ?orders ?ingress ?bft_mode
     ~observer:deps.observer
     ~peer_id:conn.Octra_net.P2p_conn.peer_id
-    ~tx:deps.tx
-    ~transport:(transport_of_peer swarm conn)
+    ~tx
+    ~transport
     ~on_consensus:(fun () -> deps.on_consensus conn frame)
     ~on_resource_compute:(fun () -> deps.on_resource_compute conn frame)
     frame) in
   Lwt.return_unit
 
-let start ?duty_head ?orders ?ingress ?bft_mode deps swarm =
-  Octra_net.P2p_swarm.start swarm ~on_message:(handle_frame ?duty_head ?orders ?ingress ?bft_mode deps swarm)
+let start ?duty_head ?relay ?orders ?ingress ?bft_mode deps swarm =
+  Octra_net.P2p_swarm.start swarm ~on_message:(handle_frame ?duty_head ?relay ?orders ?ingress ?bft_mode deps swarm)
 
 let node_tx_callbacks (deps : node_deps) =
   {
@@ -167,5 +179,5 @@ let node_lifecycle_deps (deps : node_deps) =
     on_resource_compute = forward_resource_compute deps.resource_compute;
   }
 
-let node_task ?duty_head ?orders ?ingress ?bft_mode ~swarm deps =
-  Option.map (start ?duty_head ?orders ?ingress ?bft_mode (node_lifecycle_deps deps)) swarm
+let node_task ?duty_head ?relay ?orders ?ingress ?bft_mode ~swarm deps =
+  Option.map (start ?duty_head ?relay ?orders ?ingress ?bft_mode (node_lifecycle_deps deps)) swarm

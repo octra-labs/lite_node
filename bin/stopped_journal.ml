@@ -21,7 +21,7 @@ let run ~source ~target ~head_pin ~sha256 ~signers =
   let head = stop.head in
   require "stopped suffix cursor exceeds range" (head.txid_hi >= -1L && head.txid_hi < Int64.max_int
     && head.epoch_id < max_int);
-  require "stopped suffix requires a legacy index boundary" (head.epoch_index_hash = None
+  require "stopped suffix requires a legacy index head" (head.epoch_index_hash = None
     && head.epoch_index_root = None && H.ledger_state_root head = head.state_root);
   let next = Int64.succ head.txid_hi in
   let entries = K.Stopped_cursor.entries sha256 next in

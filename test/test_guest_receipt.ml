@@ -29,13 +29,13 @@ let receiver ?(wire = false) image receipt expect =
   let blind = Bytes.make 32 '\x00' in
   Bytes.set_uint8 blind 0 63;
   let point = P.pedersen_commit_amount 7L blind in
-  let range = P.make_zero_proof_bound_range ~math:true ~keyed:true key secret cipher 7L blind
-    |> P.serialize_bound_range_proof in
+  let range = P.make_zero_proof_amount_range ~math:true ~keyed:true key secret cipher 7L blind
+    |> P.serialize_amount_range_proof in
   let public = signer ^ Digestif.SHA256.(digest_string stored |> to_raw_string) ^ Bytes.to_string point ^
     bytes "fb650ccfe01b06a6a35d9c4afd3f846abd53a542a662a4fc1b0b84050904adbfaf38f1bdd122de19" in
   check "successor key and ciphertext" (P.balance_key key && P.pubkey_supports_alias_rejection key &&
     P.cipher_is_wrapped_scalar cipher && P.cipher_matches_key key cipher);
-  let range_ok = P.verify_range_bound ~math:true ~keyed:true key cipher range in
+  let range_ok = P.verify_range_amount ~math:true ~keyed:true key cipher range in
   check "successor value" (range_ok point && not (range_ok (P.pedersen_commit_amount 8L blind)));
   let accepts signer stored public range = P.verify_owner_switch ~signer ~stored ~public ~receipt key cipher range in
   check "owner and successor" (accepts signer stored public range = expect);

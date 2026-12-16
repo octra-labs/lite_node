@@ -101,7 +101,7 @@ type finalize = {
   parent_commit : parent_commit option;
 }
 
-type proof_kind = Zero | Bound | Range
+type proof_kind = Zero | Amount | Range
 
 type proof_cert = {
   task_id : string;
@@ -154,8 +154,8 @@ let valid_round_is_well_formed ~round = function
 let vote_type_to_u8 = function Prevote -> 1 | Precommit -> 2
 let vote_type_of_u8 = function 1 -> Prevote | 2 -> Precommit | _ -> failwith "bad vote_type"
 
-let proof_kind_to_u8 = function Zero -> 1 | Bound -> 2 | Range -> 3
-let proof_kind_of_u8 = function 1 -> Zero | 2 -> Bound | 3 -> Range | _ -> failwith "bad proof_kind"
+let proof_kind_to_u8 = function Zero -> 1 | Amount -> 2 | Range -> 3
+let proof_kind_of_u8 = function 1 -> Zero | 2 -> Amount | 3 -> Range | _ -> failwith "bad proof_kind"
 
 let round_step_to_u8 = function ProposeStep -> 1 | PrevoteStep -> 2 | PrecommitStep -> 3
 let round_step_of_u8 = function
@@ -549,9 +549,9 @@ let round_skip_reached_at ?policy ~chain_id ~epoch_id vs ~signer_count ~signed_w
   C_measure.meets (space ?policy ~chain_id ~epoch_id vs) C_measure.Skip
     ~seats:signer_count ~weight:signed_weight
 
-let weighted_leader (vs : validator_set) ~epoch_id ~round =
+let leader_digest (vs : validator_set) ~epoch_id ~round =
   let buffer = Buffer.create 256 in
-  Octra_net.Oce1.put_string buffer "octra:weighted_leader:v1";
+  Octra_net.Oce1.put_string buffer "octra:weighted_leader";
   Octra_net.Oce1.put_u64 buffer epoch_id;
   Octra_net.Oce1.put_u32_int buffer round;
   Octra_net.Oce1.put_list
@@ -564,10 +564,11 @@ let weighted_leader (vs : validator_set) ~epoch_id ~round =
         Octra_net.Oce1.put_string buffer (Z.to_string weight))
     buffer
     vs.validators;
+  Digestif.SHA256.digest_string (Buffer.contents buffer)
+
+let weighted_leader (vs : validator_set) ~epoch_id ~round =
   let target =
-    buffer
-    |> Buffer.contents
-    |> Digestif.SHA256.digest_string
+    leader_digest vs ~epoch_id ~round
     |> Digestif.SHA256.to_hex
     |> Z.of_string_base 16
     |> fun value -> Z.erem value vs.total_weight

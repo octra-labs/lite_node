@@ -65,18 +65,46 @@ let test_keys () =
   let addr = Octra_core.Crypto.Address.address_from_pubkey pub_b64 in
   (addr, priv_b64, pub_b64)
 
-let signed_sample_tx () =
+let signing = Octra_core.Tx_signature.Network "tx-view"
+
+let signed_sample_tx ?(op = Transaction.Standard) () =
   let addr, priv_b64, pub_b64 = test_keys () in
   let unsigned =
-    { (sample_tx Transaction.Standard) with
+    { (sample_tx op) with
       Transaction.from = addr;
       signature = "";
       public_key = Some pub_b64;
     }
   in
-  (Transaction.sign_with_privkey unsigned priv_b64, pub_b64)
+  (Octra_core.Tx_signature.sign signing unsigned priv_b64, pub_b64)
+
+let test_public_burn () =
+  let module S = Octra_core.Tx_signature in
+  let module E = Octra_core.Epochlog in
+  let from, key, pub = test_keys () in
+  let tx = {(sample_tx ~ou:(Z.of_int 2000) Transaction.Burn) with from; to_ = from;
+    message = None; public_key = Some pub} in
+  let signed = S.sign signing tx key in
+  if S.check signing signed <> Ok () || Result.is_ok (Tx_view.semantic_check signed) then
+    fail "unassigned wallet burn";
+  if Result.is_ok (S.check signing {signed with op_type = Transaction.Standard}) then
+    fail "burn signature reused for transfer";
+  let owner = Octra_core.Ledger.op01_burn_authority in
+  let request = {signed with from = owner; to_ = owner} in
+  if Tx_view.semantic_check request <> Ok () || Result.is_ok (S.check signing request) then
+    fail "burn signer differs";
+  let receipt = Octra_node_runtime.Consensus_epoch_apply_sender.fee_receipt ~epoch_id:12 request
+    ~fee:(Z.of_int 1000) |> Yojson.Safe.from_string in
+  if string_field "burned_raw" receipt <> "1000000" || string_field "fee_charged_raw" receipt <> "1000" then
+    fail "burn receipt differs";
+  let header = E.{empty_epoch_header with coins_burned = "1000000"; fees_burned = "200"} in
+  if E.epoch_of_json (E.epoch_to_json header) <> Some header then fail "burn header differs";
+  let old = E.epoch_to_json E.empty_epoch_header in
+  if Yojson.Safe.Util.member "coins_burned" (Yojson.Safe.from_string old) <> `Null
+    || E.epoch_of_json old <> Some E.empty_epoch_header then fail "old header changed"
 
 let test_masking () =
+  test_public_burn ();
   let stealth = sample_tx Transaction.StealthOp in
   let claim = sample_tx Transaction.ClaimOp in
   if Tx_view.display_from stealth <> "-" then fail "stealth from not masked";
@@ -358,7 +386,7 @@ let test_public_calls () =
     List.iter (fun encoded ->
       let tx = {(sample_tx op) with from = address;
         public_key = Some public_key; message = Some encoded}
-        |> fun tx -> Transaction.sign_with_privkey tx private_key in
+        |> fun tx -> Octra_core.Tx_signature.sign signing tx private_key in
       let raw = Yojson.Safe.to_string (Transaction.to_yojson tx) in
       let hash = Transaction.hash tx in
       let fields = Tx_view.tx_fields ~decode_message:Octra_node_runtime.Text.decode_message_if_hex tx in
@@ -386,7 +414,7 @@ let test_public_calls () =
         fail "public proof body was hidden";
       match Transaction.parse_raw_json raw with
       | Some parsed when Transaction.hash parsed = hash
-        && Transaction.verify parsed public_key -> ()
+        && Octra_core.Tx_signature.verify signing parsed public_key -> ()
       | _ -> fail "public transaction hash could not be checked")
       [message; Octra_node_runtime.Text.raw_to_hex message])
     [Transaction.LegacyCall; Transaction.ProgramExec; Transaction.MultiExec;
@@ -1187,19 +1215,25 @@ let test_devnet_profile () =
   ]
 
 let test_signature_check () =
+  let call, _ = signed_sample_tx ~op:Transaction.ProgramExec () in
+  if call.signature <> "JEq9Lq45zQZ8NC9LylIVvhOkrYfgJgEpscRSpbCLB37euUbfDyNRNSRkRuDE4Gi+73D2TOsRhW94jAA/sgumBg==" then
+    fail "program signature vector differs";
+  expect_payload_error "signature from another network"
+    ("invalid_signature", "signature verification failed")
+    (Tx_view.signature_check ~signing:(Octra_core.Tx_signature.Network "another-chain") ~account_public_key:None call);
   let signed_tx, pub_b64 = signed_sample_tx () in
   expect_payload_ok "signature valid"
-    (Tx_view.signature_check ~signing:Octra_core.Tx_signature.Historical ~account_public_key:None signed_tx);
+    (Tx_view.signature_check ~signing ~account_public_key:None signed_tx);
   let wire_pubkey_ignored =
     { signed_tx with Transaction.public_key = Some "not-base64"; }
   in
   expect_payload_ok "signature account pubkey priority"
-    (Tx_view.signature_check ~signing:Octra_core.Tx_signature.Historical
+    (Tx_view.signature_check ~signing
        ~account_public_key:(Some pub_b64)
        wire_pubkey_ignored);
   expect_payload_error "signature missing pubkey"
     ("invalid_signature", "no public key available")
-    (Tx_view.signature_check ~signing:Octra_core.Tx_signature.Historical
+    (Tx_view.signature_check ~signing
        ~account_public_key:None
        (sample_tx Transaction.Standard));
   let wrong_addr =
@@ -1207,13 +1241,13 @@ let test_signature_check () =
   in
   expect_payload_error "signature address mismatch"
     ("invalid_address", "address does not match public key")
-    (Tx_view.signature_check ~signing:Octra_core.Tx_signature.Historical ~account_public_key:None wrong_addr);
+    (Tx_view.signature_check ~signing ~account_public_key:None wrong_addr);
   let wrong_signature =
     { signed_tx with Transaction.signature = Base64.encode_exn (String.make 64 '\000'); }
   in
   expect_payload_error "signature invalid"
     ("invalid_signature", "signature verification failed")
-    (Tx_view.signature_check ~signing:Octra_core.Tx_signature.Historical ~account_public_key:None wrong_signature)
+    (Tx_view.signature_check ~signing ~account_public_key:None wrong_signature)
 
 let test_sender_check () =
   expect_payload_ok "sender present"
@@ -1340,10 +1374,10 @@ let test_stealth_delta_layer_limit () =
          ^ Tx_view.preverify_unavailable_message reason)
     | Ok _ -> fail "layered stealth cipher reached subtraction"
   end;
-  expect_payload_error "layered stealth admission"
+  expect_payload_error "layered stealth refused"
     ("malformed_transaction", "malformed or oversized encrypted_data")
     (Lwt_main.run (Tx_view.payload_check ~limits:Tx_view.payload_limits layered_tx));
-  expect_payload_ok "wrapped scalar stealth admission"
+  expect_payload_ok "wrapped stealth accepted"
     (Lwt_main.run (Tx_view.payload_check
        ~limits:Tx_view.payload_limits
        (sample_tx
@@ -1366,7 +1400,7 @@ let test_preverify_stealth_payload () =
   match Tx_view.preverify_stealth_payload
           (sample_tx ~encrypted_data:valid_stealth_payload Transaction.StealthOp) with
   | Some payload ->
-    if payload.Octra_core.Crypto.PrivateTransferV4.version <> 5 then
+    if payload.Octra_core.Crypto.StealthTransfer.version <> 5 then
       fail "stealth preverify payload version changed";
     let seed = Base64.encode_exn (String.make 32 '\017') in
     let pk, sk = FheBalance.derive_pvac_keys seed in
@@ -1376,7 +1410,7 @@ let test_preverify_stealth_payload () =
       |> FheBalance.encode_cipher in
     let payload = {
       payload with
-      Octra_core.Crypto.PrivateTransferV4.delta_cipher = cipher;
+      Octra_core.Crypto.StealthTransfer.delta_cipher = cipher;
     } in
     begin
       match
@@ -1554,7 +1588,7 @@ let test_preverify_tx_launch () =
     registered = (fun () -> true);
     verify_ranges = (fun ~keyed:_ ~math:_ ~strict:_ ~pubkey_blob:_ ~sender_enc ptd ->
       sender_snapshots := sender_enc :: !sender_snapshots;
-      Lwt.return (Ok (ptd.Octra_core.Crypto.PrivateTransferV4.version = 5, false)));
+      Lwt.return (Ok (ptd.Octra_core.Crypto.StealthTransfer.version = 5, false)));
     now = (fun () -> 1.0);
   } in
   begin
@@ -1686,7 +1720,7 @@ let test_post_signature_check () =
        (sample_tx ~nonce:10 Transaction.Standard))
 
 let submit_signature_ok ?account_public_key tx =
-  Lwt_main.run (Tx_view.submit_signature_check ~signing:Octra_core.Tx_signature.Historical
+  Lwt_main.run (Tx_view.submit_signature_check ~signing
     ~account_public_key
     tx)
 
@@ -1713,7 +1747,7 @@ let test_runtime_profiles () =
   List.iter (fun epoch ->
     let hash = P.hash ~chain_id ~epoch Sys.getenv_opt in
     let result = Lwt_main.run (S.runtime_version ~profile:None ~chain_id ~epoch
-      ~signing:Octra_core.Tx_signature.Historical
+      ~signing:(Octra_core.Tx_signature.Network chain_id)
       ~validator_address:"validator" ~program_trust_hash:None
       ~runtime_profile_hash:(Some hash)
       ~validator_set_ref:(ref (Octra_consensus.C_types.make_validator_set []))

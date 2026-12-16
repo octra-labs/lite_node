@@ -174,7 +174,7 @@ let seed ?wasm ?(epoch = epoch) ?(fee = 100_000) ?(values = [])
     ready_state_root_at = Some Circle_store.ready_root; ready_max_lag = 0} in
   let call = P.signed ~ou:fee caller ~op_type:T.CircleCall ~to_:circle ~nonce:1
     ~message:"[]" ~method_:(Some method_name) in
-  let signing = Core.Tx_signature.at ~chain_id:P.chain ~epoch:(Int64.of_int epoch) in
+  let signing = Core.Tx_signature.Network P.chain in
   let call = Core.Tx_signature.sign signing {call with amount = Z.of_int 7}
     (Mirage_crypto_ec.Ed25519.priv_to_octets caller.secret |> Base64.encode_exn) in
   let payment = P.signed ~ou:1000 payer ~op_type:T.Standard ~to_:(List.nth people 6).address
@@ -187,7 +187,7 @@ let cost ~request ~accepted dir =
   let prepared, preview_ms = R.with_stores dir (fun chaindata store ->
     let wasm = P.host_code ~request ~checked:true ~stored:true () in
     let head, env, rules, parent, ledger, txs = seed ~wasm ~epoch:2_000_000 ~fee:20_000_000
-      ~values:(P.host_inputs request) ~method_name:"fhe_verify_bound"
+      ~values:(P.host_inputs request) ~method_name:"fhe_verify_keyed"
       ~proof_policy:Core.Circle_hfhe_policy.verify_keyed_mode_key dir chaindata store in
     let txs = List.filter (fun tx -> tx.T.op_type = T.CircleCall) txs in
     P.expect "cost call count differs" (List.length txs = 1);
@@ -203,7 +203,7 @@ let cost ~request ~accepted dir =
     let transcript = match prepared.preverify.receipts with
       | [{Core.Preverify_receipt.circle = Some {transcript; _}; _}] -> transcript
       | _ -> failwith "cost circle receipt missing" in
-    let expected = Core.Circle_hfhe_transcript.{method_name = "fhe_verify_bound";
+    let expected = Core.Circle_hfhe_transcript.{method_name = "fhe_verify_keyed";
       request_hash = Digestif.SHA256.(to_hex (digest_string
         ("octra:circle_hfhe_request:proof_key\000" ^ request)));
       response_hash = Digestif.SHA256.(to_hex (digest_string
@@ -268,7 +268,7 @@ let cost ~request ~accepted dir =
     "request_sha256", `String (Digestif.SHA256.(to_hex (digest_string request)));
     "root", `String prepared.prepared.execution.post_state_root; "passed", `Bool true]
 
-let prepare ?request ?resume ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut_label = "proof_cut")
+let prepare ?record ?request ?resume ?budget ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut_label = "proof_cut")
     ?(range = false) ?(cold = false) ?(accepted = true) ?(queued = false)
     ?(waiting = false) ?(following = []) ?(seed_epoch = 2_000_000)
     ~make_deps ~verify_deps dir = R.with_stores dir (fun chaindata store ->
@@ -288,7 +288,7 @@ let prepare ?request ?resume ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut
       | None -> seed dir chaindata store
       | Some request -> seed ~wasm:(P.host_code ~request ~checked:true ~stored:true ~following ())
         ~epoch:seed_epoch ~fee ~values:(P.host_inputs (String.concat "" (request :: following)))
-        ~method_name:(if range then "fhe_verify_range" else "fhe_verify_bound")
+        ~method_name:(if range then "fhe_verify_range" else "fhe_verify_keyed")
         ~proof_policy:(if range then Core.Circle_hfhe_policy.verify_range_mode_key
           else Core.Circle_hfhe_policy.verify_keyed_mode_key) dir chaindata store in
   let epoch = env.Core.Epoch_exec.epoch_id in
@@ -370,9 +370,10 @@ let prepare ?request ?resume ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut
       P.unwrap (Core.Tx_staging.Preview.send (Hold {head = head_epoch; epoch; hash = T.hash tx}));
       held := T.hash tx :: !held);
     publish_bundle = (fun block -> saved := Some (block.tx_hashes, block.txs, block.receipts_json); Ok ())} in
-  let propose clock = Lwt_main.run
-    (C.make_proposal ~clock ~prepare deps ~chain_id:P.chain ~root_to_raw32:P.root_raw
-      ~limits:caps ~epoch_id:(Int64.of_int epoch)) in
+  let propose clock =
+    let run () = Lwt_main.run (C.make_proposal ?budget ~clock ~prepare deps ~chain_id:P.chain
+      ~root_to_raw32:P.root_raw ~limits:caps ~epoch_id:(Int64.of_int epoch)) in
+    match record with None -> run () | Some note -> Core.Pvac_verify_worker.with_check_trace note run in
   let proposal, proposed = measure (fun () -> match cut_hash with
     | None -> propose monotonic_clock
     | Some hash -> proof_cut ~hash ~clock:cut_clock ~armed_clock:cut_armed ~label:cut_label dir propose) in
@@ -463,8 +464,8 @@ let prepare ?request ?resume ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut
     valid_round = None; proposer = env.proposer_addr; signature = ""} in
   let verify wire = Lwt_main.run (C.verify_proposal ~prepare deps ~chain_id:P.chain wire) in
   let worker = Sys.getenv "OCTRA_PVAC_VERIFY_WORKER" in
-  let warm = if cold then Some (Core.Proof_keeper.current worker |> Option.get) else None in
-  let before = Option.map Core.Proof_keeper.stats warm in
+  let warm = if cold then Core.Proof_keeper.members worker else [] in
+  let before = List.map Core.Proof_keeper.stats warm in
   let verdict, verified = measure (fun () ->
     if not cold then verify wire else
     let isolated = Filename.concat dir "cold-worker.exe" in
@@ -475,7 +476,7 @@ let prepare ?request ?resume ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut
       Unix.putenv "OCTRA_PVAC_VERIFY_WORKER" isolated;
       P.expect "cold verifier shares proof owner" (Core.Proof_keeper.current isolated = None);
       verify wire)) in
-  P.expect "cold verifier used leader proof cache" (Option.map Core.Proof_keeper.stats warm = before);
+  P.expect "cold verifier used leader proof cache" (List.map Core.Proof_keeper.stats warm = before);
   P.expect "host block validator refused" (verdict = Octra_consensus.C_driver.Proposal_accept);
   P.expect "host block validator did not execute once" (List.length !captures = executions + 1);
   let replayed = List.hd !captures in
@@ -495,7 +496,7 @@ let prepare ?request ?resume ?cut_hash ?(cut_clock = 4.) ?(cut_armed = 0.) ?(cut
     let tx = {first with T.signature = Base64.encode_exn (String.make 64 '\000')} in
     P.expect "host block signature check accepted alteration"
       (not (Core.Tx_signature.verify
-       (Core.Tx_signature.at ~chain_id:P.chain ~epoch:(Int64.of_int epoch)) tx
+       (Core.Tx_signature.Network P.chain) tx
        (Option.get (checks.public_key_for_tx tx))));
     P.expect "host block bundle accepted altered signature"
       (Result.is_error (bundle wire.header (tx :: rest))));
@@ -628,9 +629,10 @@ let cut ~held ~make_deps dir = R.with_stores dir (fun chaindata store ->
     Unix.putenv "OCTRA_PVAC_VERIFY_WORKER" Sys.executable_name;
     Unix.putenv "OCTRA_HOST_DELAY_FILE" marker;
     Unix.putenv "OCTRA_HOST_DELAY_REQUEST" (Core.Pvac_verify_protocol.request_hash proof_input);
-    let plan, elapsed = measure (fun () -> Lwt_main.run
-      (C.make_proposal ~budget:15. ~prepare deps ~chain_id:P.chain ~root_to_raw32:P.root_raw
-        ~limits:caps ~epoch_id:(Int64.of_int epoch)) |> Option.get) in
+    let plan, elapsed = measure (fun () ->
+      Fun.protect ~finally:(fun () -> Out_channel.with_open_bin (marker ^ ".returned") ignore)
+        (fun () -> Lwt_main.run (C.make_proposal ~budget:15. ~prepare deps ~chain_id:P.chain
+          ~root_to_raw32:P.root_raw ~limits:caps ~epoch_id:(Int64.of_int epoch)) |> Option.get)) in
     P.expect "incident omitted payment" (plan.tx_hashes = [T.hash pay]);
     P.expect "incident missed publish window" (elapsed < 10.);
     P.expect "incident bundle absent" (!published = Some ([pay], [T.hash pay])
@@ -714,7 +716,14 @@ let worker () =
     P.expect "incident proof refused" result.accepted;
     let channel = open_out_gen [Open_wronly; Open_creat; Open_append] 0o600 path in
     Fun.protect ~finally:(fun () -> close_out_noerr channel) (fun () -> output_string channel "verified\n");
-    Unix.sleep 15;
+    let until = monotonic_clock () +. 15. in
+    let rec await_return () =
+      if not (Sys.file_exists (path ^ ".returned")) then begin
+        P.expect "proposal did not return before proof reply" (monotonic_clock () < until);
+        Thread.delay 0.01;
+        await_return ()
+      end in
+    await_return ();
     print_endline (Core.Pvac_verify_protocol.response_bytes result);
     exit 0
   | _ -> ()
@@ -777,6 +786,18 @@ let after_refusal ~make_deps ~verify_deps dir (sample : Circle_store.sample) =
     "txid_hi", `String (Int64.to_string current.txid_hi); "state_root", `String current.state_root]
 
 
+let print_check program (r : Core.Pvac_verify_worker.check_use) =
+  let cell (slot : Core.Proof_keeper.slot_view) =
+    let name = match slot.state with Core.Proof_warm.Absent -> "absent" | Warming _ -> "warming"
+      | Ready _ -> "ready" | Lent _ -> "lent" | Rechecking _ -> "checking" | Paused _ -> "paused"
+      | Dormant _ -> "dormant" | Closed -> "closed" in
+    Printf.sprintf "%s:%b:%b:%d:%d:%d" name slot.held slot.matches_worker
+      slot.counts.prepared slot.counts.reused slot.counts.refused in
+  let verdict = match r.answer with Completed reply -> string_of_bool reply.accepted | _ -> "unfinished" in
+  Printf.printf "event = proposal_proof request = %s primary = %b slots = %s selected = %d warm = %d cold = %d reused = %b verdict = %s\n%!"
+    r.hash (r.worker = program) (String.concat "," (List.map cell r.slots)) (Option.value ~default:(-1) r.selected)
+    r.warm r.cold r.reused verdict
+
 let proof_path ?(retry = false) ?(calls = 1) ?(range = false) ?(cold = false) ?(accepted = true) ~make_deps ~verify_deps ~input ~output () =
   let open Yojson.Safe.Util in
   let controlled = retry && range && cold && accepted in
@@ -820,12 +841,12 @@ let proof_path ?(retry = false) ?(calls = 1) ?(range = false) ?(cold = false) ?(
     if retry then Core.Tx_staging.clear ();
     R.HM.cached := head) (fun () ->
   List.iter (fun (name, value) -> Unix.putenv name value) settings;
-  let cuts = ref 0 in
+  let cuts = ref 0 and known = Hashtbl.create 8 in
   let encode sample =
     let key = read sample "key" and cipher = read sample "cipher" in
     let proof = read sample "proof" and point = read sample "point" in
     let proof = if range && not accepted then P.change_inner proof else proof in
-    Core.Circle_wasm_codec.encode_request ~method_name:(if range then "fhe_verify_range" else "fhe_verify_bound")
+    Core.Circle_wasm_codec.encode_request ~method_name:(if range then "fhe_verify_range" else "fhe_verify_keyed")
       [`String (Base64.encode_exn key);
        `String (Core.Crypto.FheBalance.prefix ^ Base64.encode_exn cipher);
        `String ((if range then Core.Crypto.FheBalance.range_proof_prefix
@@ -840,7 +861,15 @@ let proof_path ?(retry = false) ?(calls = 1) ?(range = false) ?(cold = false) ?(
     let dir = Filename.concat output ("state_" ^ string_of_int index) in
     Unix.mkdir dir 0o700;
     if retry then Core.Tx_staging.clear ();
-    let before = Core.Proof_keeper.stats owner in
+    let program = Sys.getenv "OCTRA_PVAC_VERIFY_WORKER" in
+    let members = Core.Proof_keeper.members program in
+    let rows = ref [] and lock = Mutex.create () in
+    let record (row : Core.Pvac_verify_worker.check_use) =
+      Mutex.lock lock;
+      Fun.protect ~finally:(fun () -> Mutex.unlock lock) (fun () -> print_check program row; rows := row :: !rows) in
+    let counts () = List.map (fun slot ->
+      let row = Core.Proof_keeper.stats slot in row.prepared, row.reused, row.refused) members in
+    let starting = counts () in
     let cut_hash = if not controlled then None else
       let proof = Core.Pvac_verify_protocol.Range_keyed {
         pubkey = read sample "key";
@@ -853,7 +882,7 @@ let proof_path ?(retry = false) ?(calls = 1) ?(range = false) ?(cold = false) ?(
     let cut_clock, cut_armed, cut_label = if first_window then 8.25, 4.5, "proof_first_window"
       else 4., 0., "proof_cut" in
     let sample, header, proposed, verified, outcome =
-      prepare ~request ?cut_hash ~cut_clock ~cut_armed ~cut_label ~range ~cold ~accepted
+      prepare ~record ~request ?cut_hash ~cut_clock ~cut_armed ~cut_label ~range ~cold ~accepted
         ~queued:retry ~following ~seed_epoch:(seed_base + (4 * index)) ~make_deps ~verify_deps dir in
     let cut = not (List.exists (fun tx -> tx.T.op_type = T.CircleCall) sample.txs) in
     P.expect "verified proof missed first cut" (not controlled || cut);
@@ -917,8 +946,10 @@ let proof_path ?(retry = false) ?(calls = 1) ?(range = false) ?(cold = false) ?(
           then cut_hash else None in
         let cut_clock, cut_label = if attempts = 0 then 7.6, "proof_hold"
           else 8.25, "proof_window" in
+        let budget =
+          if controlled && not first_window && not waiting && attempts = 2 then Some 18. else None in
         let next, header, proposed, verified, outcome =
-          prepare ~request ?cut_hash:retry_cut ~cut_clock ~cut_label ~range ~cold ~accepted
+          prepare ~record ~request ?budget ?cut_hash:retry_cut ~cut_clock ~cut_label ~range ~cold ~accepted
             ~resume:prior ~following ~queued:true ~waiting ~make_deps ~verify_deps dir in
         if retry_cut <> None then P.expect "controlled proof outcome differs"
           (outcome = if attempts = 0 then `Hold else `Renew);
@@ -989,22 +1020,40 @@ let proof_path ?(retry = false) ?(calls = 1) ?(range = false) ?(cold = false) ?(
         "txid_hi", `String (Int64.to_string final.txid_hi)], last
     end in
     let continuation = if accepted then `Null else after_refusal ~make_deps ~verify_deps dir last in
-    let after = Core.Proof_keeper.stats owner in
+    let trace = List.rev !rows |> List.filter (fun (r : Core.Pvac_verify_worker.check_use) -> r.worker = program) in
+    let ready (slot : Core.Proof_keeper.slot_view) = slot.matches_worker && not slot.held
+      && match slot.state with Core.Proof_warm.Ready _ -> true | _ -> false in
+    let used = Hashtbl.create calls in
+    List.iter (fun (r : Core.Pvac_verify_worker.check_use) ->
+      P.expect "proof slot sample missing" (List.length r.slots = List.length members);
+      P.expect "proof bypassed ready session" (not (List.exists ready r.slots)
+        || (r.cold = 0 && Option.fold ~none:false ~some:(fun n -> ready (List.nth r.slots n)) r.selected));
+      P.expect "proof worker verdict differs" (match r.answer with
+        | Core.Pvac_verify_worker.Completed reply -> reply.request_hash = r.hash && reply.accepted = accepted
+        | _ -> false);
+      let attempts, reused = Option.value ~default:(0, false) (Hashtbl.find_opt used r.hash) in
+      Hashtbl.replace used r.hash (attempts + r.warm + r.cold, reused || r.reused)) trace;
+    P.expect "proof proposal check count differs" (Hashtbl.length used = calls);
+    Hashtbl.iter (fun hash (executions, reused) ->
+      P.expect "proof executed more or less than once"
+        (executions = 1 || (first_window && executions = 0 && reused && Hashtbl.find_opt known hash = Some accepted));
+      Hashtbl.replace known hash accepted) used;
+    let prepared, reused, refused = List.fold_left2 (fun (p,r,f) (a,b,c) (d,e,g) ->
+      p + d - a, r + e - b, f + g - c) (0,0,0) starting (counts ()) in
+    let processes = List.fold_left (fun n (r : Core.Pvac_verify_worker.check_use) -> n + r.cold) 0 trace in
     P.expect "proof retry skipped verification"
-      (not controlled || after.prepared > before.prepared
-        || (first_window && after.reused > before.reused));
+      (not controlled || prepared + processes > 0 || (first_window && reused > 0));
     let checks = (if cold then 3 else 4) * calls in
-    P.expect "proof proposal session unused" (if accepted then
-      after.prepared + after.reused >= before.prepared + before.reused + checks
-      else after.refused >= before.refused + checks);
+    P.expect "proof proposal session unused" (if accepted then prepared + reused + processes >= checks
+      else refused + processes >= checks);
     let result = `Assoc ["proposal_ms", `Float (proposed *. 1000.);
       "verify_ms", `Float (verified *. 1000.); "apply_ms", `Float (applied *. 1000.);
       "first_cut", `Bool cut; "first_window", `Bool (outcome = `Window);
       "retry", retry_result; "accepted", `Bool accepted; "cold_verifier", `Bool cold;
       "payment_after_refusal", continuation;
       "request_sha256", `String (Digestif.SHA256.(to_hex (digest_string request)));
-      "accepted_checks", `Int (after.prepared - before.prepared);
-      "reused_checks", `Int (after.reused - before.reused); "refused_checks", `Int (after.refused - before.refused);
+      "accepted_checks", `Int prepared; "reused_checks", `Int reused; "refused_checks", `Int refused;
+      "cold_offer_checks", `Int processes;
       "calls", `Int calls; "passed", `Bool true] in
     Out_channel.with_open_gen [Open_wronly; Open_creat; Open_excl; Open_binary] 0o600
       (Filename.concat output ("sample_" ^ string_of_int index ^ ".json"))

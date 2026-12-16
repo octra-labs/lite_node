@@ -92,15 +92,15 @@ let make_parent ?(chain_id = chain) ?(txs = []) ?(state_root = String.make 32 'b
   CT.{validator_set; certificate = {chain_id; epoch_id = epoch;
     commit_round = 0; header; proposal_id; precommits}}
 
-let signed ?(ou = 100_000) identity ~op_type ~to_ ~nonce ~message ~method_ =
+let signed ?(ou = 100_000) ?(signing = Core.Tx_signature.Network chain) identity ~op_type ~to_ ~nonce ~message ~method_ =
   let key = Base64.encode_exn identity.public in
   let tx = T.{from = identity.address; to_; nonce; op_type;
     amount = (if op_type = T.Standard then Z.one else Z.zero);
     ou = Z.of_int ou; timestamp = 0.; signature = "";
     public_key = Some key; message = Some message; encrypted_data = method_} in
   let secret = Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets identity.secret) in
-  let tx = T.sign_with_privkey tx secret in
-  expect "circle transaction signature invalid" (T.verify tx key);
+  let tx = Core.Tx_signature.sign signing tx secret in
+  expect "circle transaction signature invalid" (Core.Tx_signature.verify signing tx key);
   match Core.Tx_envelope.normalize ~sender_pk:(Some key) tx with
   | Ok tx -> tx
   | Error (_, error) -> failwith error
@@ -341,10 +341,14 @@ let root_raw root =
   let root = Core.Epoch_index_commitment.root_hex root in
   String.init 32 (fun i -> Char.chr (int_of_string ("0x" ^ String.sub root (2 * i) 2)))
 
-let check_host_debit ~store ~ledger ~env item dependent payment =
+let check_host_debit ~store ~ledger ~env ~caller ~payer item dependent payment =
   let module Work = Core.Exec_resource in
   let module Shell = Node.Consensus_proposal_preview_shell in
   let env = {env with X.chain_id = "octra-test"; epoch_id = 12} in
+  let in_network who tx = Core.Tx_signature.sign (Network env.chain_id) tx
+    (Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets who.secret)) in
+  let item = in_network caller item and dependent = in_network caller dependent
+    and payment = in_network payer payment in
   let execute txs = Core.State_preview.with_preview ~base_store:store ~base_ledger:ledger
     ~proof_mode:G.Prior ~fold:X.prior_fold ~epoch_id:env.epoch_id ~proposal_id:"host-debit"
     (fun backend -> X.run_core ~reward:None ~preverify:None ~backend ~env ~txs
@@ -362,8 +366,8 @@ let check_host_debit ~store ~ledger ~env item dependent payment =
   let held = ref [] in
   let selected, partial = Lwt_main.run (Work.preview ~accept:(fun () -> true)
     ~defer:(fun hash cause -> held := (hash, cause) :: !held) (fun () -> execute inputs)) in
-  expect "host hold differs" (partial && !held = [T.hash item, Work.Host]);
   let selected = unwrap selected in
+  expect "host hold differs" (partial && !held = [T.hash item, Work.Host]);
   expect "host debit not restored" (Ok selected = Lwt_main.run (execute [payment]));
   expect "host refusal charged" (selected.X.artifacts.confirmed = [payment, 0]
     && selected.artifacts.rejected = [] && Z.equal selected.artifacts.confirmed_fees payment.ou);
@@ -1293,7 +1297,7 @@ program WorkCase {
       if epoch = 1_663_000 then List.iter (fun op_type ->
         let item = signed caller ~op_type ~to_:program ~nonce:1
           ~message:"[]" ~method_:(Some "accept") in
-        check_host_debit ~store ~ledger ~env item dependent payment;
+        check_host_debit ~store ~ledger ~env ~caller ~payer item dependent payment;
         let missing_work tx = Node.Consensus_proposal_preview_shell.tx_work ~epoch ~tx
           ~capture:true ~circle:(fun () -> failwith "unexpected circle capture") (fun () ->
             Lwt.fail (Octra_circle_runtime.Circle_exec.Execution_unavailable "circle session busy")) in

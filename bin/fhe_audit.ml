@@ -339,6 +339,144 @@ let layers source pin =
         name sizes.input sizes.refresh sizes.over) ["historical", c.history; "proven", c.proven];
     Lwt.return (if refresh = 0 && over = 0 && c.unreadable = 0 then 0 else 2))
 
+let cipher_scan source pin =
+  let module T = S.Store.Tree in
+  let module M = Octra_core.Pvac_migration in
+  let module F = Octra_core.Crypto.FheBalance in
+  let root = directory source in
+  let raw, head = head_read root pin in
+  let counts = ref Counts.empty in
+  let increment name =
+    let count = Option.value ~default:0 (Counts.find_opt name !counts) in
+    counts := Counts.add name (count + 1) !counts in
+  let count ?(malformed = fun () -> ()) ~location source cipher =
+    let kind = M.classify_cipher ~cap:true cipher in
+    increment (source ^ "." ^ M.format_name kind);
+    match kind with
+    | M.Foreign when source = "account" ->
+      log "event = cipher_foreign source = %s location = %S encoded_sha256 = %s" source location (hash cipher)
+    | M.Malformed reason ->
+      malformed ();
+      log "event = cipher_malformed source = %s location = %S encoded_sha256 = %s reason = %S"
+        source location (hash cipher) reason
+    | _ -> () in
+  let contains_prefix value =
+    let needle = F.prefix in
+    let stop = String.length value - String.length needle in
+    let rec find index =
+      index <= stop && (String.sub value index (String.length needle) = needle || find (index + 1)) in
+    find 0 in
+  let tag raw =
+    if String.length raw >= 6 && String.starts_with ~prefix:"PVAC" raw then Some raw.[5]
+    else None in
+  let wrapped value =
+    let start = String.length F.prefix in
+    match Base64.decode (String.sub value start (String.length value - start)) with
+    | Ok raw when Option.fold ~none:false ~some:(( <> ) '\000') (tag raw) -> None
+    | _ -> Some value in
+  let stored raw =
+    if F.is_fhe_cipher raw then wrapped raw
+    else if tag raw = Some '\000' then Some (F.prefix ^ Base64.encode_exn raw)
+    else None in
+  let cipher_of_value value =
+    if F.is_fhe_cipher value || String.starts_with ~prefix:"PVAC" value then stored value
+    else match Base64.decode value with
+      | Ok raw when tag raw = Some '\000' -> Some (F.prefix ^ value)
+      | _ -> None in
+  let rec scan_json ~location source = function
+    | `String value -> Option.iter (count ~location source) (cipher_of_value value)
+    | `Assoc fields -> List.iter (fun (_, value) -> scan_json ~location source value) fields
+    | `List values -> List.iter (scan_json ~location source) values
+    | _ -> () in
+  let scan_value ~location source value =
+    match cipher_of_value value with
+    | Some cipher -> count ~location source cipher
+    | None when F.is_fhe_cipher value || String.starts_with ~prefix:"PVAC" value -> ()
+    | None when String.length value > 0 && List.mem value.[0] ['{'; '['; '"'] ->
+      (try scan_json ~location source (Yojson.Safe.from_string value) with
+       | (Yojson.Json_error _ | Failure _ | Invalid_argument _) ->
+         if contains_prefix value then raise (Refused "circle cipher text cannot be parsed"))
+    | None when contains_prefix value ->
+      raise (Refused "circle cipher text cannot be parsed")
+    | None -> () in
+  with_store root (fun store ->
+    let* snapshot = S.capture_read_snapshot store in
+    let snapshot = match snapshot with Ok value -> value | Error reason -> raise (Refused reason) in
+    require (Some snapshot.commit_hash = head.irmin_commit
+      && snapshot.state_root = Head.ledger_state_root head
+      && snapshot.epoch_id = Int64.of_int head.epoch_id)
+      "cipher snapshot differs from HEAD";
+    let tree = snapshot.tree in
+    let* account_kind = T.kind tree ["accounts"] in
+    require (account_kind = Some `Node) "cipher accounts directory missing";
+    let* accounts = T.list tree ["accounts"] in
+    let* () = Lwt_list.iter_s (fun (address, _) ->
+      let+ item = inspect tree address in
+      match item with
+      | Error reason -> raise (Refused reason)
+      | Ok (_, _, account) ->
+        Option.iter (count ~location:address "account") account.Octra_core.Ledger_types.encrypted_balance) accounts in
+    let* outputs = T.list tree ["stealth"] in
+    let* () = Lwt_list.iter_s (fun (id, _) ->
+      let+ bytes = T.find tree ["stealth"; id] in
+      let value = match bytes with Some value -> value | None -> raise (Refused "stealth output is missing") in
+      let item = match Octra_core.Ledger_types.stealth_output_of_yojson (Yojson.Safe.from_string value) with
+        | Ok item -> item
+        | Error _ -> raise (Refused "stealth output cannot be parsed") in
+      count ~location:(id ^ "/delta_cipher_stored") "stealth" item.delta_cipher_stored;
+      if F.is_fhe_cipher item.enc_amount then count ~location:(id ^ "/enc_amount") "stealth" item.enc_amount) outputs in
+    let malformed_assets = ref [] in
+    let* circle_rows = T.fold ~force:`True ~cache:false ~uniq:`False
+      ~contents:(fun path value rows ->
+        (match path with
+        | ["circles"; circle_id; "stable"; "by_hash"; key] ->
+          increment "circle_stable.rows";
+          let entry = match Octra_core.Circles.stable_entry_of_yojson (Yojson.Safe.from_string value) with
+            | Ok entry -> entry
+            | Error _ -> raise (Refused "circle stable entry cannot be parsed") in
+          (match entry.Octra_core.Circles.value with
+          | Octra_core.Circles.Inline text -> scan_value ~location:(circle_id ^ "/" ^ key) "circle_stable" text
+          | Octra_core.Circles.Blob_ref _ -> raise (Refused "circle stable blob needs inspection"))
+        | ["circles"; circle_id; "assets"; "by_hash"; path_key; "ciphertext_b64"] ->
+          increment "circle_asset.rows";
+          (match Base64.decode value with
+          | Ok bytes ->
+            (match stored bytes with
+            | Some cipher ->
+              let malformed () = malformed_assets := (circle_id, path_key, bytes) :: !malformed_assets in
+              count ~malformed ~location:(circle_id ^ "/" ^ path_key) "circle_asset" cipher
+            | None -> increment "circle_asset.other")
+          | Error _ -> increment "circle_asset.other")
+        | _ -> ());
+        Lwt.return rows) tree 0 in
+    ignore circle_rows;
+    let* () = Lwt_list.iter_s (fun (circle_id, path_key, bytes) ->
+      let+ raw = T.find tree ["circles"; circle_id; "assets"; "by_hash"; path_key; "meta"] in
+      let meta = match raw with
+        | Some raw -> (match Octra_core.Circles.asset_meta_of_yojson (Yojson.Safe.from_string raw) with
+          | Ok meta -> meta
+          | Error _ -> raise (Refused "circle asset metadata cannot be parsed"))
+        | None -> raise (Refused "circle asset metadata is missing") in
+      log "event = cipher_asset_detail circle = %s path_key = %s raw_sha256 = %s content_type = %S encoding = %S size = %Ld header = %S"
+        circle_id path_key (hash bytes) meta.content_type meta.encoding meta.size_bytes
+        (String.sub bytes 0 (min 6 (String.length bytes)))) !malformed_assets in
+    let* commit = S.get_commit_hash store in
+    require (commit = head.irmin_commit && fst (head_read root pin) = raw)
+      "cipher source changed during inspection";
+    List.iter (fun source ->
+      let value name = Option.value ~default:0 (Counts.find_opt (source ^ "." ^ name) !counts) in
+      log "event = cipher_scan source = %s empty = %d proven = %d historical = %d foreign = %d malformed = %d"
+        source (value "empty") (value "proven") (value "historical")
+        (value "foreign") (value "malformed"))
+      ["account"; "stealth"; "circle_stable"; "circle_asset"];
+    log "event = cipher_scan head = %s accounts = %d outputs = %d stable_rows = %d asset_rows = %d other_assets = %d"
+      pin (List.length accounts) (List.length outputs)
+      (Option.value ~default:0 (Counts.find_opt "circle_stable.rows" !counts))
+      (Option.value ~default:0 (Counts.find_opt "circle_asset.rows" !counts))
+      (Option.value ~default:0 (Counts.find_opt "circle_asset.other" !counts));
+    let blocked = List.exists (fun name -> Counts.mem name !counts) ["account.malformed"; "account.foreign"] in
+    Lwt.return (if blocked then 2 else 0))
+
 let entry_json row = `Assoc [
   "path", `String row.path; "bytes", `String (Int64.to_string row.size);
   "sha256", (match row.sha256 with None -> `Null | Some value -> `String value)]
@@ -512,10 +650,11 @@ let export source target pin =
 let main () =
   match Array.to_list Sys.argv with
   | [_; "--layers"; source; pin] -> layers source pin
+  | [_; "--ciphers"; source; pin] -> cipher_scan source pin
   | [_; "--export"; source; target; pin] -> export source target pin
   | [_; "--verify"; target; pin] -> verify target pin
   | [_; _] -> audit ()
-  | _ -> Lwt.fail (Refused "usage: fhe_audit <data-directory> | --layers <offline-data> <head-sha256> | --export <offline-data> <new-output> <head-sha256> | --verify <state-package> <manifest-sha256>")
+  | _ -> Lwt.fail (Refused "usage: fhe_audit <data-directory> | --ciphers <offline-data> <head-sha256> | --layers <offline-data> <head-sha256> | --export <offline-data> <new-output> <head-sha256> | --verify <state-package> <manifest-sha256>")
 
 let () =
   let code =

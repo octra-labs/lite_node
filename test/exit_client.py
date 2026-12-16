@@ -35,6 +35,7 @@ action = {"validator_bond": "bond", "validator_exit": "exit", "validator_withdra
           "repair-pointer": "repair-pointer"}[operation]
 result = subprocess.run(
     [*command, "--config", str(config), action, "--no-wait", "--no-restart",
+     *(["--amount", "1000000"] if action == "bond" and values["OCTRA_CHAIN_ID"] == "octra-mainnet" else []),
      *(["--renew"] if len(sys.argv) == 6 and sys.argv[5] == "renew" else []),
      *(["--from", sys.argv[5]] if action == "repair-pointer" else [])],
     env = {**os.environ, "OCTRA_OPERATOR_CONFIG": str(config),
@@ -42,10 +43,12 @@ result = subprocess.run(
     capture_output = True, text = True, timeout = 15,
 )
 output = result.stdout + result.stderr
+if "Traceback" in output:
+    sys.exit("status = failed reason = unexpected operator traceback")
 print(output, end = "")
 if expected == "pass":
     if result.returncode != 0:
-        raise AssertionError(f"operator exit code = {result.returncode}")
+        sys.exit(f"status = failed reason = operator exit code = {result.returncode}")
 elif result.returncode != 1 or expected not in output:
-    raise AssertionError(f"operator refusal missing: {expected}")
+    sys.exit(f"status = failed reason = operator refusal missing: {expected}")
 print(f"status = pass test = exit_client route = {'shell' if exported else 'cli'}")

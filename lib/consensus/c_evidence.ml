@@ -28,7 +28,7 @@ let vote_conflict (left : vote) (right : vote) =
   else Some { first = right; second = left }
 
 let vote_conflict_id evidence =
-  Octra_net.Hash_domain.hash_encoded "octra:vote_conflict:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:vote_conflict" (fun buf ->
     Octra_net.Oce1.put_string buf (C_codec.encode_vote evidence.first);
     Octra_net.Oce1.put_string buf (C_codec.encode_vote evidence.second))
 
@@ -37,11 +37,11 @@ let vote_conflict_root evidence =
   |> List.map vote_conflict_id
   |> List.sort_uniq String.compare
   |> fun ids ->
-    Octra_net.Hash_domain.hash_encoded "octra:vote_conflict_root:v1" (fun buf ->
+    Octra_net.Hash_domain.hash_encoded "octra:vote_conflict_root" (fun buf ->
       Octra_net.Oce1.put_list Octra_net.Oce1.put_hash32 buf ids)
 
 let vote_slot_id (vote : vote) =
-  Octra_net.Hash_domain.hash_encoded "octra:vote_slot:v1" (fun buf ->
+  Octra_net.Hash_domain.hash_encoded "octra:vote_slot" (fun buf ->
     Octra_net.Oce1.put_string buf vote.chain_id;
     Octra_net.Oce1.put_u64 buf vote.epoch_id;
     Octra_net.Oce1.put_u32_int buf vote.round;
@@ -51,8 +51,8 @@ let vote_slot_id (vote : vote) =
 let verify_vote_conflict ~pubkey_raw evidence =
   match vote_conflict evidence.first evidence.second with
   | None -> false
-  | Some canonical ->
-    canonical = evidence
+  | Some expected_conflict ->
+    expected_conflict = evidence
     && C_hash.verify_vote ~pubkey_raw evidence.first
     && C_hash.verify_vote ~pubkey_raw evidence.second
 

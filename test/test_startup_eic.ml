@@ -99,7 +99,7 @@ let test_recovery_checks_eic () =
         ~chaindata
         ~store)
       in
-      assert_msg result.boundary_ok "boundary must converge";
+      assert_msg result.heads_match "store heads must converge";
       assert_msg result.eic_checked "EIC must be checked";
       assert_msg result.eic_ok "EIC must pass")
 
@@ -191,7 +191,7 @@ let rule_store dir mode offset =
       epochlog_off = Some (SC.epochlog_offset data); commit_id = "rule-start"; ts = 1.;
       quorum_cert_hash = None; epoch_index_hash = Some epoch_hash; epoch_index_root = Some root};
     let checked = await (Octra_core.Startup_recovery.recover ~data_dir:dir ~chaindata:data ~store) in
-    assert_msg (checked.boundary_ok && checked.eic_checked && checked.eic_ok)
+    assert_msg (checked.heads_match && checked.eic_checked && checked.eic_ok)
       "rule store recovery refused";
     assert_msg (mode <> "wrong" || anchor <> Some plan.anchor_state_root)
       "wrong anchor unexpectedly matches";
@@ -208,4 +208,6 @@ let () =
     test_recovery_checks_eic ();
     print_endline "status = pass test = startup_eic"
   | [_; "--rule-store"; dir; mode; offset] -> rule_store dir mode (int_of_string offset)
+  | _ :: "--read-rules" :: dir :: (_ :: _ as names) ->
+    Rule_history.read dir names |> Yojson.Safe.to_string |> print_endline
   | _ -> failwith "usage: test_startup_eic [--rule-store data mode offset]"

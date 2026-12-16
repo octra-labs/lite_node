@@ -149,10 +149,8 @@ let journal_using rules ~directory ~chain_id ~address =
               || tx.nonce < 1 || not (Z.equal tx.amount Z.zero) || tx.encrypted_data <> None then
               Error "invalid reward outbox operation" else Ok () in
             let module Sig = Octra_core.Tx_signature in
-            let* () = match Sig.check Historical tx, Option.bind rules Octra_core.Rule_graph.signing_plan with
-              | Ok (), _ -> Ok ()
-              | Error _, Some (_, domain) when Sig.check (Sig.for_domain ~chain_id ~domain) tx = Ok () -> Ok ()
-              | Error _, _ -> Sig.check (Network chain_id) tx in
+            let* mode = Sig.assigned rules ~chain_id ~epoch:0L in
+            let* () = Sig.check mode tx in
             match bond with
             | None -> Ok (Some (Reward tx))
             | Some bond ->
@@ -257,11 +255,7 @@ let classify ?rules ?signing control parent confirmed item =
   let* full = Option.fold ~none:(Ok false) ~some:(fun graph -> Octra_core.Fee_opening.full_at graph (Some (Int64.to_int epoch))) rules in
   let short = full && Z.lt tx.ou least in
   let check signing = W.check_envelope ~context ~chain_id ~signing ~least:(if short then tx.ou else least) tx in
-  let* signed = match check active with
-    | Ok () -> Ok active
-    | Error reason ->
-      let other = match active with Historical -> Octra_core.Tx_signature.Network chain_id | Network _ | Scoped _ -> Historical in
-      match check other with Ok () -> Ok other | Error _ -> Error reason in
+  let* () = check active in
   if tx.nonce <= 0 then Error "invalid saved duty nonce" else
   let scope () = match item with
     | Reward tx -> (match parent with Open pool -> reward_scope pool tx
@@ -285,8 +279,6 @@ let classify ?rules ?signing control parent confirmed item =
   match confirmed with
   | Some n when n >= tx.nonce -> Ok Ready_actor.Consumed
   | _ when short -> Ok Ready_actor.Expired
-  | _ when signed <> active ->
-    Ok (match active with Historical -> Ready_actor.Occupied | Network _ | Scoped _ -> Expired)
   | Some n when n = tx.nonce - 1 ->
     let* scope = scope () in
     if scope <> Ready_actor.Current then Ok scope else

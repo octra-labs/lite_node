@@ -49,7 +49,7 @@ type build_preverify = {
 }
 
 type proposal_check_result =
-  | Proposal_admit
+  | Proposal_proceed
   | Proposal_defer
 
 type layera_diag_context = {
@@ -372,7 +372,7 @@ type check_plan =
   | Defer_quarantine of {
       reason : string;
     }
-  | Realign_stale_height of {
+  | Realign_past_height of {
       target_epoch : int64;
     }
   | Defer_apply_gap
@@ -396,6 +396,7 @@ val cap : ?private_work:int -> limits:limits -> Transaction.t list -> capped
 val precheck :
   ?calls:Octra_core.Rule_graph.mode ->
   ?private_work:int ->
+  ?enhanced_update:bool ->
   rate:Octra_core.Resource_lanes.call_rate ->
   ordered:bool ->
   run_many:(Transaction.t list -> Octra_core.Preverify_worker.batch Lwt.t) ->
@@ -455,7 +456,7 @@ val verify_bundle :
 
 val validator_pubkeys :
   driver:Octra_consensus.C_driver.t option ->
-  fallback:(unit -> validator_pubkeys) ->
+  default:(unit -> validator_pubkeys) ->
   validator_pubkeys
 
 val epoch_exec_env :
@@ -524,7 +525,7 @@ val build_preview_plan :
   start_txid:int64 ->
   prev_eic_root:string ->
   prev_ledger_root:string ->
-  fallback_ledger_root:string ->
+  default_ledger_root:string ->
   input_txs:Transaction.t list ->
   preview:build_preview_status ->
   build_preview_plan
@@ -539,7 +540,7 @@ val build_preview_output :
   start_txid:int64 ->
   prev_eic_root:string ->
   prev_ledger_root:string ->
-  fallback_ledger_root:string ->
+  default_ledger_root:string ->
   input_txs:Transaction.t list ->
   batch:Octra_core.Preverify_worker.batch ->
   rejections:Octra_core.Tx_outcome.rejection list ->
@@ -568,7 +569,7 @@ val raw_hex8 : string -> string
 
 val layera_validator_addrs :
   env:string option ->
-  fallback:string ->
+  local_addr:string ->
   string list
 
 val layera_diag_context :
@@ -579,7 +580,7 @@ val layera_diag_context :
 
 val layera_env_diag_context :
   env:string option ->
-  fallback:string ->
+  local_addr:string ->
   hash_validators:(string -> string) ->
   meta:(string -> string) ->
   layera_diag_context
@@ -721,6 +722,7 @@ val make_member_proposal :
   Octra_consensus.C_driver.proposal_plan option Lwt.t
 
 val precommit_sync_plan :
+  hosts:Octra_core.Circle_host_names.t option ->
   proposal_id:string ->
   current_tx_hashes:string list ->
   cached_bundle:Consensus_bundle_cache.encoded option ->

@@ -112,6 +112,13 @@ let sized op = List.mem op Transaction.[CircleAssetPut; CircleAssetPutEncrypted;
 
 let counts_load op = not (service op)
 
+let price_row = function
+  | Transaction.Burn -> Transaction.Standard
+  | Transaction.ProgramOwner | Transaction.CircleOwner -> Transaction.CircleSlotPolicyPut
+  | op -> op
+
+let floor tariff op = List.assoc_opt (price_row op) tariff.floors
+
 let due basis ~required ~signed =
   if Z.lt signed required then Error "verification fee is insufficient"
   else Ok {required; charge = (match basis with Listed -> required | Work -> signed)}
@@ -123,7 +130,7 @@ let tariff_id series bytes =
 let floor_row lane = function
   | `List [`String name; `String text] ->
     begin match Transaction.op_type_of_string name, Z.of_string text with
-    | Ok op, amount when Resource_lanes.of_op op = lane && Z.sign amount > 0 && Z.to_string amount = text ->
+    | Ok op, amount when price_row op = op && Resource_lanes.of_op op = lane && Z.sign amount > 0 && Z.to_string amount = text ->
       Some (name, (op, amount))
     | _ | exception Invalid_argument _ -> None
     end
@@ -156,7 +163,7 @@ let opening_tariff series ~record raw =
     {table with priced = {table.priced with id}}) (read_tariff series raw)
 
 let quote_size tariff ~price op ~wire_len =
-  match List.assoc_opt op tariff.floors with
+  match floor tariff op with
   | None -> Error "operation not in verification tariffs"
   | Some floor ->
     let terms = tariff.priced.terms in

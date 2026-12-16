@@ -13,6 +13,7 @@ type loop =
 
 type tx_write = {
   frame : P2p_frame.frame;
+  on_sent : unit -> unit;
   written : unit Lwt.t;
   wake : unit Lwt.u;
 }
@@ -496,8 +497,11 @@ let await_service ?(during_credit = false) ?(wait = fun () -> Lwt_unix.sleep 10.
 
 let send_service ?wait t frame =
   let open Lwt.Syntax in
-  let during_credit = frame.P2p_frame.msg_type = P2p_frame.msg_bundle_response &&
-    String.length frame.payload <= P2p_frame.bundle_payload_max in
+  let during_credit =
+    let open P2p_frame in
+    if frame.msg_type = msg_bundle_response then String.length frame.payload <= bundle_payload_max
+    else (frame.msg_type = msg_catchup_range_response || frame.msg_type = msg_catchup_range_response_full)
+      && String.length frame.payload <= catchup_payload_max in
   let* available = await_service ~during_credit ?wait t in
   if not available then Lwt.return_unit
   else
@@ -515,21 +519,22 @@ let send_service ?wait t frame =
 
 let tx_limit = 8 * 1024 * 1024
 
-let release_tx t frame =
+let release_tx ?(sent = false) t frame =
   let retained, released = List.partition (fun item -> item.frame != frame) t.tx_writes in
   t.tx_writes <- retained;
   List.iter (fun item ->
     t.tx_bytes <- t.tx_bytes - String.length item.frame.payload;
+    if sent then item.on_sent ();
     if Lwt.is_sleeping item.written then Lwt.wakeup_later item.wake ()) released
 
-let send_tx ?(wait = fun () -> Lwt_unix.sleep 10.) t frame =
+let send_tx ?(on_sent = Fun.id) ?(wait = fun () -> Lwt_unix.sleep 10.) t frame =
   let open Lwt.Syntax in
   let size = String.length frame.P2p_frame.payload in
   if not t.connected || List.length t.tx_writes >= 64 || size > tx_limit - t.tx_bytes
   then Lwt.return_unit else
   let frame = {frame with P2p_frame.payload = frame.P2p_frame.payload} in
   let written, wake = Lwt.wait () in
-  t.tx_writes <- {frame; written; wake} :: t.tx_writes;
+  t.tx_writes <- {frame; written; wake; on_sent} :: t.tx_writes;
   t.tx_bytes <- t.tx_bytes + size;
   let transferred = ref false in
   Lwt.finalize (fun () ->
@@ -543,7 +548,7 @@ let send_tx ?(wait = fun () -> Lwt_unix.sleep 10.) t frame =
     end)
     (fun () -> if not !transferred then release_tx t frame; Lwt.return_unit)
 
-let send_batch ?(wait = fun () -> Lwt_unix.sleep 10.) t ~msg_type builders =
+let send_batch ?(on_sent = ignore) ?(wait = fun () -> Lwt_unix.sleep 10.) t ~msg_type builders =
   let open Lwt.Syntax in
   if not t.connected || t.tx_batches >= 4 || List.length builders > 64 then Lwt.return_unit
   else begin
@@ -565,7 +570,7 @@ let send_batch ?(wait = fun () -> Lwt_unix.sleep 10.) t ~msg_type builders =
           err_conn t.addr "event = tx_build_refused reason = %s action = skip" reason;
           None) with
         | None -> Lwt.return_unit
-        | Some payload -> send_tx ~wait t P2p_frame.{msg_type; payload}) builders)
+        | Some (hash, payload) -> send_tx ~wait ~on_sent:(fun () -> on_sent hash) t P2p_frame.{msg_type; payload}) builders)
       (function
         | Lwt_unix.Timeout ->
           err_conn t.addr "event = tx_batch_deadline action = skip";
@@ -662,7 +667,7 @@ let write_loop ?idle_s t =
           if action = `Send && not !sent && t.connected then
             Option.iter (fun e -> P2p_outbox.note_skip t.outbox e.charge) entry;
           Option.iter (release_write t ~sent:!sent) entry;
-          release_tx t frame;
+          release_tx ~sent:!sent t frame;
           Lwt_condition.broadcast t.write_changed ();
           Lwt.return_unit) in
   Lwt.catch (fun () -> repeat step) (fun exn ->

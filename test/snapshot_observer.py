@@ -14,14 +14,17 @@ import sys
 import time
 from urllib.parse import urlencode
 
-def ports():
+def reserve_ports(held, count):
+    sockets = []
+    for _ in range(count):
+        sock = held.enter_context(socket.socket())
+        sock.bind(("127.0.0.1", 0))
+        sockets.append(sock)
+    return sockets
+
+def ports(count = 4):
     with ExitStack() as held:
-        result = []
-        for _ in range(4):
-            sock = held.enter_context(socket.socket())
-            sock.bind(("127.0.0.1", 0))
-            result.append(sock.getsockname()[1])
-        return result
+        return [sock.getsockname()[1] for sock in reserve_ports(held, count)]
 
 def read_head(api, *, wait_commit = False):
     conn = http.client.HTTPConnection("127.0.0.1", api, timeout = 2)
@@ -48,8 +51,8 @@ READ_METHODS = {
     "octra_balance", "octra_validatorEnrollment", "octra_validatorSetProof", "octra_consensusPeerStates",
 }
 
-def rpc(api, method, params, *, wait_tx = False):
-    conn = http.client.HTTPConnection("127.0.0.1", api, timeout = 2)
+def rpc(api, method, params, *, wait_tx = False, timeout = 2):
+    conn = http.client.HTTPConnection("127.0.0.1", api, timeout = timeout)
     try:
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
         conn.request("POST", "/rpc", body, {"Content-Type": "application/json"})
@@ -171,15 +174,31 @@ def read_supply(api, epoch, *, paid = False, circle = False):
     finally:
         conn.close()
 
-@contextmanager
-def running(node, data, values, label, *, observer = True, archive = False):
-    api, p2p, consensus, peer = ports()
-    env = {**values, "PATH": os.defpath, "OCTRA_DATA_DIR": data.name, "OCTRA_STATE_SYNC_ENABLE": "1",
+def observer_env(data, values, api, p2p, consensus, peer):
+    return {**values, "PATH": os.defpath, "OCTRA_DATA_DIR": data.name, "OCTRA_STATE_SYNC_ENABLE": "1",
         "OCTRA_API_PORT": str(api), "OCTRA_P2P_PORT": str(p2p), "OCTRA_CONSENSUS_PORT": str(consensus),
         "OCTRA_ADVERTISE_ENDPOINT": f"127.0.0.1:{consensus}", "OCTRA_PEERS": f"127.0.0.1:{peer}"}
-    args = [node] + (["--observer"] if observer else []) + (["--open-archive"] if archive else [])
-    with node_process(args, env, data, api, label) as instance:
-        yield instance
+
+def reject_setting(node, data, values, key, value):
+    head = data / "HEAD.json"
+    before = head.read_bytes()
+    env = observer_env(data, {**values, key: value}, *ports())
+    result = subprocess.run([node, "--observer"], env = env, cwd = data.parent, stdin = subprocess.DEVNULL,
+        capture_output = True, text = True, timeout = 30)
+    if result.returncode != 1 or "mainnet rejects " + key not in result.stdout + result.stderr or head.read_bytes() != before:
+        raise ValueError(("observer setting refusal differs", key, result.returncode, result.stdout, result.stderr))
+
+@contextmanager
+def running(node, data, values, label, *, observer = True, archive = False):
+    with ExitStack() as held:
+        sockets = reserve_ports(held, 4)
+        api, p2p, consensus, peer = [sock.getsockname()[1] for sock in sockets]
+        env = observer_env(data, values, api, p2p, consensus, peer)
+        args = [node] + (["--observer"] if observer else []) + (["--open-archive"] if archive else [])
+        for sock in sockets[:3]:
+            sock.close()
+        with node_process(args, env, data, api, label) as instance:
+            yield instance
 
 @contextmanager
 def node_process(args, env, data, api, label, *, shared_group = False):
@@ -245,12 +264,12 @@ def main(args):
     if ".keys" not in [parent.name for parent in data.parents]:
         raise ValueError("private test directory required")
     sys.path.insert(0, lib)
-    values = {"OCTRA_CHAIN_ID": chain, "OCTRA_CONSENSUS_CONFIG_HASH": config, "OCTRA_VALIDATORS": voters,
-        "OCTRA_LEGACY_TOTAL_SUPPLY_RAW": "9990000"}
+    values = {"OCTRA_CHAIN_ID": chain, "OCTRA_CONSENSUS_CONFIG_HASH": config, "OCTRA_VALIDATORS": voters}
     expected = int(epoch), root, txid
     if args[0] == "history":
         from validator_common import ensure_wallet
         ensure_wallet(data / "wallet.json")
+        reject_setting(node, data, values, "OCTRA_LEGACY_TOTAL_SUPPLY_RAW", "9990000")
         for _ in range(2):
             observe(node, data, values, expected, "full", sample)
         return
@@ -261,6 +280,7 @@ def main(args):
             "OCTRA_CHECKPOINT_STATE_ROOT": root, "OCTRA_CHECKPOINT_TXID_HI": txid})
         sync_snapshot(Path(binary).resolve(), data.parent / "stage", data, values, [source], 2, 2)
         ensure_wallet(data / "wallet.json")
+        reject_setting(node, data, values, "OCTRA_LEGACY_TOTAL_SUPPLY_RAW", "9990000")
         observe(node, data, values, expected, "seeded", [])
     observe(node, data, values, expected, "advanced" if reopen else "current", sample)
 

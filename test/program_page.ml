@@ -79,8 +79,9 @@ let prepare s ~key ~address ~dir ~rules ~store ~ledger ~head ~parent set =
   let tx = T.{from = owner; to_ = V.Program.addr_from_code code owner nonce; amount = Z.zero; nonce;
     ou = Z.of_int s.fee; timestamp = stamp; signature = ""; public_key = Some (Base64.encode_exn public);
     op_type = ProgramDeploy; encrypted_data = Some payload; message = Some "[]"} in
-  let tx = K.Tx_signature.sign Historical tx (Mirage_crypto_ec.Ed25519.priv_to_octets signer |> Base64.encode_exn) in
-  K.Tx_signature.check Historical tx |> ok;
+  let signing = K.Tx_signature.assigned (Some rules) ~chain_id ~epoch:(Int64.of_int epoch) |> ok in
+  let tx = K.Tx_signature.sign signing tx (Mirage_crypto_ec.Ed25519.priv_to_octets signer |> Base64.encode_exn) in
+  K.Tx_signature.check signing tx |> ok;
   let shell, request = Proof_request.request ~dir rules store ledger set (Some parent) head stamp [tx] in
   let planned = run (N.Consensus_proposal_preview_shell.prepare shell ~catch_exn:true request) |> ok in
   List.iter (fun (row : K.Epoch_exec.tx_reject) -> failwith row.reason) planned.execution.artifacts.rejected;

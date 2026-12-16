@@ -3,7 +3,7 @@
 
 module Replay = Pvac_legacy_public_replay
 
-type classifier = Prior_v1 | Capped_v1 | Receipt_v1
+type classifier = Prior_class | Capped_class | Receipt_class
 
 type entry = {
   address : string;
@@ -33,19 +33,19 @@ type lookup_error =
   | Cipher_mismatch
 
 let lookup_message = function
-  | Unavailable -> "migration entitlement artifact unavailable"
-  | Not_active -> "migration entitlement is not active"
-  | Not_found -> "migration entitlement not found"
-  | Cipher_mismatch -> "migration entitlement source ciphertext mismatch"
+  | Unavailable -> "migration record artifact unavailable"
+  | Not_active -> "migration record is not active"
+  | Not_found -> "migration record not found"
+  | Cipher_mismatch -> "migration record source ciphertext mismatch"
 
 let schema = function
   | None -> "octra_pvac_migration_entitlements_v2"
   | Some _ -> "octra_pvac_migration_entitlements_v3"
 
 let classifier_name = function
-  | Prior_v1 -> "prior_v1"
-  | Capped_v1 -> "capped_v1"
-  | Receipt_v1 -> "receipt_v1"
+  | Prior_class -> "prior_v1"
+  | Capped_class -> "capped_v1"
+  | Receipt_class -> "receipt_v1"
 
 let max_artifact_bytes = 64 * 1024 * 1024
 let max_entries = 1_000_000
@@ -182,7 +182,7 @@ let validate_entry classifier entry =
     Error ("invalid migration source hash for address = " ^ entry.address)
   else if entry.total < 0 then
     Error ("invalid migration history count for address = " ^ entry.address)
-  else if classifier = Some Receipt_v1
+  else if classifier = Some Receipt_class
       && (entry.decision.audit_class <> Replay.Hidden_witness
           || entry.decision.can_public_migrate
           || Option.is_some entry.decision.public_net
@@ -431,12 +431,12 @@ let load_json ~chain_id ~expected_root = function
     let* artifact_schema = string_field fields "schema" in
     let* classifier =
       if artifact_schema = schema None then Ok None
-      else if artifact_schema = schema (Some Capped_v1) then
+      else if artifact_schema = schema (Some Capped_class) then
         let* name = string_field fields "classifier" in
         begin match name with
-        | "prior_v1" -> Ok (Some Prior_v1)
-        | "capped_v1" -> Ok (Some Capped_v1)
-        | "receipt_v1" -> Ok (Some Receipt_v1)
+        | "prior_v1" -> Ok (Some Prior_class)
+        | "capped_v1" -> Ok (Some Capped_class)
+        | "receipt_v1" -> Ok (Some Receipt_class)
         | _ -> Error ("unsupported migration classifier = " ^ name)
         end
       else Error ("unsupported migration schema = " ^ artifact_schema)

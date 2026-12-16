@@ -51,10 +51,12 @@ let switch_inputs source pins packet output =
     "opening_set_hash", J.Util.member "opening_set_hash" (J.from_file pins);
     "paid_marks", `Assoc ["epoch", `Int height; "prior", `String (digest false); "next", `String (digest true)]]))
 
-let inputs ?(payments = false) ?(bonded = false) dir old profile record opened =
+let inputs ?domain ?terms ?(payments = false) ?(bonded = false) dir old profile record opened =
   let amounts = Opening_chain.amounts P.chain (read (K.Head_manifest.path (Filename.concat dir "old"))) in
   let circle, pvac, fhe, raw = Price_opening.terms "2" in
-  let fees = Price_opening.wire ~bonded (raw [circle; pvac "17"; fhe]) in
+  let rows = [circle; pvac "17"; fhe] in
+  let prices = match domain with None -> rows | Some _ -> Price_opening.standard_row :: rows in
+  let fees = Price_opening.wire ?domain ?terms ~bonded (raw prices) in
   let wire = Price_import.linked fees opened (Opening_chain.digest record) (Opening_chain.digest amounts) in
   let pin = P.payment_record old ~wire ~ready:ready ~profile ~payments in
   amounts, wire old, pin
@@ -626,9 +628,9 @@ let start_archive node dir old opened signers members expected pin =
     ["written"; "repeat"];
   Printf.printf "event = opening_start epoch = 11 root = %s transactions = %d\n%!" expected (List.length txs)
 
-let parent_package ?(payments = false) ?(bonded = false) ~owner ~prior ~active dir old opened profile record =
+let parent_package ?domain ?terms ?(payments = false) ?(bonded = false) ~owner ~prior ~active dir old opened profile record =
   let path = Filename.concat dir in
-  let amounts, table, pin = inputs ~payments ~bonded dir old profile record opened in
+  let amounts, table, pin = inputs ?domain ?terms ~payments ~bonded dir old profile record opened in
   let packet = P.snapshot ~payments old ~wire:(fun _ -> table) ~ready:ready ~profile ~config:ready ~validators:active ~exporters:prior in
   need "price inspection approved a prepared ledger" (N.Opening_release.store_rules ~sha256:(Opening_chain.digest packet) packet
     = Error "opening ledger is not released");

@@ -73,7 +73,7 @@ let rejections dir height =
   (K.Tx_outcome.split raws |> ok).rejections
 
 let send ((a : Cipher_payment.wallet), (b : Cipher_payment.wallet)) nonce timestamp fee =
-  K.Tx_signature.sign Historical T.{from = b.address; to_ = a.address; public_key = Some b.public; amount = z 37; nonce;
+  K.Tx_signature.sign (Network A.chain) T.{from = b.address; to_ = a.address; public_key = Some b.public; amount = z 37; nonce;
     ou = z fee; timestamp; signature = ""; op_type = Standard; message = None; encrypted_data = None} b.signing
 
 let cold dir raw rows =
@@ -125,7 +125,8 @@ let pulse (owner : Cipher_payment.wallet) nonce timestamp =
   T.{from = owner.address; to_ = owner.address; public_key = Some owner.public; amount = Z.zero; nonce; ou = Z.zero;
     timestamp; signature = ""; op_type = ValidatorReady; message = Some message; encrypted_data = None}
 
-let runtime graph (head : H.t) = R.{signing = (fun () -> K.Tx_signature.Historical); swarm_ref = ref None;
+let runtime graph (head : H.t) = R.{signing = (fun () -> K.Tx_signature.assigned (Some graph)
+  ~chain_id:(K.Rule_graph.chain_id graph) ~epoch:(Int64.succ (Int64.of_int head.epoch_id)) |> ok); swarm_ref = ref None;
   duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (Int64.of_int head.epoch_id, K.Rule_graph.Prior); marks = false});
   pin_duty = Test_workspace.no_duty_read; reward_state = (fun () -> Ok None); proof_mode = (fun _ -> Ok K.Rule_graph.Prior);
   check_ingress = R.check_ingress graph ~head:(fun () -> Some head.epoch_id);
@@ -139,14 +140,14 @@ let duty dir graph lines store owners (head : H.t) =
   let draft = pulse a ((K.Ledger.find ledger a.Cipher_payment.address).nonce + 1) 60.25 in
   let at epoch = Some (graph, Int64.of_int epoch) in
   let _, _, _, _, ceiling = market in
-  let sign ?book at = N.Set_delivery.sign ?book ~at ~signing:Historical ~key:a.signing draft |> ok in
+  let sign ?book at = N.Set_delivery.sign ?book ~at ~signing:(Network A.chain) ~key:a.signing draft |> ok in
   let tx = sign ~book (at (head.epoch_id + 1)) in
   need "duty limit differs from the row" (tx.ou = z (required "validator_ready" ceiling) && tx.ou = z 100);
   need "full table predicate differs" (K.Fee_opening.full book
     && not (K.Fee_opening.full (K.Fee_opening.read lines |> ok |> Option.get)));
   need "duty limit outside a full table differs" (List.for_all (fun at -> (sign at).ou = z 1000)
     [None; Some (lines, Int64.of_int (head.epoch_id + 1))]);
-  let low = K.Tx_signature.sign Historical {draft with ou = z (required "validator_ready" 1062 - 1)} a.signing in
+  let low = K.Tx_signature.sign (Network A.chain) {draft with ou = z (required "validator_ready" 1062 - 1)} a.signing in
   let state = runtime graph head in
   let stage ?guard ?(ledger = ledger) tx = Result.map ignore (run (N.Set_delivery.stage ?guard ~fees:book ~bft_mode:true state ledger tx)) in
   let shown = function Ok () -> "staged" | Error why -> why in
@@ -160,23 +161,32 @@ let duty dir graph lines store owners (head : H.t) =
     Q.clear ();
     let c = Cipher_payment.wallet 'Z' 'z' and outside = K.Ledger.create store in
     K.Ledger.add_account outside c.address (z 1_000_000) |> ok;
-    let stray = N.Set_delivery.sign ~book ~at:(at (head.epoch_id + 1)) ~signing:Historical ~key:c.signing (pulse c 1 60.25) |> ok in
+    let stray = N.Set_delivery.sign ~book ~at:(at (head.epoch_id + 1)) ~signing:(Network A.chain) ~key:c.signing (pulse c 1 60.25) |> ok in
     let staged = Result.map ignore (run (R.stage_tx ~fees:book ~bft_mode:true state outside stray)) in
     need ("pulse outside the set refused: " ^ shown staged) (staged = Ok ());
     need "pulse outside the set got the duty turn" (Option.fold ~none:false ~some:(fun turn -> turn > 0) (Q.turn_of (T.hash stray))
       && (Q.staging_bytes ()).duty = 0);
     Q.clear ();
     let d = Cipher_payment.wallet 'Y' 'y' in
-    K.Ledger.add_account outside d.address (z 1_000_000) |> ok;
+    let amount = K.Validator_policy.min_bond_at graph (Int64.of_int (head.epoch_id + 1)) in
+    K.Ledger.add_account outside d.address (Z.add amount (z 1_000_000)) |> ok;
     let context = (K.Reward_profile.decode ~chain_id:A.chain (run (S.get_meta store K.Reward_profile.key) |> Option.get) |> ok).context in
     let voters = {context with W.validators = {context.W.validators with C.validators = [C.{address = d.address; pubkey = d.public}]}} in
     let bond ~automatic:_ ~address:_ ~pubkey:_ = Ok (Some 0L) in
     let opened = {state with R.reward_state = (fun () -> Ok (Some (N.Reward_pool.Unopened (voters, Int64.of_int (head.epoch_id + 1), bond))))} in
+    let pubkey = Base64.decode_exn d.public and key = E.priv_of_octets (Base64.decode_exn d.signing) |> Result.get_ok in
+    let proof = K.Validator_registry.bond_message ~chain_id:A.chain ~address:d.address ~amount ~nonce:1 ~pubkey
+      |> E.sign ~key |> Base64.encode_exn in
+    let payload = J.to_string (`Assoc ["consensus_pubkey", `String d.public; "proof", `String proof]) in
+    let stake = K.Tx_signature.sign (opened.signing ()) {(pulse d 1 60.25) with op_type = ValidatorBond;
+      to_ = K.Validator_registry.escrow_address; amount; ou = z (required "validator_bond" 1062); message = Some payload} d.signing in
+    Opening_ingress.roles ~fees:book opened outside stake;
     let epoch = string_of_int head.epoch_id in
     let message = J.to_string (`Assoc ["consensus_pubkey", `String d.public; "head_epoch", `String epoch; "state_root", `String (String.make 64 'a');
       "chain_id", `String A.chain; "config_hash", `String (String.make 64 'b'); "catchup_head_epoch", `String epoch]) in
-    let voter = N.Set_delivery.sign ~book ~at:(at (head.epoch_id + 1)) ~signing:Historical ~key:d.signing
+    let voter = N.Set_delivery.sign ~book ~at:(at (head.epoch_id + 1)) ~signing:(Network A.chain) ~key:d.signing
       {(pulse d 1 60.25) with message = Some message} |> ok in
+    Opening_ingress.roles ~fees:book opened outside voter;
     let staged = Result.map ignore (run (R.stage_tx ~fees:book ~bft_mode:true opened outside voter)) in
     need ("voter outside the registry refused: " ^ shown staged) (staged = Ok ());
     need "voter outside the registry lost the duty turn" (Q.turn_of (T.hash voter) = Some 0 && (Q.staging_bytes ()).duty > 0);
@@ -188,7 +198,7 @@ let duty dir graph lines store owners (head : H.t) =
     need "transfer under the floor passed submit" (state.check_ingress [send owners 7 60.25 999] = Error short);
     need "transfer under the parent price entered the pool"
       (run (R.stage_tx ~fees:book ~bft_mode:true state ledger (send owners 7 60.25 1061)) = Error short && Q.staging_size () = 0);
-    let unlisted = K.Tx_signature.sign Historical {draft with op_type = Op01Burn; message = None; ou = z 5000} a.signing in
+    let unlisted = K.Tx_signature.sign (Network A.chain) {draft with op_type = Op01Burn; message = None; ou = z 5000} a.signing in
     let staged = Result.map ignore (run (R.stage_tx ~fees:book ~bft_mode:true state ledger unlisted)) in
     let submit = Result.map ignore (state.check_ingress [unlisted]) in
     need ("pool staged an operation without a row: " ^ shown staged)
@@ -275,7 +285,7 @@ let unpriced graph store members prior height stamp (txs : T.t list) =
 let mixed ~key dir graph store members certify (prior : C.parent_commit) ((a : Cipher_payment.wallet), (b : Cipher_payment.wallet)) =
   let height = 15 and stamp = 62.5 in
   let pay (from : Cipher_payment.wallet) (target : Cipher_payment.wallet) nonce amount fee =
-    K.Tx_signature.sign Historical T.{from = from.address; to_ = target.address; public_key = Some from.public; amount; nonce;
+    K.Tx_signature.sign (Network A.chain) T.{from = from.address; to_ = target.address; public_key = Some from.public; amount; nonce;
       ou = z fee; timestamp = stamp; signature = ""; op_type = Standard; message = None; encrypted_data = None} from.signing in
   let transfer = pay a b 1 (z 37) (5 * 1062) and short = pay b a 8 (Z.pow (z 10) 12) 1062 in
   let quoted op = Fee_quote.minimum graph store (Option.get (K.Head_manifest.get_cached ())) op in
@@ -283,8 +293,8 @@ let mixed ~key dir graph store members certify (prior : C.parent_commit) ((a : C
   need "parent quotes differ from the model" (sent = required "standard" 1062 && marked = required "validator_ready" 1062);
   let ready = mark ~key graph store members prior height stamp 1 in
   let signer = Base64.encode_exn (E.priv_to_octets (key 1)) in
-  let again = K.Tx_signature.sign Historical {ready with nonce = ready.nonce + 1; signature = ""} signer in
-  let constant (tx : T.t) = K.Tx_signature.sign Historical {tx with ou = T.ou_cost tx; signature = ""} signer in
+  let again = K.Tx_signature.sign (Network A.chain) {ready with nonce = ready.nonce + 1; signature = ""} signer in
+  let constant (tx : T.t) = K.Tx_signature.sign (Network A.chain) {tx with ou = T.ou_cost tx; signature = ""} signer in
   need "repeated window mark without prices differs" (unpriced graph store members prior height stamp (List.map constant [ready; again]));
   let txs = T.consensus_order [transfer; short; ready; again] in
   let root = run (S.state_hash store) in
@@ -371,10 +381,11 @@ let check ~key dir profile original members certify =
       Fee_quote.levels ~market ~price:1062 graph store head a;
       Fee_quote.reads (fun graph -> runtime graph head) graph lines ledger head a;
       Fee_quote.submit graph (runtime graph head) ledger book ~required:1062 (send owners 7 60.25);
+      Opening_ingress.roles ~fees:book (runtime graph head) ledger (send owners 7 60.25 1062);
       Fee_quote.charges (runtime graph head) ledger book head a;
       Fee_quote.unpriced lines (runtime lines head) ledger (K.Fee_opening.read lines |> ok |> Option.get) a (send owners 7 60.25 5310);
       Fee_index.vm dir (run (K.Fee_state.block store book ~parent:head) |> ok) (Fee_quote.offer a T.CircleCall 9 5000) (send owners 9 60.25 5310);
-      let early = K.Tx_signature.sign Historical T.{from = a.address; to_ = b.address; public_key = Some a.public; amount = z 37;
+      let early = K.Tx_signature.sign (Network A.chain) T.{from = a.address; to_ = b.address; public_key = Some a.public; amount = z 37;
         nonce = 1; ou = z 1062; timestamp = 60.25; signature = ""; op_type = Standard; message = None; encrypted_data = None}
         a.signing in
       Pool_turn.node (runtime graph head) ledger book early (send owners 7 60.25 (10 * 1062));

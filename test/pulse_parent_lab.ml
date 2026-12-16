@@ -110,7 +110,7 @@ let check ~context ~key ~config ~signed ~other ~apply ~pool_runtime dir base pre
         sign = (fun r ~nonce ->
           let draft = {pulse with nonce; message = Some r.message; signature = ""} in
           if eligible !current r.bond draft <> P.Eligible then Ok None else
-          let tx = N.Set_delivery.sign ~timed:true ~at:None ~signing:Historical ~key:raw_key draft |> ok in
+          let tx = N.Set_delivery.sign ~timed:true ~at:None ~signing:(Network chain) ~key:raw_key draft |> ok in
           signatures := tx :: !signatures; Ok (Some tx));
         check = (fun bond tx -> incr checked; eligible !current bond tx);
         post = (fun ~current:slot bond tx ->

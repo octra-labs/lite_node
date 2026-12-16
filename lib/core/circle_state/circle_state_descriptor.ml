@@ -10,10 +10,10 @@ type state_class =
 
 type hfhe_profile =
   | No_hfhe
-  | Ciphertext_v1
-  | Balance_cell_v1
-  | Register_cell_v1
-  | Commit_bound_v1
+  | Ciphertext_profile
+  | Balance_cell_profile
+  | Register_cell_profile
+  | Amount_commit
 
 type t = {
   state_class : state_class;
@@ -76,17 +76,17 @@ let state_class_of_string = function
 
 let string_of_hfhe_profile = function
   | No_hfhe -> "none"
-  | Ciphertext_v1 -> "ciphertext_v1"
-  | Balance_cell_v1 -> "balance_cell_v1"
-  | Register_cell_v1 -> "register_cell_v1"
-  | Commit_bound_v1 -> "commit_bound_v1"
+  | Ciphertext_profile -> "ciphertext_v1"
+  | Balance_cell_profile -> "balance_cell_v1"
+  | Register_cell_profile -> "register_cell_v1"
+  | Amount_commit -> "commit_bound_v1"
 
 let hfhe_profile_of_string = function
   | "none" -> Ok No_hfhe
-  | "ciphertext_v1" -> Ok Ciphertext_v1
-  | "balance_cell_v1" -> Ok Balance_cell_v1
-  | "register_cell_v1" -> Ok Register_cell_v1
-  | "commit_bound_v1" -> Ok Commit_bound_v1
+  | "ciphertext_v1" -> Ok Ciphertext_profile
+  | "balance_cell_v1" -> Ok Balance_cell_profile
+  | "register_cell_v1" -> Ok Register_cell_profile
+  | "commit_bound_v1" -> Ok Amount_commit
   | other -> Error ("unknown state descriptor hfhe profile: " ^ other)
 
 let base_key path_key suffix =

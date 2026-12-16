@@ -31,7 +31,7 @@ class ReadyPoints {
 
     static std::vector<ProverPoint> series(const char* domain, size_t n) {
         std::vector<ProverPoint> points(n);
-        generator_run(0, n, [&](size_t first, size_t last) {
+        lane_run(0, n, [&](size_t first, size_t last) {
             constexpr size_t chunk = 128;
             std::array<ExtPoint, chunk> block;
             std::array<Fe25519, chunk> prefix;
@@ -130,7 +130,6 @@ inline RistrettoPoint ready_sum(
     const size_t width = ready_width(scalars.size());
     const size_t count = (size_t{1} << width) - 1;
     const size_t windows = (256 + width - 1) / width;
-    std::vector<ExtPoint> sums(windows);
     const auto collect = [&](std::vector<ExtPoint>& buckets, size_t window) {
         std::fill(buckets.begin(), buckets.end(), ext_identity());
         const size_t bit = window * width;
@@ -147,18 +146,24 @@ inline RistrettoPoint ready_sum(
             running = ext_add(running, buckets[i - 1]);
             sum = ext_add(sum, running);
         }
-        sums[window] = sum;
+        return sum;
     };
-    generator_run<8>(0, n, [&](size_t first, size_t last) {
-        const size_t begin = windows * first / n;
-        const size_t end = windows * last / n;
-        std::vector<ExtPoint> buckets(count);
-        for (size_t window = begin; window < end; ++window) collect(buckets, window);
-    });
+    std::vector<ExtPoint> sums, serial;
+    if (lane_count<8>(n) == 1) {
+        serial.resize(count);
+    } else {
+        sums.resize(windows);
+        lane_run<8>(0, n, [&](size_t first, size_t last) {
+            const size_t begin = windows * first / n;
+            const size_t end = windows * last / n;
+            std::vector<ExtPoint> buckets(count);
+            for (size_t window = begin; window < end; ++window) sums[window] = collect(buckets, window);
+        });
+    }
     ExtPoint result = ext_identity();
     for (size_t window = windows; window > 0; --window) {
         for (size_t bit = 0; bit < width; ++bit) result = ext_double(result);
-        result = ext_add(result, sums[window - 1]);
+        result = ext_add(result, sums.empty() ? collect(serial, window - 1) : sums[window - 1]);
     }
     const auto encoded = rist_encode(result);
     ready_table().summed();

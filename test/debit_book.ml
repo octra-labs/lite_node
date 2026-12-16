@@ -60,8 +60,9 @@ let check_fields dir graph store (owner : Cipher_payment.wallet) tx =
   let entries = Yojson.Safe.from_string (Option.get tx.T.encrypted_data) |> Yojson.Safe.Util.to_assoc in
   let proof = List.assoc "public_range_proof" entries in
   let signed data =
-    let item = T.sign_with_privkey {tx with encrypted_data = Some (Yojson.Safe.to_string (`Assoc data)); signature = ""} owner.signing in
-    require "withdrawal signature differs" (T.verify item owner.public);
+    let mode = C.Tx_signature.of_graph graph in
+    let item = C.Tx_signature.sign mode {tx with encrypted_data = Some (Yojson.Safe.to_string (`Assoc data)); signature = ""} owner.signing in
+    require "withdrawal signature differs" (C.Tx_signature.verify mode item owner.public);
     item in
   List.iter (fun data -> refuse "malformed_transaction" (verify graph (signed data)))
     [("range_proof_balance", `Null) :: entries; ("public_range_proof", proof) :: entries;
@@ -152,6 +153,7 @@ let check dir store members certify =
   run (S.tag_epoch store 12);
   let before = root store and stamp = 0.5 in
   let tx = Cipher_payment.withdraw ~public:true ~fee:5000 ~timestamp:stamp ~nonce:2 owner ~opening ~balance 7L 's' 'u' 'w' in
+  let tx = C.Tx_signature.sign (C.Tx_signature.of_graph graph) tx owner.signing in
   check_fields dir graph store owner tx;
   let worker = stage graph store members parent tx in
   let records, wires = receipt ~worker graph store tx in

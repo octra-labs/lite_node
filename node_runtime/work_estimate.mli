@@ -16,7 +16,7 @@ type answer = Measured of {cost : cost; ou : Z.t} | Refused of string | Unavaila
 
 val validator_reason : string
 val checks_room : Octra_core.Transaction.op_type -> int
-val probe : price:Z.t -> balance:Z.t -> ask -> Z.t
+val probe : price:Z.t -> balance:Z.t -> enhanced_update:bool -> ask -> Z.t
 val needed : price:Z.t -> floor:Z.t -> cost -> Z.t
 val settle : price:Z.t -> floor:Z.t -> ou:Z.t -> cost -> answer
 val read_run : (Octra_core.Epoch_exec.tx_effect, string * string) result -> string option -> (cost, string) result

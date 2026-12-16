@@ -10,7 +10,8 @@ import re
 from nacl.signing import VerifyKey
 
 from validator_common import ValidatorError
-from validator_exit import BOND_ESCROW, valid_hash
+from validator_enroll import local_rpc
+from validator_exit import BOND_ESCROW, valid_hash, verify_payment
 
 FEE = 1000
 FIELDS = ("from", "to_", "amount", "nonce", "ou", "timestamp", "op_type")
@@ -31,7 +32,8 @@ def wire(fields, stamp):
     return re.sub(r'"timestamp":[0-9.eE+\-]+', '"timestamp":' + stamp,
         encoded, count = 1).encode()
 
-def payment(record, wallet, chain, amount):
+def payment(record, wallet, values, amount):
+    chain = values["OCTRA_CHAIN_ID"]
     tx = record.get("tx")
     stamp = record.get("stamp")
     if not isinstance(tx, dict) or not isinstance(stamp, str) or not re.fullmatch(
@@ -53,13 +55,10 @@ def payment(record, wallet, chain, amount):
     try:
         public = base64.b64decode(wallet["pub"], validate = True)
         key = VerifyKey(public)
-        signed = {name: tx[name] for name in FIELDS}
-        signed["message"] = tx["message"]
-        key.verify(wire(signed, stamp), base64.b64decode(tx["signature"], validate = True))
         proof = json.loads(tx["message"])
         if set(proof) != {"consensus_pubkey", "proof"} or proof["consensus_pubkey"] != wallet["pub"]:
             raise ValueError("bond key differs")
-        parts = [b"octra:validator_bond:v1", chain.encode(), wallet["address"].encode(),
+        parts = [b"octra:validator_bond", chain.encode(), wallet["address"].encode(),
             str(amount).encode(), str(tx["nonce"]).encode(), public]
         message = b"".join(str(len(part)).encode() + b":" + part for part in parts)
         key.verify(message, base64.b64decode(proof["proof"], validate = True))
@@ -70,6 +69,7 @@ def payment(record, wallet, chain, amount):
         "public_key": tx["public_key"], "message": tx["message"], "encrypted_data": None})
     if hashlib.sha256(wire(fields, stamp)).hexdigest() != record["tx_hash"]:
         raise ValidatorError("bond transaction hash differs")
+    verify_payment({**values, "OCTRA_OPERATOR_RPC_URL": local_rpc(values)}, record)
     return tx
 
 def receipt(value, record, head):

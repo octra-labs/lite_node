@@ -76,7 +76,7 @@ let changed ~dir ~helper ~graph ~store ~ledger ~jobs ~height ~(owner : Cipher_pa
   Unix.mkdir dir 0o700;
   require "pending credit differs" (tx.C.Transaction.op_type = C.Transaction.EncryptOp && tx.from = owner.address
     && tx.to_ = owner.address && tx.nonce = 2 && tx.amount = Z.of_int 10);
-  C.Tx_signature.check Historical tx |> ok;
+  C.Tx_signature.check (Network Opening_payment.chain) tx |> ok;
   let current () = (C.Ledger.find ledger owner.address).encrypted_balance |> Option.get in
   let original = Sys.getenv "OCTRA_PVAC_VERIFY_WORKER" and before = current () in
   Unix.symlink (Unix.realpath original) (path "native");

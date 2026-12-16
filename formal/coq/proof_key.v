@@ -562,7 +562,7 @@ Proof.
   intros range returned. destruct (Nat.eq_dec k 1) as [same|other].
   - subst. exact (moves returned).
   - pose proof (proper_remainder k ltac:(lia)) as positive.
-    pose proof (Nat.mod_upper_bound 337 k ltac:(lia)) as smaller.
+    pose proof (proj1 (Nat.mod_small_iff _ k ltac:(lia)) (Nat.Div0.mod_mod 337 k)) as smaller.
     apply (ih (337 mod k) smaller ltac:(lia)).
     rewrite <- (returns_remainder 337 k ltac:(lia) returned). exact closed.
 Qed.

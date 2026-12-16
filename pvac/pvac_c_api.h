@@ -48,28 +48,28 @@ int pvac_commit_ct_v2(pvac_pubkey pk, pvac_cipher ct, uint8_t *out, size_t out_c
 pvac_zero_proof pvac_make_zero_proof(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct);
 int pvac_verify_zero(pvac_pubkey pk, pvac_cipher ct, pvac_zero_proof proof);
 
-pvac_zero_proof pvac_make_zero_proof_bound(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct,
+pvac_zero_proof pvac_make_zero_proof_amount(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct,
                                             uint64_t amount, const uint8_t blinding[32]);
-int pvac_verify_zero_bound(pvac_pubkey pk, pvac_cipher ct, pvac_zero_proof proof,
+int pvac_verify_zero_amount(pvac_pubkey pk, pvac_cipher ct, pvac_zero_proof proof,
                             const uint8_t amount_commitment[32]);
-pvac_zero_proof pvac_make_zero_proof_bound_key_switch(
+pvac_zero_proof pvac_make_zero_proof_amount_key_switch(
     pvac_pubkey pk,
     pvac_seckey sk,
     pvac_cipher ct,
     uint64_t amount,
     const uint8_t blinding[32]);
-int pvac_verify_zero_bound_key_switch(
+int pvac_verify_zero_amount_key_switch(
     pvac_pubkey pk,
     pvac_cipher ct,
     pvac_zero_proof proof,
     const uint8_t amount_commitment[32]);
-pvac_zero_proof pvac_make_zero_proof_bound_historical_migration(
+pvac_zero_proof pvac_make_zero_proof_amount_historical_migration(
     pvac_pubkey pk,
     pvac_seckey sk,
     pvac_cipher ct,
     uint64_t amount,
     const uint8_t blinding[32]);
-int pvac_verify_zero_bound_historical_migration(
+int pvac_verify_zero_amount_historical_migration(
     pvac_pubkey pk,
     pvac_cipher ct,
     pvac_zero_proof proof,

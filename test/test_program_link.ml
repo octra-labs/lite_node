@@ -182,7 +182,7 @@ let check_constructor ~store ~ctx ~rules ~lookup ~request ~package ~sign (tx : T
     prep base.effort_used total (total - 1)
 
 let exercise async =
-  let key, public, owner = identity 181 and _, _, other = identity 182 in
+  let key, public, owner = identity 181 and other_key, other_public, other = identity 182 in
   let file = `Assoc ["path", `String "main.aml"; "source", `String collection] in
   let request = `List [`Assoc ["program", `Bool true; "files", `List [file]]] in
   let built = match run (Program_read_rpc.compile_files_at ~rules:(rules ()) ~chain_id:chain ~epoch request) with
@@ -265,13 +265,14 @@ let exercise async =
         ~operation:T.ProgramDeploy ~payload ~params:(`List []) |> sign key in
       let read tx = Program_link_input.check_signed ~rules:policy ~epoch:8 ~store ~journal:j ~scalar:true ~limit:(link_limit policy ~epoch:8 tx) tx in
       need "linked deployment accepted an unscoped signature"
-        (read (C.Tx_signature.sign Historical tx key) = Error "transaction network signature is invalid");
+        (read (C.Transaction.sign_with_privkey tx key) = Error "transaction network signature is invalid");
       let elsewhere = C.Tx_signature.for_domain ~chain_id ~domain:"rehearsal.other" in
       need "linked deployment accepted another rehearsal signature"
         (read (C.Tx_signature.sign elsewhere tx key) = Error "transaction network signature is invalid");
-      need "linked deployment ran before its signing height"
-        (Program_link_input.check_signed ~rules:policy ~epoch:7 ~store ~journal:j ~scalar:true ~limit:(link_limit policy ~epoch:7 tx) tx
-          = Error "linked deployment requires a transaction domain");
+      let early = Program_link_input.check_signed ~rules:policy ~epoch:7 ~store ~journal:j ~scalar:true
+        ~limit:(link_limit policy ~epoch:7 tx) tx in
+      need ("linked deployment before opening: " ^ Result.fold ~ok:(fun _ -> "accepted") ~error:Fun.id early)
+        (early = Error "checked source calls are not active");
       need "signed package selected its compiler"
         (Program_link_input.check_signed ~rules:(graph false) ~epoch:8 ~store ~journal:j ~scalar:true ~limit:(link_limit (graph false) ~epoch:8 tx) tx
           = Error "Program source and envelope mismatch");
@@ -288,6 +289,22 @@ let exercise async =
       need "checked caller address differs"
         (V.Program.addr_from_code verified.image tx.from tx.nonce = tx.to_ && verified.image = image);
       commit store j;
+      let upgrade ?(signer = key, public, owner) ?(data = tx.encrypted_data) header =
+        let key, public, from = signer in
+        let change = sign key {tx with op_type = T.ProgramUpgrade; to_ = nft; from; public_key = Some public;
+          encrypted_data = data; message = Some header} in
+        Program_link_input.check_signed ~upgrade:true ~rules:policy ~epoch:8 ~store ~journal:(P.create ()) ~scalar:true
+          ~limit:(link_limit policy ~epoch:8 change) change in
+      let header pin = Yojson.Safe.to_string (`Assoc ["expected_code_hash", `String pin]) in
+      need "linked input was inspected before ownership"
+        (upgrade ~signer:(other_key, other_public, other) ~data:(Some "bad") (header (sha raw)) = Error "only the program owner can upgrade");
+      let upgraded = upgrade (header (sha raw)) in
+      need ("linked source upgrade refused: " ^ Result.fold ~ok:(fun _ -> "") ~error:Fun.id upgraded)
+        (Result.map (fun (v : Program_link_input.checked) -> v.image) upgraded = Ok image);
+      need "linked source upgrade ignored previous image"
+        (upgrade (header (sha image)) = Error "program upgrade code hash mismatch");
+      need "linked source upgrade used binary header"
+        (Result.is_error (upgrade (V.Program_upgrade.message ~expected_code_hash:(sha raw))));
       check_deploy_parent dir store policy nft tx image;
       let j = P.create () in
       if not async then check_constructor ~store ~ctx:simple ~rules:(graph ~deploy_capacity:3_000_000 true)
@@ -351,6 +368,15 @@ let exercise async =
     root)
 
 let () =
+  let check_input raw reason =
+    let lookup _ = failwith "unexpected linked target lookup" in
+    let result = Program_link_input.build ~compiler:V.Program_package.Preview ~lookup
+      ~limit:(Z.of_int 5_000_000) raw in
+    need "linked input rejection differs" (result = Error reason) in
+  let nested depth = String.make depth '[' ^ "0" ^ String.make depth ']' in
+  check_input (nested 64) "linked input fields differ";
+  check_input (nested 65) "invalid linked input";
+  check_input (Yojson.Safe.to_string (`String (String.make 100_000 '['))) "linked input fields differ";
   match Array.to_list Sys.argv with
   | [_; "--stored-site"; archive; address; head; roster; before; prior; after; digest] ->
     let tables = Program_sites.packets head roster before prior after digest in

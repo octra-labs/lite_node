@@ -303,6 +303,7 @@ let () =
   test_read_only_retention ();
   test_staged_retention ();
   Sync_archive_case.run ();
+  Sync_clone_case.run ();
   test_manifest_epoch_limit ();
   test_committed_epoch ();
   test_busy_delay ();

@@ -19,7 +19,6 @@ def check(root, tool, lab, sample, priced_sample):
     parent = root / "parent"
     packet = root / "opening"
     env = {k: v for k, v in os.environ.items() if not k.startswith("OCTRA_")}
-    env["OCTRA_PROGRAM_RELEASE_KEYS"] = "lab=" + "+kg0FH9uaQw2k+/2EzYEZAPNiuKhTzGzxAc1hWkjlWU="
     def run(args, code, message, settings = None):
         proc = subprocess.run(args, cwd = root, env = env if settings is None else settings,
             text = True, capture_output = True, timeout = 45)

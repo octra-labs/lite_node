@@ -266,12 +266,12 @@ let check_storage_verifier () =
   let single = Resource_attestations.{
     leaf_index = 0L; leaf_count = 1L; chunk = "not the assigned data"; path = [];
   } in
-  let forged = Resource_attestations.{ attestation with
+  let altered = Resource_attestations.{ attestation with
     commitment = storage_leaf_hash single.chunk;
     proof_hash = storage_evidence_hash single;
   } in
   assert_true "storage rejects self chosen tree"
-    (not (verify forged single));
+    (not (verify altered single));
   assert_true "storage rejects count change"
     (not (verify attestation { evidence with leaf_count = 1L }));
   assert_true "storage rejects extra credit"
@@ -371,11 +371,11 @@ let check_pvac_kat_plugin () =
   let invented = Resource_attestations.{ bad_evidence with
     expected_output_hash = pvac_kat_output_hash bad_evidence;
   } in
-  let forged = Resource_attestations.{ attestation with
+  let altered = Resource_attestations.{ attestation with
     proof_hash = pvac_kat_evidence_hash invented;
   } in
   assert_true "pvac kat rejects self certified output"
-    (not (verify forged invented));
+    (not (verify altered invented));
   assert_true "pvac kat accepts" (verify attestation evidence);
   assert_true "pvac kat rejects output" (not (verify attestation bad_evidence))
 
@@ -479,11 +479,11 @@ let check_circle_asset_plugin () =
   let bad_evidence = Resource_attestations.{ evidence with asset_root = hash '\072' } in
   let swapped = Resource_attestations.{ evidence with
     storage = other_leaf ~left:left_chunk ~right:right_chunk evidence.storage } in
-  let forged = { attestation with proof_hash = Resource_attestations.circle_asset_evidence_hash swapped } in
+  let altered = { attestation with proof_hash = Resource_attestations.circle_asset_evidence_hash swapped } in
   let verify = Resource_attestations.verify_circle_asset_attestation
     ~challenge ~commitment ~max_weight:11L ~leaf_count:2L in
   assert_true "circle asset rejects other leaf"
-    (not (verify forged swapped));
+    (not (verify altered swapped));
   assert_true "circle asset accepts" (verify attestation evidence);
   assert_true "circle asset rejects root" (not (verify attestation bad_evidence))
 
@@ -529,11 +529,11 @@ let check_snapshot_availability () =
   let bad_evidence = Resource_attestations.{ evidence with range_end = 999L } in
   let swapped = Resource_attestations.{ evidence with
     storage = other_leaf ~left:left_chunk ~right:right_chunk evidence.storage } in
-  let forged = { attestation with proof_hash = Resource_attestations.snapshot_availability_evidence_hash swapped } in
+  let altered = { attestation with proof_hash = Resource_attestations.snapshot_availability_evidence_hash swapped } in
   let verify = Resource_attestations.verify_snapshot_availability_attestation
     ~challenge ~commitment ~max_weight:13L ~leaf_count:2L in
   assert_true "snapshot rejects other leaf"
-    (not (verify forged swapped));
+    (not (verify altered swapped));
   assert_true "snapshot availability accepts" (verify attestation evidence);
   assert_true "snapshot availability rejects range" (not (verify attestation bad_evidence))
 
@@ -580,11 +580,11 @@ let check_deterministic_trace_plugin () =
   let bad_evidence = Resource_attestations.{ evidence with output_hash = hash '\095' } in
   let swapped = Resource_attestations.{ evidence with
     sampled_step = other_leaf ~left:left_step ~right:right_step evidence.sampled_step } in
-  let forged = { attestation with proof_hash = Resource_attestations.deterministic_trace_evidence_hash swapped } in
+  let altered = { attestation with proof_hash = Resource_attestations.deterministic_trace_evidence_hash swapped } in
   let verify = Resource_attestations.verify_deterministic_trace_attestation
     ~challenge ~commitment ~max_weight:21L ~leaf_count:2L in
   assert_true "trace rejects other leaf"
-    (not (verify forged swapped));
+    (not (verify altered swapped));
   assert_true "deterministic trace accepts" (verify attestation evidence);
   assert_true "deterministic trace rejects output" (not (verify attestation bad_evidence))
 
@@ -656,19 +656,19 @@ let check_matrix_trace () =
   let truncated = Resource_attestations.{ evidence with
     sampled_tile = { evidence.sampled_tile with leaf_count = 2L; leaf_index = index } }
     |> find_perturbed_matrix_nonce ~challenge ~difficulty_bits in
-  let forged = { attestation with proof_hash = Resource_attestations.perturbed_matrix_trace_evidence_hash truncated } in
+  let altered = { attestation with proof_hash = Resource_attestations.perturbed_matrix_trace_evidence_hash truncated } in
   let verify = Resource_attestations.verify_perturbed_matrix_trace_attestation
     ~challenge ~commitment ~max_weight:34L ~leaf_count:1L ~difficulty_bits in
   assert_true "matrix rejects missing path"
-    (not (verify forged truncated));
+    (not (verify altered truncated));
   let easy = Resource_attestations.{ evidence with difficulty_bits = 0 } in
-  let forged = Resource_attestations.{ attestation with
+  let altered = Resource_attestations.{ attestation with
     commitment = useful_plugin_task_id ~challenge ~plugin:PerturbedMatrixTrace
       ~subject:easy.runtime_id ~resource_hash:(perturbed_matrix_trace_resource_hash easy)
       ~work_units:easy.work_units;
     proof_hash = perturbed_matrix_trace_evidence_hash easy;
   } in
-  assert_true "matrix rejects self chosen difficulty" (not (verify forged easy));
+  assert_true "matrix rejects self chosen difficulty" (not (verify altered easy));
   assert_true "perturbed matrix trace accepts" (verify attestation evidence);
   assert_true "perturbed matrix trace rejects state" (not (verify attestation bad_evidence));
   assert_true "perturbed matrix trace rejects arithmetic" (not (verify attestation bad_arithmetic));
@@ -747,13 +747,13 @@ let check_capture_probability () =
   let alpha_20_committee_256 = capture_probability 256 0.20 in
   let alpha_25_committee_512 = capture_probability 512 0.25 in
   let maximum_20_committee_256 =
-    Resource_attestations.committee_capture_bound
+    Resource_attestations.committee_capture_maximum
       ~committee_size:256
       ~adversarial_fraction:0.20
       ~capture_fraction:(1.0 /. 3.0)
   in
   let maximum_25_committee_512 =
-    Resource_attestations.committee_capture_bound
+    Resource_attestations.committee_capture_maximum
       ~committee_size:512
       ~adversarial_fraction:0.25
       ~capture_fraction:(1.0 /. 3.0)

@@ -45,10 +45,12 @@ let inputs ~allowed rules store ledger epoch stamp =
   let a, b = Lazy.force owners in
   let opening = run (C.Store_irmin.get_encrypted_balance store b.address) |> F.decode_cipher ~strict:true |> ok in
   require "wallet opening differs" (P.dec_value b.pk b.sk opening = 600000L);
+  let signing = C.Tx_signature.assigned (Some rules) ~chain_id:(C.Rule_graph.chain_id rules)
+    ~epoch:(Int64.of_int epoch) |> ok in
   let txs = Pay.pair a b ~opening ~amount:600000L ~timestamp:stamp |> List.map (fun (tx : C.Transaction.t) ->
     let w = if tx.from = a.address then a else b in
     require "unexpected wallet nonce" ((C.Ledger.find ledger w.address).nonce = 1);
-    C.Transaction.sign_with_privkey {tx with nonce = 2; signature = ""} w.signing) |> C.Transaction.consensus_order in
+    C.Tx_signature.sign signing {tx with nonce = 2; signature = ""} w.signing) |> C.Transaction.consensus_order in
   let policy = N.Set_rule.policy rules epoch |> ok in
   let mode select = select rules ~epoch |> Result.map_error C.Rule_graph.fault_message |> ok in
   let run_many = C.Preverify_worker.run_many ~ledger ~registered:policy.registered

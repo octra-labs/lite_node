@@ -8,7 +8,7 @@
 
 namespace pvac {
 
-inline constexpr auto alias_checked_circuit = CircuitPrfProfile::MIMC_X5_V7;
+inline constexpr auto alias_checked_circuit = CircuitPrfProfile::MIMC_X5;
 
 inline bool supports_alias_rejection(const PubKey& pk) {
     return pk.circuit_prf_profile == alias_checked_circuit;

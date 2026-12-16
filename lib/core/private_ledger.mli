@@ -124,7 +124,7 @@ val stealth_output_is_keyed :
 val claim_gate :
   string ->
   Ledger_types.stealth_output ->
-  Crypto.StealthClaimV5.t ->
+  Crypto.StealthClaim.t ->
   (unit, failure) result
 
 val kat_state : Ledger.t -> string -> kat

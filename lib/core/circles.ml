@@ -157,7 +157,7 @@ type stable_entry = {
 
 type asset_meta = {
   path_key : string;
-  canonical_path : string;
+  asset_path : string;
   content_type : string;
   encoding : string;
   size_bytes : int64;
@@ -544,7 +544,7 @@ let stable_entry_of_yojson = function
 let yojson_of_asset_meta (t : asset_meta) =
   `Assoc [
     "path_key", `String t.path_key;
-    "canonical_path", `String t.canonical_path;
+    "canonical_path", `String t.asset_path;
     "content_type", `String t.content_type;
     "encoding", `String t.encoding;
     "size_bytes", `String (Int64.to_string t.size_bytes);
@@ -618,7 +618,7 @@ let asset_meta_of_yojson = function
         read_string "resource_key", read_optional_string "locator_mode",
         read_optional_string "slot_ref", read_optional_i64 "activate_after_epoch",
         read_optional_i64 "expire_after_epoch", read_optional_string "metadata_mode" with
-      | Ok path_key, Ok canonical_path, Ok content_type, Ok encoding, Ok size_bytes, Ok blob_hash,
+      | Ok path_key, Ok asset_path, Ok content_type, Ok encoding, Ok size_bytes, Ok blob_hash,
         Ok body_mode_s, Ok plaintext_hash, Ok key_id, Ok padding_class, Ok resource_key,
         Ok locator_mode_s, Ok slot_ref, Ok activate_after_epoch, Ok expire_after_epoch,
         Ok metadata_mode_s ->
@@ -637,7 +637,7 @@ let asset_meta_of_yojson = function
           | Ok body_mode, Ok locator_mode, Ok metadata_mode ->
             Ok {
               path_key;
-              canonical_path;
+              asset_path;
               content_type;
               encoding;
               size_bytes = Int64.of_string size_bytes;
@@ -1205,6 +1205,12 @@ let yojson_of_program_update_payload (t : program_update_payload) =
   `Assoc [
     "code_b64", `String t.code_b64;
   ]
+
+let source_package_header encoded =
+  String.length encoded >= 8 &&
+  match Base64.decode (String.sub encoded 0 8) with
+  | Ok prefix -> String.starts_with ~prefix:"OCPS" prefix
+  | Error _ -> false
 
 let deploy_payload_of_yojson = function
   | `Assoc fields ->
@@ -1905,8 +1911,8 @@ let circle_id_of_spawn ~parent ~caller ~tx_hash ~spawn_nonce ~owner_mode ~payloa
   in
   "oct" ^ base58_part
 
-let resource_key_of_path ~circle_id ~canonical_path =
-  h256_hex "octra:circle_resource_key:v1" [circle_id; canonical_path]
+let resource_key_of_path ~circle_id ~asset_path =
+  h256_hex "octra:circle_resource_key:v1" [circle_id; asset_path]
 
 let is_hex_char = function
   | '0' .. '9' | 'a' .. 'f' | 'A' .. 'F' -> true
@@ -1921,15 +1927,15 @@ let normalize_slot_ref raw_slot_ref =
   else
     Ok slot_ref
 
-let slot_canonical_path slot_ref =
+let slot_asset_path slot_ref =
   "/_slots/" ^ slot_ref
 
 let path_key_of_slot_ref raw_slot_ref =
   match normalize_slot_ref raw_slot_ref with
   | Error e -> Error e
   | Ok slot_ref ->
-    let canonical_path = slot_canonical_path slot_ref in
-    Ok (slot_ref, canonical_path, h256_hex "octra:asset_path:v1" [canonical_path])
+    let asset_path = slot_asset_path slot_ref in
+    Ok (slot_ref, asset_path, h256_hex "octra:asset_path:v1" [asset_path])
 
 let resource_key_of_slot_ref ~circle_id ~slot_ref =
   h256_hex "octra:circle_resource_key:slot:v1" [circle_id; slot_ref]
@@ -1943,16 +1949,16 @@ let normalize_state_ref raw_state_ref =
   else
     Ok state_ref
 
-let state_canonical_path state_ref =
+let state_asset_path state_ref =
   "/_state/" ^ state_ref
 
-let state_ref_of_canonical_path canonical_path =
+let state_ref_of_asset_path asset_path =
   let prefix = "/_state/" in
-  if not (String.starts_with ~prefix canonical_path) then
+  if not (String.starts_with ~prefix asset_path) then
     None
   else
     let state_ref =
-      String.sub canonical_path (String.length prefix) (String.length canonical_path - String.length prefix) in
+      String.sub asset_path (String.length prefix) (String.length asset_path - String.length prefix) in
     match normalize_state_ref state_ref with
     | Ok normalized ->
       Some normalized
@@ -1963,8 +1969,8 @@ let path_key_of_state_ref raw_state_ref =
   match normalize_state_ref raw_state_ref with
   | Error e -> Error e
   | Ok state_ref ->
-    let canonical_path = state_canonical_path state_ref in
-    Ok (state_ref, canonical_path, h256_hex "octra:asset_state_path:v1" [canonical_path])
+    let asset_path = state_asset_path state_ref in
+    Ok (state_ref, asset_path, h256_hex "octra:asset_state_path:v1" [asset_path])
 
 let resource_key_of_state_ref ~circle_id ~state_ref =
   h256_hex "octra:circle_resource_key:state:v1" [circle_id; state_ref]
@@ -2140,12 +2146,12 @@ let normalize_path raw_path =
             Ok normalized
       end
 
-let asset_path_key canonical_path =
-  h256_hex "octra:asset_path:v1" [canonical_path]
+let asset_path_key asset_path =
+  h256_hex "octra:asset_path:v1" [asset_path]
 
 let path_key_of_raw_path raw_path =
   match normalize_path raw_path with
-  | Ok canonical_path -> Ok (canonical_path, asset_path_key canonical_path)
+  | Ok asset_path -> Ok (asset_path, asset_path_key asset_path)
   | Error e -> Error e
 
 let circle_intent_id ~circle_id ~version ~monotonic_nonce ~payload_hash =

@@ -28,11 +28,11 @@ let graphs file =
 let assignment graph = ok (P.assigned_profile (Some graph) ~chain_id:chain ~height:10L env)
 let runtime graph epoch = P.peer_hash ?profile:(assignment graph) ~chain_id:chain ~epoch env
 let bytes value = Digestif.SHA256.(to_raw_string (of_hex value))
-let old_before = bytes "cf3813dc7d75a9df5b696817677f7aafc94cbbb737cef9f9a64edb1b2d04006b"
-let old_open = bytes "cafc3501dde98b60727e600d370f2c8b04624165ef5ff4baf6906a43e3f0ada3"
-let label_only = bytes "a90c0dbeca74dee5c3b7cb6c365be16a29bc06ec1573598adcd925b3480aebd5"
-let old_closed = bytes "520853d17ce0dcc5700576900ffe55983725f705c754f02dcc4fd9fc4448b349"
-let archive = bytes "3c71dca254fc1bac1191cfb04ab933e2ee8567607914373325ca1d2dc8ccd328"
+let old_before = bytes "4cdd751ed8ed2684c52f001c6a4c4c9cacc3306850f7f60a6ee69ff2f8871ed9"
+let old_open = bytes "692b51c4c0178d8dd323e0a45f20bf35e5a42abbd583500942e4a41cc7aa1c53"
+let label_only = bytes "32e9b5b9594a1f286ab1fe1143f86861983356e73f3a6fdbe693f53b350c934a"
+let old_closed = bytes "463e62445c78f72c471eadf344487b903c15a6c47ad28a7fc0c713c82b1138d2"
+let archive = bytes "f19de247d5bd8c1c64fe301b8161bc035f610ad10961bbcde3b12fd828e3f3de"
 let trust = Octra_vm.Program_trust.(config_hash (Result.get_ok (of_env env)))
 let network profile = Octra_consensus.C_config.network_hash ~chain_id:chain ?program_trust_hash:trust ~runtime_profile_hash:profile ()
 
@@ -82,6 +82,7 @@ let check file =
   require "expected laboratory parent" (head.epoch_id = 10);
   let at = head.epoch_id + 1 in
   let active = runtime graph at in
+  require "wallet opening profile differs" (active = bytes "b26e99fcd102e44d93594468067876684e28f0d4feabd48d07ccb50466491381");
   let read epoch graph = Octra_vm.Program_rpc.view_profile graph ~epoch |> Result.get_ok in
   require "view wallet rule differs before opening" (not (read (at - 1) graph).wallet_keys);
   require "assigned view lacks wallet rule" (read at graph).wallet_keys;
@@ -94,7 +95,7 @@ let check file =
   require "previous payment peer accepted" (not (connects at (network old_open) row.config_hash));
   require "previous payment peer accepted a new peer" (not (connects at row.config_hash (network old_open)));
   require "wallet terms missing from peer offer" (not (connects at (network label_only) row.config_hash));
-  let payment_only = bytes "4e45bcd4323ab4e423e29e53939f9283ab2cd7d8e34393b4d1b0498dadeca7ae" in
+  let payment_only = bytes "9d52deca3a804aa4ab525c5de10206b787b6c2b202908b434e401ab15d7e8545" in
   require "peer without VM key rule accepted" (not (connects at (network payment_only) row.config_hash));
   let terms = Pvac_ffi.wallet_key_terms () in
   require "native monetary terms differ" (Bytes.length terms = 93 && Digestif.SHA256.(to_hex (digest_bytes terms))

@@ -33,7 +33,7 @@ let commit ?(artifacts = []) graph store ledger data members parent cert txs wir
   let h = cert.Octra_consensus.C_types.certificate.header in
   let height = Int64.to_int h.epoch_id and before = root store in
   A.verify ~receipts:wires graph members parent height before cert txs;
-  List.iter (fun tx -> C.Tx_signature.check Historical tx |> ok) txs;
+  List.iter (fun tx -> C.Tx_signature.check (Network A.chain) tx |> ok) txs;
   C.Tx_envelope.check_outcome ~rules:graph ~chain_id:A.chain ~epoch:h.epoch_id ~receipts:wires txs |> ok;
   let receipts = C.Preverify_commit.receipts_of_strings wires |> ok in
   let gate = C.Preverify_commit.create receipts |> C.Preverify_commit.with_artifacts artifacts in
@@ -182,16 +182,16 @@ let check ~helper ~keys ~ordinary dir store members certify =
   Opening_debit.stored_terms dir graph store b keys;
   let row, amount = account store b in
   let opening = C.Crypto.FheBalance.decode_cipher ~strict:true (Option.get row.encrypted_balance) |> ok in
-  let inputs = Cipher_payment.pair ~fee:5000 b b ~opening ~amount ~timestamp:0.001 in
+  let sign tx = C.Tx_signature.sign (Network A.chain) tx b.signing in
+  let inputs = List.map sign (Cipher_payment.pair ~fee:5000 b b ~opening ~amount ~timestamp:0.001) in
   let debit = List.find (fun tx -> tx.T.op_type = T.DecryptOp) inputs in
   let credit = List.find (fun tx -> tx.T.op_type = T.EncryptOp) inputs in
-  let credit = T.sign_with_privkey {credit with nonce = 2; timestamp = 0.125} b.signing in
+  let credit = sign {credit with nonce = 2; timestamp = 0.125} in
   Yojson.Safe.to_file (path "pending-credit") (T.to_yojson credit);
-  List.iter (fun tx -> C.Tx_signature.check Historical tx |> ok) [ordinary; debit];
+  List.iter (fun tx -> C.Tx_signature.check (Network A.chain) tx |> ok) [ordinary; debit];
   let policy () = N.Set_rule.policy graph !height |> ok in
   let registered () = (policy ()).registered and keyed () = (policy ()).proof_key = G.Active in
-  let field_policy () = G.private_payload graph ~epoch:!height |> Result.map_error G.fault_message |> ok
-    |> C.Private_ledger.field_policy_of_mode in
+  let field_policy () = C.Private_ledger.fields_at graph ~epoch:!height |> Result.map_error G.fault_message |> ok in
   let strict () = (policy ()).standard_mode = G.Active and math () = (policy ()).math in
   let cipher_mode () = G.cipher_migration graph ~epoch:!height |> Result.map_error G.fault_message |> ok in
   let private_pool = Opening_reply.pool ~registered ~keyed ~field_policy ~strict ~math ledger in
@@ -287,10 +287,8 @@ let check ~helper ~keys ~ordinary dir store members certify =
     Yojson.Safe.to_file (path "credit-receipt") (`List (List.map (fun wire -> `String wire) wires));
     height := 15;
     let renewal = Opening_debit.renew ledger b in
-    (match run (N.Consensus_key_switch_preverify.await key_pool renewal) with
-     | C.Preverify_availability.Ready (C.Private_ledger.Prepared_key_switch _) -> ()
-     | _ -> failwith "balance renewal not ready");
     Opening_debit.check_scope dir graph store ledger b renewal;
+    Opening_debit.pooled_wire dir graph store key_pool renewal;
     let registered = run (L.get_pvac_key_hash ledger b.address) in
     let selected = select [renewal] in
     let wires = C.Preverify_worker.json_of_receipts selected.receipts in
@@ -298,6 +296,7 @@ let check ~helper ~keys ~ordinary dir store members certify =
       (String.length (Yojson.Safe.to_string (T.to_yojson renewal))) selected.skipped_count selected.capped.skipped
       (List.length wires) selected.skipped_sample;
     require "renewal selection differs" (selected.txs = [renewal] && selected.skipped_count = 0 && List.length wires = 1);
+    Opening_debit.reuse dir graph store members closing b renewal wires;
     let renewed = certify_body (Some closing) 0.5 selected.txs wires in
     check_credit ~renewal b members store data credit;
     require "wallet key registration changed" (registered = Some (C.Pvac_registry.full_key_hash (Bytes.to_string (Pvac_ffi.serialize_pubkey b.pk)))

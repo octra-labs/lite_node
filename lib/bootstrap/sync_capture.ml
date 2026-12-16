@@ -108,9 +108,20 @@ let copy_exact source target size =
       Unix.LargeFile.ftruncate output size;
       Unix.fsync output)
 
-let copy_whole source target =
+let check_clone target size =
+  let copied = Unix.LargeFile.lstat target in
+  if copied.Unix.LargeFile.st_kind <> Unix.S_REG then
+    failwith "state sync clone is not a regular file"
+  else if copied.st_size <> size then
+    failwith "state sync clone size differs"
+
+let copy_whole clone source target =
   let before = Unix.LargeFile.stat source in
-  copy_exact source target before.Unix.LargeFile.st_size;
+  if before.Unix.LargeFile.st_kind <> Unix.S_REG then
+    failwith "state sync source is not a regular file";
+  mkdir_p (Filename.dirname target);
+  if clone source target then check_clone target before.st_size
+  else copy_exact source target before.st_size;
   let after = Unix.LargeFile.stat source in
   if before.st_size <> after.st_size then
     failwith "state sync source changed during copy"
@@ -129,13 +140,20 @@ let file_hash path =
       in
       loop (Digestif.SHA256.init ()))
 
-let copy_pvac source target hashes =
+let blob_dir = "pvac/blobs"
+
+let copy_pvac clone source target hashes =
   List.iter (fun hash ->
-    let source_path = Irmin.pvac_blob_path source.store hash in
-    let target_path = Filename.concat target ("pvac/blobs/" ^ hash ^ ".pk") in
-    copy_whole source_path target_path;
-    if file_hash target_path <> hash then
-      failwith "state sync PVAC blob hash mismatch") hashes
+    copy_whole clone
+      (Irmin.pvac_blob_path source.store hash)
+      (Filename.concat (Filename.concat target blob_dir) (hash ^ ".pk"))) hashes
+
+let check_blobs stage =
+  let dir = Filename.concat stage blob_dir in
+  (if Sys.file_exists dir then Sys.readdir dir else [||])
+  |> Array.iter (fun name ->
+    if file_hash (Filename.concat dir name) ^ ".pk" <> name then
+      failwith "state sync PVAC blob hash mismatch")
 
 let write_records migration source target =
   Option.iter (fun (chain_id, expected_root) ->
@@ -162,7 +180,7 @@ let format ~chain_id ~epoch =
   | Octra_core.Rule_graph.Active -> Image.Shared
   | Octra_core.Rule_graph.Prior -> Image.Flat
 
-let stage_owned ?opening ?migration ?(format = Image.Flat) archive source ~target =
+let stage_owned ?(clone = Octra_core.File_clone.clone) ?opening ?migration ?(format = Image.Flat) archive source ~target =
   match Sync_archive.owns archive target, point source.head with
   | false, _ -> Lwt.return_error "state sync target differs from archive"
   | true, (Error _ as error) -> Lwt.return error
@@ -196,7 +214,7 @@ let stage_owned ?opening ?migration ?(format = Image.Flat) archive source ~targe
                   Lwt.fail_with "state sync ledger image root mismatch"
               | Ok image ->
                   Lwt_preemptive.detach (fun () ->
-                    copy_pvac source stage image.pvac_hashes;
+                    copy_pvac clone source stage image.pvac_hashes;
                     write_records migration source stage;
                     write_file
                       (Filename.concat stage "HEAD.json")
@@ -225,19 +243,20 @@ let stage_owned ?opening ?migration ?(format = Image.Flat) archive source ~targe
                 () >>= fun () ->
               Lwt.return_error reason)
 
-let build_owned ?opening ?migration ?format archive source ~target =
+let build_owned ?clone ?opening ?migration ?format archive source ~target =
   Lwt.catch
     (fun () ->
-      stage_owned ?opening ?migration ?format archive source ~target >>= function
+      stage_owned ?clone ?opening ?migration ?format archive source ~target >>= function
       | Error _ as error -> Lwt.return error
       | Ok report ->
           Lwt_preemptive.detach (fun () ->
+            check_blobs (target ^ ".next");
             Sync_archive.publish_stage archive (Filename.basename target);
             Ok report) ())
     (fun exn ->
       Lwt_preemptive.detach (fun () -> remove_stage archive target) () >>= fun () ->
       Lwt.return_error (Printexc.to_string exn))
 
-let build ?opening ?migration ?format source ~target =
+let build ?clone ?opening ?migration ?format source ~target =
   Sync_archive.run_lwt (Filename.dirname target)
-    (fun archive -> build_owned ?opening ?migration ?format archive source ~target)
+    (fun archive -> build_owned ?clone ?opening ?migration ?format archive source ~target)

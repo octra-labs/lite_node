@@ -31,6 +31,7 @@ type epoch_header = {
   proposer : proposer_info;
   fees_total : string;
   fees_burned : string;
+  coins_burned : string;
   base_reward : string;
   total_reward : string;
   proposer_reward : string;
@@ -51,6 +52,7 @@ let empty_epoch_header = {
   proposer = empty_proposer_info;
   fees_total = "0";
   fees_burned = "0";
+  coins_burned = "0";
   base_reward = "0";
   total_reward = "0";
   proposer_reward = "0";
@@ -161,7 +163,7 @@ let epoch_to_json h =
     | None -> `Null
     | Some source -> Octra_consensus.C_reward_source.to_yojson source
   in
-  Yojson.Safe.to_string (`Assoc [
+  Yojson.Safe.to_string (`Assoc ([
     "id", `Int h.id;
     "state_root", `String h.state_root;
     "prev_state_root", `String h.prev_state_root;
@@ -174,13 +176,14 @@ let epoch_to_json h =
     "commit_round", `Int h.proposer.commit_round;
     "fees_total", `String h.fees_total;
     "fees_burned", `String h.fees_burned;
+  ] @ (if h.coins_burned = "0" then [] else ["coins_burned", `String h.coins_burned]) @ [
     "base_reward", `String h.base_reward;
     "total_reward", `String h.total_reward;
     "proposer_reward", `String h.proposer_reward;
     "validator_reward_each", `String h.validator_reward_each;
     "reward_recipients", rewards_json;
     "reward_source", reward_source_json;
-  ])
+  ]))
 
 let epoch_of_json s =
   try
@@ -230,6 +233,7 @@ let epoch_of_json s =
       };
       fees_total = opt_amount "fees_total";
       fees_burned = opt_amount "fees_burned";
+      coins_burned = opt_amount "coins_burned";
       base_reward = opt_amount "base_reward";
       total_reward = opt_amount "total_reward";
       proposer_reward = opt_amount "proposer_reward";

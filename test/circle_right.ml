@@ -81,7 +81,7 @@ let check ~key ~address ~old_issue =
   let require = Opening_chain.require in
   let read input = N.Opening_release.read (Yojson.Safe.to_string input) in
   match Yojson.Safe.from_channel stdin with
-  | `List [old; closed; opened; swapped; missing; duplicate; slots; both; reversed] ->
+  | `List [old; closed; opened; swapped; missing; unmetered; duplicate; slots; both; reversed] ->
     let rules input = (read input |> Opening_chain.get).rules |> Option.get in
     let off = rules closed and on = rules opened in
     let head = K.Head_manifest.of_json Yojson.Safe.Util.(member "head" opened |> to_string) in
@@ -89,9 +89,10 @@ let check ~key ~address ~old_issue =
     require "circle assignment not anchored" (G.table_hash off <> G.table_hash on && G.balance_record off <> G.balance_record on);
     require "wrong circle assignment accepted" (read swapped = Error "balance continuation hash differs");
     require "missing circle execution accepted" (read missing = Error "circle calls require circle execution");
+    require "missing Circle byte rule accepted" (read unmetered = Error "circle calls require vm_bytes at opening");
     require "duplicate circle assignment accepted" (Result.is_error (read duplicate));
     let call = Proof_request.payment key address 0 K.Transaction.CircleCall 7 20_000_000 Proof_request.circle in
-    K.Tx_signature.check Historical call |> Opening_chain.get;
+    K.Tx_signature.check (Network Opening_payment.chain) call |> Opening_chain.get;
     require "reordered assignments accepted" (Result.is_error (read reversed));
     let slots = rules slots and both = rules both in
     let start = head.epoch_id + 1 in

@@ -39,7 +39,7 @@ let fields ~sites action raw =
           | _ -> Error "stored call input kind differs" in
         Result.map (fun inputs -> addr, name, Stored (inputs, output)) (kinds [] args)
       | _ -> Error "stored call inputs required" in
-  try match Yojson.Safe.from_string raw with
+  try match Octra_net.Json_depth.read raw with
     | `Assoc rows ->
       let rec calls result = function
         | [] -> Ok (List.rev result)
@@ -142,15 +142,16 @@ let check ?stored ?(sites = false) ~compiler ~lookup ~limit raw =
   let* caller, package, left = Link.read_caller ~persist:sites targets ~limit:available ~source ~image in
   Ok {targets; caller; package; program = package.program; image; spent = Z.sub limit left; limit}
 
-let check_signed ~rules ~epoch ~store ~journal ~scalar ~limit (tx : Octra_core.Transaction.t) =
+let check_signed ?(upgrade = false) ~rules ~epoch ~store ~journal ~scalar ~limit (tx : Octra_core.Transaction.t) =
   let module R = Octra_core.Rule_graph in
   let* payload = match tx.op_type, tx.encrypted_data with
-    | ProgramDeploy, Some input -> Ok input | _ -> Error "linked deployment payload required" in
+    | ProgramDeploy, Some input when not upgrade -> Ok input
+    | ProgramUpgrade, Some input when upgrade -> Ok input
+    | _ -> Error "linked deployment payload required" in
   let chain_id = R.chain_id rules in
   let at rule = Local_fault.rule (rule rules ~epoch) in
   let () = if R.has_table rules then ignore (at R.tx_network) in
   let* signature = Octra_core.Tx_signature.assigned (Some rules) ~chain_id ~epoch:(Int64.of_int epoch) in
-  let* () = match signature with Historical -> Error "linked deployment requires a transaction domain" | _ -> Ok () in
   let source = at R.program_source in
   let preview = at R.fhe_work in
   let standard = at R.standard in
@@ -161,6 +162,12 @@ let check_signed ~rules ~epoch ~store ~journal ~scalar ~limit (tx : Octra_core.T
   let* () = if scalar then Ok () else Error "Program scalar work is not active" in
   let* _ = deduct limit (Link.image_load payload) in
   let* () = Octra_core.Tx_signature.check signature tx in
+  let* () = if not upgrade then Ok () else
+    if Program_launch.from_opening (Some rules) ~epoch tx.to_ then Error Octra_core.Program_message.stopped else
+    let* message = Option.to_result ~none:"program upgrade payload missing" tx.message in
+    let* expected_code_hash = Octra_core.Program_message.expected message in
+    Result.map ignore (V.Program.upgrade_owner ~journal store ~address:tx.to_ ~caller:tx.from
+      ~expected_code_hash) in
   let* raw = decoded "invalid linked deployment encoding" payload in
   let lookup addr = match V.Program.encoded_with_overlay journal store addr with
     | Some ("source", image) -> Ok image | _ -> Error "source Program missing at target" in
@@ -170,7 +177,7 @@ let check_signed ~rules ~epoch ~store ~journal ~scalar ~limit (tx : Octra_core.T
     if mode = R.Active then Ok () else Error "Program call sites require the assigned VM" in
   let stored = stored_target ~rules ~epoch (V.Program.encoded_with_overlay journal store) in
   let* checked = check ~stored ~sites:(sites = R.Active) ~compiler ~lookup ~limit raw in
-  if V.Program.addr_from_code checked.image tx.from tx.nonce = tx.to_ then Ok checked
+  if upgrade || V.Program.addr_from_code checked.image tx.from tx.nonce = tx.to_ then Ok checked
   else Error "linked deployment address differs"
 
 let deploy_signed ~rules ~epoch ~store ~journal ~limit ~(ctx : V.Program_vm.exec_ctx) tx =

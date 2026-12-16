@@ -836,6 +836,8 @@ let vm_tx_deps events =
            (String.length bytecode_raw));
       Lwt.return { program_addr = "octDeploy"; receipt = receipt () });
     program_prepare = (fun _ -> Lwt.return_error "not expected");
+    upgrade_state = (fun _ -> failwith "unexpected Program upgrade");
+    from_opening = (fun _ -> false);
     program_record = (fun _ _ -> Ok ());
     ensure_account = (fun addr -> push ("ensure:" ^ addr));
     circle_exec = (fun _ ~ctx:_ call ->

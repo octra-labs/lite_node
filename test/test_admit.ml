@@ -70,10 +70,10 @@ let check_denied count result =
   in
   match result with
   | Error error ->
-    check "admission error code" (error.Rpc.code = -32602);
-    check "admission error count" (error.data = Some (`String expected))
+    check "submit error code" (error.Rpc.code = -32602);
+    check "submit error count" (error.data = Some (`String expected))
   | Ok _ ->
-    failwith "admission limit accepted"
+    failwith "submit limit accepted"
 
 let check_rpc_limit () =
   let left = cap / 2 in
@@ -84,7 +84,7 @@ let check_rpc_limit () =
       rpc "octra_submitBatch" (batch_params right) 2;
     ]
   in
-  check "one hundred admissions pass" (Result.is_ok (parse allowed));
+  check "one hundred submits pass" (Result.is_ok (parse allowed));
   let over = cap + 1 in
   let denied =
     `List [
@@ -210,7 +210,7 @@ let check_cipher_limit () =
     "public cipher slot limit missing"
     (Result.is_error (Crypto.FheBalance.decode_cipher ~strict:true cipher));
   let claim =
-    Crypto.StealthClaimV5.{
+    Crypto.StealthClaim.{
       version = 5;
       output_id = 0;
       claim_cipher = cipher;
@@ -218,7 +218,7 @@ let check_cipher_limit () =
       claim_secret = String.make 64 '0';
       zero_proof = "invalid";
     }
-    |> Crypto.StealthClaimV5.to_json
+    |> Crypto.StealthClaim.to_json
     |> Yojson.Safe.to_string
   in
   let value =
@@ -229,7 +229,7 @@ let check_cipher_limit () =
       1
   in
   check
-    "public cipher reached signature admission"
+    "public cipher reached signature check"
     (Lwt_main.run (View.payload_check ~limits:View.payload_limits value)
      = Error
          ("malformed_transaction", "malformed or oversized encrypted_data"))
@@ -315,7 +315,7 @@ let check_evict_cap () =
       (sender 8_100)
       1
   in
-  check "one admission cannot evict two entries"
+  check "one entry cannot evict two entries"
     (add ~ou_limit ~limit value
      = Error "staging full (insufficient evictable capacity)");
   check "eviction cap leaves pool unchanged" (Tx_staging.staging_size () = 3);

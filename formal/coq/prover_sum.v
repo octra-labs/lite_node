@@ -18,7 +18,7 @@ Proof.
   - simpl. rewrite step.
     + pose proof (Nat.div_mod value base ltac:(lia)). nia.
     + exact positive.
-    + apply Nat.div_lt_upper_bound; [lia|].
+    + pose proof (Nat.div_mod value base ltac:(lia)).
       simpl in small. nia.
 Qed.
 
@@ -104,7 +104,7 @@ Proof.
   replace (value mod scale + scale * ((value / scale) mod size))
     with (((value / scale) mod size) * scale + value mod scale) by nia.
   rewrite Nat.div_add_l by lia.
-  rewrite (Nat.div_small (value mod scale) scale) by (apply Nat.mod_upper_bound; lia).
+  rewrite (Nat.div_small (value mod scale) scale) by (apply Nat.mod_small_iff; [lia | apply Nat.Div0.mod_mod]).
   lia.
 Qed.
 
@@ -158,7 +158,7 @@ Proof.
   { replace 256 with (2 ^ 8) by reflexivity.
     rewrite <- Nat.pow_mul_r. reflexivity. }
   rewrite power.
-  rewrite clip_shift by (pose proof (Nat.mod_upper_bound bit 8 ltac:(lia)); lia).
+  rewrite clip_shift by (pose proof (proj1 (Nat.mod_small_iff _ 8 ltac:(lia)) (Nat.Div0.mod_mod bit 8)); lia).
   rewrite Nat.Div0.div_div, <- Nat.pow_add_r.
   pose proof (Nat.div_mod bit 8 ltac:(lia)) as split.
   replace (8 * (bit / 8) + bit mod 8) with bit by lia.

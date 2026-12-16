@@ -273,12 +273,20 @@ fn code_byte_limit() {
         assert!(engines[0].upgrade().is_none(), "old code survived byte eviction");
         assert!(engines[3].upgrade().is_some());
         cache_guard(modules).clear();
+        if !owned {
+            let other = padded_code(32, "other-code");
+            assert!(Runtime::instantiate(&other, true).unwrap().code_retained);
+        }
         let mut input = padded_code(MODULE_CACHE_BYTES / 16, "over-cache");
         if owned { input.wire.execution_profile = Some("compute".to_owned()); }
         let mut runtime = Runtime::prepare_owned(&input, true, false, None, owner.clone()).unwrap();
         assert!(!runtime.code_retained);
         let engine = runtime.store.engine().weak();
-        assert!(cache_guard(modules).is_empty(), "large code retained");
+        if owned {
+            assert!(cache_guard(modules).is_empty(), "private cache retained large code");
+        }
+        assert!(!cache_guard(modules).values().any(|entry|
+            Engine::same(entry.module.engine(), runtime.store.engine())), "large code retained");
         let call = runtime.instance.get_typed_func::<(), i32>(&runtime.store, "grow").unwrap();
         assert_eq!(call.call(&mut runtime.store, ()).unwrap(), 1);
         drop(runtime);

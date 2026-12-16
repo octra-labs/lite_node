@@ -118,20 +118,20 @@ impl StateClass {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HfheProfile {
     None,
-    CiphertextV1,
-    BalanceCellV1,
-    RegisterCellV1,
-    CommitBoundV1,
+    CiphertextProfile,
+    BalanceCellProfile,
+    RegisterCellProfile,
+    CommitLinkedProfile,
 }
 
 impl HfheProfile {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::CiphertextV1 => "ciphertext_v1",
-            Self::BalanceCellV1 => "balance_cell_v1",
-            Self::RegisterCellV1 => "register_cell_v1",
-            Self::CommitBoundV1 => "commit_bound_v1",
+            Self::CiphertextProfile => "ciphertext_v1",
+            Self::BalanceCellProfile => "balance_cell_v1",
+            Self::RegisterCellProfile => "register_cell_v1",
+            Self::CommitLinkedProfile => "commit_bound_v1",
         }
     }
 }
@@ -139,22 +139,22 @@ impl HfheProfile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofKind {
     None,
-    ZeroReceiptV1,
-    RangeV1,
-    RangeReceiptV1,
-    BoundZeroV1,
-    BoundZeroReceiptV1,
+    ZeroReceipt,
+    RangeKind,
+    RangeReceipt,
+    KeyedZero,
+    KeyedZeroReceipt,
 }
 
 impl ProofKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::ZeroReceiptV1 => "zero_receipt_v1",
-            Self::RangeV1 => "range_v1",
-            Self::RangeReceiptV1 => "range_receipt_v1",
-            Self::BoundZeroV1 => "bound_zero_v1",
-            Self::BoundZeroReceiptV1 => "bound_zero_receipt_v1",
+            Self::ZeroReceipt => "zero_receipt_v1",
+            Self::RangeKind => "range_v1",
+            Self::RangeReceipt => "range_receipt_v1",
+            Self::KeyedZero => "bound_zero_v1",
+            Self::KeyedZeroReceipt => "bound_zero_receipt_v1",
         }
     }
 }
@@ -1999,9 +1999,9 @@ impl Host {
         )?)
     }
 
-    pub fn fhe_bound_commitment(pubkey_b64: &str, ciphertext: &str, amount: i64) -> Result<String, i32> {
+    pub fn fhe_keyed_commitment(pubkey_b64: &str, ciphertext: &str, amount: i64) -> Result<String, i32> {
         expect_string(Self::hfhe_invoke(
-            "fhe_bound_commitment",
+            "fhe_keyed_commitment",
             &[
                 Value::String(pubkey_b64.to_owned()),
                 Value::String(ciphertext.to_owned()),
@@ -2038,9 +2038,9 @@ impl Host {
         )?)
     }
 
-    pub fn fhe_verify_bound(pubkey_b64: &str, ciphertext: &str, proof: &str, amount_commitment: &str) -> Result<bool, i32> {
+    pub fn fhe_verify_keyed(pubkey_b64: &str, ciphertext: &str, proof: &str, amount_commitment: &str) -> Result<bool, i32> {
         expect_bool(Self::hfhe_invoke(
-            "fhe_verify_bound",
+            "fhe_verify_keyed",
             &[
                 Value::String(pubkey_b64.to_owned()),
                 Value::String(ciphertext.to_owned()),

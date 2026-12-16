@@ -48,7 +48,7 @@ let receipt_root_matches header receipts_json =
 
 let tx_list_hash_matches header tx_hashes =
   let tx_list_hash =
-    Octra_net.Hash_domain.hash "octra:tx_list:v1" (String.concat "" tx_hashes)
+    Octra_net.Hash_domain.hash "octra:tx_list" (String.concat "" tx_hashes)
   in
   tx_list_hash = header.C_types.tx_list_hash
 
@@ -107,8 +107,10 @@ let fee_parent rules fees (header : C_types.epoch_header) =
 let receipts ?rules ~(header : C_types.epoch_header) preverify confirmed rejections =
   let module K = Octra_core in
   let ( let* ) = Result.bind in
-  let* calls, private_work, rate = K.Fee_opening.gate_terms ?rules ~chain_id:header.chain_id header.epoch_id in
-  K.Preverify_commit.check_strings ~calls ?private_work ~rate preverify (K.Tx_outcome.executed ~confirmed rejections)
+  let* calls, private_work, rate, enhanced_update = K.Fee_opening.gate_terms ?rules ~chain_id:header.chain_id header.epoch_id in
+  let* hosts = K.Rule_graph.host_names_at ?rules ~chain_id:header.chain_id header.epoch_id in
+  K.Preverify_commit.check_strings ?hosts ~calls ?private_work ~rate ~enhanced_update
+    preverify (K.Tx_outcome.executed ~confirmed rejections)
   |> Result.map_error (fun why -> "bundle preverify: " ^ why)
 
 let check_priced rules (header : C_types.epoch_header) wire =
@@ -147,13 +149,13 @@ let body ?rules ~header (tx_hashes, _, receipts_json as raw) =
   let* () = check_inputs ?rules ~historical_charges:false ~header ~rejections wire.inputs in
   Ok {tx_hashes; txs; receipts_json; rejections}
 
-let certified ?rules ~(header : C_types.epoch_header) (hashes, wires, receipts as raw) =
+let certified_with ~body ?rules ~(header : C_types.epoch_header) (hashes, wires, receipts as raw) =
   let ( let* ) = Result.bind in
   let module Range = Octra_bootstrap.State_sync in
   let* book = if wires = [] && receipts = [] then Ok None else Range.method_book rules header.epoch_id in
   match book with
   | None ->
-    let* block = body ?rules ~header raw in
+    let* block = body ~header raw in
     Ok (List.map (fun tx -> Transaction.Exact tx) block.txs)
   | Some (graph, prices) ->
     if List.compare_lengths hashes wires <> 0 then Error "bundle length mismatch"
@@ -162,6 +164,8 @@ let certified ?rules ~(header : C_types.epoch_header) (hashes, wires, receipts a
     else if header.epoch_id < 0L || header.epoch_id > Int64.of_int max_int then Error "bundle height differs"
     else Range.metered_range graph prices ~chain_id:header.chain_id ~epoch_id:(Int64.to_int header.epoch_id)
       (List.combine hashes wires) receipts
+
+let certified ?rules ~header raw = certified_with ~body:(body ?rules) ?rules ~header raw
 
 let finalized ?rules ~header (r : C_driver.bundle_response_record) =
   if List.compare_lengths r.tx_hashes r.txs_json <> 0 then Error "bundle length mismatch"

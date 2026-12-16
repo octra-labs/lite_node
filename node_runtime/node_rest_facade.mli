@@ -73,12 +73,12 @@ val owed : ?opening:Octra_core.Fee_state.block -> ?fees:Octra_core.Fee_opening.t
 val max_timestamp_drift :
   float
 
-val program_intake : ?accounts:(string -> (Z.t * int) option) -> ?now:(unit -> float) -> mode:(unit -> Consensus_mode.t) -> window:(unit -> int) ->
+val program_intake : ?accounts:(string -> (Z.t * int) option) -> ?now:(unit -> float) -> ?rpc:bool -> ?available:(unit -> bool) -> mode:(unit -> Consensus_mode.t) -> window:(unit -> int) ->
   opening:(unit -> Octra_core.Fee_state.block option) -> head:(unit -> Octra_core.Head_record.t option) ->
   rules:Octra_core.Rule_graph.t -> fees:Octra_core.Fee_opening.t option ->
   saved:(Octra_core.Tx_staging.drop_record list -> unit) -> Store_irmin.t -> Submit_rpc.program option
 
-val program_pool : runtime -> opening:(unit -> Octra_core.Fee_state.block option) ->
+val program_pool : rpc:bool -> route:Submit_relay.route -> runtime -> opening:(unit -> Octra_core.Fee_state.block option) ->
   rules:Octra_core.Rule_graph.t -> fees:Octra_core.Fee_opening.t option -> ledger:Ledger.t -> Store_irmin.t -> P2p_tx_handler.orders option
 
 val validate_and_submit_tx :
@@ -86,6 +86,7 @@ val validate_and_submit_tx :
   ?opening:Octra_core.Fee_state.block ->
   ?fees:Octra_core.Fee_opening.t ->
   ?now:(unit -> float) ->
+  ?route:Submit_relay.route ->
   runtime ->
   Ledger.t ->
   Transaction.t ->
@@ -96,6 +97,7 @@ val submit_pinned :
   ?opening:Octra_core.Fee_state.block ->
   ?fees:Octra_core.Fee_opening.t ->
   ?now:(unit -> float) ->
+  ?route:Submit_relay.route ->
   runtime ->
   Ledger.t ->
   Submit_rpc.accept
@@ -104,8 +106,11 @@ val list_saved_epochs :
   Store_chaindata.t ->
   int list
 
+val program_submit : route:Submit_relay.route -> announce:(string -> unit) -> P2p_tx_handler.orders -> Submit_rpc.program
+
 val start :
   runtime ->
+  route:Submit_relay.route ->
   orders:P2p_tx_handler.orders option ->
   snapshot:Snapshot_authority.t ->
   opening_frame:(unit -> Opening_frame.t option) ->
@@ -138,6 +143,7 @@ val start :
 
 val start_task :
   runtime ->
+  route:Submit_relay.route ->
   orders:P2p_tx_handler.orders option ->
   snapshot:Snapshot_authority.t ->
   opening_frame:(unit -> Opening_frame.t option) ->

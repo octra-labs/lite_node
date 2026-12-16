@@ -103,6 +103,8 @@ const MAX_HFHE_VERIFIER_ENTRIES: usize = 2;
 const MAX_TENSOR_SESSION_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_FUEL_LIMIT: u64 = 20_000_000;
 const MAX_FUEL_LIMIT: u64 = 20_000_000;
+const MAX_UPDATE_FUEL_LIMIT: u64 = 20_000_000;
+const MAX_ACTIVE_UPDATE_FUEL_LIMIT: u64 = 154_000_000;
 const COMPUTE_MAX_GUEST_BYTES: usize = 64 * 1024 * 1024;
 const COMPUTE_MAX_TENSOR_SESSION_BYTES: usize = 128 * 1024 * 1024;
 const COMPUTE_DEFAULT_FUEL_LIMIT: u64 = 1_000_000_000;
@@ -289,6 +291,12 @@ impl ExecutionProfile {
     }
 }
 
+fn active_update(payload: &Payload<'_>, is_view: bool, profile: ExecutionProfile) -> bool {
+    payload.meter_guest_writes == Some(true)
+        && !is_view
+        && profile == ExecutionProfile::Standard
+}
+
 mod payload {
     use super::*;
 
@@ -345,7 +353,22 @@ struct Payload<'a> {
     table_limit: Option<bool>,
     stable_errors: Option<bool>,
     code_limit: Option<bool>,
+    meter_guest_writes: Option<bool>,
     check_work: Option<u64>,
+    host_name: Option<HostName>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct HostName(String, String);
+
+impl HostName {
+    fn method<'a>(entry: Option<&Self>, wire: &'a str) -> &'a str {
+        if entry.is_some_and(|row| row.0 == wire && row.1 == "fhe_verify_keyed") && hfhe_capability_name(wire).is_none() {
+            "fhe_verify_keyed"
+        } else {
+            wire
+        }
+    }
 }
 
 impl<'a> std::ops::Deref for Payload<'a> {
@@ -369,7 +392,9 @@ impl<'de: 'a, 'a> Deserialize<'de> for Payload<'a> {
             TableLimit,
             StableErrors,
             CodeLimit,
+            MeterGuestWrites,
             CheckWork,
+            HostName,
         }
 
         struct Name<'s, S>(&'s mut Option<S>, &'s mut Option<LocalField>);
@@ -409,8 +434,16 @@ impl<'de: 'a, 'a> Deserialize<'de> for Payload<'a> {
                         *self.1 = Some(LocalField::CheckWork);
                         Ok(None)
                     }
+                    "host_name" => {
+                        *self.1 = Some(LocalField::HostName);
+                        Ok(None)
+                    }
                     "code_limit" => {
                         *self.1 = Some(LocalField::CodeLimit);
+                        Ok(None)
+                    }
+                    "meter_guest_writes" => {
+                        *self.1 = Some(LocalField::MeterGuestWrites);
                         Ok(None)
                     }
                     _ => self.0.take().ok_or_else(|| E::custom("field already decoded"))?
@@ -425,7 +458,9 @@ impl<'de: 'a, 'a> Deserialize<'de> for Payload<'a> {
             table: &'m mut Option<Option<bool>>,
             errors: &'m mut Option<Option<bool>>,
             code: &'m mut Option<Option<bool>>,
+            meter: &'m mut Option<Option<bool>>,
             work: &'m mut Option<u64>,
+            host_name: &'m mut Option<HostName>,
         }
 
         impl<'de, M: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for Fields<'_, M> {
@@ -466,11 +501,23 @@ impl<'de: 'a, 'a> Deserialize<'de> for Payload<'a> {
                             }
                             *self.work = Some(self.map.next_value()?);
                         }
+                        Some(LocalField::HostName) => {
+                            if self.host_name.is_some() {
+                                return Err(Self::Error::duplicate_field("host_name"));
+                            }
+                            *self.host_name = Some(self.map.next_value()?);
+                        }
                         Some(LocalField::CodeLimit) => {
                             if self.code.is_some() {
                                 return Err(Self::Error::duplicate_field("code_limit"));
                             }
                             *self.code = Some(self.map.next_value()?);
+                        }
+                        Some(LocalField::MeterGuestWrites) => {
+                            if self.meter.is_some() {
+                                return Err(Self::Error::duplicate_field("meter_guest_writes"));
+                            }
+                            *self.meter = Some(self.map.next_value()?);
                         }
                         None => return Err(Self::Error::custom("field not decoded")),
                     }
@@ -500,18 +547,22 @@ impl<'de: 'a, 'a> Deserialize<'de> for Payload<'a> {
                 let mut table = None;
                 let mut errors = None;
                 let mut code = None;
+                let mut meter = None;
                 let mut work = None;
+                let mut host_name = None;
                 let wire = WirePayload::deserialize(serde::de::value::MapAccessDeserializer::new(
-                    Fields { map, proof: &mut proof, table: &mut table, errors: &mut errors, code: &mut code, work: &mut work },
+                    Fields { map, proof: &mut proof, table: &mut table, errors: &mut errors, code: &mut code, meter: &mut meter, work: &mut work, host_name: &mut host_name },
                 ))?;
                 Ok(Payload { wire, proof_key: proof.flatten(), table_limit: table.flatten(),
-                    stable_errors: errors.flatten(), code_limit: code.flatten(), check_work: work })
+                    stable_errors: errors.flatten(), code_limit: code.flatten(),
+                    meter_guest_writes: meter.flatten(), check_work: work, host_name })
             }
 
             fn visit_seq<S: serde::de::SeqAccess<'de>>(self, seq: S)
                 -> Result<Self::Value, S::Error> {
                 let wire = WirePayload::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
-                Ok(Payload { wire, proof_key: None, table_limit: None, stable_errors: None, code_limit: None, check_work: None })
+                Ok(Payload { wire, proof_key: None, table_limit: None, stable_errors: None,
+                    code_limit: None, meter_guest_writes: None, check_work: None, host_name: None })
             }
         }
 
@@ -624,11 +675,13 @@ struct EncryptedAssetPutJson {
 
 #[derive(Debug)]
 struct HostState {
+    host_name: Option<HostName>,
     limits: StoreLimits,
     guest: Option<native_bytes::Lease>,
     guest_prior: usize,
     execution_profile: ExecutionProfile,
     max_guest_bytes: usize,
+    meter_guest_writes: bool,
     max_tensor_session_bytes: usize,
     storage: Arc<Storage>,
     _storage_hold: Option<native_bytes::Lease>,
@@ -2294,7 +2347,7 @@ fn execute_output(
         .map(|trace| trace.finish(code, &response_bytes, effort_used));
     let compute_operations = state.compute_trace.as_ref().map(|trace| trace.operations);
     let compute_steps = state.compute_trace.as_ref().map(|_| effort_used);
-    let storage_pairs = if state.is_view {
+    let storage_pairs = if state.is_view || (state.meter_guest_writes && !success) {
         JsonValue::Null
     } else {
         JsonValue::Array(
@@ -2335,6 +2388,31 @@ fn execute_output(
         output["compute_fault"] = json!(state.compute_fault);
     }
     output
+}
+
+fn charged_output(
+    runtime: &mut Runtime,
+    code: i32,
+    success: bool,
+    response_bytes: &[u8],
+    effort_used: u64,
+    error: Option<String>,
+) -> Result<JsonValue, String> {
+    if !success || !runtime.store.data().meter_guest_writes {
+        return Ok(execute_output(runtime, code, success, response_bytes, effort_used, error));
+    }
+    let cost = call_step::active_storage_cost(&runtime.store.data().storage)?;
+    let fuel = runtime.store.get_fuel().map_err(|error| error.to_string())?;
+    if cost > fuel {
+        runtime.store.set_fuel(0).map_err(|error| error.to_string())?;
+        let limit = runtime.fuel_limit;
+        return Ok(execute_output(runtime, -1, false, &[], limit,
+            Some("circle effort exhausted".to_owned())));
+    }
+    runtime.store.set_fuel(fuel - cost).map_err(|error| error.to_string())?;
+    let used = effort_used.checked_add(cost)
+        .ok_or_else(|| "circle effort overflow".to_owned())?;
+    Ok(execute_output(runtime, code, true, response_bytes, used, error))
 }
 
 struct CallResult {
@@ -2408,8 +2486,8 @@ fn finish_execute(runtime: &mut Runtime, export: &str, request: &[u8])
     -> Result<JsonValue, String>
 {
     let call = finish_call(runtime, export, request)?;
-    Ok(execute_output(runtime, call.code, call.code == 0, &call.bytes,
-        call.effort, call.error))
+    charged_output(runtime, call.code, call.code == 0, &call.bytes,
+        call.effort, call.error)
 }
 
 impl Runtime {
@@ -2505,7 +2583,12 @@ impl Runtime {
             ));
         }
         store.limiter(|state| state);
-        let fuel_limit = profile.fuel(payload.fuel_limit);
+        let fuel_limit = if active_update(payload, store.data().is_view, profile) {
+            payload.fuel_limit.ok_or_else(|| "missing active update fuel limit".to_owned())?
+                .min(MAX_ACTIVE_UPDATE_FUEL_LIMIT)
+        } else {
+            profile.fuel(payload.fuel_limit)
+        };
         store
             .set_fuel(fuel_limit)
             .map_err(|e| format!("wasm fuel setup failed: {e}"))?;
@@ -2516,6 +2599,7 @@ impl Runtime {
             data.self_bytes.clear();
             data.current_epoch = 0;
             data.is_view = true;
+            data.meter_guest_writes = false;
         }
 
         let prepared: Result<Instance, HostFailure> = (|| {
@@ -2642,11 +2726,11 @@ fn is_lower_hex64(value: &str) -> bool {
 fn is_hfhe_verify_method(method: &str) -> bool {
     matches!(
         method,
-        "fhe_verify_zero" | "fhe_verify_range" | "fhe_verify_bound"
+        "fhe_verify_zero" | "fhe_verify_range" | "fhe_verify_keyed"
     )
 }
 
-fn validate_hfhe_receipt_input(mode: &str, entries: &[HfheReceiptEntryJson]) -> Result<(), String> {
+fn validate_hfhe_receipt_input(host: Option<&HostName>, mode: &str, entries: &[HfheReceiptEntryJson]) -> Result<(), String> {
     if !matches!(mode, "direct" | "capture" | "consume") {
         return Err("invalid hfhe receipt mode".to_owned());
     }
@@ -2658,7 +2742,7 @@ fn validate_hfhe_receipt_input(mode: &str, entries: &[HfheReceiptEntryJson]) -> 
     }
     if entries
         .iter()
-        .filter(|entry| is_hfhe_verify_method(&entry.method))
+        .filter(|entry| is_hfhe_verify_method(HostName::method(host, &entry.method)))
         .count()
         > MAX_HFHE_VERIFIER_ENTRIES
     {
@@ -2669,7 +2753,7 @@ fn validate_hfhe_receipt_input(mode: &str, entries: &[HfheReceiptEntryJson]) -> 
             || entry.method.len() > 64
             || !is_lower_hex64(&entry.request_hash)
             || !is_lower_hex64(&entry.response_hash)
-            || is_hfhe_verify_method(&entry.method) != entry.result.is_some()
+            || is_hfhe_verify_method(HostName::method(host, &entry.method)) != entry.result.is_some()
         {
             return Err("invalid hfhe receipt entry".to_owned());
         }
@@ -2754,7 +2838,7 @@ impl HostState {
             .clone()
             .unwrap_or_else(|| "direct".to_owned());
         let hfhe_receipt_expected = payload.hfhe_receipt_entries.clone().unwrap_or_default();
-        validate_hfhe_receipt_input(&hfhe_receipt_mode, &hfhe_receipt_expected)?;
+        validate_hfhe_receipt_input(payload.host_name.as_ref(), &hfhe_receipt_mode, &hfhe_receipt_expected)?;
         let mut limits = StoreLimitsBuilder::new()
             .memory_size(guest_bytes)
             .memories(1)
@@ -2770,6 +2854,7 @@ impl HostState {
             guest_prior: 0,
             execution_profile,
             max_guest_bytes: execution_profile.max_guest_bytes(),
+            meter_guest_writes: active_update(payload, is_view, execution_profile),
             max_tensor_session_bytes: execution_profile.max_tensor_session_bytes(),
             storage,
             _storage_hold: storage_hold,
@@ -2777,6 +2862,7 @@ impl HostState {
             hfhe_caps,
             hfhe_pubkeys,
             hfhe_active_key: payload.hfhe_active_key.clone(),
+            host_name: payload.host_name.clone(),
             hfhe_strict,
             hfhe_pairs: payload.hfhe_pairs.unwrap_or(false),
             proof_key: payload.proof_key.unwrap_or(false),
@@ -2824,11 +2910,11 @@ impl HostState {
 
 fn public_read_key(
     circle_id: &str,
-    canonical_path: &str,
+    asset_path: &str,
     offset: usize,
     max_bytes: usize,
 ) -> String {
-    format!("{circle_id}\0{canonical_path}\0{offset}\0{max_bytes}")
+    format!("{circle_id}\0{asset_path}\0{offset}\0{max_bytes}")
 }
 
 fn build_public_reads(payload: &Payload) -> Result<BTreeMap<String, PublicRead>, String> {
@@ -4556,6 +4642,9 @@ fn write_guest_bytes(
         .ok_or_else(|| WasmiError::new("wasm_v1 memory export missing"))?;
     if (ptr as usize) + bytes.len() > memory.data_size(caller.as_context()) {
         return Ok(-2);
+    }
+    if caller.data().meter_guest_writes {
+        charge_host_work(caller, bytes.len().saturating_add(64))?;
     }
     memory
         .write(caller.as_context_mut(), ptr as usize, bytes)
@@ -6894,14 +6983,14 @@ fn execute_circle_invoke(
     if request.method == "circle_public_asset_meta" || request.method == "circle_public_asset_read"
     {
         let circle_id = parse_string_param(&params, 0, "circle_id")?;
-        let canonical_path = parse_string_param(&params, 1, "canonical_path")?;
+        let asset_path = parse_string_param(&params, 1, "canonical_path")?;
         let offset = parse_int_param(&params, 2, "offset")?
             .parse::<usize>()
             .map_err(|_| "offset must be non-negative".to_owned())?;
         let max_bytes = parse_int_param(&params, 3, "max_bytes")?
             .parse::<usize>()
             .map_err(|_| "max_bytes must be positive".to_owned())?;
-        let key = public_read_key(&circle_id, &canonical_path, offset, max_bytes);
+        let key = public_read_key(&circle_id, &asset_path, offset, max_bytes);
         let read = caller
             .data()
             .public_reads
@@ -7824,11 +7913,11 @@ fn hfhe_capability_name(method: &str) -> Option<&'static str> {
         "fhe_add" | "fhe_sub" | "fhe_scale" | "fhe_add_const" | "fhe_sub_const" => {
             Some("fhe_cipher_arithmetic")
         }
-        "fhe_commit" | "fhe_bound_commitment" => Some("fhe_commit"),
+        "fhe_commit" | "fhe_keyed_commitment" => Some("fhe_commit"),
         "fhe_pedersen" => Some("fhe_pedersen"),
         "fhe_verify_zero" => Some("fhe_verify_zero"),
         "fhe_verify_range" => Some("fhe_verify_range"),
-        "fhe_verify_bound" => Some("fhe_verify_bound"),
+        "fhe_verify_keyed" => Some("fhe_verify_keyed"),
         _ => None,
     }
 }
@@ -7870,13 +7959,14 @@ fn hfhe_response_bool(response: &[u8]) -> Option<bool> {
 }
 
 fn hfhe_receipt_entry(
+    host: Option<&HostName>,
     strict: bool,
     keyed: bool,
     method: &str,
     request: &[u8],
     response: &[u8],
 ) -> Result<HfheReceiptEntryJson, String> {
-    let result = if is_hfhe_verify_method(method) {
+    let result = if is_hfhe_verify_method(HostName::method(host, method)) {
         Some(
             hfhe_response_bool(response)
                 .ok_or_else(|| "invalid hfhe verifier response".to_owned())?,
@@ -7943,8 +8033,10 @@ fn execute_hfhe_invoke(
     req_bytes: &[u8],
 ) -> Result<Vec<u8>, HostFailure> {
     let request = rejected(parse_request_frame(req_bytes))?;
+    let host = caller.data().host_name.as_ref();
+    let resolved = HostName::method(host, &request.method);
     let capability = rejected(
-        hfhe_capability_name(&request.method)
+        hfhe_capability_name(resolved)
             .ok_or_else(|| format!("unsupported hfhe host method: {}", request.method)),
     )?;
     if !caller.data().hfhe_caps.contains(capability) {
@@ -7957,9 +8049,9 @@ fn execute_hfhe_invoke(
     let mode = caller.data().hfhe_receipt_mode.clone();
     let strict = caller.data().hfhe_strict;
     let keyed = caller.data().proof_key;
-    let is_verify = is_hfhe_verify_method(&method);
-    let pair = caller.data().hfhe_pairs && matches!(method.as_str(), "fhe_add" | "fhe_sub");
-    if (mode == "capture" || (mode == "consume" && (pair || caller.data().check_work.is_some())))
+    let is_verify = is_hfhe_verify_method(resolved);
+    let record_refusal = caller.data().hfhe_pairs && !is_verify;
+    if (mode == "capture" || (mode == "consume" && (record_refusal || caller.data().check_work.is_some())))
         && caller.data().hfhe_receipt_entries.len() >= MAX_HFHE_RECEIPT_ENTRIES
     {
         return Err(HostFailure::Rejected(
@@ -7972,7 +8064,7 @@ fn execute_hfhe_invoke(
             .data()
             .hfhe_receipt_entries
             .iter()
-            .filter(|entry| is_hfhe_verify_method(&entry.method))
+            .filter(|entry| is_hfhe_verify_method(HostName::method(host, &entry.method)))
             .count()
             >= MAX_HFHE_VERIFIER_ENTRIES
     {
@@ -7982,7 +8074,7 @@ fn execute_hfhe_invoke(
     }
     let mut prepared = None;
     if is_verify && caller.data().check_work.is_some() {
-        let (action, inputs) = priced_check::action(&method)?;
+        let (action, inputs) = priced_check::action(resolved)?;
         let mut payload = priced_check::payload(caller.data(), inputs, &request.params)?;
         call_hfhe_backend_ref(&payload)?;
         priced_check::start(caller)?;
@@ -8007,7 +8099,7 @@ fn execute_hfhe_invoke(
                     .ok_or_else(|| "hfhe verifier result missing".to_owned()),
             )?;
             let response = frame_bool(result);
-            let entry = rejected(hfhe_receipt_entry(strict, keyed, &method, req_bytes, &response))?;
+            let entry = rejected(hfhe_receipt_entry(caller.data().host_name.as_ref(), strict, keyed, &method, req_bytes, &response))?;
             rejected(consume_hfhe_receipt_entry(caller, entry))?;
             return Ok(response);
         }
@@ -8024,13 +8116,13 @@ fn execute_hfhe_invoke(
     let refusal;
     let response = match &result {
         Ok(response) => response.as_slice(),
-        Err(HostFailure::Rejected(reason)) if pair => {
+        Err(HostFailure::Rejected(reason)) if record_refusal => {
             refusal = [b"octra:circle_hfhe_refusal:v1\0".as_slice(), reason.as_bytes()].concat();
             refusal.as_slice()
         }
         Err(_) => return result,
     };
-    let entry = rejected(hfhe_receipt_entry(strict, keyed, &method, req_bytes, response))?;
+    let entry = rejected(hfhe_receipt_entry(caller.data().host_name.as_ref(), strict, keyed, &method, req_bytes, response))?;
     match mode.as_str() {
         "capture" => caller.data_mut().hfhe_receipt_entries.push(entry),
         "consume" => rejected(consume_hfhe_receipt_entry(caller, entry))?,
@@ -8049,8 +8141,9 @@ fn execute_hfhe_direct(
     req_bytes: &[u8],
 ) -> Result<Vec<u8>, HostFailure> {
     let request = rejected(parse_request_frame(req_bytes))?;
+    let method = HostName::method(caller.data().host_name.as_ref(), &request.method);
     let capability = rejected(
-        hfhe_capability_name(&request.method)
+        hfhe_capability_name(method)
             .ok_or_else(|| format!("unsupported hfhe host method: {}", request.method)),
     )?;
     if !caller.data().hfhe_caps.contains(capability) {
@@ -8063,7 +8156,7 @@ fn execute_hfhe_direct(
     let math = caller.data().math;
     let cap = caller.data().is_view || strict;
     let params = request.params;
-    match request.method.as_str() {
+    match method {
         "fhe_load_pk" => {
             let requested_addr = rejected(parse_string_param(&params, 0, "requested_addr"))?;
             let pubkey = rejected(
@@ -8229,12 +8322,12 @@ fn execute_hfhe_direct(
             }))?;
             Ok(frame_string(expect_backend_string(value)?))
         }
-        "fhe_bound_commitment" => {
+        "fhe_keyed_commitment" => {
             let pubkey_b64 = rejected(parse_string_param(&params, 0, "pubkey_b64"))?;
             let ciphertext = rejected(parse_string_param(&params, 1, "ciphertext"))?;
             let amount = rejected(parse_int_param(&params, 2, "amount"))?;
             let value = call_hfhe_backend(json!({
-                "action": "bound_commitment",
+                "action": "keyed_commitment",
                 "pubkey_b64": pubkey_b64,
                 "ciphertext": ciphertext,
                 "amount": amount,
@@ -8342,8 +8435,8 @@ fn expect_backend_bool(value: JsonValue) -> Result<bool, HostFailure> {
 
 fn state_path_key(raw_state_ref: &str) -> String {
     let state_ref = raw_state_ref.trim().to_lowercase();
-    let canonical_path = format!("/_state/{state_ref}");
-    h256_hex("octra:asset_state_path:v1", &[canonical_path.as_bytes()])
+    let asset_path = format!("/_state/{state_ref}");
+    h256_hex("octra:asset_state_path:v1", &[asset_path.as_bytes()])
 }
 
 fn h256_raw(tag: &str, parts: &[&[u8]]) -> Vec<u8> {
@@ -12932,7 +13025,7 @@ mod tests {
             assert!(matches!(run_execute(&input), Err(HostFailure::Rejected(reason))
                 if reason == "wasm_v1 nonpersistent host imports are disabled for updates"));
         }
-        let unused = hfhe_receipt_entry(false, false, "fhe_verify_zero", b"unused", &frame_bool(true)).unwrap();
+        let unused = hfhe_receipt_entry(None, false, false, "fhe_verify_zero", b"unused", &frame_bool(true)).unwrap();
         input.hfhe_receipt_entries = Some(vec![unused]);
         drop(prepare_execution(&input).unwrap());
         assert_eq!(run_execute(&input).unwrap(), json!({"check_receipt_mismatch": true}));
@@ -12963,6 +13056,164 @@ mod tests {
                     assert_eq!(&memory.data(&runtime.store)[end - 16..], &[7; 16]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn guest_write_work() {
+        let _guard = cache_test();
+        let current: Payload<'_> = serde_json::from_str(
+            r#"{"table_limit":true,"meter_guest_writes":true}"#).unwrap();
+        let prior: Payload<'_> = serde_json::from_str(
+            r#"{"table_limit":true}"#).unwrap();
+        assert!(active_update(&current, false, ExecutionProfile::Standard));
+        assert!(!active_update(&prior, false, ExecutionProfile::Standard));
+        let separate: Payload<'_> = serde_json::from_str(
+            r#"{"meter_guest_writes":true}"#).unwrap();
+        assert!(active_update(&separate, false, ExecutionProfile::Standard));
+        let mut without_limit = read_module("standard", false, false, false);
+        without_limit.meter_guest_writes = Some(true);
+        without_limit.fuel_limit = None;
+        assert_eq!(Runtime::instantiate(&without_limit, false).err().as_deref(),
+            Some("missing active update fuel limit"));
+        for (profile, view) in [("standard", true), ("manifest", false)] {
+            let mut input = read_module(profile, view, false, false);
+            input.table_limit = Some(true);
+            input.meter_guest_writes = Some(true);
+            input.fuel_limit = Some(MAX_UPDATE_FUEL_LIMIT + 1);
+            let runtime = Runtime::instantiate(&input, false).unwrap();
+            assert_eq!(runtime.fuel_limit, MAX_FUEL_LIMIT);
+            assert!(!runtime.store.data().meter_guest_writes);
+        }
+        for size in [0, 1, 257, 8193] {
+            let mut prior = read_module("standard", false, false, false);
+            let mut active = read_module("standard", false, false, false);
+            prior.storage_pairs = Some(vec![StoragePairJson {
+                key_b64: encode_b64(b"k"), value_b64: encode_b64(&vec![7; size]),
+            }]);
+            active.storage_pairs = prior.storage_pairs.clone();
+            let table_limit = if size == 257 { None } else { Some(true) };
+            prior.table_limit = table_limit;
+            active.table_limit = table_limit;
+            active.meter_guest_writes = Some(true);
+            prior.fuel_limit = Some(MAX_ACTIVE_UPDATE_FUEL_LIMIT + 1);
+            active.fuel_limit = Some(MAX_ACTIVE_UPDATE_FUEL_LIMIT + 1);
+            let mut old = Runtime::instantiate(&prior, false).unwrap();
+            let mut new = Runtime::instantiate(&active, false).unwrap();
+            assert_eq!(old.fuel_limit, MAX_FUEL_LIMIT);
+            assert_eq!(new.fuel_limit, MAX_ACTIVE_UPDATE_FUEL_LIMIT);
+            let read_old = old.instance.get_typed_func::<(i32, i32), i32>(
+                &old.store, "octra_update").unwrap();
+            let read_new = new.instance.get_typed_func::<(i32, i32), i32>(
+                &new.store, "octra_update").unwrap();
+            let old_fuel = old.store.get_fuel().unwrap();
+            let new_fuel = new.store.get_fuel().unwrap();
+            assert_eq!(read_old.call(&mut old.store, (64, size as i32)).unwrap(), size as i32);
+            assert_eq!(read_new.call(&mut new.store, (64, size as i32)).unwrap(), size as i32);
+            let old_cost = old_fuel - old.store.get_fuel().unwrap();
+            let new_cost = new_fuel - new.store.get_fuel().unwrap();
+            assert_eq!(new_cost - old_cost, size as u64 + 64);
+            let memory = new.instance.get_memory(&new.store, "memory").unwrap();
+            assert_eq!(&memory.data(&new.store)[64..64 + size], &vec![7; size]);
+            memory.data_mut(&mut new.store)[64..64 + size].fill(0);
+            new.store.set_fuel(size as u64 + 63).unwrap();
+            assert!(read_new.call(&mut new.store, (64, size as i32)).is_err());
+            assert_eq!(&memory.data(&new.store)[64..64 + size], &vec![0; size]);
+        }
+    }
+
+    #[test]
+    fn active_storage_output() {
+        let _guard = cache_test();
+        let mut prior = read_module("standard", false, false, false);
+        prior.storage_pairs = Some(vec![StoragePairJson {
+            key_b64: encode_b64(b"key"), value_b64: encode_b64(b"value"),
+        }]);
+        let mut active = read_module("standard", false, false, false);
+        active.storage_pairs = prior.storage_pairs.clone();
+        active.table_limit = Some(true);
+        active.meter_guest_writes = Some(true);
+        active.fuel_limit = Some(MAX_UPDATE_FUEL_LIMIT);
+
+        let mut old = Runtime::instantiate(&prior, false).unwrap();
+        let old_failure = charged_output(&mut old, -1, false, &[], 1,
+            Some("refused".to_owned())).unwrap();
+        assert!(old_failure["storage_pairs"].is_array());
+
+        let mut new = Runtime::instantiate(&active, false).unwrap();
+        let cost = call_step::active_storage_cost(&new.store.data().storage).unwrap();
+        new.store.set_fuel(cost - 1).unwrap();
+        let denied_used = new.fuel_limit - (cost - 1);
+        let denied = charged_output(&mut new, 0, true, &[], denied_used, None).unwrap();
+        assert_eq!(denied["success"], false);
+        assert_eq!(denied["storage_pairs"], JsonValue::Null);
+        assert_eq!(denied["effort_used"], new.fuel_limit);
+        assert_eq!(denied["error"], "circle effort exhausted");
+
+        new.store.set_fuel(cost).unwrap();
+        let failed = charged_output(&mut new, -1, false, &[], 7,
+            Some("refused".to_owned())).unwrap();
+        assert_eq!(failed["success"], false);
+        assert_eq!(failed["storage_pairs"], JsonValue::Null);
+        assert_eq!(failed["effort_used"], 7);
+
+        new.store.set_fuel(cost).unwrap();
+        let accepted_used = new.fuel_limit - cost;
+        let accepted = charged_output(&mut new, 0, true, &[], accepted_used, None).unwrap();
+        assert_eq!(accepted["success"], true);
+        assert_eq!(accepted["storage_pairs"].as_array().unwrap().len(), 1);
+        assert_eq!(accepted["effort_used"], new.fuel_limit);
+        assert_eq!(new.store.get_fuel().unwrap(), 0);
+    }
+
+    #[test]
+    fn tensor_update() {
+        let _guard = cache_test();
+        for name in ["host_tensor_silu_fp", "host_tensor_silu_q24"] {
+            let mut module = WasmModule::new();
+            let mut types = TypeSection::new();
+            types.ty().function([], []);
+            types.ty().function([ValType::I32], [ValType::I32]);
+            types.ty().function([ValType::I32; 2], [ValType::I32]);
+            module.section(&types);
+            let mut imports = ImportSection::new();
+            imports.import("octra", name, EntityType::Function(0));
+            module.section(&imports);
+            let mut functions = FunctionSection::new();
+            for ty in [1, 2, 2] {
+                functions.function(ty);
+            }
+            module.section(&functions);
+            let mut memory = MemorySection::new();
+            memory.memory(MemoryType {
+                minimum: 1, maximum: Some(1), memory64: false,
+                shared: false, page_size_log2: None,
+            });
+            module.section(&memory);
+            let mut exports = ExportSection::new();
+            exports.export("memory", ExportKind::Memory, 0);
+            exports.export("octra_alloc", ExportKind::Func, 1);
+            exports.export("octra_query", ExportKind::Func, 2);
+            exports.export("octra_update", ExportKind::Func, 2);
+            exports.export("octra_manifest", ExportKind::Func, 3);
+            module.section(&exports);
+            let mut code = CodeSection::new();
+            for _ in 0..3 {
+                let mut function = Function::new([]);
+                function.instruction(&I::I32Const(0)).instruction(&I::End);
+                code.function(&function);
+            }
+            module.section(&code);
+            let input: Payload = Payload::deserialize(json!({
+                "code_b64": encode_b64(&module.finish()),
+                "execution_profile": "standard", "inspect_policy": true,
+                "is_view": false, "hfhe_strict": false,
+                "meter_guest_writes": true, "fuel_limit": MAX_UPDATE_FUEL_LIMIT,
+            })).unwrap();
+            let actual = Runtime::prepare(&input, false, false, None).err();
+            assert!(matches!(actual, Some(HostFailure::Rejected(ref value))
+                if value.contains("imports are disabled for updates")),
+                "{name}: {actual:?}");
         }
     }
 
@@ -14465,8 +14716,8 @@ mod tests {
             let (mut input, request) = invoke_input(true, "standard", false, true, "abcd");
             let other = state_request("fhe_load_pk", &["owner", "extra"]);
             let expected = frame_string("abcd");
-            let entry = hfhe_receipt_entry(false, keyed, "fhe_load_pk", &request, &expected).unwrap();
-            let changed = hfhe_receipt_entry(false, keyed, "fhe_load_pk", &other, &expected).unwrap();
+            let entry = hfhe_receipt_entry(None, false, keyed, "fhe_load_pk", &request, &expected).unwrap();
+            let changed = hfhe_receipt_entry(None, false, keyed, "fhe_load_pk", &other, &expected).unwrap();
             input.proof_key = Some(keyed);
             input.hfhe_receipt_mode = Some(mode.to_owned());
             if mode == "consume" {
@@ -16212,14 +16463,14 @@ mod tests {
     #[test]
     fn receipt_input_shapes() {
         let valid = entry("fhe_verify_zero", 1, 2, Some(true));
-        assert!(validate_hfhe_receipt_input("consume", &[valid.clone()]).is_ok());
-        assert!(validate_hfhe_receipt_input("capture", &[valid.clone()]).is_err());
+        assert!(validate_hfhe_receipt_input(None, "consume", &[valid.clone()]).is_ok());
+        assert!(validate_hfhe_receipt_input(None, "capture", &[valid.clone()]).is_err());
         assert!(
-            validate_hfhe_receipt_input("consume", &[entry("fhe_verify_zero", 1, 2, None)])
+            validate_hfhe_receipt_input(None, "consume", &[entry("fhe_verify_zero", 1, 2, None)])
                 .is_err()
         );
         assert!(
-            validate_hfhe_receipt_input("consume", &[entry("fhe_commit", 1, 2, Some(true))])
+            validate_hfhe_receipt_input(None, "consume", &[entry("fhe_commit", 1, 2, Some(true))])
                 .is_err()
         );
     }
@@ -16232,7 +16483,7 @@ mod tests {
                 .is_ok()
         );
         assert!(
-            match_hfhe_receipt_request(&expected, "fhe_verify_bound", &expected.request_hash)
+            match_hfhe_receipt_request(&expected, "fhe_verify_keyed", &expected.request_hash)
                 .is_err()
         );
         assert!(
@@ -16257,22 +16508,22 @@ mod tests {
 
     #[test]
     fn receipt_mode_domains() {
-        let prior = hfhe_receipt_entry(false, false, "fhe_verify_bound", &[1], &frame_bool(true))
+        let prior = hfhe_receipt_entry(None, false, false, "fhe_verify_keyed", &[1], &frame_bool(true))
             .expect("prior receipt failed");
-        let active = hfhe_receipt_entry(true, false, "fhe_verify_bound", &[1], &frame_bool(true))
+        let active = hfhe_receipt_entry(None, true, false, "fhe_verify_keyed", &[1], &frame_bool(true))
             .expect("active receipt failed");
         assert_eq!(
             prior.request_hash,
             "a8624ddf6ccf2769976891fdf5102bdf43a6d8c6aff2f6140804d7a40168f213"
         );
         assert_ne!(prior.request_hash, active.request_hash);
-        let keyed = hfhe_receipt_entry(true, true, "fhe_verify_bound", &[1], &frame_bool(true))
+        let keyed = hfhe_receipt_entry(None, true, true, "fhe_verify_keyed", &[1], &frame_bool(true))
             .expect("keyed receipt failed");
         assert_ne!(active.request_hash, keyed.request_hash);
-        assert!(match_hfhe_receipt_request(&active, "fhe_verify_bound", &keyed.request_hash).is_err());
+        assert!(match_hfhe_receipt_request(&active, "fhe_verify_keyed", &keyed.request_hash).is_err());
         assert_ne!(prior.response_hash, active.response_hash);
         assert!(
-            match_hfhe_receipt_request(&prior, "fhe_verify_bound", &active.request_hash).is_err()
+            match_hfhe_receipt_request(&prior, "fhe_verify_keyed", &active.request_hash).is_err()
         );
     }
 

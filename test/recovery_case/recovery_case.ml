@@ -118,7 +118,7 @@ let recover dir =
       exit 2)
   | pid -> wait pid
 
-let advance ?(populate = fun _ -> ()) dir head =
+let advance ?attempt ?(populate = fun _ -> ()) dir head =
   with_stores dir (fun chain store ->
     Lwt_main.run (SI.tag_epoch store 0);
     Lwt_main.run (SI.begin_epoch_batch store);
@@ -141,10 +141,12 @@ let advance ?(populate = fun _ -> ()) dir head =
       prev_state_root = head.state_root; parent_commit = Option.get head.irmin_commit;
       start_txid; tx_count = 1};
     SC.set_epoch_index_commitment chain ~epoch_id:1 ~epoch_hash ~root;
-    SC.commit_batch chain;
+    let anchor = Option.map (fun commit_id ->
+      Some (SC.head_anchor head), Octra_core.Aux_delta.{epoch = 1; root = state_root; commit_id}) attempt in
+    SC.commit_batch ?anchor chain;
     SC.fsync chain;
     Octra_core.Commit_journal.append dir (Octra_core.Commit_journal.Prepare {
-      commit_id = "phase-forward"; prev_generation = head.generation; epoch_id = 1;
+      commit_id = Option.value attempt ~default:"phase-forward"; prev_generation = head.generation; epoch_id = 1;
       planned_txid_hi = start_txid; planned_state_root = state_root; ts = 0.});
     Wal.write dir Wal.{epoch_id = 1; pre_state_root = HM.ledger_state_root head;
       post_state_root = ledger_root; parent_commit = Option.get head.irmin_commit;

@@ -8,6 +8,9 @@ exception Unavailable of resource
 exception Exhausted of string * resource
 exception Window_expired of string
 
+val local_failure : exn -> bool
+val typed_failure : exn -> exn
+
 val select : ?limit:float -> ?scale:(string -> float -> allowance) ->
   ?record:(string -> float -> unit) ->
   ?clock:(unit -> float) -> running:(unit -> bool) ->

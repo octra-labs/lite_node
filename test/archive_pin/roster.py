@@ -39,7 +39,7 @@ def check(node, worker, archive, package, pins, work):
         "OCTRA_VALIDATORS": voters["entries"], "OCTRA_PVAC_VERIFY_WORKER": str(worker)}
     endpoints = ports(3 * len(entries))
     nodes = {}
-    owners = {hashlib.sha256(b"octra:node_id:v1\x00" + base64.b64decode(pub, validate = True)).hexdigest(): addr
+    owners = {hashlib.sha256(b"octra:peer_identity\x00" + base64.b64decode(pub, validate = True)).hexdigest(): addr
         for addr, pub in entries.items()}
     links = set(combinations(sorted(entries), 2))
     with ExitStack() as group:

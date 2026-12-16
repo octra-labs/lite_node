@@ -3,6 +3,8 @@
 
 type report = {height : int; epoch : int; parent : string; funded : string}
 
+val signer_session : packet:string -> height:int64 -> public:string -> votes:string -> string
+
 val inspect : ?bond_release:bool -> env:(string -> string option) -> dir:string -> predecessor:Opening_release.predecessor -> sha256:string -> string -> report
 val inspect_member : env:(string -> string option) -> dir:string -> address:string -> pubkey:string -> string * int * string
 

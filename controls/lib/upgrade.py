@@ -324,8 +324,8 @@ def pm2_sup(config, values, entries):
     matches = []
     for entry in entries:
         env = entry_env(entry)
-        bound = env.get("OCTRA_OPERATOR_CONFIG")
-        same_config = isinstance(bound, str) and Path(bound).expanduser().resolve() == config
+        env_config = env.get("OCTRA_OPERATOR_CONFIG")
+        same_config = isinstance(env_config, str) and Path(env_config).expanduser().resolve() == config
         same_data = entry_data(entry) == data
         same_name = name and entry.get("name") == name
         if same_config or (same_data and same_name):
@@ -353,10 +353,10 @@ def unit_sup(config, values, rows, explicit=None):
         pid = int(info.get("MainPID") or 0)
         environment = proc_env(pid)
         command = exec_path(info.get("ExecStart"))
-        bound = environment.get("OCTRA_OPERATOR_CONFIG")
+        env_config = environment.get("OCTRA_OPERATOR_CONFIG")
         same_config = config in files or (
-            isinstance(bound, str)
-            and Path(bound).expanduser().resolve() == config
+            isinstance(env_config, str)
+            and Path(env_config).expanduser().resolve() == config
         )
         same_data = environment.get("OCTRA_DATA_DIR") == data
         same_binary = command == binary or proc_exe(pid) == binary
@@ -1044,7 +1044,7 @@ def verify_unit(sup, values):
     if sup["config"] not in sup["env_files"] and proc_env(sup["pid"]).get(
         "OCTRA_OPERATOR_CONFIG"
     ) != str(sup["config"]):
-        raise ValidatorError("systemd unit is not bound to the selected config")
+        raise ValidatorError("systemd unit does not use the selected config")
     if sup["exec"] != binary and proc_exe(sup["pid"]) != binary:
         raise ValidatorError(
             "systemd ExecStart does not select the node binary: " + str(sup["exec"])

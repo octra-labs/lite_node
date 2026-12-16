@@ -195,7 +195,11 @@ let store_rules ~sha256 raw =
   Option.to_result ~none:"mainnet rule plan missing" trust.rules
 
 let inspection_rules ~allow_draft raw =
-  let* trust, terms, _, _, fields = unpack `Optional (fun _ -> Ok ()) raw in
+  let* stopped = try match Yojson.Safe.from_string raw with
+    | `Assoc fields -> Ok (List.mem_assoc "predecessor" fields)
+    | _ -> Ok false
+    with Yojson.Json_error _ -> Error "invalid opening release" in
+  let* trust, terms, _, _, fields = unpack ~stopped `Optional (fun _ -> Ok ()) raw in
   let* graph = Option.to_result ~none:"mainnet rule plan missing" trust.rules in
   let* () = if List.mem_assoc "funding" fields || (not allow_draft && Option.is_some (Core.Rule_graph.opening_ledger graph))
     then Result.map (fun _ -> ()) (funding_rows graph fields) else Ok () in
@@ -220,13 +224,14 @@ let circle_room ~sha256 raw =
   let* enabled = Result.map_error G.fault_message (G.circle graph ~epoch) in
   if enabled <> G.Active then Error "circle execution not assigned" else
   let* mode = Result.map_error G.fault_message (G.shared_calls graph ~epoch) in
+  let* enhanced_update = Result.map_error G.fault_message (G.circle_update graph ~epoch) in
   let* rate = Core.Fee_opening.book_rate ~rules:graph ~chain_id:(G.chain_id graph) (Int64.of_int epoch) (Some book) in
-  let cap = L.block_budget mode L.Circle_compute in
+  let cap = L.block_budget ~enhanced_update mode L.Circle_compute in
   let* tariff = List.find_opt (fun (t : F.tariff) -> t.priced.lane = L.Circle_compute) book.tariffs
     |> Option.to_result ~none:"circle prices not assigned" in
   let room price =
     let* quote = F.quote_size tariff ~price Core.Transaction.CircleCall ~wire_len:0 in
-    let reserve = L.circle_reserve rate quote.required in
+    let reserve = L.circle_reserve ~enhanced_update rate quote.required in
     let slots = Z.min (Z.of_int (min cap.max_txs cap.max_proof)) (Z.div cap.max_ou reserve) in
     Ok {fee = quote.required; reserve; slots = Z.to_int slots} in
   let* low = room (F.minimum tariff.priced) in
@@ -255,18 +260,25 @@ let sealed_files ~predecessor ~sha256 ~head raw =
 
 let installation = lazy (
   let* raw = bytes Opening_blob.data in
-  match Opening_blob.archive with
-  | None -> Result.map (fun trust -> trust, None) (read raw)
-  | Some (sha256, predecessor) ->
+  let* remote = Join_context.select Sys.getenv_opt
+    ~empty:(String.length raw <= 16 && String.trim raw = "null")
+    ~archive:(Option.is_some Opening_blob.archive || Opening_blob.changes <> []) in
+  match remote, Opening_blob.archive with
+  | Some trust, None -> Ok (trust, None)
+  | Some _, Some _ -> Error "assigned release forbids join inputs"
+  | None, None -> Result.map (fun trust -> trust, None) (read raw)
+  | None, Some (sha256, predecessor) ->
     let* (trust, _), (devices, _) = checked_archive ~predecessor ~sha256 raw in
     Ok (trust, Some {raw; sha256; predecessor; devices}))
 
 let assigned = lazy (Result.map fst (Lazy.force installation))
 
+let configured () =
+  Option.is_some Opening_blob.archive || Join_context.present Sys.getenv_opt
+
 let funded_members () =
-  match Opening_blob.archive with
-  | None -> Ok None
-  | Some _ -> Result.map (fun (trust : Sync_cert.trust) -> Some trust.validators) (Lazy.force assigned)
+  if not (configured ()) then Ok None
+  else Result.map (fun (trust : Sync_cert.trust) -> Some trust.validators) (Lazy.force assigned)
 
 let archive () =
   let* _, source = Lazy.force installation in
@@ -283,5 +295,8 @@ let pinned_stopped ~head ~sha256 ~signers =
     | _ -> Error "opening HEAD digest differs"
 
 let for_chain ~chain_id =
-  if chain_id = chain then Result.map Option.some (Lazy.force assigned)
-  else Result.map (fun () -> None) (Core.Rule_graph.check_chain ~chain_id)
+  let* trust = Lazy.force assigned in
+  if trust.chain <> chain_id then Error "opening release network differs"
+  else match trust.rules with
+    | Some rules when Core.Rule_graph.has_table rules -> Ok trust
+    | _ -> Error "opening table is not assigned"

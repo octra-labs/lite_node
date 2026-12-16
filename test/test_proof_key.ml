@@ -77,7 +77,7 @@ let unwrap = function Ok value -> value | Error reason -> failwith reason
 let wasm ~keyed ~mode kind key cipher point proof =
   let method_name, prefix = match kind with
     | 0 -> "fhe_verify_zero", Core.Crypto.FheBalance.zero_proof_prefix
-    | 1 -> "fhe_verify_bound", Core.Crypto.FheBalance.zero_proof_prefix
+    | 1 -> "fhe_verify_keyed", Core.Crypto.FheBalance.zero_proof_prefix
     | _ -> "fhe_verify_range", Core.Crypto.FheBalance.range_proof_prefix in
   let cipher = Pvac_ffi.deserialize_cipher (Bytes.of_string cipher)
     |> Core.Crypto.FheBalance.encode_cipher in

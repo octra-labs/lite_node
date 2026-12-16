@@ -14,7 +14,7 @@ Lemma burn_range : forall fee,
 Proof.
   intros fee positive. unfold burned.
   pose proof (Z.div_mod (fee + 4) 5 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (fee + 4) 5 ltac:(lia)).
+  pose proof (Z_mod_lt (fee + 4) 5 ltac:(lia)).
   lia.
 Qed.
 
@@ -30,7 +30,7 @@ Proof.
   intros fee positive.
   pose proof (burn_range fee positive).
   pose proof (Z.div_mod (fee - burned fee) 10 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (fee - burned fee) 10 ltac:(lia)).
+  pose proof (Z_mod_lt (fee - burned fee) 10 ltac:(lia)).
   unfold security, proposer. lia.
 Qed.
 
@@ -39,7 +39,7 @@ Theorem paid_burns : forall fee,
 Proof.
   intros fee positive. unfold burned.
   pose proof (Z.div_mod (fee + 4) 5 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (fee + 4) 5 ltac:(lia)).
+  pose proof (Z_mod_lt (fee + 4) 5 ltac:(lia)).
   lia.
 Qed.
 
@@ -48,11 +48,11 @@ Theorem split_fee : forall left right,
 Proof.
   intros left right. unfold burned.
   pose proof (Z.div_mod (left + 4) 5 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (left + 4) 5 ltac:(lia)).
+  pose proof (Z_mod_lt (left + 4) 5 ltac:(lia)).
   pose proof (Z.div_mod (right + 4) 5 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (right + 4) 5 ltac:(lia)).
+  pose proof (Z_mod_lt (right + 4) 5 ltac:(lia)).
   pose proof (Z.div_mod (left + right + 4) 5 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (left + right + 4) 5 ltac:(lia)).
+  pose proof (Z_mod_lt (left + right + 4) 5 ltac:(lia)).
   lia.
 Qed.
 
@@ -204,7 +204,7 @@ Proof.
   unfold burned, fee_part.
   pose proof (Z.div_mod fee 5 ltac:(lia)).
   pose proof (Z.div_mod (fee + 4) 5 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (fee + 4) 5 ltac:(lia)).
+  pose proof (Z_mod_lt (fee + 4) 5 ltac:(lia)).
   destruct (fee mod 5 =? 0) eqn:whole; [apply Z.eqb_eq in whole|]; lia.
 Qed.
 
@@ -223,7 +223,7 @@ Proof.
   pose proof (fifth_error s).
   assert (fee_part s <= 1) by (unfold fee_part; destruct (s mod 5 =? 0); lia).
   pose proof (Z.div_mod (4 * fee_sum fee_part fees) 5 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (4 * fee_sum fee_part fees) 5 ltac:(lia)). lia.
+  pose proof (Z_mod_lt (4 * fee_sum fee_part fees) 5 ltac:(lia)). lia.
 Qed.
 
 Lemma repeated_fee count fee part :
@@ -244,9 +244,9 @@ Proof.
     (4 * Z.of_nat count) / 5).
   set (a := Z.of_nat count). set (b := Z.of_nat whole).
   pose proof (Z.div_mod (a * 1 + b * 5 + 4) 5 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (a * 1 + b * 5 + 4) 5 ltac:(lia)).
+  pose proof (Z_mod_lt (a * 1 + b * 5 + 4) 5 ltac:(lia)).
   pose proof (Z.div_mod (4 * a) 5 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (4 * a) 5 ltac:(lia)). split; lia.
+  pose proof (Z_mod_lt (4 * a) 5 ltac:(lia)). split; lia.
 Qed.
 
 Print Assumptions receipt_rounding.
@@ -282,11 +282,11 @@ Lemma waiting_author fee : proposer fee = (2 * fee) / 25.
 Proof.
   unfold proposer, burned.
   pose proof (Z.div_mod (fee + 4) 5 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (fee + 4) 5 ltac:(lia)).
+  pose proof (Z_mod_lt (fee + 4) 5 ltac:(lia)).
   pose proof (Z.div_mod (fee - (fee + 4) / 5) 10 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (fee - (fee + 4) / 5) 10 ltac:(lia)).
+  pose proof (Z_mod_lt (fee - (fee + 4) / 5) 10 ltac:(lia)).
   pose proof (Z.div_mod (2 * fee) 25 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (2 * fee) 25 ltac:(lia)). lia.
+  pose proof (Z_mod_lt (2 * fee) 25 ltac:(lia)). lia.
 Qed.
 
 Theorem waiting_receipts_exact (excluded : bool) fees :
@@ -296,9 +296,9 @@ Proof.
   induction fees as [|f fs IH]; cbn [fee_sum]; [destruct excluded; lia|].
   pose proof (fee_conserved f). pose proof (waiting_author f).
   pose proof (Z.div_mod (2 * f) 25 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (2 * f) 25 ltac:(lia)).
+  pose proof (Z_mod_lt (2 * f) 25 ltac:(lia)).
   pose proof (Z.div_mod (23 * f + 24) 25 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (23 * f + 24) 25 ltac:(lia)).
+  pose proof (Z_mod_lt (23 * f + 24) 25 ltac:(lia)).
   destruct excluded; lia.
 Qed.
 

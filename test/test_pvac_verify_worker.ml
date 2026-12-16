@@ -108,7 +108,8 @@ let run_sample mode =
     let raw = Octra_core.Fhe_calc.read_request () in
     let request = match P.request_of_string raw with
       | Ok value -> value | Error reason -> failwith reason in
-    P.response_bytes {request_hash = P.request_hash request; accepted = false; reason = "op_invalid"}
+    let reason = match request with P.Circle_cell _ -> "proof_kind_invalid" | _ -> "op_invalid" in
+    P.response_bytes {request_hash = P.request_hash request; accepted = false; reason}
     |> print_endline
   | "sleep" ->
     Unix.sleepf 2.
@@ -149,6 +150,18 @@ let request_roundtrip name request =
       (P.request_hash parsed = P.request_hash request)
 
 let protocol_roundtrip () =
+  let module C = Octra_core.Fhe_calc in
+  let input = C.Read_cipher (true, false, "data") in
+  let frame = C.request_bytes input in
+  check "FHE worker header differs" (String.starts_with ~prefix:"octra_fhe\000" frame &&
+    C.request_of_bytes frame = Ok input);
+  let range = P.Range_keyed { pubkey = "key"; cipher = "cipher"; proof = "proof";
+    commitment = "sum"; strict = true } in
+  List.iter (fun (value, key, name) ->
+    let raw = P.request_bytes value in
+    check ("worker field differs: " ^ key) (Yojson.Safe.Util.member key (Yojson.Safe.from_string raw) = `String name &&
+      P.request_of_string raw = Ok value))
+    [range, "op", "range_amount"; circle_request, "proof_kind", "amount_zero"];
   request_roundtrip "range" request;
   request_roundtrip "key switch" key_switch_request;
   request_roundtrip "stored key" stored_key_request;
@@ -301,7 +314,7 @@ let valid_circle_request () =
   in
   let blinding = Bytes.make 32 '\043' in
   let proof =
-    Pvac_ffi.make_zero_proof_bound ~keyed:false
+    Pvac_ffi.make_zero_proof_amount ~keyed:false
       pubkey
       seckey
       cipher
@@ -360,7 +373,7 @@ let legacy_circle_proof_rejects () =
       P.Circle_cell {
         value with
         pubkey =
-          Pvac_ffi.serialize_pubkey_legacy_v2 pubkey
+          Pvac_ffi.serialize_pubkey_historical pubkey
           |> Bytes.to_string;
       }
     in
@@ -559,7 +572,9 @@ let () =
     Unix.putenv "OCTRA_PVAC_VERIFY_WORKER" worker;
     with_env "OCTRA_PVAC_WORKER_SAMPLE_MODE" "protocol" (fun () ->
       check "old worker became proof rejection"
-        (W.run_process (sample_path ()) P.Ping = W.Unavailable "worker_protocol_op_invalid"));
+        (W.run_process (sample_path ()) P.Ping = W.Unavailable "worker_protocol_op_invalid");
+      check "unknown Circle proof kind became proof rejection"
+        (W.run_process (sample_path ()) circle_request = W.Unavailable "worker_protocol_proof_kind_invalid"));
     run "timeout_config" timeout_config;
     run "protocol_roundtrip" protocol_roundtrip;
     run "math_protocol" math_protocol;

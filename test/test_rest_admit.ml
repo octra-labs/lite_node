@@ -20,12 +20,16 @@ let ledger () =
   let store = Lwt_main.run (Store_irmin.open_store (store_path ())) in
   Ledger.create store
 
+let signing_scope = Octra_core.Tx_signature.Network "octra-devnet-9871-cluster"
+let resign ?(key = Base64.encode_exn (String.make 32 '\001')) tx =
+  Octra_core.Tx_signature.sign signing_scope tx key
+
 let standard_tx () =
   let secret = Base64.encode_exn (String.make 32 '\001') in
   let key = Mirage_crypto_ec.Ed25519.priv_of_octets (Base64.decode_exn secret) |> Result.get_ok in
   let public = Mirage_crypto_ec.Ed25519.pub_of_priv key
     |> Mirage_crypto_ec.Ed25519.pub_to_octets |> Base64.encode_exn in
-  Transaction.sign_with_privkey Transaction.{
+  Octra_core.Tx_signature.sign signing_scope Transaction.{
     from = Octra_core.Crypto.Address.address_from_pubkey public;
     to_ = "oct5TWVJk7LZmzEeU73KAwd8HRuQjt2sdBiagm3rxcWDzYH";
     amount = Z.of_int 1;
@@ -46,7 +50,7 @@ let runtime () =
     proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
     pin_duty = Test_workspace.no_duty_read;
     check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
-    signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
+    signing = (fun () -> signing_scope); queue_head = (fun () -> None);
     duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false});
     preverify_admit = (fun _ -> Ok ());
     save_drops = ignore;
@@ -60,7 +64,7 @@ let test_max_timestamp_drift () =
 let test_relay_size () =
   Staging.clear ();
   let item = standard_tx () in
-  let item = {item with Transaction.op_type = ProgramDeploy;
+  let item = resign {item with Transaction.op_type = ProgramDeploy;
     message = Some (String.make 5_030_000 'a')} in
   let calls = ref 0 in
   let runtime = {(runtime ()) with R.preverify_admit = (fun _ -> incr calls; Ok ())} in
@@ -87,28 +91,231 @@ let with_env name value run =
     run
 
 let test_observer_submission_policy () =
-  with_env "OCTRA_CONSENSUS_MODE" "observer" (fun () ->
-    with_env "OCTRA_OBSERVER_RELAY_SUBMITS" "" (fun () ->
-      let runtime = runtime () in
-      match Lwt_main.run (R.validate_and_submit_tx runtime (ledger ()) (standard_tx ())) with
-      | Error ("read_only_observer", _) -> ()
-      | Error (tag, reason) ->
-        fail ("unexpected observer error " ^ tag ^ ": " ^ reason)
-      | Ok _ ->
-        fail "read-only observer accepted submission");
-    with_env "OCTRA_OBSERVER_RELAY_SUBMITS" "1" (fun () ->
-      let runtime = runtime () in
-      match Lwt_main.run (R.validate_and_submit_tx runtime (ledger ()) (standard_tx ())) with
-      | Error ("sender_not_found", _) -> ()
-      | Error (tag, reason) ->
-        fail ("unexpected relay observer error " ^ tag ^ ": " ^ reason)
-      | Ok _ ->
-        fail "relay observer accepted missing sender"))
+  let module M = Octra_node_runtime.Consensus_mode in
+  let observer = M.of_inputs ~cli_observer:true ~env_mode:None in
+  let submit mode available =
+    let route = Octra_node_runtime.Submit_relay.{mode = (fun () -> mode); available = (fun () -> available); offer = ignore} in
+    Lwt_main.run (R.validate_and_submit_tx ~route (runtime ()) (ledger ()) (standard_tx ())) in
+  let unavailable = Error ("pre_verify_unavailable", "validator relay unavailable") in
+  expect "isolated observer staged transaction" (submit observer false = unavailable);
+  expect "recovery staged transaction" (submit (M.recovery observer) true = unavailable);
+  expect "observer skipped sender check" (match submit observer true with Error ("sender_not_found", _) -> true | _ -> false)
+
+let test_observer_routes () =
+  let module M = Octra_node_runtime.Consensus_mode in
+  let role name = M.of_inputs ~cli_observer:false ~env_mode:(Some name) in
+  let observer = role "observer" and voter = role "bft" and single = role "single" in
+  expect "observer must follow the voting rules without voting"
+    (observer.observer_enabled && observer.consensus_enabled && not observer.voting_enabled
+     && voter.consensus_enabled && voter.voting_enabled && not single.consensus_enabled);
+  let base = standard_tx () in
+  let ops = Transaction.all_ops in
+  Test_workspace.with_dir "observer-submit" (fun dir ->
+    let store = Lwt_main.run (Store_irmin.open_store (Filename.concat dir "store")) in
+    Fun.protect ~finally:(fun () -> Staging.clear (); Lwt_main.run (Store_irmin.close store)) (fun () ->
+      let ledger = Ledger.create store in
+      Ledger.add_account ledger base.from (Z.of_int 10_000_000) |> Result.get_ok;
+      let submit tx mode available =
+        Staging.clear ();
+        let route = Octra_node_runtime.Submit_relay.{mode = (fun () -> role mode);
+          available = (fun () -> available); offer = ignore} in
+        let result = Lwt_main.run (R.validate_and_submit_tx ~route ~now:(fun () -> base.timestamp) (runtime ()) ledger tx) in
+        result, Staging.find_by_hash (Transaction.hash tx) in
+      List.iter (fun op_type ->
+        let tx = resign {base with op_type; ou = Z.of_int 10_000} in
+        let expected = submit tx "bft" false in
+        if op_type = Transaction.Standard then begin
+          expect "funded transfer was not staged" (expected = (Ok (Transaction.hash tx), Some tx));
+          expect "observer staged transfer without forwarding"
+            (submit tx "observer" false = (Error ("pre_verify_unavailable", "validator relay unavailable"), None))
+        end;
+        expect ("observer submission differs: " ^ Transaction.op_type_to_string op_type)
+          (submit tx "observer" true = expected)) ops))
+
+let test_reply_room () =
+  let module G = Octra_net.P2p_tx_gossip_guard in
+  let reply = Octra_node_runtime.Submit_relay.reply_budget () in
+  let room = reply ~voter:false ~hash:"payment" in
+  let messages = G.default.max_msgs / 4 and bytes = G.default.max_bytes / 4 in
+  for _ = 1 to messages do expect "reply count short" (room ~peer:"one" ~now:0. ~bytes:1) done;
+  expect "reply count exceeded" (not (room ~peer:"one" ~now:0. ~bytes:1));
+  let chunk = bytes / 16 in
+  for _ = 1 to 16 do expect "reply bytes short" (room ~peer:"two" ~now:0. ~bytes:chunk) done;
+  expect "reply bytes exceeded" (not (room ~peer:"two" ~now:0. ~bytes:1));
+  expect "reply window not restored" (room ~peer:"one" ~now:G.default.window_s ~bytes:1)
+
+let test_reply_recovery () =
+  let module Relay = Octra_node_runtime.Submit_relay in
+  let module G = Octra_net.P2p_tx_gossip_guard in
+  let item = resign {(standard_tx ()) with ou = Z.of_int 10_000} in
+  let hash = Transaction.hash item and now = ref item.timestamp in
+  let reply = Relay.reply_budget () in
+  let fill () = for _ = 1 to 4 do expect "reply allowance differs"
+    (reply ~voter:false ~peer:"seat" ~now:!now ~hash ~bytes:(G.default.max_bytes / 16)) done in
+  let sent = ref [] and tick = ref None in
+  let sleep _ = let task, wake = Lwt.task () in tick := Some wake; task in
+  let send hashes =
+    expect "another hash announced" (hashes = [hash]);
+    if reply ~voter:true ~peer:"seat" ~now:!now ~hash ~bytes:128 then begin
+      sent := !now :: !sent; Staging.Notices.stop hash
+    end;
+    Lwt.return_true in
+  Staging.clear ();
+  Fun.protect ~finally:Staging.clear (fun () ->
+    ignore (Staging.add_smart ~lookup:(fun _ -> Some (Z.of_int 10_000_000, 0)) item |> Result.get_ok);
+    Staging.Notices.offer hash;
+    let task = Relay.run ~available:(fun () -> true) ~now:(fun () -> !now) ~sleep ~send
+      ~drift:300. ~duty:(fun _ _ -> false) ~confirmed:(fun _ -> 0) in
+    Fun.protect ~finally:(fun () -> Lwt.cancel task) (fun () ->
+      let window = int_of_float G.default.window_s in
+      fill ();
+      for sec = 1 to 2 * window + 20 do
+        now := item.timestamp +. float_of_int sec;
+        if sec = window then fill ();
+        Lwt.wakeup (Option.get !tick) (); Lwt_main.run (Lwt.pause ())
+      done;
+      expect "unserved accepted hash did not reach voter after quota reset"
+        (!sent = [item.timestamp +. float_of_int (2 * window)])))
+
+let test_notice_queue () =
+  let module N = Staging.Notices in
+  let room s = N.fits s ~count:3 ~bytes:12 in
+  let offer s h = if room s then N.step s (Offer (h, 4)), true else s, false in
+  let s, _ = offer N.empty "z" in
+  let s, _ = offer s "a" in
+  let s, _ = offer s "c" in
+  let s, accepted = offer s "b" in
+  expect "overloaded observer accepted another hash" (not accepted && not (room s));
+  let due now s = N.select s ~now ~limit:2 in
+  expect "new offers lost arrival order" (due 1. s = ["z"; "a"]);
+  let s = N.step (N.step s (Sent ("z", 1.))) (Sent ("a", 1.)) in
+  let s = N.step s (Wait ("z", 2.)) in
+  let s = N.step s (Stop "a") in
+  expect "voter inventory did not release room" (room s);
+  let s, accepted = offer s "b" in
+  expect "new offer displaced a retry" (accepted && due 2. s = ["z"; "c"]);
+  let s = List.fold_left (fun s now -> N.step s (Sent ("z", now))) s [2.; 3.; 7.; 23.; 87.; 151.] in
+  expect "announcements continued past send limit" (due 215. s = ["c"; "b"]);
+  let ahead = N.step (N.step N.empty (Ahead "later")) (Offer ("next", 4)) in
+  expect "future nonce charged room" (N.fits ahead ~count:2 ~bytes:5);
+  let promoted = N.step ahead (Offer ("later", 4)) in
+  expect "executable nonce not charged" (not (N.fits promoted ~count:2 ~bytes:9));
+  expect "nonce change reset send order" (due 0. promoted = ["later"; "next"]);
+  let cut = Octra_node_runtime.Submit_relay.body_batch in
+  let batch = cut ~heavy_bytes:(fun i -> if i mod 2 = 0 then None else Some 1) (List.init 30 Fun.id) in
+  expect "heavy replies exceeded input queue"
+    (List.filter (fun n -> n mod 2 = 1) batch = List.init Octra_net.P2p_conn.tx_input_count (fun n -> n * 2 + 1));
+  expect "small replies limited by body queue" (List.filter (fun n -> n mod 2 = 0) batch = List.init 15 (fun n -> 2 * n));
+  let byte_limit = Octra_net.P2p_conn.tx_input_limit in
+  expect "body bytes exceeded input queue" (cut ~heavy_bytes:(fun n -> if n = 0 then None else Some n)
+    [byte_limit - 1; 2; 1; 0] = [byte_limit - 1; 1; 0]);
+  let s = List.fold_left (fun s h -> N.step s (Stop h)) s ["z"; "c"; "b"] in
+  expect "served hash remained due" (due 216. s = [] && room s)
+
+let test_executable_room () =
+  let module Relay = Octra_node_runtime.Submit_relay in
+  let observer = Octra_node_runtime.Consensus_mode.of_inputs ~cli_observer:true ~env_mode:None in
+  let capacity = {Relay.limits with max_msgs = 1} in
+  let access () = Relay.access ~capacity ~rpc:true ~available:(fun () -> true) observer in
+  let item = resign {(standard_tx ()) with nonce = 2; ou = Z.of_int 10_000} in
+  let hash = Transaction.hash item in
+  Staging.clear ();
+  Fun.protect ~finally:Staging.clear (fun () ->
+    ignore (Staging.add_smart ~lookup:(fun _ -> Some (Z.of_int 10_000_000, 1)) item |> Result.get_ok);
+    let submit nonce = Staging.Notices.submit ~confirmed:(fun _ -> nonce) hash in
+    submit (item.nonce - 1);
+    expect "observer ignored executable room" (access () = Error ("pre_verify_unavailable","validator relay unavailable"));
+    submit (item.nonce - 2);
+    expect "future nonce closed observer intake" (access () = Ok ());
+    submit (item.nonce - 1);
+    Staging.Notices.stop hash;
+    expect "voter inventory did not reopen intake" (access () = Ok ()))
+
+let test_relay_clock () =
+  let module G = Octra_net.P2p_tx_gossip in
+  let module P = Octra_node_runtime.P2p_tx_handler in
+  let module Relay = Octra_node_runtime.Submit_relay in
+  let module M = Octra_node_runtime.Consensus_mode in
+  let item = resign {(standard_tx ()) with ou = Z.of_int 10_000} in
+  let hash = Transaction.hash item in
+  Test_workspace.with_dir "observer-send" (fun dir ->
+    let store = Lwt_main.run (Store_irmin.open_store (Filename.concat dir "store")) in
+    Staging.clear ();
+    Fun.protect ~finally:(fun () -> Staging.clear (); Lwt_main.run (Store_irmin.close store)) (fun () ->
+      let ledger = Ledger.create store and runtime = runtime () in
+      Ledger.add_account ledger item.from (Z.of_int 10_000_000) |> Result.get_ok;
+      let live = ref true and stamp = ref item.timestamp and nonce = ref 0 in
+      let route = Relay.{mode = (fun () -> M.of_inputs ~cli_observer:true ~env_mode:None);
+        available = (fun () -> !live); offer = Staging.Notices.offer} in
+      let admit () = Lwt_main.run (R.validate_and_submit_tx ~route ~now:(fun () -> !stamp) runtime ledger item) in
+      expect "connected observer refused transfer" (admit () = Ok hash);
+      let delay = ref None and notices = ref [] and delivered = ref false in
+      let sleep duration =
+        expect "relay interval changed" (duration >= 1.);
+        let promise, resume = Lwt.wait () in delay := Some resume; promise in
+      let task = Relay.run ~available:route.available ~now:(fun () -> !stamp) ~confirmed:(fun _ -> !nonce)
+        ~drift:R.max_timestamp_drift ~sleep ~duty:(fun _ _ -> false)
+        ~send:(fun ids -> notices := ids :: !notices; Lwt.return !delivered) in
+      let tick () = stamp := !stamp +. 1.; Lwt.wakeup (Option.get !delay) (); Lwt_main.run (Lwt.pause ()) in
+      Fun.protect ~finally:(fun () -> Lwt.cancel task) (fun () ->
+        live := false; tick (); expect "disconnected send" (!notices = []);
+        live := true; tick ();
+        expect "first announcement differs" (!notices = [[hash]]);
+        delivered := true; tick ();
+        expect "queue refusal lost transfer" (!notices = [[hash]; [hash]]);
+        tick (); expect "queue refusal used an attempt" (List.length !notices = 3);
+        for _ = 1 to 3 do tick () done;
+        expect "retry before four seconds" (List.length !notices = 3);
+        tick (); expect "four second retry differs" (List.length !notices = 4);
+        for _ = 1 to 100 do route.offer hash done;
+        for _ = 1 to 15 do tick () done;
+        expect "duplicate offers reset backoff" (List.length !notices = 4);
+        tick (); expect "sixteen second retry differs" (List.length !notices = 5);
+        let budget = Relay.reply_budget () in
+        for _ = 1 to 4 do expect "reply allowance not available"
+          (budget ~voter:true ~peer:"other" ~now:!stamp ~hash ~bytes:(Relay.limits.max_bytes / 4)) done;
+        expect "reply exceeding allowance accepted"
+          (not (budget ~voter:true ~peer:"other" ~now:!stamp ~hash ~bytes:1));
+        for _ = 1 to int_of_float Relay.limits.window_s - 1 do tick () done;
+        expect "withheld reply ignored allowance window" (List.length !notices = 5);
+        tick (); expect "withheld reply lost transfer" (List.length !notices = 6);
+        let send ?(observer = false) payload =
+          let sent = ref [] in
+          let emit msg = sent := msg :: !sent in
+          let io = P.{guard = Octra_net.P2p_tx_gossip_guard.create (); payload; peer_id = "voter";
+            has_tx = (fun id -> observer && Option.is_some (Staging.find_member id));
+            find_tx = Staging.find_by_hash; sender_pk = (fun _ -> item.public_key);
+            find_account = Ledger.find_opt ledger; signing = runtime.signing; timed = (fun () -> false);
+            now = (fun () -> !stamp); max_drift = R.max_timestamp_drift;
+            add_tx = R.stage_tx ~relay:false ~bft_mode:true runtime ledger;
+            send_payload = emit; send_batch = List.iter (fun build ->
+              Option.iter (fun (_, payload) -> emit payload) (build ()));
+            broadcast_payload = emit; report_bad_peer = fail; close_peer = (fun () -> fail "peer closed")} in
+          let reply = if observer then Some (budget ~voter:true) else None in
+          let known = if observer then Some Staging.Notices.stop else None in
+          Lwt_main.run (P.handle ?reply ?known ~bft_mode:true ~ingress:runtime.check_ingress io);
+          !sent in
+        let one = function [msg] -> msg | _ -> fail "expected one gossip frame" in
+        let request = one (send (G.encode (Inv (List.hd !notices)))) in
+        expect "voter did not request transfer" (G.decode request = Get [hash]);
+        let body = one (send ~observer:true request) in
+        expect "observer changed signed bytes" (G.decode body = Tx {hash; tx_json = Transaction.request_bytes (Exact item)});
+        expect "fixed reply queue differs from receiver" (G.is_light body && Relay.heavy_body hash = None &&
+          Staging.relay_body hash = Some (item.op_type, String.length body - G.body_overhead));
+        expect "serving bytes retired the transfer" (List.mem hash (Staging.Notices.due ~now:(!stamp +. 90.) ~limit:2));
+        expect "observer requested a held voter transfer" (send ~observer:true (G.encode (Inv [hash])) = []);
+        for _ = 1 to 80 do tick () done;
+        expect "announcement send limit differs" (List.length !notices = 6);
+        Staging.remove_processed [hash]; route.offer hash; tick ();
+        expect "removed transfer announced" (List.length !notices = 6);
+        let reply = one (send body) in
+        expect "voter did not stage original transfer"
+          (G.decode reply = Inv [hash] && Staging.find_member hash = Some (Exact item)))))
 
 let test_preverify () =
   Staging.clear ();
   let ledger = ledger () in
-  let item = { (standard_tx ()) with Transaction.ou = Z.of_int 10_000 } in
+  let item = resign { (standard_tx ()) with Transaction.ou = Z.of_int 10_000 } in
   begin
     match Ledger.add_account ledger item.Transaction.from (Z.of_int 1_000_000) with
     | Ok () -> ()
@@ -122,7 +329,7 @@ let test_preverify () =
       proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
       pin_duty = Test_workspace.no_duty_read;
       check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
-      signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
+      signing = (fun () -> signing_scope); queue_head = (fun () -> None);
       duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false});
       preverify_admit = (fun tx ->
         admitted := Transaction.hash tx :: !admitted;
@@ -137,7 +344,7 @@ let test_preverify () =
     | Ok hash -> hash
     | Error reason -> fail ("staging rejected transaction " ^ reason)
   in
-  expect "preverify started after staging admission"
+  expect "preverify started after staging acceptance"
     (!admitted = [tx_hash]);
   Staging.clear ();
   let runtime =
@@ -147,7 +354,7 @@ let test_preverify () =
       proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
       pin_duty = Test_workspace.no_duty_read;
       check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
-      signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
+      signing = (fun () -> signing_scope); queue_head = (fun () -> None);
       duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false});
       preverify_admit = (fun _ -> Error "pre_verify_busy pending = 6 limit = 6");
       save_drops = ignore;
@@ -167,7 +374,7 @@ let test_preverify () =
     save_drops = (fun drops -> saved := drops @ !saved)} in
   let original = match R.add_tx_to_staging ~relay:false ready ledger item with
     | Ok hash -> hash | Error reason -> fail reason in
-  let replacement = {item with Transaction.ou = Z.of_int 20_000} in
+  let replacement = resign {item with Transaction.ou = Z.of_int 20_000} in
   List.iter (fun preverify_admit ->
     let refused = {ready with R.preverify_admit} in
     expect "refused replacement accepted"
@@ -182,8 +389,8 @@ let test_preverify () =
 let test_eviction () =
   Staging.clear ();
   let ledger = ledger () in
-  let first = { (standard_tx ()) with Transaction.ou = Z.of_int 10_000 } in
-  let replacement = { first with Transaction.ou = Z.of_int 11_000 } in
+  let first = resign { (standard_tx ()) with Transaction.ou = Z.of_int 10_000 } in
+  let replacement = resign { first with Transaction.ou = Z.of_int 11_000 } in
   begin
     match Ledger.add_account ledger first.Transaction.from (Z.of_int 1_000_000) with
     | Ok () -> ()
@@ -197,7 +404,7 @@ let test_eviction () =
       proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
       pin_duty = Test_workspace.no_duty_read;
       check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
-      signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
+      signing = (fun () -> signing_scope); queue_head = (fun () -> None);
       duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = false});
       preverify_admit = (fun _ -> Ok ());
       save_drops = (fun drops -> saved := drops @ !saved);
@@ -244,7 +451,7 @@ let test_duty_refresh () =
       "head_epoch", `String (Int64.to_string epoch);
       "state_root", `String (String.make 64 'a');
     ]) in
-    { (standard_tx ()) with Transaction.amount = Z.zero;
+    resign { (standard_tx ()) with Transaction.amount = Z.zero;
       ou = Z.of_int 1_000; message = Some message; op_type = ValidatorReady }
   in
   let prior = duty 10L in
@@ -274,7 +481,7 @@ let test_duty_refresh () =
     head := Int64.of_int epoch;
     R.expire_duty runtime ();
     let nonce = Staging.duty_nonce prior.from !confirmed |> Option.get in
-    let next = { (duty !head) with Transaction.nonce } in
+    let next = resign { (duty !head) with Transaction.nonce } in
     let hash = Transaction.hash next in
     expect "epoch refresh admitted" (submit next = Ok hash);
     expect "epoch has one local duty" (Staging.staging_size () = 1);
@@ -302,7 +509,7 @@ let test_duty_flood () =
     "state_root", `String (String.make 64 'a');
   ]) in
   let duty nonce =
-    { (standard_tx ()) with Transaction.nonce; amount = Z.zero;
+    resign { (standard_tx ()) with Transaction.nonce; amount = Z.zero;
       ou = Z.of_int 1_000; message = Some message; op_type = ValidatorReady }
   in
   let first = duty 1 in
@@ -317,25 +524,25 @@ let test_duty_flood () =
   let hash = Transaction.hash first in
   expect "next confirmed duty accepted" (submit first = Ok hash);
   expect "duty repeat remains idempotent" (submit first = Ok hash);
-  let replacement = { first with Transaction.ou = Z.of_int 1_001 } in
+  let replacement = resign { first with Transaction.ou = Z.of_int 1_001 } in
   let validate tx = Lwt.return (Result.map_error Octra_node_runtime.Tx_view.staging_error (submit tx)) in
   let response = Lwt_main.run (Octra_node_runtime.Submit_rpc.submit ~validate
     (`List [Transaction.to_yojson replacement])) in
   (match response with
    | Error error ->
      let expected = "duplicate nonce (fee rate bump < 10%)" in
-     expect "replacement RPC preserves admission cause"
+     expect "replacement RPC preserves acceptance cause"
        (error.Octra_core.Rpc.code = 106 && error.data = Some (`String expected));
      expect "replacement RPC retains original queue entry"
        (Staging.find_by_hash hash = Some first && Staging.staging_size () = 1)
    | Ok _ -> fail "underpaid replacement passed RPC");
   expect "second duty cannot consume another slot"
     (Result.is_error (submit (duty 2)) && Staging.staging_size () = 1);
-  let raised = { first with Transaction.ou = Z.of_int 1_100 } in
+  let raised = resign { first with Transaction.ou = Z.of_int 1_100 } in
   let raised_hash = Transaction.hash raised in
   expect "duty fee replacement remains available" (submit raised = Ok raised_hash);
   expect "replacement occupies same slot" (Staging.staging_size () = 1);
-  let ordinary = { (standard_tx ()) with Transaction.nonce = 2; ou = Z.of_int 1_000 } in
+  let ordinary = resign { (standard_tx ()) with Transaction.nonce = 2; ou = Z.of_int 1_000 } in
   let ordinary_hash = Transaction.hash ordinary in
   expect "ordinary successor may queue" (submit ordinary = Ok ordinary_hash);
   expect "rejected duty preserves ordinary successor"
@@ -394,7 +601,7 @@ let test_duty_peer_head () =
     "head_epoch", `String "11";
     "state_root", `String (String.make 64 'a');
   ]) in
-  let item = { (standard_tx ()) with Transaction.nonce = 2;
+  let item = resign { (standard_tx ()) with Transaction.nonce = 2;
     amount = Z.zero; ou = Z.of_int 1_000; message = Some message;
     op_type = ValidatorReady } in
   ignore (Ledger.add_account ledger item.from (Z.of_int 1_000_000)
@@ -419,7 +626,7 @@ let test_duty_peer_head () =
         "head_epoch", `String (Int64.to_string head_epoch);
         "state_root", `String (String.make 64 'a');
       ]) in
-      let item = { item with Transaction.message = Some message; nonce } in
+      let item = resign { item with Transaction.message = Some message; nonce } in
       let accepted = head_epoch = Int64.add !head cap in
       expect "future duty head queue limit"
         (Result.is_ok (submit item) = accepted);
@@ -447,7 +654,7 @@ let test_delivery_retry () =
       "head_proposal_id", `String (String.make 64 'a');
       "state_root", `String (String.make 64 'b');
     ]) in
-    Transaction.sign_with_privkey
+    Octra_core.Tx_signature.sign signing_scope
       { (standard_tx ()) with from = address; to_ = address;
         public_key = Some public; amount = Z.zero; ou = Z.of_int 1_000;
         timestamp = 1.; message = Some message; op_type = ValidatorReady } secret
@@ -471,8 +678,8 @@ let test_delivery_retry () =
     expect "future timestamp refused"
       (Result.is_error (timed G.Active {item with timestamp = 20_000.}));
     expect "signature remains required"
-      (V.signature_check ~signing:Octra_core.Tx_signature.Historical ~account_public_key:None item = Ok ()
-       && Result.is_error (V.signature_check ~signing:Octra_core.Tx_signature.Historical ~account_public_key:None
+      (V.signature_check ~signing:signing_scope ~account_public_key:None item = Ok ()
+       && Result.is_error (V.signature_check ~signing:signing_scope ~account_public_key:None
           {item with message = (duty 101L).message}));
     ignore (Staging.remove_by_hash hash);
     expect "pool eviction retains valid repeat" (submit item = Ok hash);
@@ -485,10 +692,10 @@ let test_delivery_retry () =
     expect "expired duty removed before replacement" (submit (duty 103L) = Ok (Transaction.hash (duty 103L)));
     expect "one reserved nonce" (Staging.staging_size () = 1);
     expect "no nonce or fee increase" ((Ledger.find ledger address).nonce = 0);
-    let ordinary = {item with op_type = Standard; amount = Z.one} in
+    let ordinary = resign ~key:secret {item with op_type = Standard; amount = Z.one} in
     head := 105L;
     expect "current duty keeps replacement fee rule" (Result.is_error (submit ordinary));
-    let suffix = {ordinary with nonce = 2} in
+    let suffix = resign ~key:secret {ordinary with nonce = 2} in
     expect "ordinary successor may wait" (Result.is_ok (submit suffix));
     head := 106L;
     expect "ordinary replaces expired duty at equal fee" (Result.is_ok (submit ordinary));
@@ -499,7 +706,7 @@ let test_delivery_retry () =
     expect "replacement restores contiguous prefix"
       (List.map (fun tx -> tx.Transaction.nonce) selected = [1; 2]);
     Staging.clear ();
-    let ordinary = {item with op_type = Standard; amount = Z.one} in
+    let ordinary = resign ~key:secret {item with op_type = Standard; amount = Z.one} in
     expect "ordinary pending accepted" (Result.is_ok (submit ordinary));
     head := 106L;
     expect "ordinary protected from duty replacement" (Result.is_error (submit (duty 106L)));
@@ -521,7 +728,7 @@ let test_compute_paths () =
   Ledger.add_account ledger base.from (Z.of_int 20_000_000) |> Result.get_ok;
   let secret = Base64.encode_exn (String.make 32 '\001') in
   let check op_type =
-    let tx = Transaction.sign_with_privkey {base with op_type;
+    let tx = Octra_core.Tx_signature.sign signing_scope {base with op_type;
       to_ = Octra_core.Compute_funding.escrow;
       amount = (if op_type = Transaction.ComputeFund then Z.one else Z.zero);
       ou = (if op_type = Transaction.ComputeSettle then Z.of_int 10_000_000 else Z.of_int 10_000);
@@ -561,7 +768,7 @@ let test_compute_paths () =
             broadcast_payload = (fun _ -> incr gossip);
             report_bad_peer = (fun _ -> fail "compute peer punished");
             close_peer = (fun () -> fail "compute peer closed");
-            now = Unix.gettimeofday; signing = (fun () -> Octra_core.Tx_signature.Historical);
+            now = Unix.gettimeofday; signing = (fun () -> signing_scope);
             timed = (fun () -> false); max_drift = 300.});
           expect "compute gossip activation" (!gossip = if accepted then 1 else 0));
         expect "compute queue size" (Staging.staging_size () = if accepted then 1 else 0);
@@ -577,7 +784,7 @@ let devnet_payloads () =
     Pvac_ffi.keygen_from_seed (Pvac_ffi.default_params ()) (Bytes.make 32 '\041') in
   let cipher = Pvac_ffi.enc_value_seeded public secret 1L (Bytes.make 32 '\042') in
   let blinding = Bytes.make 32 '\043' in
-  let zero_proof = Pvac_ffi.make_zero_proof_bound ~keyed:false
+  let zero_proof = Pvac_ffi.make_zero_proof_amount ~keyed:false
     public secret cipher 1L blinding |> F.encode_zero_proof in
   let amount_commitment = Pvac_ffi.pedersen_commit_amount 1L blinding
     |> Bytes.to_string |> Base64.encode_exn in
@@ -610,7 +817,7 @@ let test_mainnet_ingress ledger (base : Transaction.t) ~secret ~encrypt =
   let rules = G.create ~chain_id:"octra-mainnet" ~root_at:(fun _ -> G.Missing) in
   Staging.clear ();
   List.iter (fun op_type ->
-    let tx = Transaction.sign_with_privkey {base with op_type; to_ = base.from;
+    let tx = Octra_core.Tx_signature.sign signing_scope {base with op_type; to_ = base.from;
       ou = Z.of_int 10_000; encrypted_data = Some encrypt} secret in
     expect "release profile must permit the ingress control" (Transaction.bft_consensus_admits_op op_type);
     List.iter (fun (head, reason) ->
@@ -669,7 +876,7 @@ let test_devnet_profile () =
         } in
         let validate = R.validate_and_submit_tx runtime ledger in
         List.iter (fun (op_type, to_, amount, message, encrypted_data, accepted) ->
-          let tx = Transaction.sign_with_privkey
+          let tx = Octra_core.Tx_signature.sign signing_scope
             {base with op_type; to_; amount; message; encrypted_data;
               ou = Z.of_int 10_000; timestamp = Unix.gettimeofday ()} secret in
           let hash = Transaction.hash tx in
@@ -744,11 +951,11 @@ let test_parse_wait () =
     let ledger = ledger () in
     let base = standard_tx () in
     Ledger.add_account ledger base.from (Z.of_int 20_000_000) |> Result.get_ok;
-    let tx = Transaction.sign_with_privkey {base with
+    let tx = Octra_core.Tx_signature.sign signing_scope {base with
       to_ = base.from; amount = Z.zero; ou = Z.of_int 10_000;
       op_type = Transaction.KeySwitch; encrypted_data = Some body}
       (Base64.encode_exn (String.make 32 '\001')) in
-    let signing = ref Octra_core.Tx_signature.Historical in
+    let signing = ref signing_scope in
     let checked = ref [] in
     let runtime = {(runtime ()) with R.signing = (fun () -> !signing);
       preverify_admit = (fun tx -> checked := tx :: !checked; Ok ())} in
@@ -843,7 +1050,7 @@ let test_program_precheck () =
   let base = standard_tx () in
   let item = {base with Transaction.op_type = ProgramDeploy; amount = Z.zero;
     ou = Z.of_int 1_000_000; nonce = 2; encrypted_data = Some "not-a-package"} in
-  let sign tx = Transaction.sign_with_privkey tx (Base64.encode_exn (String.make 32 '\001')) in
+  let sign tx = Octra_core.Tx_signature.sign signing_scope tx (Base64.encode_exn (String.make 32 '\001')) in
   expect "Program package is not isolated" (Option.is_some (View.payload_parse_bytes item));
   let before = Memory.stats Memory.shared in
   let ticket = Memory.reserve Memory.shared ~speculative:true
@@ -889,6 +1096,12 @@ let test_default () =
   test_max_timestamp_drift ();
   test_missing_sender ();
   test_observer_submission_policy ();
+  test_observer_routes ();
+  test_reply_room ();
+  test_reply_recovery ();
+  test_notice_queue ();
+  test_executable_room ();
+  test_relay_clock ();
   test_preverify ();
   test_eviction ();
   test_duty_refresh ();

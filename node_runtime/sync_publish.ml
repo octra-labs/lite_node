@@ -338,8 +338,9 @@ let publisher_addresses exporter_set =
   |> List.filteri (fun index _ -> index < publisher_count)
 
 let publisher_override = function
-  | None | Some "" | Some "0" -> Ok false
-  | Some "1" -> Ok true
+  | None | Some "" -> Ok `Default
+  | Some "0" -> Ok `Off
+  | Some "1" -> Ok `Force
   | Some _ -> Error "state sync publisher override must be 0 or 1"
 
 let exporter_wallet ~force exporter_set wallet =
@@ -375,7 +376,9 @@ let checked_draft migration ~checkpoint ~source_dir ~chunk_size =
 
 let build_draft migration prepared target =
   Lwt_preemptive.detach (fun () ->
-    checked_draft migration ~checkpoint:prepared.checkpoint ~source_dir:target ~chunk_size:(16 * 1024 * 1024)) ()
+    let* draft = checked_draft migration ~checkpoint:prepared.checkpoint ~source_dir:target ~chunk_size:(16 * 1024 * 1024) in
+    let* () = Manifest.check_blob_names draft.manifest in
+    Ok draft) ()
 
 let clear_stage archive target =
   Lwt_preemptive.detach
@@ -1071,8 +1074,10 @@ let rec run deps =
   match publisher_override (Sys.getenv_opt "OCTRA_STATE_SYNC_FORCE_PUBLISH") with
   | Error reason ->
       retry deps.warn "sync_disabled" reason
+  | Ok `Off ->
+      retry deps.info "sync_cycle_dormant" "snapshot publication turned off by operator"
   | Ok configured_force ->
-      let force = deps.force_publish || configured_force in
+      let force = deps.force_publish || configured_force = `Force in
       begin
         match deps.exporter_set () with
         | Error reason ->

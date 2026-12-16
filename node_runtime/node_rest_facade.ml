@@ -168,6 +168,23 @@ let founder_bond at state ~head tx =
 let accounts (ledger : Ledger.t) addr =
   Ledger.find_opt ledger addr |> Option.map (fun a -> (a.Ledger.balance, a.Ledger.nonce))
 
+let relay_size tx =
+  let raw = Yojson.Safe.to_string (Transaction.to_yojson tx) in
+  if String.length raw > Octra_net.P2p_tx_gossip.max_tx_json then Error "transaction JSON exceeds relay limit" else Ok ()
+
+let submit_check ~pinned tx =
+  if pinned then Tx_view.semantic_check tx
+  else Tx_view.staging_submit_check ~min_ou:(Rest_read_rpc.stealth_floor ()) ~min_relay_fee:(Staging.min_relay_fee tx) tx
+
+let quick_check ?(bft_mode = false) ~pinned ~at runtime ledger tx =
+  let ( let* ) = Result.bind in
+  let* tx = prepare_tx ledger tx |> Result.map_error snd in
+  let* () = relay_size tx in
+  let* () = Tx_view.bft_op_check ?at ~bft_mode tx |> Result.map_error snd in
+  let* () = submit_check ~pinned tx in
+  let* () = Staging.Preview.send (Check (runtime.queue_head (), Transaction.hash tx)) in
+  Staging.preflight ~lookup:(accounts ledger) tx
+
 let stage_checked ?(require_duty = false) ?(relay = true) ?(bft_mode = false) ?fees ?price ?payment ?seated ?market
     wallet runtime ledger tx =
   let ( let* ) = Result.bind in
@@ -175,10 +192,7 @@ let stage_checked ?(require_duty = false) ?(relay = true) ?(bft_mode = false) ?f
   let* tx = prepare_tx ledger tx |> Result.map_error snd in
   let signing = runtime.signing () in
   let* () = Octra_core.Tx_signature.check_active signing [tx] in
-  let* () =
-    let raw = Yojson.Safe.to_string (Transaction.to_yojson tx) in
-    if String.length raw > Octra_net.P2p_tx_gossip.max_tx_json
-    then Error "transaction JSON exceeds relay limit" else Ok () in
+  let* () = relay_size tx in
   let state = runtime.reward_state () in
   let* () = payment_state at state ~head:runtime.queue_head tx in
   let* {Duty_rules.cfg; point; marks} = tx_duty runtime tx in
@@ -223,14 +237,14 @@ let stage_checked ?(require_duty = false) ?(relay = true) ?(bft_mode = false) ?f
       let* rate = match at with
         | Some (rules, epoch) -> Octra_core.Fee_opening.call_rate ~rules ~chain_id:(Octra_core.Rule_graph.chain_id rules) epoch
         | None -> Ok Octra_core.Resource_lanes.Declared in
-      Octra_core.Resource_lanes.queue_check ~mode ~rate tx in
-    let checked = match price with
-      | Some _ -> Tx_view.semantic_check tx
-      | None -> Tx_view.staging_submit_check ~min_ou:(Rest_read_rpc.stealth_floor ())
-        ~min_relay_fee:(Staging.min_relay_fee tx) tx in
-    match checked with
+      let* enhanced_update = match at with
+        | Some (rules, epoch) -> Octra_core.Rule_graph.circle_update rules ~epoch:(Int64.to_int epoch)
+          |> Result.map_error Octra_core.Rule_graph.fault_message
+        | None -> Ok false in
+      Octra_core.Resource_lanes.queue_check ~enhanced_update ~mode ~rate tx in
+    match submit_check ~pinned:(Option.is_some price) tx with
     | Error e -> Error e
-    | Ok _ ->
+    | Ok () ->
       let tx_hash = Transaction.hash tx in
       let* () = Staging.Preview.send (Check (queue_head, tx_hash)) in
       expire_duty ~sender:tx.from runtime ();
@@ -351,6 +365,7 @@ let market ?opening book (ledger : Ledger.t) tx =
 
 let rec stage_pinned_once ~entry_checked ?(require_duty = false) ?frame ?opening ?fees ?relay ?bft_mode
     ?(guard = fun stage -> stage ()) runtime ledger tx =
+  Wallet_pool.with_retries (fun expected ->
   let requested_fees = fees in
   let ingress = runtime.check_ingress [] in
   let selected = match ingress with
@@ -368,7 +383,7 @@ let rec stage_pinned_once ~entry_checked ?(require_duty = false) ?frame ?opening
   | _ when not (Transaction.enters_wallet tx || Octra_core.Wallet_material.payment tx.op_type)
     && Option.fold ~none:true ~some:(fun book -> not (Octra_core.Fee_opening.full book)
       && Option.is_none (Octra_core.Fee_opening.find book tx.op_type)) fees ->
-    Lwt.return (Result.map (fun hash -> hash, unpriced)
+    Lwt.return (Result.map (fun hash -> `Done (hash, unpriced))
       (guard (fun () -> stage_checked ~require_duty ?relay ?bft_mode ?fees None runtime ledger tx)))
   | _ ->
   let open Lwt_result.Syntax in
@@ -377,6 +392,9 @@ let rec stage_pinned_once ~entry_checked ?(require_duty = false) ?frame ?opening
   let* pin = Octra_core.Fee_state.pin ?opening ledger.Ledger.store fees ~head ~at tx in
   let price = Option.map (fun (pin : Octra_core.Fee_state.pin) -> pin.stable) pin in
   let quote = Option.fold ~none:unpriced ~some:(fun pin -> Some (Tx_view.pinned pin)) pin in
+  let keyed = Option.is_some (Wallet_pool.assigned at tx) || Option.is_some (entry_epoch at tx) in
+  let* () = Lwt.return (if keyed && not entry_checked
+    then quick_check ?bft_mode ~pinned:(Option.is_some price) ~at runtime ledger tx else Ok ()) in
   let full = Option.bind fees (fun book -> if Octra_core.Fee_opening.full book then Some book else None) in
   let* seated = match full with
     | Some _ when tx.op_type = Transaction.ValidatorReady ->
@@ -386,11 +404,15 @@ let rec stage_pinned_once ~entry_checked ?(require_duty = false) ?frame ?opening
     | Some book -> Lwt_result.ok (Lwt.map Option.some (market ?opening book ledger tx))
     | None -> Lwt.return_ok None in
   let* payment = match Wallet_pool.assigned at tx with
-    | None -> Lwt.return_ok None
+    | None when Option.is_some expected -> Lwt.return_error Wallet_pool.unavailable
+    | None -> Lwt.return_ok (`Pinned None)
     | Some (rules, epoch) ->
       let* () = Lwt.return (payment_state at (runtime.reward_state ()) ~head:runtime.queue_head tx) in
-      let* current = Wallet_pool.pin ?frame ledger.store ~head ~rules ~epoch tx.from in
-      Lwt.return_ok (Some current) in
+      let* status = Wallet_pool.pin ?frame ?expected ledger.store ~head ~rules ~epoch tx.from in
+      Lwt.return_ok (match status with `Pinned current -> `Pinned (Some current) | `Advanced _ as move -> move) in
+  match payment with
+  | `Advanced _ as move -> Lwt.return_ok move
+  | `Pinned payment ->
   let* wallet = match entry_epoch at tx with
     | None when entry_checked -> Lwt.return_error "wallet entry parent unavailable"
     | None -> Lwt.return_ok None
@@ -399,9 +421,10 @@ let rec stage_pinned_once ~entry_checked ?(require_duty = false) ?frame ?opening
       Lwt.return_ok (Some stable) in
   if Option.is_some wallet && not entry_checked then
     let* () = Octra_core.Wallet_entry.admit ~signing:(runtime.signing ()) tx in
-    stage_pinned_once ~entry_checked:true ~require_duty ?frame ?opening ?fees:requested_fees ?relay ?bft_mode ~guard runtime ledger tx
-  else Lwt.return (Result.map (fun hash -> hash, quote)
-    (guard (fun () -> stage_checked ~require_duty ?relay ?bft_mode ?fees ?price ?payment ?seated ?market wallet runtime ledger tx)))
+    Lwt_result.map (fun value -> `Done value)
+      (stage_pinned_once ~entry_checked:true ~require_duty ?frame ?opening ?fees:requested_fees ?relay ?bft_mode ~guard runtime ledger tx)
+  else Lwt.return (Result.map (fun hash -> `Done (hash, quote))
+    (guard (fun () -> stage_checked ~require_duty ?relay ?bft_mode ?fees ?price ?payment ?seated ?market wallet runtime ledger tx))))
 
 let stage_with_retry ?(again = fun () -> Ok ()) ?frame ?opening ?fees ?relay ?bft_mode ?guard runtime ledger tx =
   let first () = stage_pinned_once ~entry_checked:false ?frame ?opening ?fees ?relay ?bft_mode ?guard runtime ledger tx in
@@ -447,26 +470,29 @@ let consensus_mode_flags () =
     ~cli_observer:(cli_has_flag "--observer")
     ~env_mode:(Sys.getenv_opt "OCTRA_CONSENSUS_MODE")
 
-let bft_mode () =
-  (consensus_mode_flags ()).consensus_enabled
-
-let observer_rejects_submissions () =
-  (consensus_mode_flags ()).observer_enabled
-  && not (Env.flag "OCTRA_OBSERVER_RELAY_SUBMITS")
+let relay_route runtime ledger = Submit_relay.{
+  mode = consensus_mode_flags;
+  available = (fun () -> Option.fold ~none:false ~some:Octra_net.P2p_swarm.has_voter !(runtime.swarm_ref));
+  offer = Staging.Notices.submit ~confirmed:(fun addr ->
+    Option.fold ~none:0 ~some:(fun a -> a.Ledger.nonce) (Ledger.find_opt ledger addr));
+}
 
 let bft_pending_nonce_window () =
   max 1 (Env.int_value "OCTRA_BFT_PENDING_NONCE_WINDOW" 32)
 
-let program_intake ?accounts ?(now = Unix.gettimeofday) ~mode ~window ~opening ~head ~rules ~fees ~saved store =
+let program_intake ?accounts ?(now = Unix.gettimeofday) ?(rpc = false) ?(available = fun () -> false)
+    ~mode ~window ~opening ~head ~rules ~fees ~saved store =
   let module K = Octra_core in
   match fees with
   | Some (book : K.Fee_opening.t) when Option.is_some book.work -> Some (fun (order : Transaction.fee_order) ->
     let open Lwt_result.Syntax in
     let access () =
       let role = mode () in
-      Result.bind (Tx_view.submit_clock ~now:(now ()) ~max_timestamp_drift
-        ~observer_rpc_mode:role.Consensus_mode.observer_enabled ~retry:(fun () -> false) order.timestamp) (fun () ->
-        if role.consensus_enabled then Ok () else Error ("unsupported_operation", "Program work requires consensus")) in
+      let ( let* ) = Result.bind in
+      let* () = Submit_relay.access ~rpc ~available role in
+      let* () = Tx_view.submit_clock ~now:(now ()) ~max_timestamp_drift
+        ~observer_rpc_mode:false ~retry:(fun () -> false) order.timestamp in
+      if role.consensus_enabled then Ok () else Error ("unsupported_operation", "Program work requires consensus") in
     let* () = Lwt.return (access ()) in
     let* () = Lwt.return (Tx_view.address_route_check order) in
     let wire = Transaction.request_wire (Budgeted order) in
@@ -484,16 +510,20 @@ let program_intake ?accounts ?(now = Unix.gettimeofday) ~mode ~window ~opening ~
     Lwt.return_ok hash)
   | _ -> None
 
-let program_pool runtime ~opening ~rules ~fees ~ledger store =
+let program_pool ~rpc ~(route : Submit_relay.route) runtime ~opening ~rules ~fees ~ledger store =
   let find hash = match Staging.find_member hash with Some (Budgeted order) -> Some order | _ -> None in
   Option.map (fun stage -> P2p_tx_handler.{find; stage})
-    (program_intake ~accounts:(accounts ledger) ~mode:consensus_mode_flags ~window:bft_pending_nonce_window ~opening
+    (program_intake ~rpc ~available:route.available ~accounts:(accounts ledger) ~mode:route.mode ~window:bft_pending_nonce_window ~opening
       ~head:Octra_core.Head_manifest.get_cached ~rules ~fees ~saved:(fun drops ->
         runtime.save_drops drops; notify_staging_update ()) store)
 
-let submit_pinned ?frame ?opening ?fees ?(now = Unix.gettimeofday) runtime ledger (tx : Transaction.t) =
+let submit_pinned ?frame ?opening ?fees ?(now = Unix.gettimeofday) ?route runtime ledger (tx : Transaction.t) =
+  let route = Option.value ~default:(relay_route runtime ledger) route in
+  let role = route.mode () in
+  let access () = Submit_relay.access ~rpc:true ~available:route.available role in
   let prepare () =
     let ( let* ) = Result.bind in
+    let* () = access () in
     let* at = runtime.check_ingress [tx] |> Result.map_error (function
       | "verification fee is insufficient" as reason -> Tx_view.staging_error reason
       | reason -> "malformed_transaction", reason) in
@@ -505,13 +535,13 @@ let submit_pinned ?frame ?opening ?fees ?(now = Unix.gettimeofday) runtime ledge
           ~duty:duty.point
           ~now:(now ())
           ~max_timestamp_drift
-          ~observer_rpc_mode:(observer_rejects_submissions ())
-          ~bft_mode:(bft_mode ())
+          ~observer_rpc_mode:false
+          ~bft_mode:role.consensus_enabled
           ~limits:Tx_view.payload_limits
           ~sender_exists:(Ledger.mem ledger tx.from)
           tx in
     let* prepared = prepare_tx ledger tx in
-    let* () = Tx_view.payload_account_check ?at ~bft_mode:(bft_mode ())
+    let* () = Tx_view.payload_account_check ?at ~bft_mode:role.consensus_enabled
       ~bft_window:(bft_pending_nonce_window ()) ~min_ou:(Rest_read_rpc.stealth_floor ())
       ~min_relay_fee:(Staging.min_relay_fee prepared)
       ~account:(Ledger.find_opt ledger tx.from) prepared in
@@ -520,7 +550,7 @@ let submit_pinned ?frame ?opening ?fees ?(now = Unix.gettimeofday) runtime ledge
   | Error e -> Lwt.return_error e
   | Ok (at, prepared) ->
     let open Lwt.Syntax in
-    let linked = prepared.Transaction.op_type = Transaction.ProgramDeploy &&
+    let linked = Transaction.compiles_program prepared.Transaction.op_type &&
       Option.fold ~none:false ~some:Program_link_input.json_payload prepared.encrypted_data in
     let selected point = Option.bind point (fun (graph, height) ->
       Octra_core.Rule_graph.table_hash_at graph ~epoch:(Int64.to_int height)) in
@@ -541,7 +571,7 @@ let submit_pinned ?frame ?opening ?fees ?(now = Unix.gettimeofday) runtime ledge
             ~preverify_has_capacity:(Preverify_cache.has_capacity ())
             ~preverify_pending:(Preverify_cache.pending_count ())
             ~preverify_pending_max:(Preverify_cache.pending_max ())
-            ~bft_mode:(bft_mode ())
+            ~bft_mode:role.consensus_enabled
             ~confirmed_nonce:acc.Ledger.nonce
             ~bft_window:(bft_pending_nonce_window ())
             tx in
@@ -550,20 +580,27 @@ let submit_pinned ?frame ?opening ?fees ?(now = Unix.gettimeofday) runtime ledge
     | Error err -> Lwt.return_error err
     | Ok tx ->
       let again () = validate () |> Result.map ignore |> Result.map_error snd in
-      let+ result = stage_with_retry ~again ?frame ?opening ?fees ~bft_mode:(bft_mode ()) runtime ledger tx in
+      let guard insert = Result.bind (Result.map_error snd (access ())) insert in
+      let+ result = stage_with_retry ~again ~guard ?frame ?opening ?fees ~relay:(not role.observer_enabled)
+        ~bft_mode:role.consensus_enabled runtime ledger tx in
+      if role.observer_enabled then Result.iter (fun (hash, _) -> route.offer hash) result;
       Result.map_error Tx_view.staging_error result
 
-let validate_and_submit_tx ?frame ?opening ?fees ?now runtime ledger tx =
-  Lwt_result.map fst (submit_pinned ?frame ?opening ?fees ?now runtime ledger tx)
+let validate_and_submit_tx ?frame ?opening ?fees ?now ?route runtime ledger tx =
+  Lwt_result.map fst (submit_pinned ?frame ?opening ?fees ?now ?route runtime ledger tx)
 
 let run_s = Node_rpc_server.run_s
+
+let program_submit ~(route : Submit_relay.route) ~announce pool order =
+  if not (route.mode ()).observer_enabled then P2p_tx_handler.submit_order announce pool order
+  else Lwt_result.map (fun hash -> route.offer hash; hash) (pool.stage order)
 
 let list_saved_epochs chaindata =
   Octra_core.Store_chaindata.list_epoch_ids chaindata
   |> List.sort_uniq compare
   |> List.rev
 
-let start (runtime : runtime) ~orders ~snapshot ~opening_frame ~port ~grpc ~data_dir ~store ~ledger ~tree_ref ~wallet ~chain_id
+let start (runtime : runtime) ~(route : Submit_relay.route) ~orders ~snapshot ~opening_frame ~port ~grpc ~data_dir ~store ~ledger ~tree_ref ~wallet ~chain_id
     ~consensus_config_hash_ref ~consensus_validator_set_ref
     ~scheduled_validator_set_ref
     ~current_epoch ~total_tx_count ~validator_view_sk ~validator_view_pub
@@ -576,13 +613,13 @@ let start (runtime : runtime) ~orders ~snapshot ~opening_frame ~port ~grpc ~data
     !(runtime.swarm_ref) in
   let deps = Node_rpc_server.{
     signing = runtime.signing;
-    program = Option.map (P2p_tx_handler.submit_order announce) orders;
+    program = Option.map (program_submit ~route ~announce) orders;
     accept = (fun tx -> let frame = opening_frame () in
-      submit_pinned ?frame ?opening:(Option.bind frame Opening_frame.prices) ?fees runtime ledger tx);
+      submit_pinned ~route ?frame ?opening:(Option.bind frame Opening_frame.prices) ?fees runtime ledger tx);
     required = (fun tx -> let frame = opening_frame () in
       owed ?opening:(Option.bind frame Opening_frame.prices) ?fees runtime ledger tx);
     notify_staging_update = (fun () -> notify_staging_update ());
-    bft_mode;
+    bft_mode = (fun () -> (route.mode ()).consensus_enabled);
     account_path_profile_enabled = Env.flag "OCTRA_PROFILE_ACCOUNT_PATHS";
     swarm = (fun () -> !(runtime.swarm_ref));
     find_drop = runtime.find_drop;
@@ -618,7 +655,7 @@ let start (runtime : runtime) ~orders ~snapshot ~opening_frame ~port ~grpc ~data
     deps;
   }
 
-let start_task runtime ~orders ~snapshot ~opening_frame ~port ~grpc ~data_dir ~store ~ledger ~tree_ref ~wallet
+let start_task runtime ~route ~orders ~snapshot ~opening_frame ~port ~grpc ~data_dir ~store ~ledger ~tree_ref ~wallet
     ~chain_id ~consensus_config_hash_ref ~consensus_validator_set_ref
     ~scheduled_validator_set_ref ~current_epoch ~total_tx_count
     ~validator_view_sk ~validator_view_pub ~program_trust
@@ -627,6 +664,7 @@ let start_task runtime ~orders ~snapshot ~opening_frame ~port ~grpc ~data_dir ~s
     ~wallet_duty ~validator_enrollment () =
   start
     runtime
+    ~route
     ~orders
     ~snapshot
     ~opening_frame

@@ -9,7 +9,7 @@ type tx_deps = {
   find_account : string -> Octra_core.Ledger.account option;
   add_tx : Octra_core.Transaction.t -> (string, string) result Lwt.t;
   send_payload : string -> unit;
-  send_batch : (unit -> string option) list -> unit;
+  send_batch : (unit -> (string * string) option) list -> unit;
   broadcast_payload : string -> unit;
   report_bad_peer : string -> unit;
   close_peer : unit -> unit;
@@ -29,6 +29,8 @@ type deps = {
 
 val handle_frame :
   ?duty_head:(unit -> (int64 * Octra_core.Rule_graph.mode) option) ->
+  ?reply:P2p_tx_handler.reply ->
+  ?known:(string -> unit) ->
   ?orders:P2p_tx_handler.orders ->
   ?ingress:Octra_core.Tx_envelope.ingress ->
   ?bft_mode:bool ->

@@ -13,11 +13,11 @@ let require = function Ok value -> value | Error reason -> failwith reason
 
 let run ~table ~head ~limits ~build =
   let chain_id = "octra-mainnet" in
-  let off = table [] "24f4bf5ebc2b88790c82d68749e4b3bc6f5e83771c844f222cf5a8d31044b2e7" in
-  let pulse = table ["ready_exec"] "62ae1e0b158abdb80c7c689dd9aeb7f0122705e9f719e6fd5f749ed9283c43ce" in
-  let marks = table ["ready_exec"; "duty_marks"] "b506a8d5288a5dd512e793de675d15d414a759a7d172a3a71c0b70d67fad45dc" in
+  let off = table [] "364d968c9ced38b43ddc14ff9153b8490b8ec07f4dc677f44acd7424fcd48c32" in
+  let pulse = table ["ready_exec"] "a01242c3f84afada6650ee24d61531995e682957a6192b0f694986a7b107fac7" in
+  let marks = table ["ready_exec"; "duty_marks"] "e585072d3874fab520f8465e8e5ae35db0d9e5067a6ef80f94cd1a1ad7ec0a66" in
   let member = Sample.identity 34 in
-  let signed who op_type message = Sample.signed ~ou:3000 who ~op_type
+  let signed who op_type message = Sample.signed ~signing:(Core.Tx_signature.Network chain_id) ~ou:3000 who ~op_type
     ~to_:who.Sample.address ~nonce:1 ~message ~method_:None in
   let pay = signed (Sample.identity 31) T.Standard "" in
   let call = signed (Sample.identity 32) T.CircleCall "[]" in

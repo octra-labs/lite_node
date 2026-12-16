@@ -1607,9 +1607,9 @@ End Slots.
 Theorem storage_index_range (prefix count : Z) :
   (0 < count)%Z -> (0 <= Z.abs (Z.rem prefix count) < count)%Z.
 Proof.
-  intros positive. split; [apply Z.abs_nonneg|].
-  pose proof (Z.rem_bound_abs prefix count ltac:(lia)) as limited.
-  rewrite (Z.abs_eq count) in limited by lia. exact limited.
+  intros positive. rewrite <- Z.rem_abs_l by lia.
+  rewrite Z.rem_mod_nonneg by (try apply Z.abs_nonneg; lia).
+  apply Z_mod_lt. lia.
 Qed.
 
 Theorem storage_remainder_safe (prefix count : Z) :
@@ -1719,7 +1719,7 @@ Lemma quorum_range : forall weight,
 Proof.
   intros weight positive. unfold quorum.
   pose proof (Z.div_mod (2 * weight) 3 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (2 * weight) 3 ltac:(lia)).
+  pose proof (Z_mod_lt (2 * weight) 3 ltac:(lia)).
   nia.
 Qed.
 
@@ -1745,7 +1745,7 @@ Lemma part_error : forall budget weight value,
 Proof.
   intros budget weight value positive.
   pose proof (Z.div_mod (budget * value) weight ltac:(lia)).
-  pose proof (Z.mod_pos_bound (budget * value) weight positive).
+  pose proof (Z_mod_lt (budget * value) weight (Z.lt_gt _ _ positive)).
   nia.
 Qed.
 

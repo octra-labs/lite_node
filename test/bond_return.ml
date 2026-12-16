@@ -23,7 +23,7 @@ let check ~rules ~chain ~set ~parent ~owner ~(bond : T.t) first dir phase =
     let tx = {bond with to_ = bond.from; amount = Z.zero; nonce; op_type; timestamp = float_of_int epoch;
       message = Some "{}"; signature = ""} in
     let key = Mirage_crypto_ec.Ed25519.priv_to_octets owner |> Base64.encode_exn in
-    C.Tx_signature.sign (C.Tx_signature.at ~chain_id:chain ~epoch:(Int64.of_int epoch)) tx key in
+    C.Tx_signature.sign (C.Tx_signature.Network chain) tx key in
   let keys = List.map (fun (v : Set.validator_info) -> v.address, Base64.encode_exn v.pubkey) set.Set.validators in
   let store = run (S.open_store dir) in
   Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
@@ -31,7 +31,7 @@ let check ~rules ~chain ~set ~parent ~owner ~(bond : T.t) first dir phase =
     let root () = run (S.state_hash store) in
     let execute epoch tx =
       let tx = ok (T.of_yojson (T.to_yojson tx)) in
-      ok (C.Tx_signature.check (C.Tx_signature.at ~chain_id:chain ~epoch:(Int64.of_int epoch)) tx);
+      ok (C.Tx_signature.check (C.Tx_signature.Network chain) tx);
       let fold = ok (Octra_node_runtime.Set_rule.bind rules ~chain_id:chain ~parent:(Some (parent (epoch - 1))) ~epoch) in
       let backend = X.make_live_backend ~rules ~fold ~validator_policy:C.Validator_policy.Inactive
         ~voting_set:(epoch, set) store ledger in

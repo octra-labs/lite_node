@@ -22,6 +22,15 @@ type deps = {
   cached_bundle_data :
     C_types.epoch_header ->
     (string list * Octra_core.Transaction.request list * string list) option;
+  checked_bundle_data :
+    rules:Octra_core.Rule_graph.t option ->
+    C_types.epoch_header ->
+    (string list * Octra_core.Transaction.request list * string list) option;
+  check_bundle :
+    ?rules:Octra_core.Rule_graph.t ->
+    C_types.finalize ->
+    Consensus_finality_journal.bundle ->
+    (unit, string) result;
   header_has_empty_bundle : C_types.epoch_header -> bool;
   store_empty_bundle : C_types.epoch_header -> unit;
   query_bundle :
@@ -54,6 +63,10 @@ type node_deps = {
     unit;
   chaos_after_finality_log : unit -> unit;
   cached_bundle_data :
+    C_types.epoch_header ->
+    (string list * Octra_core.Transaction.request list * string list) option;
+  checked_bundle_data :
+    rules:Octra_core.Rule_graph.t option ->
     C_types.epoch_header ->
     (string list * Octra_core.Transaction.request list * string list) option;
   wait_bundle : C_types.epoch_header -> unit Lwt.t;

@@ -185,6 +185,7 @@ type commit_request = {
   plan : Octra_core.Epoch_exec.reward_plan;
   reward_recipients : Octra_core.Epochlog.reward_recipient list;
   reward_source : Octra_consensus.C_types.reward_source;
+  coins_burned : Z.t;
   epoch_receipts_json : string list;
   commit_id : string;
   prev_generation : int;

@@ -33,7 +33,7 @@ let denied_pair (context : A.context) (cursor : R.J.cursor) make txs ~wallets ~r
   let epoch = Int64.to_int cursor.epoch and store = context.store and data = context.chaindata in
   let reason = "private transfers not active" in
   let refusal = "transaction envelope: " ^ reason in
-  let signing = Octra_core.Tx_signature.at ~chain_id:context.chain_id ~epoch:cursor.epoch in
+  let signing = Octra_core.Tx_signature.Network context.chain_id in
   expect "denied pair scope differs" (context.chain_id = "octra-mainnet" && T.bft_crypto_active ()
     && List.sort compare (List.map (fun tx -> tx.T.op_type) txs) = List.sort compare [T.EncryptOp; T.DecryptOp]);
   List.iter (fun tx ->
@@ -104,7 +104,11 @@ let check ~prepare ~keys ~remove ~with_env path ~cold =
   else begin
     let a = wallet 'A' 'a' and b = wallet 'B' 'b' in
     let opening = P.enc_value_seeded b.pk b.sk 20L (seed 'o') in
-    let txs = pair a b ~opening ~amount:20L ~timestamp:(float_of_int (epoch_id * 10)) in
+    let payments = pair a b ~opening ~amount:20L ~timestamp:(float_of_int (epoch_id * 10)) in
+    let inputs rule = List.map (fun (tx : T.t) ->
+      let signer = List.find (fun wallet -> wallet.address = tx.from) [a; b] in
+      signed_for rule signer tx) payments |> T.consensus_order in
+    let txs = inputs (Octra_core.Tx_signature.Network chain_id) in
     let hashes = R.hashes txs in
     let initialize ?(reserve = Z.zero) dir =
       Unix.mkdir dir 0o700;
@@ -211,6 +215,9 @@ let check ~prepare ~keys ~remove ~with_env path ~cold =
         D.set_epoch_index_commitment data ~epoch_id:previous ~epoch_hash ~root:eic;
         D.commit_batch data;
         let* context, cursor, make = prepare ~chain_id:"octra-mainnet" ~epoch_id ~eic store data in
-        denied_pair context cursor make txs ~wallets:[a, None; b, Some (FB.encode_cipher opening)]
+        let rule = Octra_core.Tx_signature.of_graph context.rules in
+        expect "other network accepted private pair signatures"
+          (List.for_all (fun tx -> Result.is_error (Octra_core.Tx_signature.check rule tx)) txs);
+        denied_pair context cursor make (inputs rule) ~wallets:[a, None; b, Some (FB.encode_cipher opening)]
           ~reserve ~prior:(Some epoch_hash, Some eic)))))
   end

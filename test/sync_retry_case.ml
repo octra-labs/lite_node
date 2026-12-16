@@ -18,6 +18,41 @@ let read path = In_channel.with_open_bin path In_channel.input_all
 let write path body =
   Out_channel.with_open_bin path (fun channel -> output_string channel body)
 
+let contains text part =
+  let size = String.length part in
+  let rec scan index =
+    index + size <= String.length text
+    && (String.sub text index size = part || scan (index + 1)) in
+  scan 0
+
+let blob_names ~run (deps : Publish.deps) certificate =
+  let blob = List.find (fun (file : Manifest.file) ->
+    String.starts_with ~prefix:"pvac/blobs/" file.path) certificate.Manifest.manifest.files in
+  let source = Octra_core.Store_irmin.pvac_blob_path deps.store
+    (Filename.remove_extension (Filename.basename blob.path)) in
+  let saved = source ^ ".saved" in
+  Test_workspace.with_dir "sync_blob_names" (fun root ->
+    let path = Filename.concat root "certificate.json" in
+    let target = Sync.snapshot_dir root certificate.manifest.snapshot_id in
+    let notes = ref [] in
+    let deps = Publish.{ deps with
+      data_dir = root;
+      certificate_path = (fun () -> path);
+      warn = (fun note -> notes := note :: !notes);
+    } in
+    Unix.rename source saved;
+    Fun.protect ~finally:(fun () -> Unix.rename saved source) (fun () ->
+      write source (String.map (fun byte -> Char.chr (Char.code byte lxor 1)) (read saved));
+      run deps);
+    check "mismatched blob published a certificate" (not (Sys.file_exists path));
+    check "mismatched blob became visible" (not (Sys.file_exists target));
+    check "mismatched blob stage remains" (not (Sys.file_exists (target ^ ".next")));
+    check "mismatched blob reason differs"
+      (List.exists (fun note -> contains note "PVAC blob hash mismatch") !notes);
+    run deps;
+    check "restored blob changed manifest"
+      ((Manifest.load_certificate path |> get).manifest = certificate.manifest))
+
 let publication ~run ~validators (deps : Publish.deps) certificate =
   Test_workspace.with_dir "sync_publish_phase" (fun root ->
     let path = Filename.concat root "certificate.json" in

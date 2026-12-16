@@ -18,8 +18,9 @@ type runtime = {
   env : pre_state_root:string -> Epoch_exec.env;
 }
 
-let circle_state pre_state_hash (binding : Circle_exec.hfhe_binding) =
+let circle_state ?hosts pre_state_hash (binding : Circle_exec.hfhe_binding) =
   Preverify_receipt.{
+    host = Option.bind hosts (fun names -> Octra_core.Circle_host_names.find names ~address:binding.circle_id ~image:binding.code_hash);
     snapshot_hash = pre_state_hash;
     circle_id = binding.circle_id;
     code_hash = binding.code_hash;
@@ -126,6 +127,9 @@ let run runtime ~pre_state_hash ~pre_state_root tx =
     in
     match result with
     | Ok binding ->
-      Lwt.return_ok (circle_state pre_state_hash binding)
+      begin match Rule_graph.circle_host_names runtime.rules ~epoch:env.epoch_id with
+      | Ok hosts -> Lwt.return_ok (circle_state ?hosts pre_state_hash binding)
+      | Error fault -> Lwt.return_error (`Unavailable (Rule_graph.fault_message fault))
+      end
     | Error error ->
       Lwt.return_error error

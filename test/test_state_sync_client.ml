@@ -81,9 +81,12 @@ let signer_set wallets =
     })
   |> Octra_consensus.C_types.make_validator_set
 
-let historical chain =
+let release = Octra_node_runtime.Opening_release.assigned
+
+let authority chain () =
   let module A = Octra_node_runtime.Snapshot_authority in
-  A.certificate (expect_ok (A.create ~chain ~rules:None None))
+  let trust = Lazy.force release |> expect_ok in
+  Result.bind (A.create ~chain ~rules:trust.rules (Some trust)) (fun source -> A.certificate source ())
 
 let chunks payload chunk_size =
   let rec loop index offset items =
@@ -109,9 +112,11 @@ let manifest_file path payload chunk_size =
     chunks = chunks payload chunk_size;
   }
 
-let sample ?migration ?(valid_for = 3_600L) ?(config_hash = sha "config") wallets payload state_label =
-  let validators = signer_set wallets in
-  let exporters = signer_set [List.hd wallets] in
+let sample ?migration ?(valid_for = 3_600L) ?(config_hash = sha "config")
+    ?(chain_id = "octra-devnet-bft") ?voters ?issuers ?publisher wallets payload state_label =
+  let validators = Option.value voters ~default:(signer_set wallets) in
+  let publisher = Option.value publisher ~default:(List.hd wallets) in
+  let exporters = Option.value issuers ~default:(signer_set [publisher]) in
   let state_root = sha state_label in
   let ledger_root = String.make 128 'a' in
   let head = Octra_core.Head_manifest.{
@@ -134,7 +139,7 @@ let sample ?migration ?(valid_for = 3_600L) ?(config_hash = sha "config") wallet
   let now = Int64.of_float (Unix.gettimeofday ()) in
   let checkpoint =
     Checkpoint.of_head
-      ~chain_id:"octra-devnet-bft"
+      ~chain_id
       ~config_hash
       ~validator_set_hash:(Manifest.set_hash validators)
       ~created_at:(Int64.sub now 10L)
@@ -177,10 +182,21 @@ let sample ?migration ?(valid_for = 3_600L) ?(config_hash = sha "config") wallet
     manifest;
     manifest_hash = expect_ok (Manifest.manifest_hash manifest);
     exporter_signatures = [
-      expect_ok (Manifest.make_exporter_signature ~wallet:(List.hd wallets) manifest);
+      expect_ok (Manifest.make_exporter_signature ~wallet:publisher manifest);
     ];
   } in
   validators, exporters, config_hash, head_json, certificate
+
+let signer_wallet (member : Octra_consensus.C_types.validator_info) =
+  List.init 5 (fun index -> wallet (65 + index))
+  |> List.find (fun w -> w.Octra_core.Crypto.Wallet.address = member.address && w.pub = member.pubkey)
+
+let opening_sample ?valid_for ?config ?publisher wallets payload state_label =
+  let trust = Lazy.force release |> expect_ok in
+  let issuer = signer_wallet (List.hd trust.exporters.validators) in
+  sample ?valid_for ~chain_id:trust.chain ~config_hash:(Option.value config ~default:trust.config)
+    ~voters:trust.validators ~issuers:trust.exporters ~publisher:(Option.value publisher ~default:issuer)
+    wallets payload state_label
 
 let migration_files root wallets =
   let module Records = Octra_core.Pvac_migration_check in
@@ -237,7 +253,7 @@ let listen () =
 
 let server ?(reply = fun _ -> Lwt.return_none)
     ~socket ~data_dir ~chain_id ~requests () =
-  let authority = historical chain_id in
+  let authority = authority chain_id in
   let callback _connection request _body =
     let uri = Cohttp.Request.uri request in
     match Uri.path uri with
@@ -452,7 +468,7 @@ let test_rotation root wallets payload certificate data_dir =
   test_lock false;
   let changed = Bytes.of_string payload in
   Bytes.set changed Manifest.chunk_size_min '\255';
-  let _, _, _, _, prior = sample wallets (Bytes.to_string changed) "previous" in
+  let _, _, _, _, prior = opening_sample wallets (Bytes.to_string changed) "previous" in
   let snapshots = Filename.concat root "snapshots" in
   let old = Filename.concat snapshots prior.Manifest.manifest_hash in
   let current = Filename.concat snapshots certificate.Manifest.manifest_hash in
@@ -1070,7 +1086,7 @@ let test_http_cert root wallets certificate =
   let write certificate = Manifest.write_json path (Manifest.certificate_json certificate) in
   let snapshot = Int64.to_int certificate.checkpoint.epoch in
   let read ?(chain = chain_id) ?(epoch = snapshot + 1_061) ?(expected = certificate) status =
-    Http.handle_manifest ~authority:(historical chain) ~data_dir:root ~chain_id:chain ~current_epoch:(ref epoch) >>= fun (response, body) ->
+    Http.handle_manifest ~authority:(authority chain) ~data_dir:root ~chain_id:chain ~current_epoch:(ref epoch) >>= fun (response, body) ->
     Cohttp_lwt.Body.to_string body >|= fun raw ->
     if Cohttp.Response.status response <> status then
       fail (Printf.sprintf "certificate HTTP status differs lag = %d expected = %d actual = %d"
@@ -1084,7 +1100,7 @@ let test_http_cert root wallets certificate =
       else `Service_unavailable, "old_epoch" in
     let epoch = snapshot + lag + 1 in
     read ~epoch status >>= fun () ->
-    Http.handle_head ~authority:(historical chain_id) ~data_dir:root ~chain_id ~current_epoch:(ref epoch) >>= fun (response, body) ->
+    Http.handle_head ~authority:(authority chain_id) ~data_dir:root ~chain_id ~current_epoch:(ref epoch) >>= fun (response, body) ->
     Cohttp_lwt.Body.to_string body >|= fun raw ->
     if Cohttp.Response.status response <> `OK then fail "snapshot head is unavailable";
     let json = Yojson.Safe.from_string raw in
@@ -1103,18 +1119,18 @@ let test_http_cert root wallets certificate =
   write certificate;
   Lwt.finalize (fun () ->
     let active = List.init Octra_node_runtime.Sync_cert.capacity (fun _ ->
-      Http.handle_manifest ~authority:(historical chain_id) ~data_dir:root ~chain_id ~current_epoch:(ref 778)) in
+      Http.handle_manifest ~authority:(authority chain_id) ~data_dir:root ~chain_id ~current_epoch:(ref 778)) in
     let file = List.hd certificate.manifest.files in
     let chunk = List.hd file.chunks in
     let snapshot_id = certificate.manifest.snapshot_id in
     mkdir_p (State_sync.snapshot_dir root snapshot_id);
-    Http.handle_chunk ~authority:(historical chain_id) ~data_dir:root ~chain_id
+    Http.handle_chunk ~authority:(authority chain_id) ~data_dir:root ~chain_id
       ["snapshot", [snapshot_id]; "path", [file.path]; "index", [string_of_int chunk.index];
        "sha256", [chunk.sha256]] >>= fun (response, body) ->
     Cohttp_lwt.Body.drain_body body >>= fun () ->
     if Cohttp.Response.status response = `Too_many_requests then
       fail "shared certificate load exhausted HTTP capacity";
-    Http.handle_head ~authority:(historical chain_id) ~data_dir:root ~chain_id
+    Http.handle_head ~authority:(authority chain_id) ~data_dir:root ~chain_id
       ~current_epoch:(ref 778) >>= fun (response, body) ->
     Cohttp_lwt.Body.drain_body body >>= fun () ->
     if Cohttp.Response.status response <> `OK then
@@ -1123,16 +1139,31 @@ let test_http_cert root wallets certificate =
     read `OK >>= fun () ->
     read ~chain:"other-chain" `Service_unavailable >>= fun () ->
     read `OK >>= fun () ->
-    Unix.putenv "OCTRA_CONSENSUS_CONFIG_HASH" (sha "other-config");
+    let trust = Lazy.force release |> expect_ok in
+    let entries set = List.map (fun (m : Octra_consensus.C_types.validator_info) -> m.address ^ ":" ^ m.pubkey)
+      set.Octra_consensus.C_types.validators in
+    let select config validators exporters = Octra_node_runtime.Snapshot_inputs.select release Sys.getenv_opt
+      ~chain:chain_id ~config ~validators ~exporters in
+    let voters = entries trust.validators and issuers = entries trust.exporters in
+    ignore (select config_hash voters issuers |> expect_ok);
+    let wrong = sha "other-config" in
+    if select wrong voters issuers <> Error "snapshot release differs" then fail "other config accepted";
+    let write_sample ?config ?publisher signers =
+      let _, _, _, _, cert = opening_sample ?config ?publisher signers "payload" "other" in write cert in
+    write_sample ~config:wrong wallets;
     read `Service_unavailable >>= fun () ->
-    Unix.putenv "OCTRA_CONSENSUS_CONFIG_HASH" config_hash;
+    write certificate;
     read `OK >>= fun () ->
-    Unix.putenv "OCTRA_STATE_SYNC_EXPORTERS" (member (wallet 21));
+    let outsider = wallet 21 in
+    if select config_hash voters [member outsider] <> Error "snapshot signer list differs from release" then
+      fail "other exporter accepted";
+    write_sample ~publisher:outsider wallets;
     read `Service_unavailable >>= fun () ->
-    Unix.putenv "OCTRA_STATE_SYNC_EXPORTERS" exporter;
-    Unix.putenv "OCTRA_VALIDATORS" (member (wallet 22));
+    if select config_hash [member (wallet 22)] issuers <> Error "snapshot signer list differs from release" then
+      fail "other voters accepted";
+    write_sample [wallet 22];
     read `Service_unavailable >>= fun () ->
-    Unix.putenv "OCTRA_VALIDATORS" configured;
+    write certificate;
     read `OK >>= fun () ->
     Lwt_list.iter_s read_lag [0; 720; 721; 1_060; 3_000; 3_001; 4_096; 5_000] >>= fun () ->
     write { certificate with exporter_signatures = List.map (fun item ->
@@ -1141,12 +1172,12 @@ let test_http_cert root wallets certificate =
     read `Service_unavailable >>= fun () ->
     write { certificate with authority = Manifest.Checkpoint_quorum [] };
     read `Service_unavailable >>= fun () ->
-    let _, _, _, _, expired = sample ~valid_for:(-1L) wallets "payload" "expired" in
+    let _, _, _, _, expired = opening_sample ~valid_for:(-1L) wallets "payload" "expired" in
     write expired;
     read `Service_unavailable >>= fun () ->
     write certificate;
     read `OK >>= fun () ->
-    let _, _, _, _, brief = sample ~valid_for:5L wallets "payload" "brief" in
+    let _, _, _, _, brief = opening_sample ~valid_for:5L wallets "payload" "brief" in
     write brief;
     read ~expected:brief `OK >>= fun () ->
     let until = Int64.to_float brief.checkpoint.valid_until +. 1. in
@@ -1234,12 +1265,14 @@ let run () =
   in
   let wallets = List.init 5 (fun index -> wallet (index + 1)) in
   migration_files (Filename.concat root "history") wallets >>= fun () ->
+  let trust = Lazy.force release |> expect_ok in
+  if trust.chain <> "octra-mainnet" then fail "snapshot opening network differs";
+  if Octra_node_runtime.Snapshot_authority.create ~chain:trust.chain ~rules:trust.rules None
+     <> Error "mainnet rule plan missing" then fail "snapshot accepted without an opening";
+  let wallets = List.map signer_wallet trust.validators.validators in
   let validators, exporters, config_hash, head_json, certificate =
-    sample wallets payload "state"
+    opening_sample wallets payload "state"
   in
-  let trust = Octra_node_runtime.Sync_cert.{
-    rules = None; validators; exporters; config = config_hash; chain = certificate.checkpoint.chain_id;
-  } in
   test_cert_hit trust certificate;
   test_cert_model trust certificate;
   test_cert_cache trust certificate;

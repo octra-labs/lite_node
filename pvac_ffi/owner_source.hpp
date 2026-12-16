@@ -45,7 +45,7 @@ inline Result read(const Bytes& source, const std::vector<uint8_t>& image, pvac:
     if (stored_hash(image) != source) return Result::source;
     pvac_ser::Reader reader(image.data(), image.size());
     const auto wire = reader.header(pvac_ser::TAG_CIPHER);
-    if (wire != pvac_ser::VERSION_V1 && wire != pvac_ser::VERSION_V2) return Result::format;
+    if (wire != pvac_ser::WIRE_BASE && wire != pvac_ser::WIRE_COMMITTED) return Result::format;
     std::string error;
     if (!pvac_ser::deserialize_cipher_checked(image.data(), image.size(), cipher, error)
         || cipher.slots != 1 || cipher.L.empty()) return Result::format;
@@ -67,7 +67,7 @@ inline Result check(const Statement& statement, const std::vector<uint8_t>& imag
             layer.seed.ztag != pvac::prg_layer_ztag(pk.canon_tag, layer.seed.nonce))
             return Result::owner;
     }
-    pvac::legacy_v1_matrix(pk);
+    pvac::legacy_matrix(pk);
     int64_t raw = 0;
     if (!pvac::fp_to_i64(pvac::dec_value_legacy_mask(pk, sk, cipher), raw) || raw < 0)
         return Result::amount;

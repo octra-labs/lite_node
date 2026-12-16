@@ -356,7 +356,7 @@ let asset_of_rpc_json ~max_bytes ~state_root = function
         "blob_hash";
         "body_b64";
         "browser_mode";
-        "canonical_path";
+        "asset_path";
         "circle_id";
         "content_type";
         "encoding";
@@ -367,7 +367,7 @@ let asset_of_rpc_json ~max_bytes ~state_root = function
       ]
       fields ->
     let*? circle_id = string_field fields "circle_id" in
-    let*? path = string_field fields "canonical_path" in
+    let*? path = string_field fields "asset_path" in
     let*? content_type = string_field fields "content_type" in
     let*? encoding = string_field fields "encoding" in
     let*? browser_mode = string_field fields "browser_mode" in

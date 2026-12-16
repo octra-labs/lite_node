@@ -67,7 +67,7 @@ let environment timestamp sender : E.env = {
   ready_state_root_at = None; ready_max_lag = -1;
 }
 
-let sign ?(at = epoch) key tx = C.Tx_signature.sign (C.Tx_signature.at ~chain_id:chain ~epoch:(Int64.of_int at)) tx key
+let sign key tx = C.Tx_signature.sign (C.Tx_signature.Network chain) tx key
 
 let transaction ~timestamp ~public ~sender ~target ~nonce ~fee ~operation ~payload ~params : T.t = {
   from = sender; to_ = target; amount = Z.zero; nonce; ou = Z.of_int fee; timestamp;
@@ -86,7 +86,7 @@ let preverify_lane () =
 let ingress ?rules ?now ?signing ?(at = epoch) ?preverify_admit ledger tx =
   let chain_id = Option.fold ~none:chain ~some:R.chain_id rules in
   let runtime : Node_rest_facade.runtime = {
-    signing = (fun () -> Option.value signing ~default:(C.Tx_signature.at ~chain_id ~epoch:(Int64.of_int at)));
+    signing = (fun () -> Option.value signing ~default:(C.Tx_signature.Network chain_id));
     swarm_ref = ref None; duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = None; marks = true}); proof_mode = (fun _ -> Ok R.Active);
     reward_state = (fun () -> Ok None);
     pin_duty = Test_workspace.no_duty_read;
@@ -104,14 +104,14 @@ let ingress ?rules ?now ?signing ?(at = epoch) ?preverify_admit ledger tx =
 
 let limits = Consensus_proposal.limits ~max_txs:128 ~max_bytes:4_194_304 ~max_ou:(Z.of_int 10_000_000)
 
-let verify_body ?rules ledger header txs receipts =
-  Consensus_proposal.verify_bundle ?rules {
+let verify_body ?rules ?fees ledger header txs receipts =
+  Consensus_proposal.verify_bundle ?rules ?fees {
     public_key_for_tx = Tx_sender_key.resolve ~find_account:(C.Ledger.find_opt ledger);
     verify_address_pubkey = (fun ~addr ~pubkey -> C.Crypto.Address.verify_address_pubkey addr pubkey);
     verify_tx_signature = (fun ~signing tx ~pubkey -> C.Tx_signature.verify signing tx pubkey);
   } ~limits ~header ~expected_tx_count:(List.length txs) txs receipts
 
-let bundle ?rules ledger env txs =
+let bundle ?rules ?fees ledger env txs =
   let header : Octra_consensus.C_types.epoch_header = {
     proto_version = Octra_consensus.C_types.proto_version_current;
     chain_id = env.E.chain_id; epoch_id = Int64.of_int env.E.epoch_id; prev_state_root = env.E.prev_state_root;
@@ -119,7 +119,7 @@ let bundle ?rules ledger env txs =
     proposed_state_root = ""; parent_commit_hash = ""; creator_addr = env.proposer_addr;
     txid_hi = 0L; ts = env.epoch_ts;
   } in
-  verify_body ?rules ledger header txs []
+  verify_body ?rules ?fees ledger header txs []
 
 let select ?rules ?now ?at ledger tx =
   (match ingress ?rules ?now ?at ledger tx with

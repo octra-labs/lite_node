@@ -18,11 +18,12 @@ let consensus_id = "receipt_mode:amount_link_v1"
 let max_entries = 16
 let max_verifiers = 2
 
-let verify_method = function
+let verify_method ?host_name = function
   | "fhe_verify_zero"
   | "fhe_verify_range"
-  | "fhe_verify_bound" -> true
-  | _ -> false
+  | "fhe_verify_keyed" -> true
+  | wire -> Option.fold ~none:false ~some:(fun (before, after) ->
+      wire = before && after = "fhe_verify_keyed") host_name
 
 let hex64 value =
   String.length value = 64
@@ -33,26 +34,26 @@ let hex64 value =
          | _ -> false)
        value
 
-let valid_entry entry =
+let valid_entry ?host_name entry =
   entry.method_name <> ""
   && String.length entry.method_name <= 64
   && hex64 entry.request_hash
   && hex64 entry.response_hash
-  && (verify_method entry.method_name = Option.is_some entry.result)
+  && (verify_method ?host_name entry.method_name = Option.is_some entry.result)
 
-let validate entries =
+let validate ?host_name entries =
   if List.length entries > max_entries then
     Error "circle_hfhe_transcript_limit"
   else if
     List.fold_left
       (fun count entry ->
-        if verify_method entry.method_name then count + 1 else count)
+        if verify_method ?host_name entry.method_name then count + 1 else count)
       0
       entries
     > max_verifiers
   then
     Error "circle_hfhe_verifier_limit"
-  else if List.for_all valid_entry entries then
+  else if List.for_all (valid_entry ?host_name) entries then
     Ok ()
   else
     Error "circle_hfhe_transcript_invalid"
@@ -73,7 +74,7 @@ let entry_json entry =
 let entries_json entries =
   `List (List.map entry_json entries)
 
-let canonical entries =
+let transcript_text entries =
   Yojson.Safe.to_string
     (`Assoc [
       "schema", `String schema;
@@ -82,7 +83,7 @@ let canonical entries =
 
 let hash entries =
   Digestif.SHA256.digest_string
-    ("octra:circle_hfhe_transcript:v1\000" ^ canonical entries)
+    ("octra:circle_hfhe_transcript:v1\000" ^ transcript_text entries)
   |> Digestif.SHA256.to_hex
 
 let string_field name fields =
@@ -90,7 +91,7 @@ let string_field name fields =
   | Some (`String value) -> Ok value
   | _ -> Error ("circle_hfhe_" ^ name ^ "_invalid")
 
-let entry_of_json = function
+let entry_of_json ?host_name = function
   | `Assoc fields ->
     begin
       match
@@ -106,7 +107,7 @@ let entry_of_json = function
           response_hash;
           result = Some result;
         } in
-        if valid_entry entry then Ok entry
+        if valid_entry ?host_name entry then Ok entry
         else Error "circle_hfhe_entry_invalid"
       | Ok method_name, Ok request_hash, Ok response_hash, Some `Null ->
         let entry = {
@@ -115,7 +116,7 @@ let entry_of_json = function
           response_hash;
           result = None;
         } in
-        if valid_entry entry then Ok entry
+        if valid_entry ?host_name entry then Ok entry
         else Error "circle_hfhe_entry_invalid"
       | Error e, _, _, _
       | _, Error e, _, _
@@ -124,19 +125,19 @@ let entry_of_json = function
     end
   | _ -> Error "circle_hfhe_entry_invalid"
 
-let entries_of_json = function
+let entries_of_json ?host_name = function
   | `List values ->
     let rec loop acc = function
       | [] ->
         let entries = List.rev acc in
         begin
-          match validate entries with
+          match validate ?host_name entries with
           | Ok () -> Ok entries
           | Error e -> Error e
         end
       | value :: rest ->
         begin
-          match entry_of_json value with
+          match entry_of_json ?host_name value with
           | Ok entry -> loop (entry :: acc) rest
           | Error e -> Error e
         end

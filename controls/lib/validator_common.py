@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-JOIN_EPOCH = "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH"
+JOIN_EPOCH = "OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 ENDPOINT = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.-]*:[1-9][0-9]{0,4}$")
@@ -52,7 +52,6 @@ NETWORK_KEYS = frozenset({
     "OCTRA_PREVERIFY_RECEIPT_ACTIVATION_EPOCH",
     "OCTRA_PRIVATE_RESULT_ACTIVATION_EPOCH",
     "OCTRA_PROPOSAL_PROTOCOL_ACTIVATION_EPOCH",
-    "OCTRA_PROGRAM_RELEASE_KEYS",
     "OCTRA_PVAC_MIGRATION_ACTIVATION_EPOCH",
     "OCTRA_PVAC_MIGRATION_ROOT",
     "OCTRA_QUARANTINE_AHEAD_DRIFT_TOLERANCE",
@@ -73,6 +72,7 @@ NETWORK_KEYS = frozenset({
     "OCTRA_VALIDATOR_READY_STRICT",
 })
 FORBIDDEN_KEYS = frozenset({
+    "OCTRA_PROGRAM_RELEASE_KEYS",
     "OCTRA_ALLOW_UNSAFE_QUORUM",
     "OCTRA_BFT_ADMIT_OPS",
     "OCTRA_BFT_CRYPTO_PROFILE",
@@ -83,7 +83,7 @@ FORBIDDEN_KEYS = frozenset({
     "OCTRA_CONSENSUS_ALLOW_DYNAMIC_PEERS",
     "OCTRA_EMISSION_GUARD",
     "OCTRA_EMISSION_PROFILE",
-    "OCTRA_SKIP_RECONCILE",
+    "OCTRA_SKIP_INDEX_MATCH",
     "OCTRA_SKIP_RECOVERY",
     "OCTRA_STEALTH_INLINE_VERIFY",
     "OCTRA_VALIDATORS_ACTIVATE_EPOCH",
@@ -104,7 +104,6 @@ REQUIRED_KEYS = frozenset({
     "OCTRA_PREVERIFY_RECEIPT_ACTIVATION_EPOCH",
     "OCTRA_PRIVATE_RESULT_ACTIVATION_EPOCH",
     "OCTRA_PROPOSAL_PROTOCOL_ACTIVATION_EPOCH",
-    "OCTRA_PROGRAM_RELEASE_KEYS",
     "OCTRA_PVAC_MIGRATION_ACTIVATION_EPOCH",
     "OCTRA_PVAC_MIGRATION_ROOT",
     "OCTRA_STEALTH_MAX_PER_EPOCH",
@@ -310,18 +309,6 @@ def endpoint_list(raw):
             raise ValidatorError(f"invalid peer port: {endpoint}")
     return endpoints
 
-def validate_program_keys(raw):
-    entries = [item.strip() for item in raw.split(",") if item.strip()]
-    if not entries:
-        raise ValidatorError("Program release key list is empty")
-    seen = set()
-    for entry in entries:
-        parts = entry.split("=", 1)
-        if len(parts) != 2 or not parts[0] or parts[0] in seen:
-            raise ValidatorError("invalid Program release key entry")
-        seen.add(parts[0])
-        decode_public_key(parts[1])
-
 def nonnegative_int(values, key):
     try:
         value = int(values[key])
@@ -383,7 +370,6 @@ def validate_network(values, _bundle_dir):
     state_sync_sources(values["OCTRA_STATE_SYNC_SOURCES"])
     if "OCTRA_JOIN_RPC" in values:
         state_sync_sources(values["OCTRA_JOIN_RPC"])
-    validate_program_keys(values["OCTRA_PROGRAM_RELEASE_KEYS"])
     bootstraps = endpoint_list(values["OCTRA_BOOTSTRAP_PEERS"])
     if len(bootstraps) < 2:
         raise ValidatorError("at least two bootstrap endpoints are required")

@@ -195,7 +195,7 @@ type proposal_build = {
 
 type proposal_height_status =
   | Proposal_current
-  | Proposal_stale
+  | Proposal_past
   | Proposal_future
 
 type proposal_frame_error =
@@ -763,13 +763,13 @@ let within_grace started_at grace_ms =
   let limit = Int64.mul (Int64.of_int grace_ms) 1_000_000L in
   Int64.compare elapsed 0L >= 0 && Int64.compare elapsed limit < 0
 
-let bounded_timeout value =
+let capped_timeout value =
   match classify_float value with
   | FP_nan | FP_infinite -> 0.
   | FP_normal | FP_subnormal | FP_zero -> min 300. (max 0. value)
 
 let deadline_after ?(now = Mtime_clock.elapsed_ns) seconds =
-  let ns = Int64.of_float (bounded_timeout seconds *. 1e9) in
+  let ns = Int64.of_float (capped_timeout seconds *. 1e9) in
   Int64.add (now ()) ns
 
 let deadline_reached ?(now = Mtime_clock.elapsed_ns) deadline =
@@ -781,6 +781,9 @@ let same_proposal_build (b : proposal_build) ~gen ~height ~round ~step =
   && b.round = round
   && b.step = step
 
+let window_key (b : proposal_build) =
+  C_proposal_work_gate.{gen = b.gen; height = b.height; round = b.round}
+
 let local_validator t =
   C_types.is_validator t.engine.vs t.config.my_addr
 
@@ -789,19 +792,24 @@ let query_validator t conn =
     String.equal conn.Octra_net.P2p_conn.peer_id
       (Octra_net.P2p_handshake.node_id_of_pubkey member.pubkey)) t.engine.vs.validators
 
-let serve_query ?(during_credit = false) t conn ~validator ~cost action =
+let serve_query t conn ~validator ~request action =
   let open Lwt.Syntax in
-  let* available = Octra_net.P2p_conn.await_service ~during_credit conn in
+  let* available = Octra_net.P2p_conn.await_service ~during_credit:true conn in
   if not available then Lwt.return_unit else
-  let next, permit = C_query_work.step t.query_work (C_query_work.Start {
-    now = Mtime_clock.elapsed_ns (); peer = conn.Octra_net.P2p_conn.peer_id;
-    network = C_query_work.network (Lwt_unix.getpeername conn.fd);
-    validator; cost}) in
+  let now = Mtime_clock.elapsed_ns () in
+  let peer = conn.Octra_net.P2p_conn.peer_id in
+  let network = C_query_work.network (Lwt_unix.getpeername conn.fd) in
+  let cost = match request with
+    | `Bundle -> 4
+    | `Range count -> C_query_work.page_cost t.query_work ~now ~peer ~network ~validator
+      (min count C_catchup.range_epochs) in
+  let next, permit = C_query_work.step t.query_work
+    (C_query_work.Start {now; peer; network; validator; cost}) in
   t.query_work <- next;
   match permit with
   | None -> Lwt.return_unit
   | Some id ->
-    Lwt.finalize (fun () -> action id) (fun () ->
+    Lwt.finalize (fun () -> action id cost) (fun () ->
       t.query_work <- fst (C_query_work.step t.query_work (C_query_work.Finish id));
       Lwt.return_unit)
 
@@ -848,8 +856,8 @@ let repeatable_query_frame (frame : Frame.frame) =
   || frame.msg_type = Frame.msg_bundle_response
   || frame.msg_type = Frame.msg_query_catchup_range
   || frame.msg_type = Frame.msg_catchup_range_response
-  || frame.msg_type = Frame.msg_query_catchup_range_v2
-  || frame.msg_type = Frame.msg_catchup_range_response_v2
+  || frame.msg_type = Frame.msg_query_catchup_range_full
+  || frame.msg_type = Frame.msg_catchup_range_response_full
 
 let engine_output_frame msg_type =
   msg_type = Frame.msg_cons_propose
@@ -946,11 +954,11 @@ let round_step_label = function
 let proposal_height_status ~current ~proposal =
   match Int64.compare proposal current with
   | 0 -> Proposal_current
-  | n when n < 0 -> Proposal_stale
+  | n when n < 0 -> Proposal_past
   | _ -> Proposal_future
 
 let proposal_local_status ~engine_head ~local_head ~proposal =
-  if Int64.compare proposal local_head <= 0 then Proposal_stale
+  if Int64.compare proposal local_head <= 0 then Proposal_past
   else proposal_height_status ~current:engine_head ~proposal
 
 let vote_relay_relevant ~current_height ~current_round (vote : C_types.vote) =
@@ -1004,7 +1012,7 @@ let proposal_fault_source = function
   | Proposal_parent_commit_hash -> Proposal_fault_sender
   | Proposal_envelope -> Proposal_fault_signer
 
-let proposal_tx_list_is_bound (proposal : C_types.propose) =
+let proposal_tx_list_matches_header (proposal : C_types.propose) =
   C_engine.tx_list_hash_for_header proposal.tx_hashes
   = proposal.header.tx_list_hash
 
@@ -1020,7 +1028,7 @@ let validate_proposal_frame ~chain_id ~validator_set (p : C_types.propose) =
          ~validator_set
          p) ->
     Error Proposal_envelope
-  | Some _ when not (proposal_tx_list_is_bound p) ->
+  | Some _ when not (proposal_tx_list_matches_header p) ->
     Error Proposal_tx_list_hash
   | Some _
     when C_hash.parent_commit_hash_opt p.parent_commit
@@ -2677,16 +2685,18 @@ let peer_state_snapshot t =
 let replay_scoped_frame msg_type =
   msg_type = Frame.msg_cons_propose || msg_type = Frame.msg_cons_vote
 
-let msg_id t msg_type payload =
+let frame_digest ~generation msg_type payload =
   let scope =
     if replay_scoped_frame msg_type then
-      Printf.sprintf "%d:" t.engine.generation
+      Printf.sprintf "%d:" generation
     else
       ""
   in
   Octra_net.Hash_domain.hash
-    "octra:seen:consensus:v1"
+    "octra:seen:consensus"
     (scope ^ String.make 1 (Char.chr msg_type) ^ payload)
+
+let msg_id t = frame_digest ~generation:t.engine.generation
 
 let is_seen t msg_type payload =
   let id = msg_id t msg_type payload in
@@ -3446,7 +3456,7 @@ let try_current_leader_proposal t =
     t.proposal_retry <- None;
     t.proposal_build <- Some work;
     let* plan = Lwt.finalize
-      (fun () -> C_proposal_work_gate.run t.proposal_work_gate
+      (fun () -> C_proposal_work_gate.run t.proposal_work_gate ~key:(window_key work)
         ~relevant:(fun () -> t.running && vote_allowed t
           && C_engine.am_i_leader t.engine && proposal_work_current t work)
         (fun () -> t.config.make_proposal work.height))
@@ -3574,7 +3584,7 @@ let check_proposal_frame t (p : C_types.propose) =
       ~chain_id:t.config.chain_id
       ~validator_set:t.engine.vs
       p
-    && proposal_tx_list_is_bound p
+    && proposal_tx_list_matches_header p
     && C_hash.parent_commit_hash_opt p.parent_commit
        = p.header.parent_commit_hash
   in
@@ -3693,7 +3703,7 @@ let run_proposal_work t job =
     (fun () ->
       match job with
       | Check_proposal (work, p, _) ->
-        let+ verdict = C_proposal_work_gate.run t.proposal_work_gate
+        let+ verdict = C_proposal_work_gate.run t.proposal_work_gate ~key:(window_key work)
           ~relevant:(fun () -> t.running && work.gen = t.engine.generation
             && check_proposal_frame t p)
           (fun () ->
@@ -3702,7 +3712,7 @@ let run_proposal_work t job =
         in
         Checked_proposal verdict
       | Build_proposal work ->
-        let+ plan = C_proposal_work_gate.run t.proposal_work_gate
+        let+ plan = C_proposal_work_gate.run t.proposal_work_gate ~key:(window_key work)
           ~relevant:(fun () -> t.running && vote_allowed t
             && C_engine.am_i_leader t.engine && proposal_work_current t work)
           (fun () -> t.config.make_proposal work.height)
@@ -4002,7 +4012,8 @@ let rec process_outputs_once t =
                 else 0.0
               in
               if step = C_types.ProposeStep && generation = t.engine.generation then
-                C_proposal_work_gate.start t.proposal_work_gate ~delay:pace_s
+                C_proposal_work_gate.start t.proposal_work_gate
+                  ~key:C_proposal_work_gate.{gen = generation; height = t.engine.state.height; round} ~delay:pace_s
                   ~duration:(float_of_int delay_ms /. 1000.);
               Lwt.async (fun () ->
                 let* () =
@@ -4058,7 +4069,7 @@ let rec process_outputs_once t =
                 Lwt.return_unit
               end else if not (vote_still_relevant t v) then begin
                 log_node t.config.my_addr
-                  "event = drop_stale_vote_output type = %s epoch = %Ld round = %d height = %Ld"
+                  "event = drop_old_vote type = %s epoch = %Ld round = %d height = %Ld"
                   (vote_step_label v.vote_type)
                   v.epoch_id
                   v.round
@@ -4413,7 +4424,7 @@ let send_missing_finalize ?(signers = false) t ~epoch_id peer_ids =
         max_epochs = 1;
       } in
       let frame = {
-        Frame.msg_type = Frame.msg_query_catchup_range_v2;
+        Frame.msg_type = Frame.msg_query_catchup_range_full;
         payload = C_codec.encode_catchup_query_range query;
       } in
       Hashtbl.replace
@@ -4595,7 +4606,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                 ~current:t.engine.state.height
                 ~proposal:sync.epoch_id
             with
-            | Proposal_stale ->
+            | Proposal_past ->
               remember_frame t frame.msg_type frame.payload;
               Lwt.return_unit
             | Proposal_future ->
@@ -4729,7 +4740,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                 ~engine_head:t.engine.state.height
                 ~local_head:(t.config.local_head_epoch ())
                 ~proposal:p.epoch_id with
-        | Proposal_stale ->
+        | Proposal_past ->
           remember_frame t frame.msg_type frame.payload;
           Lwt.return_unit
         | Proposal_future ->
@@ -4832,7 +4843,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                 ~engine_head:t.engine.state.height
                 ~local_head:(t.config.local_head_epoch ())
                 ~proposal:v.epoch_id with
-        | Proposal_stale ->
+        | Proposal_past ->
           remember_frame t frame.msg_type frame.payload;
           Lwt.return_unit
         | status ->
@@ -4856,7 +4867,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
              | Proposal_current ->
                remember_frame t frame.msg_type frame.payload
              | Proposal_future
-             | Proposal_stale -> ());
+             | Proposal_past -> ());
             log_node t.config.my_addr
               "event = ignore_vote reason = unresolved_validator_set epoch = %Ld local_height = %Ld validator = %s"
               v.epoch_id
@@ -4880,7 +4891,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
               match status with
               | Proposal_future -> defer_future_vote t v
               | Proposal_current
-              | Proposal_stale -> Future_vote_not_applicable
+              | Proposal_past -> Future_vote_not_applicable
             in
             let relay_entry =
               match status, future with
@@ -4894,7 +4905,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                   ~current_height:t.engine.state.height
                   v
               | Proposal_future, _
-              | Proposal_stale, _ -> false
+              | Proposal_past, _ -> false
             in
             (match future with
              | Future_vote_deferred ->
@@ -4921,7 +4932,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                    (match keep_polc t v.round ~required:false with
                     | Ok () -> () | Error reason -> hold_vote_log t reason);
                    None)
-              | Proposal_stale, _ ->
+              | Proposal_past, _ ->
                 None
             in
             let* () =
@@ -4971,7 +4982,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                 ~engine_head:t.engine.state.height
                 ~local_head:(t.config.local_head_epoch ())
                 ~proposal:f.epoch_id with
-        | Proposal_stale ->
+        | Proposal_past ->
           remember_frame t frame.msg_type frame.payload;
           accept_finality_proof t f
         | Proposal_future ->
@@ -5149,7 +5160,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
         let q = C_codec.decode_bundle_query frame.payload in
         if q.chain_id <> t.config.chain_id then Lwt.return_unit
         else if not (local_validator t) then Lwt.return_unit
-        else serve_query ~during_credit:true t _conn ~validator:(query_validator t _conn) ~cost:4 (fun id ->
+        else serve_query t _conn ~validator:(query_validator t _conn) ~request:`Bundle (fun id _ ->
           match t.config.lookup_bundle q.proposal_id with
           | None -> Lwt.return_unit
           | Some (tx_hashes, txs_json, receipts_json) ->
@@ -5222,20 +5233,19 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
             (Printexc.to_string exn);
           Lwt.return_unit)
     | t' when t' = Frame.msg_query_catchup_range
-              || t' = Frame.msg_query_catchup_range_v2 ->
-      let is_v2 = (t' = Frame.msg_query_catchup_range_v2) in
+              || t' = Frame.msg_query_catchup_range_full ->
+      let is_full = (t' = Frame.msg_query_catchup_range_full) in
       Lwt.catch (fun () ->
         let q = C_codec.decode_catchup_query_range frame.payload in
         if q.chain_id <> t.config.chain_id then Lwt.return_unit
         else if not (local_validator t) then Lwt.return_unit
         else
           let validator = query_validator t _conn in
-          let max_epochs = min q.max_epochs (if validator then C_catchup.range_epochs else 4) in
-          serve_query t _conn ~validator ~cost:(max 1 max_epochs) (fun id ->
+          serve_query t _conn ~validator ~request:(`Range q.max_epochs) (fun id max_epochs ->
           let head = t.config.local_head_epoch () in
           t.query_cache <- List.filter (fun (saved, _, _, _, _, _) -> saved = head) t.query_cache;
           let cached = List.find_opt (fun (_, from, count, mode, _, _) ->
-            from = q.from_epoch && count = max_epochs && mode = is_v2) t.query_cache in
+            from = q.from_epoch && count = max_epochs && mode = is_full) t.query_cache in
           let outcome = match cached with
             | Some (_, _, _, _, records, next) -> `Ok (records, next)
             | None -> t.config.lookup_catchup_range ~from_epoch:q.from_epoch ~max_epochs in
@@ -5252,15 +5262,15 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
             }
             in
             let sign_bytes =
-              if is_v2
+              if is_full
                  && C_hash.catchup_request_is_complete q.request_id then
                 C_hash.catchup_range_response_complete_sign_bytes
                   ~from_epoch:q.from_epoch
                   unsigned
               else
                 let records_root =
-                  if is_v2 then C_hash.catchup_records_root records
-                  else C_hash.catchup_records_root_v1_wire records
+                  if is_full then C_hash.catchup_records_root records
+                  else C_hash.catchup_records_root_basic records
                 in
                 C_hash.catchup_range_response_sign_bytes
                   ~chain_id:t.config.chain_id
@@ -5277,29 +5287,29 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
             | `Internal err -> make_response "internal_error" (Some err) [] None
           in
           let (payload, response_msg_type) =
-            if is_v2 then
-              (C_codec.encode_catchup_range_response_v2 response,
-               Frame.msg_catchup_range_response_v2)
+            if is_full then
+              (C_codec.encode_catchup_range_response_full response,
+               Frame.msg_catchup_range_response_full)
             else
-              (C_codec.encode_catchup_range_response_v1 response,
+              (C_codec.encode_catchup_range_response_basic response,
                Frame.msg_catchup_range_response)
           in
           (match cached, outcome with
-           | None, `Ok (records, next) when is_v2 && String.length payload <= Frame.catchup_payload_max ->
+           | None, `Ok (records, next) when is_full && String.length payload <= Frame.catchup_payload_max ->
              let prior = match t.query_cache with [] -> [] | entry :: _ -> [entry] in
-             t.query_cache <- (head, q.from_epoch, max_epochs, is_v2, records, next) :: prior
+             t.query_cache <- (head, q.from_epoch, max_epochs, is_full, records, next) :: prior
            | _ -> ());
           write_query t _conn id (max 1 (min max_epochs (List.length response.records)))
             { msg_type = response_msg_type; payload }
         ))
         (fun exn ->
           log_node t.config.my_addr
-            "event = bad_catchup_query_range v2 = %b error = %s"
-            is_v2 (Printexc.to_string exn);
+            "event = bad_catchup_query_range full = %b error = %s"
+            is_full (Printexc.to_string exn);
           Lwt.return_unit)
     | t' when t' = Frame.msg_catchup_range_response
-              || t' = Frame.msg_catchup_range_response_v2 ->
-      let is_v2 = (t' = Frame.msg_catchup_range_response_v2) in
+              || t' = Frame.msg_catchup_range_response_full ->
+      let is_full = (t' = Frame.msg_catchup_range_response_full) in
       Lwt.catch (fun () ->
         let chain_id, request_id = read_catchup_reply C_codec.catchup_reply_header frame.payload in
         if chain_id <> t.config.chain_id then begin
@@ -5321,17 +5331,17 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
         let window = {window with replies} in
         Hashtbl.replace t.catchup_query_windows request_id window;
         let r = read_catchup_reply
-          (if is_v2 then C_codec.decode_catchup_range_response_v2
+          (if is_full then C_codec.decode_catchup_range_response_full
              ~max_records:window.max_epochs
-           else C_codec.decode_catchup_range_response_v1
+           else C_codec.decode_catchup_range_response_basic
              ~max_records:window.max_epochs)
           frame.payload
         in
         begin
           if not (catchup_response_in_window window r.records) then begin
             log_node t.config.my_addr
-              "event = ignore_catchup_range_response v2 = %b reason = epoch_outside_request from = %s"
-              is_v2
+              "event = ignore_catchup_range_response full = %b reason = epoch_outside_request from = %s"
+              is_full
               (String.sub
                  r.responder_addr
                  0
@@ -5352,8 +5362,8 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
               || deadline_reached window.replies.deadline then Lwt.return_unit
             else if not (C_types.is_validator validator_set r.responder_addr) then begin
               log_node t.config.my_addr
-                "event = ignore_catchup_range_response v2 = %b reason = non_validator from = %s"
-                is_v2
+                "event = ignore_catchup_range_response full = %b reason = non_validator from = %s"
+                is_full
                 (String.sub
                    r.responder_addr
                    0
@@ -5361,8 +5371,8 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
               Lwt.return_unit
             end else
             let records_root =
-              if is_v2 then C_hash.catchup_records_root r.records
-              else C_hash.catchup_records_root_v1_wire r.records in
+              if is_full then C_hash.catchup_records_root r.records
+              else C_hash.catchup_records_root_basic r.records in
             let legacy_sign_bytes = C_hash.catchup_range_response_sign_bytes
               ~chain_id:r.chain_id
               ~request_id:r.request_id
@@ -5373,7 +5383,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
               C_hash.catchup_request_is_complete r.request_id
             in
             let complete_valid =
-              is_v2
+              is_full
               && complete_request
               && verify_set_signature
                    validator_set
@@ -5403,7 +5413,7 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                 ~complete_valid
                 ~legacy_valid
                 ~legacy_complete:
-                  (is_v2 && catchup_records_complete r.records)
+                  (is_full && catchup_records_complete r.records)
             in
             let response_route =
               C_finality_query.response_route
@@ -5412,8 +5422,8 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
             in
             if response_route = C_finality_query.Ignore_legacy_response then begin
               log_node t.config.my_addr
-                "event = ignore_catchup_range_response v2 = %b reason = legacy_signature from = %s"
-                is_v2
+                "event = ignore_catchup_range_response full = %b reason = legacy_signature from = %s"
+                is_full
                 (String.sub
                    r.responder_addr
                    0
@@ -5421,8 +5431,8 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
               Lwt.return_unit
             end else if response_route = C_finality_query.Reject_response then begin
               log_node t.config.my_addr
-                "event = ignore_catchup_range_response v2 = %b reason = bad_signature from = %s"
-                is_v2 (String.sub r.responder_addr 0 (min 12 (String.length r.responder_addr)));
+                "event = ignore_catchup_range_response full = %b reason = bad_signature from = %s"
+                is_full (String.sub r.responder_addr 0 (min 12 (String.length r.responder_addr)));
               Octra_net.P2p_swarm.report_bad_peer t.swarm _conn ~reason:"bad_signature_catchup_range";
               Lwt.return_unit
             end else if
@@ -5434,8 +5444,8 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
                       ~responder_addr:r.responder_addr)
             then begin
               log_node t.config.my_addr
-                "event = ignore_catchup_range_response v2 = %b reason = relayed_legacy_response from = %s"
-                is_v2
+                "event = ignore_catchup_range_response full = %b reason = relayed_legacy_response from = %s"
+                is_full
                 (String.sub
                    r.responder_addr
                    0
@@ -5458,8 +5468,8 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
             match routed_response with
             | None ->
               log_node t.config.my_addr
-                "event = ignore_catchup_range_response v2 = %b reason = incomplete_legacy from = %s"
-                is_v2
+                "event = ignore_catchup_range_response full = %b reason = incomplete_legacy from = %s"
+                is_full
                 (String.sub
                    r.responder_addr
                    0
@@ -5562,8 +5572,8 @@ let rec on_p2p_message t _conn (frame : Frame.frame) =
         end)
         (fun exn ->
           log_node t.config.my_addr
-            "event = bad_catchup_range_response v2 = %b error = %s"
-            is_v2 (Printexc.to_string exn);
+            "event = bad_catchup_range_response full = %b error = %s"
+            is_full (Printexc.to_string exn);
           (match exn with
            | Catchup_reply_error _ ->
              Octra_net.P2p_swarm.report_bad_peer t.swarm _conn
@@ -5872,9 +5882,7 @@ let query_catchup_range ?(page_probe = false) t ~from_epoch ~max_epochs ~timeout
   in
   let request_nonce = Unix.gettimeofday () in
   let request_id phase =
-    Octra_net.Hash_domain.hash "octra:catchup_range_request_id:v1"
-      (Printf.sprintf "%s:%Ld:%d:%f:%s"
-        t.config.my_addr from_epoch max_epochs request_nonce phase)
+    C_hash.range_request_digest ~address:t.config.my_addr ~from_epoch ~max_epochs ~nonce:request_nonce phase
     |> C_hash.mark_complete_catchup_request
   in
   let pick_valid_with rejected proof_checked responses =
@@ -6109,9 +6117,9 @@ let query_catchup_range ?(page_probe = false) t ~from_epoch ~max_epochs ~timeout
         cleanup request_id;
         Lwt.return_unit)
   in
-  let total_budget = bounded_timeout timeout_seconds in
+  let total_budget = capped_timeout timeout_seconds in
   run_query
-    ~msg_type:Frame.msg_query_catchup_range_v2
+    ~msg_type:Frame.msg_query_catchup_range_full
     ~budget:total_budget
 
 let root_identity_matches validator_set auth responder_addr =
@@ -6260,7 +6268,7 @@ let request_finality_proof t ~epoch_id records =
       max_epochs = 1;
     } in
     let frame = {
-      Frame.msg_type = Frame.msg_query_catchup_range_v2;
+      Frame.msg_type = Frame.msg_query_catchup_range_full;
       payload = C_codec.encode_catchup_query_range query;
     } in
     clear_finality_proof_requests t;

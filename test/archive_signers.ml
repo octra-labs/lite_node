@@ -20,6 +20,20 @@ let run = Lwt_main.run
 let raw = Opening_chain.raw
 let stamp h = 10. *. float_of_int h
 
+let offer_domain file pins =
+  let packet = In_channel.with_open_bin file In_channel.input_all in
+  let field row name = Yojson.Safe.Util.(member name row |> to_string) in
+  let head = field (Yojson.Safe.from_string packet) "head" in
+  let pins = Yojson.Safe.from_file pins in
+  let fields = Yojson.Safe.Util.to_assoc pins in
+  let predecessor = match List.assoc_opt "opening_set_hash" fields, List.assoc_opt "historical_set_hash" fields with
+    | Some (`String hash), None -> `Stopped hash
+    | None, Some (`String hash) -> `Certified hash
+    | _ -> failwith "offer requires one signer set" in
+  let trust, _ = N.Opening_release.sealed ~sha256:(field pins "package_sha256") ~head ~predecessor packet |> ok in
+  let epoch = Int64.succ (Int64.of_int (K.Head_manifest.of_json head).epoch_id) in
+  K.Tx_signature.assigned trust.rules ~chain_id:trust.chain ~epoch |> ok
+
 type voter = {dir : string; node : D.t; last : C.finalize option ref}
 
 let create ~set ~data ~address ~key ~public body =
@@ -135,7 +149,15 @@ let certify members body parent count =
   let f = Option.get !(leader.last) in
   Some C.{validator_set = leader.node.engine.vs; certificate = certificate_of_finalize f}
 
-let history dir ~set ~address ~key ~public (head : K.Head_record.t) =
+let seats ~address (set : C.validator_set) =
+  let indices = List.init set.n Fun.id in
+  let leader epoch_id =
+    let who = (C.leader_of set ~epoch_id ~round:0).address in
+    List.find (fun i -> address i = who) indices in
+  let add seats i = if List.length seats = 3 || List.mem i seats then seats else seats @ [i] in
+  List.fold_left add [] (leader 11L :: leader 12L :: indices)
+
+let history dir ~owners ~set ~address ~key ~public (head : K.Head_record.t) =
   let old = Filename.concat dir "old" in
   Opening_archive.read old (fun db ->
     let body epoch =
@@ -144,7 +166,7 @@ let history dir ~set ~address ~key ~public (head : K.Head_record.t) =
         let id = Int64.add row.start_txid (Int64.of_int i) in
         let hash, wire = Option.get (K.Store_chaindata.get_tx_by_txid db id) in
         let tx = K.Transaction.of_yojson (Yojson.Safe.from_string wire) |> ok in
-        need "historical input differs" (K.Transaction.hash tx = hash && K.Tx_signature.check Historical tx = Ok ());
+        need "certified input differs" (K.Transaction.hash tx = hash && K.Tx_signature.check (Network chain_id) tx = Ok ());
         raw hash, tx) in
       row, List.map fst txs, List.map snd txs in
     let members = List.map (fun i ->
@@ -152,7 +174,7 @@ let history dir ~set ~address ~key ~public (head : K.Head_record.t) =
       Unix.mkdir folder 0o700;
       let data = Filename.concat folder "data" in
       Opening_archive.copy old data;
-      create ~set ~data ~address:(address i) ~key:(key i) ~public:(public i) body) [0; 1; 2; 4] in
+      create ~set ~data ~address:(address i) ~key:(key i) ~public:(public i) body) owners in
     let final = List.fold_left (certify members body) None (List.init head.epoch_id succ) |> Option.get in
     need "historical signers stopped at another root" (final.certificate.header.proposed_state_root = raw head.state_root
       && final.certificate.header.ts = head.ts && final.certificate.header.txid_hi = head.txid_hi);
@@ -313,7 +335,7 @@ let payment ?bond ~sha256 ~address dir packet height digest amount =
     let epoch = final.epoch_id in
     let tx = match List.filter (fun (id, _) -> id = digest) wire with
       | [_, tx] -> tx | _ -> failwith "funding hash not in certificate" in
-    ok (K.Tx_signature.check (K.Tx_signature.at ~chain_id ~epoch) tx);
+    ok (K.Tx_signature.check (K.Tx_signature.Network chain_id) tx);
     let from, dest, op, debit = match bond with
       | None -> address 0, recipient, K.Transaction.Standard, 1004000
       | Some _ -> recipient, K.Validator_registry.escrow_address, K.Transaction.ValidatorBond, 1000000 in
@@ -335,7 +357,7 @@ let ready ~first ~sha256 ~address ~pubkey dir packet height bonded =
     let module R = K.Validator_registry in
     let tx = match List.filter (fun (_, tx) -> tx.K.Transaction.from = address && tx.op_type = ValidatorReady) wire with
       | [_, tx] -> tx | _ -> failwith "signed readiness missing" in
-    ok (K.Tx_signature.check (K.Tx_signature.at ~chain_id ~epoch) tx);
+    ok (K.Tx_signature.check (K.Tx_signature.Network chain_id) tx);
     let ready = ok (R.ready_payload_of_message tx.message) in
     let entry = Option.get (R.find address (ok (R.of_string (leaf ["meta"; R.meta_key])))) in
     let module F = K.Set_fold in

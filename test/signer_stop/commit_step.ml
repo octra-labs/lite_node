@@ -2,7 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 let stop = match input_line stdin with
-  | ("before_head_write" | "after_head_write" | "after_chaindata_committed" | "after_opening_cut" | "parent_restored") as phase -> phase
+  | ("after_prepare" | "before_head_write" | "after_head_write" | "after_chaindata_committed" | "after_opening_cut" | "parent_restored") as phase -> phase
   | _ -> failwith "expected commit step"
 
 let reach phase =

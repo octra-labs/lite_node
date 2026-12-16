@@ -122,7 +122,7 @@ let node_effects (deps : node_effects) =
       | `Warn -> Log.warn "epoch" "%s" entry.line);
     refuse = (fun ~epoch_id ~head_epoch ->
       Log.fatal "epoch"
-        "event = wal_boundary action = refuse reason = head_root_mismatch epoch = %d head_epoch = %d"
+        "event = wal_head action = refuse reason = head_root_mismatch epoch = %d head_epoch = %d"
         epoch_id
         head_epoch;
       deps.require_sync (Sync_need.root ~epoch:epoch_id ~head:head_epoch);
@@ -226,6 +226,9 @@ let run effects input =
         plan = input.plan;
         reward_recipients = input.reward_recipients;
         reward_source = input.reward_source;
+        coins_burned = List.fold_left (fun sum -> function
+          | Octra_core.Transaction.Exact {op_type = Burn; amount; _} -> Z.add sum amount
+          | _ -> sum) Z.zero input.confirmed_txs;
         epoch_receipts_json = input.epoch_receipts_json;
         commit_id = prepared.commit_id;
         prev_generation = (match prepared.head_before_commit with

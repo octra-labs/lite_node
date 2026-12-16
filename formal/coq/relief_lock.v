@@ -275,8 +275,8 @@ Proof.
   intros ordered. unfold Stake.quota.
   pose proof (Z.div_mod (2 * small) 3 ltac:(lia)).
   pose proof (Z.div_mod (2 * large) 3 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (2 * small) 3 ltac:(lia)).
-  pose proof (Z.mod_pos_bound (2 * large) 3 ltac:(lia)).
+  pose proof (Z_mod_lt (2 * small) 3 ltac:(lia)).
+  pose proof (Z_mod_lt (2 * large) 3 ltac:(lia)).
   destruct (Z.eq_dec small large); [subst; lia|nia].
 Qed.
 

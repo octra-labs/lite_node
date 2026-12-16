@@ -40,7 +40,7 @@ let check historical graph (control, control_height) =
       ~pubkey:old_wire ~cipher:source ~proof:(field "old_zero_proof") ~commitment) = Ok ());
   verify (C.Pvac_verify_protocol.Range_keyed {pubkey=next_wire;cipher=dst;proof=field "new_range_proof";commitment;strict});
   let target = F.decode_cipher ~strict dst |> get in
-  let ordinary = P.make_zero_proof_bound ~keyed ~math pk owner target amount blind |> F.encode_zero_proof in
+  let ordinary = P.make_zero_proof_amount ~keyed ~math pk owner target amount blind |> F.encode_zero_proof in
   let history mode =
     ["migration_mode",mode; "new_pubkey",field "new_pubkey"; "aes_kat",field "aes_kat";
      "new_cipher",dst; "new_zero_proof",ordinary; "amount_commitment",commitment;

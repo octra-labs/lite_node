@@ -23,7 +23,7 @@ let requests path = In_channel.with_open_bin path (fun ic ->
     let args = List.map (fun value -> `String value) (key :: cipher :: args) in
     name, Opening_payment.ok (K.Circle_wasm_codec.encode_request ~method_name:name args) in
   encode "fhe_verify_zero" [B.zero_proof_prefix ^ field 11],
-  encode "fhe_verify_bound" [B.zero_proof_prefix ^ field 12; field 4])
+  encode "fhe_verify_keyed" [B.zero_proof_prefix ^ field 12; field 4])
 
 let install store owner target (_, first) following =
   let wasm = P.host_code ~request:first ~following ~checked:true ~stored:true () in

@@ -46,10 +46,14 @@ let run () =
 
 let () =
   try
+    if Array.length Sys.argv = 1 || (Array.length Sys.argv = 2 && Sys.argv.(1) = "--proof-session")
+    then (try ignore (Unix.nice 5) with Unix.Unix_error ((Unix.EPERM | Unix.EACCES | Unix.ENOSYS), _, _) -> ());
     if Array.length Sys.argv = 2 && Sys.argv.(1) = "--proof-session" then
       Octra_core.Proof_serve.serve ()
     else if Array.length Sys.argv = 2 && Sys.argv.(1) = "--write-proof-points" then
-      Octra_core.Proof_ready.emit ()
+      Octra_core.Proof_ready.emit Unix.stdout
+    else if Array.length Sys.argv = 3 && Sys.argv.(1) = "--write-proof-points" then
+      Octra_core.Proof_ready.publish Sys.argv.(2)
     else if Array.length Sys.argv = 2 && Sys.argv.(1) = "--circle-session" then begin
       Pvac_ffi.isolate_worker ();
       set_oom_priority ();

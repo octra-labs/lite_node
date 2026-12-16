@@ -154,6 +154,8 @@ let shaped rules ~chain_id ~parent ~members epoch =
     let ( let* ) = Result.bind in
     let* members = members mode in
     let* terms = Octra_core.Set_terms.at rules ~epoch in
+    let* bonded = Octra_core.Rule_graph.bonded_entry rules ~epoch
+      |> Result.map_error Octra_core.Rule_graph.fault_message in
     Ok Octra_core.Epoch_exec.{
       mode;
       ready_mode = policy.ready_mode;
@@ -180,6 +182,7 @@ let shaped rules ~chain_id ~parent ~members epoch =
       wasm_float = policy.wasm_float;
       math = policy.math;
       cap_mode = policy.cap_mode;
+      bond_order = bonded = Active && policy.seat_mode = Active;
       ready_config_hash = Octra_core.Rule_graph.ready_config_hash rules;
       start = start rules;
       profile_start = profile_start rules;

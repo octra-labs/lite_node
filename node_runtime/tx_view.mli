@@ -404,7 +404,7 @@ val submit_pre_signature_check :
 
 val preverify_stealth_payload :
   Octra_core.Transaction.t ->
-  Octra_core.Crypto.PrivateTransferV4.t option
+  Octra_core.Crypto.StealthTransfer.t option
 
 type preverify_unavailable =
   | Local_resource of Octra_core.Exec_resource.resource
@@ -434,7 +434,7 @@ val preverify_stealth_ranges :
   strict:bool ->
   pubkey_blob:string ->
   sender_enc:string ->
-  Octra_core.Crypto.PrivateTransferV4.t ->
+  Octra_core.Crypto.StealthTransfer.t ->
   ((bool * bool), preverify_error) result Lwt.t
 
 val post_signature_check :

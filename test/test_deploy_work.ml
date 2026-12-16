@@ -155,7 +155,7 @@ let () =
       let found, total = check dir tool wire image (Yojson.Safe.to_string (`List [`String arg])) in
       need "one unit at the constructor edge differs" (found = stage && total = limit + delta);
       edges name wire image arg reason;
-      Printf.printf "event = deploy_work boundary = %d reason = %s\n%!" total reason)
+      Printf.printf "event = deploy_work total = %d reason = %s\n%!" total reason)
       [0, "constructor", "exact", "constructor failed"; 1, "create", "above", "program creation work refused"];
     let text = String.concat "" (List.init 17 (fun _ -> "\195\169")) in
     ignore (check dir tool encoded envelope ("[true,null,\"" ^ text ^ "\",0,4611686018427387904,1.5]"));

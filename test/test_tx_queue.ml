@@ -14,7 +14,7 @@ let chain_id = "octra-devnet-9871-cluster"
 let envelope_epoch =
   (Option.get (Octra_core.Rule_graph.tx_envelope_activation_for_chain chain_id)).activation_epoch
 
-let signed ?secret ?(nonce = 1) ?(ou = Z.of_int 10_000) ?(amount = Z.one) ?(duty = false) ?(op = Tx.Standard)
+let signed ?(network = chain_id) ?secret ?(nonce = 1) ?(ou = Z.of_int 10_000) ?(amount = Z.one) ?(duty = false) ?(op = Tx.Standard)
     ?(timestamp = Unix.gettimeofday ()) ?message ?encrypted_data () =
   let secret, public = match secret with
     | None -> Mirage_crypto_ec.Ed25519.generate ()
@@ -29,7 +29,7 @@ let signed ?secret ?(nonce = 1) ?(ou = Z.of_int 10_000) ?(amount = Z.one) ?(duty
     timestamp; signature = ""; public_key = Some public;
     message = (if duty then Some {|{"consensus_pubkey":"key","head_epoch":"10","state_root":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}|} else message);
     op_type = (if duty then ValidatorReady else op); encrypted_data} in
-  Tx.sign_with_privkey tx secret
+  Octra_core.Tx_signature.sign (Network network) tx secret
 
 let alias tx =
   let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" in
@@ -58,13 +58,13 @@ let test_intake () = List.iter (fun duty ->
         proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
         pin_duty = Test_workspace.no_duty_read;
         check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
-        signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
+        signing = (fun () -> Octra_core.Tx_signature.Network chain_id); queue_head = (fun () -> None);
         duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (10L, Octra_core.Rule_graph.Prior); marks = false});
         preverify_admit = (fun tx -> seen := tx :: !seen; Ok ());
         save_drops = ignore; find_drop = (fun _ -> None); drops_by_addr = (fun _ ~limit:_ ~offset:_ -> [])} in
       let submit = Rest.add_tx_to_staging ~relay:false ~bft_mode:true runtime ledger in
       let prepared = Rest.prepare_tx ledger (alias tx) |> Result.get_ok in
-      expect "own signed identity remains valid" (prepared = tx && Tx.verify prepared (Option.get tx.public_key));
+      expect "own signed identity remains valid" (prepared = tx && Octra_core.Tx_signature.verify (Network chain_id) prepared (Option.get tx.public_key));
       Pool.clear ();
       let result = submit (alias tx) in
       expect ("direct intake identity: " ^ (match result with Ok hash -> hash | Error reason -> reason))
@@ -135,7 +135,7 @@ let test_circle_intake () =
         proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
         pin_duty = Test_workspace.no_duty_read;
         check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
-        signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
+        signing = (fun () -> Octra_core.Tx_signature.Network chain_id); queue_head = (fun () -> None);
         preverify_admit = (fun tx -> seen := tx :: !seen; Ok ());
         save_drops = (fun rows -> drops := rows @ !drops);
         find_drop = (fun _ -> None); drops_by_addr = (fun _ ~limit:_ ~offset:_ -> [])} in
@@ -152,13 +152,13 @@ let test_circle_intake () =
           key, if key = "ou" then encoding else value) fields) in
         let decoded = Tx.of_yojson encoded |> Result.get_ok in
         expect "circle OU encoding preserves signature"
-          (decoded = refused && Tx.verify decoded (Option.get decoded.public_key));
+          (decoded = refused && Octra_core.Tx_signature.verify (Network chain_id) decoded (Option.get decoded.public_key));
         expect "circle over budget refused before preverify" (Result.is_error (submit decoded)))
         [`Int (Z.to_int refused.ou); `String (Z.to_string refused.ou);
          `String ("0x" ^ Z.format "%x" refused.ou)];
       expect "circle refusal preserves queue" (Pool.all () = [allowed] && !seen = [allowed] && !drops = []);
       let replacement = call ~secret ~ou:(Z.mul budget.max_ou (Z.of_int 2)) () in
-      expect "circle replacement is signed" (Tx.verify replacement (Option.get allowed.public_key));
+      expect "circle replacement is signed" (Octra_core.Tx_signature.verify (Network chain_id) replacement (Option.get allowed.public_key));
       expect "circle invalid replacement refused" (Result.is_error (submit replacement));
       expect "circle invalid replacement keeps original"
         (Pool.find_by_hash (Tx.hash allowed) = Some allowed && !drops = [] && !seen = [allowed]);
@@ -171,13 +171,13 @@ let test_circle_intake () =
         (Pool.all () = [next] && List.map (fun row -> row.Pool.d_hash) !drops = [Tx.hash first]);
       Pool.clear ();
       let huge = call ~secret ~ou:(Z.shift_left Z.one 100) () in
-      expect "circle large OU is signed" (Tx.verify huge (Option.get huge.public_key));
+      expect "circle large OU is signed" (Octra_core.Tx_signature.verify (Network chain_id) huge (Option.get huge.public_key));
       expect "circle large OU refused" (submit huge = Error "circle resource limit: ou");
       let empty = signed ~secret ~op:Tx.CircleCall ~encrypted_data:"run" ~message:"[\"\\n\"]" () in
       let count = budget.max_bytes - Lane.tx_bytes empty in
       let sized extra =
         {empty with Tx.message = Some ("[\"\\n" ^ String.make (count + extra) 'a' ^ "\"]")}
-        |> fun tx -> Tx.sign_with_privkey tx (Base64.encode_exn secret) in
+        |> fun tx -> Octra_core.Tx_signature.sign (Network chain_id) tx (Base64.encode_exn secret) in
       let exact = sized 0 in
       let carried = {exact with Tx.public_key = Some (String.make 44 '"')} in
       expect "circle escaped signed size" (Lane.tx_bytes exact = budget.max_bytes);
@@ -220,7 +220,7 @@ let test_program_intake () =
       let store = Lwt_main.run (Store.open_store (Filename.concat dir "store")) in
       Fun.protect ~finally:(fun () -> Pool.clear (); Lwt_main.run (Store.close store)) (fun () ->
         Pool.clear ();
-        let call = signed ~secret:(String.make 32 '\003') ~op ~amount:Z.zero
+        let call = signed ~network:chain_id ~secret:(String.make 32 '\003') ~op ~amount:Z.zero
           ~message:"[]" ~encrypted_data:"run" in
         let allowed = call ~ou:budget.max_ou () in
         let ledger = Ledger.create store in
@@ -233,7 +233,7 @@ let test_program_intake () =
           proof_mode = Lane.queue_after (Some rules) ~chain_id;
           pin_duty = Test_workspace.no_duty_read;
           check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
-          signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> !point);
+          signing = (fun () -> Octra_core.Tx_signature.Network chain_id); queue_head = (fun () -> !point);
           preverify_admit = (fun tx -> seen := tx :: !seen; Ok ());
           save_drops = (fun rows -> expect "unexpected queue drop" (rows = []));
           find_drop = (fun _ -> None); drops_by_addr = (fun _ ~limit:_ ~offset:_ -> [])} in
@@ -287,7 +287,7 @@ let test_deploy_intake () =
         proof_mode = (fun _ -> Ok !mode); preverify_admit = (fun _ -> Ok ());
         pin_duty = Test_workspace.no_duty_read;
         check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
-        signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
+        signing = (fun () -> Octra_core.Tx_signature.Network chain_id); queue_head = (fun () -> None);
         save_drops = (fun rows -> expect "deploy replaced queue data" (rows = []));
         find_drop = (fun _ -> None); drops_by_addr = (fun _ ~limit:_ ~offset:_ -> [])} in
       let submit = Rest.add_tx_to_staging ~relay:false ~bft_mode:true runtime ledger in
@@ -370,7 +370,7 @@ let test_circle_selection () =
     let first = signed ~secret ~op:Tx.CircleCall ~ou:(Z.of_int 100_000) () in
     let successor = signed ~secret ~nonce:2 ~ou:(Z.of_int 50_000) () in
     List.iter (fun tx ->
-      expect "circle nonce controls signed" (Tx.verify tx (Option.get tx.Tx.public_key));
+      expect "circle nonce controls signed" (Octra_core.Tx_signature.verify (Network chain_id) tx (Option.get tx.Tx.public_key));
       Pool.add_smart ~lookup:(fun _ -> Some (Z.of_int 100_000_000, 0)) tx
       |> Result.get_ok |> ignore) [first; successor];
     expect "circle nonce order preserved" (adapters.staging_epoch_txs () = [first; successor]);
@@ -416,11 +416,11 @@ let test_delivery () =
         proof_mode = (fun _ -> Ok Octra_core.Rule_graph.Prior);
         pin_duty = Test_workspace.no_duty_read;
         check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);
-        signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = (fun () -> None);
+        signing = (fun () -> Octra_core.Tx_signature.Network chain_id); queue_head = (fun () -> None);
         duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (10L, Octra_core.Rule_graph.Prior); marks = false});
         preverify_admit = (fun value ->
           checked := value :: !checked;
-          if Tx.verify value public then Ok () else Error "invalid duty signature");
+          if Octra_core.Tx_signature.verify (Network chain_id) value public then Ok () else Error "invalid duty signature");
         save_drops = ignore; find_drop = (fun _ -> None);
         drops_by_addr = (fun _ ~limit:_ ~offset:_ -> [])} in
       let frames, sent, warnings = ref [], ref [], ref [] in
@@ -448,7 +448,7 @@ let test_delivery () =
         expect "malformed duty has no effects"
           (!checked = [] && Pool.staging_size () = 0 && not (Post.pending post));
         let input = form tx in
-        expect "signed input remains valid" (Tx.verify input public);
+        expect "signed input remains valid" (Octra_core.Tx_signature.verify (Network chain_id) input public);
         let staged = match stage input with Ok value -> value | Error reason -> failwith reason in
         expect "queued duty has one identity" (Pool.find_by_hash (Tx.hash tx) = Some tx);
         let retry = Post.{retain = true; eligible = (fun _ -> Eligible);
@@ -613,7 +613,7 @@ let test_hold_intake () =
         let seen = ref [] in
         let rows = ref [] in
         let point () = Some (Int64.of_int !current) in
-        let runtime = Rest.{swarm_ref = ref None; signing = (fun () -> Octra_core.Tx_signature.Historical); queue_head = point;
+        let runtime = Rest.{swarm_ref = ref None; signing = (fun () -> Octra_core.Tx_signature.Network chain_id); queue_head = point;
           reward_state = (fun () -> Ok None);
           pin_duty = Test_workspace.no_duty_read;
           check_ingress = Test_workspace.without_table (Octra_core.Tx_envelope.check_compute ~settle:Prior Prior);

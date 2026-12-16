@@ -81,7 +81,7 @@ val transactions_query :
   transactions_query
 
 val transaction_rows :
-  load_epoch:(int -> (string * 'a) list) ->
+  load_epoch:(int -> (string * 'a) Seq.t) ->
   limit:int ->
   int list ->
   (int * string * 'a) list
@@ -90,7 +90,7 @@ val transactions_list_result :
   epoch_status:(int -> 'status option) ->
   status_ok:('status -> bool) ->
   status_fields:('status -> (string * Yojson.Safe.t) list) ->
-  load_epoch:(int -> (string * 'a) list) ->
+  load_epoch:(int -> (string * 'a) Seq.t) ->
   Yojson.Safe.t ->
   int list ->
   'a transactions_list_result

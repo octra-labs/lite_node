@@ -13,7 +13,7 @@ let image path =
 
 let inputs rules factory vault =
   let key, public, owner = identity 123 in
-  let mode = C.Tx_signature.at ~chain_id:(R.chain_id rules) ~epoch:43L in
+  let mode = C.Tx_signature.Network (R.chain_id rules) in
   let parent = I.circle_id_of_deploy ~deployer:owner ~nonce:1 factory in
   let sign nonce op_type data body =
     let tx = T.{from = owner; to_ = parent; nonce; op_type; amount = Z.zero; ou = Z.of_int 2_000_000;
@@ -127,7 +127,7 @@ let child_charge rules source env dir tx live reason =
   let path, target = copy "call-only" in
   use target (fun store ledger ->
     let chain_id = R.chain_id rules in
-    C.Tx_signature.check (C.Tx_signature.at ~chain_id ~epoch:43L) tx |> unwrap;
+    C.Tx_signature.check (C.Tx_signature.Network chain_id) tx |> unwrap;
     need "outer call is not assigned" (C.Tx_envelope.permits_tx ~rules ~chain_id ~epoch:43L tx);
     if live then child_block rules store ledger env tx reason;
     let parent = C.Ledger.find ledger tx.from in
@@ -148,14 +148,14 @@ let child_charge rules source env dir tx live reason =
     (if live then "sender" else "validator") (Z.to_string tx.ou) tx.nonce expected;
   expected
 
-let private_child tx =
+let private_child rules tx =
   let key, _, _ = identity 123 in
   match Yojson.Safe.from_string (Option.get tx.T.message) with
   | `List [`String raw; role] ->
     let image = Yojson.Safe.from_string raw |> I.deploy_payload_of_yojson |> unwrap in
     let payload = I.yojson_of_deploy_payload {image with privacy_class = I.Sealed} |> C.Json_tree.write in
     let message = Some (C.Json_tree.write (`List [`String payload; role])) in
-    C.Tx_signature.sign Historical {tx with message; signature = ""} key
+    C.Tx_signature.sign (Call_bundle.signing rules 43) {tx with message; signature = ""} key
   | _ -> failwith "unexpected child input"
 
 let route ?shared ~closed rules input dir start live =
@@ -173,7 +173,7 @@ let route ?shared ~closed rules input dir start live =
     let step (past, rows) tx =
       let prior = run (S.state_hash store) in
       let env = {env with E.prev_state_root = prior} in
-      C.Tx_signature.check (C.Tx_signature.at ~chain_id ~epoch:43L) tx |> unwrap;
+      C.Tx_signature.check (C.Tx_signature.Network chain_id) tx |> unwrap;
       need "factory operation not assigned" (C.Tx_envelope.permits_tx ~rules ~chain_id ~epoch:43L tx);
       let preverify = if not live && tx.op_type = T.CircleCall then Some (prepare rules store ledger env prior tx) else None in
       run (backend.begin_batch (R.account_pack rules ~epoch:env.epoch_id |> unwrap));
@@ -187,7 +187,7 @@ let route ?shared ~closed rules input dir start live =
         match txs with
         | [_; a; b] ->
           let paid = child_charge closed store env dir a live "circle code changes not active" in
-          let hidden = child_charge rules store env dir (private_child a) live "circle image is not explicitly public" in
+          let hidden = child_charge rules store env dir (private_child rules a) live "circle image is not explicitly public" in
           need "child debits differ" (paid = hidden);
           save (Filename.concat dir "child-fee.json") (`String paid);
           Option.iter (fun graph -> Call_bundle.check rules graph store ledger env a b) shared
@@ -229,11 +229,13 @@ let replay ~closed rules input path start =
 let work prior rules txs =
   let chain_id = R.chain_id rules and key, _, _ = identity 123 in
   let tx, a, b = match txs with [d; a; b] -> d, a, b | _ -> failwith "factory inputs missing" in
-  let sign (call : T.t) ou = C.Tx_signature.sign Historical {call with ou; signature = ""} key in
+  let sign = C.Tx_signature.sign (Call_bundle.signing rules 43) in
+  let sign (call : T.t) ou = sign {call with ou; signature = ""} key in
   let a = sign a (Z.of_int 700000) in
   let b fee = sign b (Z.of_int fee) in
   let block ?rules height rows = C.Tx_envelope.check_epoch ?rules ~chain_id ~epoch:height rows in
-  let full = [tx; a; b 19000000] and over = [a; b 19000001] in
+  let room = Call_bundle.second_call_room in
+  let full = [tx; a; b room] and over = [a; b (room + 1)] in
   let refusal = Error "circle work exceeds block budget" in
   need "single call rules charged shared work" (block ~rules:prior 43L over = Ok ());
   need "exact block work refused" (block ~rules 43L full = Ok ());
@@ -247,10 +249,10 @@ let work prior rules txs =
   need "stored block skipped work" (stored ~receipts:[] over = refusal);
   let failed ?(charged = true) fee = C.Tx_outcome.encode [] [{position = 1; tx = b fee; error_type = "circle_call_failed";
     reason = "call refused"; charged}] in
-  need "charged outcome lost work" (stored ~receipts:(failed 19000000) [a] = Ok ()
-    && stored ~receipts:(failed 19000001) [a] = refusal);
-  need "unpaid input lost its verification reserve" (stored ~receipts:(failed ~charged:false 19000000) [a] = Ok ()
-    && stored ~receipts:(failed ~charged:false 19000001) [a] = refusal)
+  need "charged outcome lost work" (stored ~receipts:(failed room) [a] = Ok ()
+    && stored ~receipts:(failed (room + 1)) [a] = refusal);
+  need "unpaid input lost its verification reserve" (stored ~receipts:(failed ~charged:false room) [a] = Ok ()
+    && stored ~receipts:(failed ~charged:false (room + 1)) [a] = refusal)
 
 let check ~closed ~shared rules factory vault = Test_workspace.with_dir "factory-calls" (fun dir ->
   let input = Filename.concat dir "signed.json" in

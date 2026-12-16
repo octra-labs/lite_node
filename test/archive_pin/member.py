@@ -19,7 +19,7 @@ from engines import exchange
 from positions import positions
 from snapshot_observer import node_process, rpc
 
-def lost_parent(args, path, data, release, pin, port, address, head):
+def lost_parent(args, path, data, release, pin, next_api, address, head):
     expected = address, head["epoch_id"], head["state_root"], str(head["txid_hi"]), head["irmin_commit"]
     def serving():
         try:
@@ -32,6 +32,7 @@ def lost_parent(args, path, data, release, pin, port, address, head):
         return True
     log = data.parent / "opening-owner.log"
     with log.open("w") as out:
+        port = next_api()
         parent = subprocess.Popen(args, cwd = data.parent, env = {"PATH": os.defpath},
             stdin = subprocess.DEVNULL, stdout = out, stderr = subprocess.STDOUT, start_new_session = True)
         try:
@@ -74,7 +75,7 @@ def lost_parent(args, path, data, release, pin, port, address, head):
                 raise
             time.sleep(0.05)
 
-def daemon(start, release, data, home, pin, port):
+def daemon(start, release, data, home, pin, next_api):
     script = start.parent / "lib/opening_channel.py"
     def member(i):
         path = home / "signers" / ("service-" + str(i))
@@ -92,7 +93,7 @@ def daemon(start, release, data, home, pin, port):
         raise ValueError(("signer accepted another node wallet", other.returncode, other.stderr[-500:]))
     path = member(0)
     before = path.read_bytes()
-    with node_process(command(path), {"PATH": os.defpath}, data, port, "signer-attached") as (_, proc, log):
+    with node_process(command(path), {"PATH": os.defpath}, data, next_api(), "signer-attached") as (_, proc, log):
         end = time.monotonic() + 30
         while proc.poll() is None and time.monotonic() < end:
             events = log.read_text()
@@ -105,13 +106,13 @@ def daemon(start, release, data, home, pin, port):
         if repeat.returncode != 2 or b"opening session refused:" not in repeat.stderr:
             raise ValueError("second process acquired the live signing record")
     address, _ = identity("public", path, data).split(":")
-    lost_parent(command(path), path, data, release, pin, port, address, json.loads(head))
+    lost_parent(command(path), path, data, release, pin, next_api, address, json.loads(head))
     if (path.read_bytes() != before or (data / "HEAD.json").read_bytes() != head
         or list(data.glob("vote_log/*.vote")) or (data / "vote_log/floor").exists()):
         raise ValueError("attaching a signer enabled voting")
     print("event = opening_daemon session = checked second_owner = refused floor = absent", flush = True)
 
-def saved_choice(start, release, data, home, pin, port):
+def saved_choice(start, release, data, home, pin, next_api):
     native = home / "first-pending"
     head = (data / "HEAD.json").read_bytes()
     logs = data / "vote_log"
@@ -125,7 +126,7 @@ def saved_choice(start, release, data, home, pin, port):
         if list(logs.glob("*.vote")):
             raise ValueError("expected no local opening votes")
         for attempt in range(2):
-            with node_process(command(path), {"PATH": os.defpath}, data, port, f"{name}-{attempt}") as (_, proc, log):
+            with node_process(command(path), {"PATH": os.defpath}, data, next_api(), f"{name}-{attempt}") as (_, proc, log):
                 end = time.monotonic() + 30
                 while proc.poll() is None and time.monotonic() < end:
                     if "vote log bootstrap required" in log.read_text():

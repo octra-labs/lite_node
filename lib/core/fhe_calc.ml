@@ -17,7 +17,7 @@ type request =
 type value = Key of Fhe_image.key | Cipher of Fhe_image.cipher | Digest of string
 type error = Invalid | Memory | Stack
 
-let magic = "octra_fhe_v1\000"
+let magic = "octra_fhe\000"
 let max_bytes = 536_870_912
 
 let encode fields =

@@ -19,8 +19,9 @@ let validator_reason = "work estimate needs a node outside the validator set"
 
 let checks_room op = if L.check_call op then K.Private_slots.pvac_units else 0
 
-let probe ~price ~balance (ask : ask) =
-  let cap = Z.cdiv (L.default_budget (L.of_op ask.op)).max_ou L.work_rate in
+let probe ~price ~balance ~enhanced_update (ask : ask) =
+  let budget = if ask.op = T.CircleCall then L.circle_budget ~enhanced_update else L.default_budget (L.of_op ask.op) in
+  let cap = Z.cdiv budget.max_ou L.work_rate in
   let full = Z.add cap (Z.mul (Z.of_int (checks_room ask.op)) price) in
   Z.max T.call_minimum (Z.min full (Z.sub balance ask.amount))
 
@@ -118,9 +119,11 @@ let measured ~rules ~store ~ledger ~trust ~floor ~(parent : K.Head_record.t) ~pr
   let open Lwt.Syntax in
   let epoch = parent.epoch_id + 1 and chain_id = G.chain_id rules in
   let price = Option.value (K.Fee_state.check_price (Some prices)) ~default:Z.zero in
-  match Set_rule.execution rules ~chain_id ~epoch, modes rules ~epoch with
-  | Error reason, _ | _, Error reason -> Lwt.return (Unavailable reason)
-  | Ok fold, Ok modes ->
+  let update = if ask.op = T.CircleCall then G.circle_update rules ~epoch else Ok false in
+  match Set_rule.execution rules ~chain_id ~epoch, modes rules ~epoch, update with
+  | Error reason, _, _ | _, Error reason, _ -> Lwt.return (Unavailable reason)
+  | _, _, Error fault -> Lwt.return (Unavailable (G.fault_message fault))
+  | Ok fold, Ok modes, Ok enhanced_update ->
     match fold epoch with
     | Error reason -> Lwt.return (Unavailable reason)
     | Ok policy ->
@@ -133,7 +136,7 @@ let measured ~rules ~store ~ledger ~trust ~floor ~(parent : K.Head_record.t) ~pr
             let attempt = once ~chain_id ~trust ~modes ~policy ~prices ~parent backend in
             let balance = Option.fold ~none:Z.zero ~some:(fun (account : K.Ledger_types.account) -> account.balance)
               (K.Ledger.find_opt backend.ledger ask.caller) in
-            let* first = attempt backend.ledger ask (probe ~price ~balance ask) in
+            let* first = attempt backend.ledger ask (probe ~price ~balance ~enhanced_update ask) in
             match first with
             | Error answer -> Lwt.return_ok answer
             | Ok first ->

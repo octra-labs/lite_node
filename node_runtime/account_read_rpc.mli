@@ -76,6 +76,15 @@ val pvac_status :
   params:Yojson.Safe.t ->
   rpc_result Lwt.t
 
+val entry_offer :
+  ?pin:(Octra_core.Store_irmin.t -> head:(unit -> Octra_core.Head_manifest.t option) -> epoch:int64 -> string ->
+    (int64 -> bool, string) result Lwt.t) ->
+  Octra_core.Rule_graph.t option ->
+  Octra_core.Store_irmin.t ->
+  epoch:int ->
+  string ->
+  ((string * string) option, Octra_core.Rpc.rpc_error) result Lwt.t
+
 val pvac_migration_status :
   bft_rules:Octra_core.Rule_graph.t option ->
   registered:bool ->

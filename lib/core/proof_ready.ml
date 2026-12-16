@@ -10,9 +10,24 @@ external capacity : unit -> int = "octra_ready_capacity"
 external read : Unix.file_descr -> unit = "octra_ready_read"
 external write : Unix.file_descr -> unit = "octra_ready_write"
 
-let emit () =
+let emit fd =
   build (capacity ());
-  write Unix.stdout
+  write fd
+
+let publish path =
+  let directory = Filename.dirname path in
+  let staged, channel = Filename.open_temp_file ~temp_dir:directory ~mode:[Open_binary]
+    ~perms:0o666 ".proof-points-" ".staged" in
+  Fun.protect ~finally:(fun () ->
+    close_out_noerr channel;
+    try Unix.unlink staged with Unix.Unix_error (Unix.ENOENT, _, _) -> ()) (fun () ->
+    let fd = Unix.descr_of_out_channel channel in
+    emit fd;
+    Unix.fsync fd;
+    close_out channel;
+    Unix.rename staged path;
+    let dir = Unix.openfile directory [Unix.O_RDONLY; Unix.O_CLOEXEC] 0 in
+    Fun.protect ~finally:(fun () -> Unix.close dir) (fun () -> Unix.fsync dir))
 
 let prepare () =
   let dir = Filename.dirname (Unix.realpath Sys.executable_name) in

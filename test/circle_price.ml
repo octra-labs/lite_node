@@ -16,7 +16,7 @@ let resource_right rules closed =
     let tx = T.{from = owner; to_ = addr; nonce; op_type; timestamp = env.epoch_ts;
       amount = Z.zero; ou = Z.of_int 750000; public_key = Some public; signature = "";
       encrypted_data = data; message = Some (C.Json_tree.write json)} in
-    C.Tx_signature.sign (C.Tx_signature.at ~chain_id ~epoch:(Int64.of_int height)) tx key in
+    C.Tx_signature.sign (C.Tx_signature.Network chain_id) tx key in
   let payload note = Circle.{path = Some "/memo"; slot_ref = None; state_ref = None;
     content_type = "application/octet-stream"; encoding = None; key_id = "test-key"; plaintext_hash = sha note;
     padding_class = None; activate_after_epoch = None; expire_after_epoch = None; metadata_mode = Some Metadata_opaque} in
@@ -49,13 +49,13 @@ let resource_right rules closed =
       let old = write 42 2 "first-packet" "old-note" in
       let deploy = sign 42 1 T.CircleDeploy None (Circle.yojson_of_deploy_payload policy) in
       run (backend.begin_batch R.Prior);
-      List.iter (fun tx -> C.Tx_signature.check Historical tx |> unwrap;
+      List.iter (fun tx -> C.Tx_signature.check (Network chain_id) tx |> unwrap;
         need "historical Circle write refused" (run (E.process_circle_operation_tx ~backend ~current_epoch:42 tx)
           = Ok tx.T.ou)) [deploy; old];
       run (backend.flush_dirty ()); run (backend.commit_batch ()); read store;
       let root = run (S.state_hash store) in
       let tx = write epoch 3 "second-packet" "new-note" in
-      C.Tx_signature.check Historical tx |> unwrap;
+      C.Tx_signature.check (Network chain_id) tx |> unwrap;
       need "Circle record entered non-BFT route" (Result.is_error (Tx_view.bft_op_check ~at:(rules, 43L) ~bft_mode:false tx));
       C.Tx_staging.clear ();
       need "Circle record entered staging" ((match ingress ~rules ~at:epoch ~now:(fun () -> env.epoch_ts) ledger tx with
@@ -106,7 +106,7 @@ let install_class rules code =
     let json = match Circle.yojson_of_deploy_payload policy with
       | `Assoc fields -> `Assoc (change fields)
       | _ -> failwith "Circle declaration not an object" in
-    C.Tx_signature.sign Historical T.{from = owner; to_ = target; nonce = 1; op_type = CircleDeploy;
+    C.Tx_signature.sign (Network chain_id) T.{from = owner; to_ = target; nonce = 1; op_type = CircleDeploy;
       timestamp = env.epoch_ts; amount = Z.zero; ou = Z.of_int 2000000; public_key = Some public;
       signature = ""; encrypted_data = None; message = Some (C.Json_tree.write json)} key in
   let original x = x in
@@ -117,12 +117,12 @@ let install_class rules code =
   let twice = message Circle.Sealed None (fun fields -> fields @ ["code_b64", `String code]) in
   let reversed = message Circle.Public (Some code) (fun fields -> ("privacy_class", `String "sealed") :: fields) in
   let missing = message Circle.Public (Some code) (List.remove_assoc "privacy_class") in
-  let invalid = List.map (fun raw -> C.Tx_signature.sign Historical
+  let invalid = List.map (fun raw -> C.Tx_signature.sign (Network chain_id)
     {accepted with message = raw; signature = ""} key) [None; Some "{"; Some "[]"] in
   let reason = "circle image is not explicitly public" in
   let check tx epoch = C.Tx_envelope.permits_tx ~rules ~chain_id ~epoch tx in
   List.iter (fun tx ->
-    C.Tx_signature.check Historical tx |> unwrap;
+    C.Tx_signature.check (Network chain_id) tx |> unwrap;
     need "historical Circle installation changed" (check tx 42L = T.bft_consensus_admits_op T.CircleDeploy);
     need "Circle installation selected" (not (check tx 43L || check tx 44L));
     let receipt = C.Tx_outcome.encode_rejection {position = 0; tx; charged = false;
@@ -158,19 +158,27 @@ let install_class rules code =
           = Error ("unsupported_operation", reason))
       ) denied;
       run (backend.flush_dirty ()); run (backend.commit_batch ());
-      need "Circle image changed root" (run (S.state_hash store) = before)))
+      need "Circle image changed root" (run (S.state_hash store) = before);
+      let empty = message Circle.Sealed None original in
+      run (backend.begin_batch R.Prior);
+      need "empty sealed Circle refused" (fst (sender ~rules dir backend env empty) = (true, "confirmed"));
+      run (backend.flush_dirty ()); run (backend.commit_batch ());
+      let info = Option.get (run (S.get_circle_info store empty.to_)) in
+      let payer = Option.get (run (S.get_account store owner)) in
+      need "empty sealed Circle state differs" (info.runtime = Circle.Octb && info.privacy_class = Circle.Sealed
+        && info.code_hash = Circle.zero_hash_hex && run (S.get_circle_program_code_b64 store empty.to_) = None
+        && payer.nonce = 1 && Z.equal payer.balance (Z.sub initial empty.ou))))
 
 let replacement_class ~closed rules code revised =
   let module Circle = C.Circles in
   let chain_id = R.chain_id rules in
   let key, public, owner = identity 119 in
   let env = {(environment 1800000000. owner) with E.chain_id; epoch_id = 43} in
-  let refused = "circle update requires a public target" in
   let sign address nonce op message =
     let tx = T.{from = owner; to_ = address; nonce; op_type = op; amount = Z.zero;
       ou = Z.of_int 2000000; public_key = Some public; signature = ""; timestamp = env.epoch_ts;
       encrypted_data = None; message} in
-    C.Tx_signature.sign Historical tx key in
+    C.Tx_signature.sign (Network chain_id) tx key in
   let update address nonce image = sign address nonce T.CircleProgramUpdate
     (Some (C.Json_tree.write (`Assoc ["code_b64", `String image; "privacy_class", `String "public"]))) in
   List.iter (fun kind -> Test_workspace.with_dir "circle-replacement" (fun dir ->
@@ -188,35 +196,45 @@ let replacement_class ~closed rules code revised =
       run (C.Ledger.flush_dirty_lwt ledger);
       let backend = E.make_live_backend ~rules ~fold:(Set_rule.resolve rules ~chain_id ~parent:None) store ledger in
       run (backend.begin_batch R.Prior);
-      List.iter (fun tx -> C.Tx_signature.check Historical tx |> unwrap;
+      List.iter (fun tx -> C.Tx_signature.check (Network chain_id) tx |> unwrap;
         need "historical Circle code refused" (run (E.process_circle_operation_tx ~backend ~current_epoch:42 tx) = Ok tx.T.ou)
       ) [deploy; prior];
       run (backend.flush_dirty ()); run (backend.commit_batch ());
       let root = run (S.state_hash store) in
-      let check tx =
-        C.Tx_signature.check Historical tx |> unwrap;
-        let inspect graph = run (Consensus_circle_code_check.admit ~at:(graph, 43) ~store
-          ~program_trust:V.Program_trust.empty ~point_ops:true tx) in
-        need "closed update reached address" (inspect closed = Error ("unsupported_operation", "circle code changes not active"));
-        need "private update reached code check" (inspect rules = Error ("circle_target_refused", refused));
-        need "Circle target accepted in live" (fst (sender ~rules dir backend env tx) = (false, refused));
-        need "Circle target accepted in validator" (fst (validator backend env tx) = (false, refused));
-        need "Circle target accepted by executor" (run (E.process_circle_operation_tx ~backend ~current_epoch:44 tx)
-          = Error ("circle_target_refused", refused)) in
+      let inspect graph tx = run (Consensus_circle_code_check.admit ~at:(graph, 43) ~store
+        ~program_trust:V.Program_trust.empty ~point_ops:true tx) in
+      let replacement = update address 3 code in
+      C.Tx_signature.check (Network chain_id) replacement |> unwrap;
+      need "closed update reached address"
+        (inspect closed replacement = Error ("unsupported_operation", "circle code changes not active"));
+      need "existing Circle update refused"
+        (inspect rules replacement = Ok ());
+      let malformed = sign address 3 T.CircleProgramUpdate None in
+      let missing = update owner 3 code in
+      need "malformed Circle update accepted"
+        (inspect rules malformed = Error ("malformed_transaction", "circle_program_update requires message payload"));
+      need "missing Circle update target accepted"
+        (inspect rules missing = Error ("circle_not_found", "circle does not exist"));
       run (backend.begin_batch R.Prior);
-      check (update address 3 code);
-      check (sign address 3 T.CircleProgramUpdate None);
-      check (update owner 3 code);
+      need "Circle update failed in executor"
+        (run (E.process_circle_operation_tx ~backend ~current_epoch:44 replacement) = Ok replacement.ou);
       run (backend.flush_dirty ()); run (backend.commit_batch ());
       let account = Option.get (run (S.get_account store owner)) in
-      need "Circle replacement changed payer" (account.nonce = 2 && account.balance = Z.sub initial (Z.add deploy.ou prior.ou));
-      need "Circle replacement changed root" (root = run (S.state_hash store)); root) in
+      need "Circle replacement payer differs" (account.nonce = 3
+        && account.balance = Z.sub initial (Z.add deploy.ou (Z.add prior.ou replacement.ou)));
+      need "Circle replacement did not change root" (root <> run (S.state_hash store));
+      let info = Option.get (run (S.get_circle_info store address)) in
+      let marker = run (S.read store ["circles"; address; "call_code"]) in
+      need "Circle replacement changed class or marker"
+        (info.privacy_class = kind && marker =
+          (if kind = Circle.Public then Some info.code_hash else None));
+      root) in
     let store = run (S.open_store ~readonly:true path) in
     Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
       let info = Option.get (run (S.get_circle_info store address)) in
-      need "stored Circle code changed" (info.privacy_class = kind && info.version = 2L
-        && run (S.get_circle_program_code_b64 store address) = Some revised && run (S.state_hash store) = root))
-  )) Circle.[Scoped; Sealed; Circle]
+      need "stored Circle code differs" (info.privacy_class = kind && info.version = 3L
+        && run (S.get_circle_program_code_b64 store address) = Some code && run (S.state_hash store) <> root))
+  )) Circle.[Sealed; Public; Scoped; Circle]
 
 let check ~closed rules path =
   resource_right rules closed;
@@ -239,7 +257,7 @@ let check ~closed rules path =
   let step deploy fee =
     let nonce, op_type, message = if deploy then 1, T.CircleDeploy, Circle.yojson_of_deploy_payload policy
       else 2, T.CircleProgramUpdate, Circle.yojson_of_program_update_payload {code_b64 = revised} in
-    C.Tx_signature.sign (C.Tx_signature.at ~chain_id ~epoch:(Int64.of_int epoch)) T.{
+    C.Tx_signature.sign (C.Tx_signature.Network chain_id) T.{
       from = owner; to_ = target; amount = Z.zero; nonce; ou = Z.of_int fee;
       timestamp = env.epoch_ts; signature = ""; public_key = Some public;
       encrypted_data = None; message = Some (C.Json_tree.write message); op_type} key in

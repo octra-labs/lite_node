@@ -20,7 +20,27 @@ let state policy remaining credit =
 let close state through eligible =
   R.close_windows state ~period_id:0L ~through ~eligible |> ok
 
+let test_retire () =
+  let policy = policy 10 10 in
+  let check start =
+    let open R in
+    let first = retire start (z 700) |> ok in
+    let next = retire first (z 80) |> ok in
+    require "retirement added issuance capacity" (next.remaining = start.remaining && next.credit = start.credit);
+    require "retired amount differs" (next.retired = z 780 && ceiling next = Z.sub (ceiling start) (z 780));
+    require "retirement changed basis" (total next = Option.map (fun n -> Z.sub n (z 780)) (total start));
+    require "retired mirror accepted different amounts"
+      (matches_retired next (Some "780") && not (matches_retired next None) && not (matches_retired next (Some "0")));
+    require "retired amount lost on restore" (decode ?origin:next.origin next.policy (encode next) = Ok next);
+    let after = burn next (z 7) |> ok in
+    require "fee burn changed retirement" (after.retired = next.retired && after.remaining = Z.add start.remaining (z 7));
+    List.iter (fun n -> require "invalid retirement accepted" (Result.is_error (retire next n)))
+      [Z.zero; Z.minus_one; Z.succ (ceiling next)] in
+  check (state policy 10 0);
+  check (R.observed policy (String.make 64 'a') |> ok)
+
 let test_supply () =
+  test_retire ();
   for scale = 1 to 10 do
     let policy = policy scale 10 in
     for remaining = 0 to 20 do

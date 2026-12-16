@@ -32,27 +32,29 @@ let raw ch =
 let hex_of_raw s =
   Octra_node_runtime.Text.raw_to_hex s
 
+let finality_private_key, finality_public_key =
+  Mirage_crypto_ec.Ed25519.generate ()
+
 let tx nonce =
-  Transaction.{
-    from = "oct_sender";
+  let pub = Base64.encode_exn (Mirage_crypto_ec.Ed25519.pub_to_octets finality_public_key) in
+  let key = Base64.encode_exn (Mirage_crypto_ec.Ed25519.priv_to_octets finality_private_key) in
+  Octra_core.Tx_signature.sign (Network "octra-test") Transaction.{
+    from = Octra_core.Crypto.Address.address_from_pubkey pub;
     to_ = "oct_receiver";
     amount = Z.of_int 1;
     nonce;
     ou = Z.of_int 1_000;
     timestamp = 1.0;
-    signature = "sig";
-    public_key = Some "pub";
+    signature = "";
+    public_key = Some pub;
     message = None;
     op_type = Standard;
     encrypted_data = None;
-  }
+  } key
 
 let tx_list_hash hashes =
-  Octra_net.Hash_domain.hash "octra:tx_list:v1" (String.concat "" hashes)
+  Octra_net.Hash_domain.hash "octra:tx_list" (String.concat "" hashes)
   |> Octra_node_runtime.Text.raw_to_hex
-
-let finality_private_key, finality_public_key =
-  Mirage_crypto_ec.Ed25519.generate ()
 
 let finality_validator_set =
   Octra_consensus.C_types.make_validator_set [{
@@ -79,7 +81,7 @@ let finality_json
     prev_state_root = prev;
     tx_list_hash =
       Octra_net.Hash_domain.hash
-        "octra:tx_list:v1"
+        "octra:tx_list"
         (String.concat "" tx_hashes);
     receipt_root = Octra_consensus.C_hash.receipt_root [];
     proposed_state_root = state;
@@ -683,7 +685,7 @@ let test_prepare_binds_legacy_reward () =
   in
   let injected_proposer = {
     legacy_reward_source with
-    reward_proposer_addr = "oct_attacker";
+    reward_proposer_addr = "oct_injected";
     reward_proposer_public_key = None;
   } in
   let injected_weights = {

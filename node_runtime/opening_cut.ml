@@ -101,7 +101,7 @@ let apply ~dir ~data ~store ~head ~extent ~entry source =
 let run ~restore ~dir ~data ~store ~stop ~head ~extent ~(header : Octra_consensus.C_types.epoch_header) ~txs ~entry =
   let module M = K.Epoch_commit_marker in
   R.unwrap (K.Recovery_phase.check_next head entry);
-  require "opening cut write boundary differs" (head.H.irmin_commit <> None && entry.K.Wal.irmin_parent = head.irmin_commit
+  require "opening cut write range differs" (head.H.irmin_commit <> None && entry.K.Wal.irmin_parent = head.irmin_commit
     && extent.H.epoch_id = entry.epoch_id && header.epoch_id = Int64.of_int entry.epoch_id
     && header.txid_hi = extent.txid_hi && Int64.sub extent.txid_hi head.txid_hi = Int64.of_int entry.tx_count
     && entry.tx_count = List.length txs && extent.state_root = Octra_consensus.Finality_log.hex header.proposed_state_root

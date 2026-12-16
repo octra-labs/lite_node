@@ -189,7 +189,7 @@ def cut_first(binary, interrupted, source, join, env, signed, expected, point):
             raise ValueError("first write recovery left an unfinished certificate")
     print("event = first_process_restart point =", point, "height = 11 starts = 2", flush = True)
 
-def check(binary, plain, worker, package, pins, source, embed, inspector, interrupted, work):
+def check(binary, plain, worker, package, pins, source, embed, inspector, interrupted, prior, work):
     stores(source, work)
     spec = json.loads(package.read_bytes())
     historical = json.loads(spec["head"])
@@ -210,6 +210,12 @@ def check(binary, plain, worker, package, pins, source, embed, inspector, interr
     actual = (work / "funded-root").read_text()
     line = f'event = archive_check status = checked height = 10 epoch = 11 parent = {historical["state_root"]} funded = {actual}'
     run([binary, "--check-archive", data], 0, line)
+    previous = json.loads(prior.read_bytes())
+    saved = json.loads((data / "finality/committed_finalized.json").read_bytes())
+    if saved["validator_set"] != previous["validator_set"]:
+        raise ValueError("checkpoint signer set differs")
+    run([plain, "--check-archive", data, package, pin, previous["signers"]], 2,
+        'event = archive_check status = refused reason = "Failure(\\"opening parent signer set differs\\")"')
     voters = json.loads((work / "voters").read_bytes())
     entries = voters["entries"].split(",")
     run([binary, "--check-archive", data], 0, line, {**env, "OCTRA_VALIDATORS": ",".join(reversed(entries))})
@@ -234,7 +240,7 @@ def check(binary, plain, worker, package, pins, source, embed, inspector, interr
     ensure_wallet(data / "wallet.json")
     prior = (data / "HEAD.json").read_bytes()
     refused(binary, data, env, [], "ordinary restart requires HEAD after the transition anchor")
-    for field in ["OCTRA_SKIP_RECOVERY", "OCTRA_SKIP_RECONCILE"]:
+    for field in ["OCTRA_SKIP_RECOVERY", "OCTRA_SKIP_INDEX_MATCH"]:
         refused(binary, data, {**env, field: "1"}, ["--open-archive"], "mainnet rejects " + field, code = 1)
     refused(binary, data, {**env, "OCTRA_CHAOS_KILL_AT": "before_head_write"}, ["--open-archive"], "mainnet rejects OCTRA_CHAOS_KILL_AT", code = 1)
     recovery = data / "recovery"

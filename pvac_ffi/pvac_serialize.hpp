@@ -16,19 +16,19 @@
 namespace pvac_ser {
 
 static constexpr uint8_t MAGIC[4] = {'P', 'V', 'A', 'C'};
-static constexpr uint8_t VERSION_V1 = 0x01;
-static constexpr uint8_t VERSION_V2 = 0x02;
-static constexpr uint8_t VERSION_V3 = 0x03;
-static constexpr uint8_t VERSION_V4 = 0x04;
-static constexpr uint8_t VERSION_V5 = 0x05;
-static constexpr uint8_t VERSION = VERSION_V3;
+static constexpr uint8_t WIRE_BASE = 0x01;
+static constexpr uint8_t WIRE_COMMITTED = 0x02;
+static constexpr uint8_t WIRE_KEYED = 0x03;
+static constexpr uint8_t WIRE_PUBLIC = 0x04;
+static constexpr uint8_t WIRE_PROFILED = 0x05;
+static constexpr uint8_t VERSION = WIRE_KEYED;
 static constexpr uint8_t TAG_CIPHER = 0;
 static constexpr uint8_t TAG_PUBKEY = 1;
 static constexpr uint8_t TAG_SECKEY = 2;
 static constexpr uint8_t TAG_RANGE_PROOF = 4;
 static constexpr uint8_t TAG_AGG_RANGE_PROOF = 5;
 static constexpr uint8_t TAG_ZERO_PROOF = 6;
-static constexpr uint8_t TAG_BOUND_RANGE_PROOF = 7;
+static constexpr uint8_t TAG_AMOUNT_RANGE_PROOF = 7;
 static constexpr uint64_t MAX_BITVEC_BITS = 1ULL << 20;
 static constexpr uint64_t MAX_CIPHER_SLOTS = 1ULL << 16;
 static constexpr uint64_t MAX_PUBLIC_CIPHER_SLOTS = 8;
@@ -231,8 +231,8 @@ struct Reader {
         if (std::memcmp(m, MAGIC, 4) != 0) { fail("pvac_ser: bad magic"); return 0; }
         uint8_t ver = u8();
         if (failed) return 0;
-        if (ver != VERSION_V1 && ver != VERSION_V2 && ver != VERSION_V3 &&
-            ver != VERSION_V4 && ver != VERSION_V5) {
+        if (ver != WIRE_BASE && ver != WIRE_COMMITTED && ver != WIRE_KEYED &&
+            ver != WIRE_PUBLIC && ver != WIRE_PROFILED) {
             fail("pvac_ser: bad version");
             return 0;
         }
@@ -259,7 +259,7 @@ inline bool read_cipher_slots(
     }
     if (value > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
         (cap && value > MAX_CIPHER_SLOTS) ||
-        (strict && ver >= VERSION_V4 && value > MAX_PUBLIC_CIPHER_SLOTS)) {
+        (strict && ver >= WIRE_PUBLIC && value > MAX_PUBLIC_CIPHER_SLOTS)) {
         r.fail("pvac_ser: cipher slots exceed maximum");
         return false;
     }
@@ -278,7 +278,7 @@ inline bool check_public_cells(
     if (r.failed || slots == 0)
         return false;
     if (
-        (strict || cap) && ver >= VERSION_V4 &&
+        (strict || cap) && ver >= WIRE_PUBLIC &&
         (slots > MAX_PUBLIC_CIPHER_CELLS ||
          layers > MAX_PUBLIC_CIPHER_CELLS / slots)
     ) {
@@ -433,7 +433,7 @@ inline void mark_public_base_layer(pvac::Layer& L, size_t slots) {
     }
 }
 
-inline pvac::Layer read_layer(Reader& r, uint8_t ver = VERSION_V2, size_t slots = 0) {
+inline pvac::Layer read_layer(Reader& r, uint8_t ver = WIRE_COMMITTED, size_t slots = 0) {
     pvac::Layer L{};
     L.rule = static_cast<pvac::RRule>(r.u8());
     if (L.rule == pvac::RRule::BASE) {
@@ -445,10 +445,10 @@ inline pvac::Layer read_layer(Reader& r, uint8_t ver = VERSION_V2, size_t slots 
         L.pb = r.u32();
     }
 
-    if (ver < VERSION_V4)
+    if (ver < WIRE_PUBLIC)
         r.raw(L.R_com.data(), 32);
 
-    if (ver >= VERSION_V3 && ver < VERSION_V4) {
+    if (ver >= WIRE_KEYED && ver < WIRE_PUBLIC) {
         size_t nRPC = r.u64();
         r.check_count(nRPC, 32);
         if (r.failed) return L;
@@ -457,7 +457,7 @@ inline pvac::Layer read_layer(Reader& r, uint8_t ver = VERSION_V2, size_t slots 
             L.R_PC[i] = r.rist_point();
     }
 
-    if (ver >= VERSION_V2 && ver < VERSION_V4) {
+    if (ver >= WIRE_COMMITTED && ver < WIRE_PUBLIC) {
         size_t nPC = r.u64();
         r.check_count(nPC, 32);
         if (r.failed) return L;
@@ -468,7 +468,7 @@ inline pvac::Layer read_layer(Reader& r, uint8_t ver = VERSION_V2, size_t slots 
 
     if (r.failed) return L;
 
-    if (ver >= VERSION_V4)
+    if (ver >= WIRE_PUBLIC)
         mark_public_base_layer(L, slots);
 
     return L;
@@ -579,7 +579,7 @@ inline pvac::Cipher deserialize_cipher(
 
 inline std::vector<uint8_t> serialize_pubkey_raw(const pvac::PubKey& pk) {
     Writer w;
-    w.header_version(TAG_PUBKEY, VERSION_V5);
+    w.header_version(TAG_PUBKEY, WIRE_PROFILED);
     write_params(w, pk.prm);
     w.u64(pk.canon_tag);
 
@@ -623,7 +623,7 @@ inline bool deserialize_pubkey_raw_checked(
     std::string& error, const pvac::Params* terms = nullptr) {
     Reader r(data, len);
     uint8_t ver = r.header(TAG_PUBKEY);
-    const bool has_proof_profile = ver >= VERSION_V5;
+    const bool has_proof_profile = ver >= WIRE_PROFILED;
     pk = pvac::PubKey();
     if (!r.failed) {
         pk.prm = read_params(r);
@@ -665,13 +665,13 @@ inline bool deserialize_pubkey_raw_checked(
             for (size_t i = 0; i < ng; ++i) pk.powg_B[i] = r.fp();
         }
 
-        if (ver >= VERSION_V3)
+        if (ver >= WIRE_KEYED)
             pk.circuit_prf_key_commit = r.rist_point();
         if (has_proof_profile)
             pk.circuit_prf_profile =
                 static_cast<pvac::CircuitPrfProfile>(r.u8());
         else
-            pk.circuit_prf_profile = pvac::CircuitPrfProfile::MIMC_X3_V6;
+            pk.circuit_prf_profile = pvac::CircuitPrfProfile::MIMC_X3;
     }
     if (r.failed) {
         error = r.error;
@@ -737,12 +737,12 @@ inline pvac::PubKey deserialize_pubkey(const uint8_t* data, size_t len) {
 
 inline std::vector<uint8_t> serialize_seckey(const pvac::SecKey& sk) {
     Writer w;
-    w.header_version(TAG_SECKEY, VERSION_V5);
+    w.header_version(TAG_SECKEY, WIRE_PROFILED);
     for (int i = 0; i < 4; ++i) w.u64(sk.prf_k[i]);
     w.fp(sk.circuit_prf_key);
     w.raw(sk.circuit_prf_key_blind.data(), 32);
-    w.fp(sk.circuit_prf_key_v6);
-    w.raw(sk.circuit_prf_key_blind_v6.data(), 32);
+    w.fp(sk.circuit_prf_key_x3);
+    w.raw(sk.circuit_prf_key_blind_x3.data(), 32);
     w.u64(sk.lpn_s_bits.size());
     for (auto x : sk.lpn_s_bits) w.u64(x);
     return std::move(w.buf);
@@ -754,16 +754,16 @@ inline pvac::SecKey deserialize_seckey(const uint8_t* data, size_t len) {
     pvac::SecKey sk;
     if (r.failed) throw std::runtime_error(r.error);
     for (int i = 0; i < 4; ++i) sk.prf_k[i] = r.u64();
-    if (ver >= VERSION_V3) {
+    if (ver >= WIRE_KEYED) {
         sk.circuit_prf_key = r.fp();
         r.raw(sk.circuit_prf_key_blind.data(), 32);
     }
-    if (ver >= VERSION_V5) {
-        sk.circuit_prf_key_v6 = r.fp();
-        r.raw(sk.circuit_prf_key_blind_v6.data(), 32);
+    if (ver >= WIRE_PROFILED) {
+        sk.circuit_prf_key_x3 = r.fp();
+        r.raw(sk.circuit_prf_key_blind_x3.data(), 32);
     } else {
-        sk.circuit_prf_key_v6 = sk.circuit_prf_key;
-        sk.circuit_prf_key_blind_v6 = sk.circuit_prf_key_blind;
+        sk.circuit_prf_key_x3 = sk.circuit_prf_key;
+        sk.circuit_prf_key_blind_x3 = sk.circuit_prf_key_blind;
     }
     size_t ns = r.u64();
     r.check_count(ns, 8);
@@ -845,14 +845,14 @@ inline void write_zero_proof_raw(Writer& w, const pvac::ZeroProof& zp) {
 
     write_r1cs_proof_raw(w, zp.proof);
 
-    w.u8(zp.is_bound ? 1 : 0);
+    w.u8(zp.has_amount ? 1 : 0);
 }
 
 inline pvac::ZeroProof read_zero_proof_raw(Reader& r) {
     pvac::ZeroProof zp;
     zp.proof = read_r1cs_proof_raw(r);
 
-    zp.is_bound = (r.u8() != 0);
+    zp.has_amount = (r.u8() != 0);
     return zp;
 }
 
@@ -885,7 +885,7 @@ inline void write_cipher_raw(Writer& w, const pvac::Cipher& C) {
 
 inline pvac::Cipher read_cipher_raw(
     Reader& r,
-    uint8_t ver = VERSION_V2,
+    uint8_t ver = WIRE_COMMITTED,
     bool strict = true,
     bool cap = true
 ) {
@@ -981,16 +981,16 @@ inline pvac::RangeProof deserialize_range_proof(const uint8_t* data, size_t len)
     return proof;
 }
 
-inline std::vector<uint8_t> serialize_bound_range_proof(const pvac::ZeroProof& proof) {
+inline std::vector<uint8_t> serialize_amount_range_proof(const pvac::ZeroProof& proof) {
     Writer w;
-    w.header(TAG_BOUND_RANGE_PROOF);
+    w.header(TAG_AMOUNT_RANGE_PROOF);
     write_zero_proof_raw(w, proof);
     return std::move(w.buf);
 }
 
-inline pvac::ZeroProof deserialize_bound_range_proof(const uint8_t* data, size_t len) {
+inline pvac::ZeroProof deserialize_amount_range_proof(const uint8_t* data, size_t len) {
     Reader r(data, len);
-    r.header(TAG_BOUND_RANGE_PROOF);
+    r.header(TAG_AMOUNT_RANGE_PROOF);
     if (r.failed) throw std::runtime_error(r.error);
     auto proof = read_zero_proof_raw(r);
     if (r.failed) throw std::runtime_error(r.error);
@@ -1030,13 +1030,13 @@ inline pvac::AggregatedRangeProof deserialize_agg_range_proof(const uint8_t* dat
     return arp;
 }
 
-enum RangeProofFormat { RP_OLD = 0, RP_AGGREGATED = 1, RP_BOUND = 2 };
+enum RangeProofFormat { RP_OLD = 0, RP_AGGREGATED = 1, RP_AMOUNT = 2 };
 
 struct RangeProofAny {
     RangeProofFormat format;
     pvac::RangeProof old_proof;
     pvac::AggregatedRangeProof agg_proof;
-    pvac::ZeroProof bound_proof;
+    pvac::ZeroProof amount_proof;
 };
 
 inline RangeProofAny deserialize_range_proof_any(const uint8_t* data, size_t len) {
@@ -1049,9 +1049,9 @@ inline RangeProofAny deserialize_range_proof_any(const uint8_t* data, size_t len
     } else if (tag == TAG_AGG_RANGE_PROOF) {
         result.format = RP_AGGREGATED;
         result.agg_proof = deserialize_agg_range_proof(data, len);
-    } else if (tag == TAG_BOUND_RANGE_PROOF) {
-        result.format = RP_BOUND;
-        result.bound_proof = deserialize_bound_range_proof(data, len);
+    } else if (tag == TAG_AMOUNT_RANGE_PROOF) {
+        result.format = RP_AMOUNT;
+        result.amount_proof = deserialize_amount_range_proof(data, len);
     } else {
         throw std::runtime_error("pvac_ser: unknown range proof tag");
     }

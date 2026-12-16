@@ -15,10 +15,7 @@ let aborts dir = Journal.read_all dir |> List.filter (function
   | Journal.Abort _ -> true | _ -> false) |> List.length
 
 let stage dir head =
-  Case.advance dir head;
-  Case.change_prepare dir (function
-    | Journal.Prepare row -> Journal.Prepare {row with commit_id = "cut-attempt"}
-    | _ -> failwith "unexpected test record");
+  Case.advance ~attempt:"cut-attempt" dir head;
   Case.with_stores dir (fun _ store ->
     let prior = Option.get (Lwt_main.run
       (Case.SI.Store.Branch.find store.Case.SI.repo "epoch_0")) in
@@ -79,12 +76,18 @@ let run_case root step killed after =
   Case.expect "interruption removed recovery guard" (Case.Marker.recovery_required dir);
   let expected = match step with Journal_file | Journal_dir -> 1 | _ -> 0 in
   Case.expect "attempt retired before state synchronization" (aborts dir = expected);
+  Case.with_stores dir (fun chain _ ->
+    Case.expect "retired epoch index still present"
+      (Octra_core.Chaindata_index.get_epoch_raw chain.Case.SC.index 1 = None
+       && Case.SC.get_epoch_index_commitment chain 1 = (None, None));
+    Case.expect "retained epoch index changed"
+      (Case.SC.get_epoch_index_commitment chain 0 = (head.epoch_index_hash, head.epoch_index_root)));
   retry dir;
   Case.expect "successful cut changed HEAD" (Case.HM.load dir = Some head);
   Case.expect "successful cut retained WAL" (Case.Wal.read_pending dir = []);
   Case.expect "retry skipped visible retirement" (aborts dir = expected + 1);
   retry dir;
-  Case.advance dir head;
+  Case.advance ~attempt:"phase-forward" dir head;
   Case.expect "successor recovery refused" (Case.recover dir = Unix.WEXITED 0);
   let head = Option.get (Case.HM.load dir) in
   Case.expect "successor did not advance" (head.epoch_id = 1);

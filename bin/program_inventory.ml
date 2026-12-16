@@ -64,7 +64,8 @@ let read ?record store ~epoch ~commit ~ledger ~head =
     | None ->
       let* root = Tree.find_tree snapshot.tree ["contracts"] in
       let* entries = match root with None -> Lwt.return [] | Some tree -> Tree.list (directory tree) [] in
-      let ordered = List.sort (fun (a, _) (b, _) -> String.compare a b) entries in
+      let* programs = Lwt_list.filter_s Octra_core.Program_origin.requires_record entries in
+      let ordered = List.sort (fun (a, _) (b, _) -> String.compare a b) programs in
       let+ rows = Lwt_list.map_s (row store snapshot) ordered in
       ["programs", `List rows] in
   let+ tip = S.get_commit_hash store in

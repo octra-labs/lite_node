@@ -201,7 +201,7 @@ let test_cut_eic () =
         ~chaindata
         ~store)
       in
-      assert_msg result.boundary_ok "boundary must converge";
+      assert_msg result.heads_match "store heads must converge";
       assert_msg result.eic_checked "EIC must be checked";
       assert_msg result.eic_ok "EIC must pass";
       assert_msg (SC.get_last_epoch chaindata |> Option.map (fun h -> h.EL.id) = Some 0)
@@ -230,7 +230,7 @@ let test_publish_eic () =
         ~chaindata
         ~store)
       in
-      assert_msg result.boundary_ok "boundary must converge after HEAD rebuild";
+      assert_msg result.heads_match "store heads must converge after HEAD rebuild";
       assert_msg result.eic_checked "rebuilt HEAD must be EIC checked";
       assert_msg result.eic_ok "rebuilt HEAD EIC must pass";
       match HM.load_result data_dir with
@@ -317,7 +317,7 @@ let test_early_marker () =
           ~chaindata
           ~store)
         in
-        assert_msg result.boundary_ok ("boundary must stay clean after " ^ phase);
+        assert_msg result.heads_match ("store heads must stay clean after " ^ phase);
         assert_msg result.eic_checked ("EIC must be checked after " ^ phase);
         assert_msg result.eic_ok ("EIC must pass after " ^ phase);
         assert_msg (Octra_core.Epoch_commit_marker.read_marker data_dir = None)

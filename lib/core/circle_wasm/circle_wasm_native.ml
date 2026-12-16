@@ -31,6 +31,8 @@ type run_error =
 
 let max_input_bytes = 16_777_216
 
+let max_update_input_bytes = 16_777_216
+
 let max_call_input_bytes = 67_108_864
 
 let error_message = function
@@ -55,14 +57,14 @@ let run_call call body =
     call_close session;
     Lwt.return_unit)
 
-let run_json_classified ?(optional = false) input =
-  if String.length input > max_input_bytes then
+let run_json_classified ?(optional = false) ?(input_limit = max_input_bytes) input =
+  if String.length input > input_limit then
     Error
       (Rejected
          (Printf.sprintf
             "input too large: bytes=%d limit=%d"
             (String.length input)
-            max_input_bytes))
+            input_limit))
   else
     try
       match run_json_native optional input with

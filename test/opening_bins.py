@@ -42,7 +42,7 @@ def pack(sample, parent, output):
     assert new["epoch_id"] == 0 and new["commit_id"] == "wal-phase"
     table = prefix(new) + table[len(prefix(old)):]
     spec["table"] = base64.b64encode(table).decode()
-    spec["ready"] = "96684434c238810962db9504f58d8ee0594b16aa652c7fd88844165fcc183a51"
+    spec["ready"] = "83e7a667f1bf16ded3211d82c2af404a20c521cfb9d2d8d3ffd70885b8252d5f"
     spec["record"] = record(spec, new["state_root"], 0, table)
     with output.open("x") as stream:
         json.dump(spec, stream)
@@ -70,21 +70,22 @@ def check(plain, built, data, packet):
     env = {k: v for k, v in os.environ.items() if not k.startswith("OCTRA_")}
     env.update({"OCTRA_CHAIN_ID": spec["chain"], "OCTRA_DATA_DIR": str(data), "OCTRA_CONSENSUS_MODE": "observer",
         "OCTRA_VALIDATORS": entries(spec), "OCTRA_CONSENSUS_PORT": "19101", "OCTRA_ADVERTISE_HOST": "127.0.0.1",
-        "OCTRA_PEERS": "127.0.0.1:19102", "OCTRA_GRPC_ENABLE": "invalid", "OCTRA_PROGRAM_RELEASE_KEYS": key})
+        "OCTRA_PEERS": "127.0.0.1:19102", "OCTRA_GRPC_ENABLE": "invalid"})
     def files():
         names = ["HEAD.json", "chaindata/epochlog/epochs.dat", "chaindata/index/data.mdb"]
         ledger = data / "irmin_store"
         paths = [data / n for n in names] + sorted(p for p in ledger.rglob("*") if p.is_file())
         return [(p.relative_to(data), digest(p.read_bytes())) for p in paths]
-    def run(build, program, args, code, why, keys):
-        result = subprocess.run([build / program, *args], cwd = data.parent, env = {**env, "OCTRA_PROGRAM_RELEASE_KEYS": keys},
+    def run(build, program, args, code, why, keys = None):
+        settings = env if keys is None else {**env, "OCTRA_PROGRAM_RELEASE_KEYS": keys}
+        result = subprocess.run([build / program, *args], cwd = data.parent, env = settings,
             capture_output = True, text = True, timeout = 45)
         output = result.stdout + result.stderr
         assert result.returncode == code and why in output, (program, result.returncode, output)
         if why:
             line = next(line for line in output.splitlines() if why in line)
             print("binary =", program, "code =", result.returncode, "observed =", line, flush = True)
-    def both(build, codes, reasons, keys = key):
+    def both(build, codes, reasons, keys = None):
         before = files()
         run(build, "bin/check_store.exe", ["--restart", data], codes[0], reasons[0], keys)
         run(build, "bin/octra_node.exe", [], codes[1], reasons[1], keys)
@@ -103,13 +104,13 @@ def check(plain, built, data, packet):
         data = parent.with_name(parent.name + "-" + state)
         shutil.copytree(parent, data)
         env["OCTRA_DATA_DIR"] = str(data)
-        run(built, "test/restart_store.exe", ["next", data, packet, state], 0, "", key)
+        run(built, "test/restart_store.exe", ["next", data, packet, state], 0, "")
         both(built, [2, 78], [reason] * 2)
     data = parent
     env["OCTRA_DATA_DIR"] = str(data)
-    run(built, "test/restart_store.exe", ["next", data, packet], 0, "", key)
+    run(built, "test/restart_store.exe", ["next", data, packet], 0, "")
     assert json.loads((data / "HEAD.json").read_bytes())["epoch_id"] == 1
-    both(built, [2, 78], ["restart ready configuration differs"] * 2, key.replace("lab=", "other="))
+    both(built, [2, 78], ["program release keys are not permitted"] * 2, key)
     both(built, [0, 1], ["restart_inputs status = verified", "OCTRA_GRPC_ENABLE is invalid"])
     print("event = opening_process status = checked parent = 0 next = 1")
 

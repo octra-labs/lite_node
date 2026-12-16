@@ -9,23 +9,13 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import time
 from urllib.parse import urlencode
 
 import observer_link
-from snapshot_observer import rpc, running
-
-def ports(count):
-    with ExitStack() as group:
-        rows = []
-        for _ in range(count):
-            sock = group.enter_context(socket.socket())
-            sock.bind(("127.0.0.1", 0))
-            rows.append(sock.getsockname()[1])
-        return rows
+from snapshot_observer import ports, reserve_ports, rpc, running
 
 def wallet(path, index):
     from nacl.signing import SigningKey
@@ -48,6 +38,17 @@ def close(proc):
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(timeout = 5)
             raise ValueError("validator did not stop")
+
+def check_stops(entries):
+    states = [(proc, log, address, "event = node_stop status = closed" in log.read_text())
+        for proc, log, _, address in entries]
+    if all(proc.returncode == 0 and closed for proc, _, _, closed in states):
+        return
+    for proc, log, address, closed in states:
+        print("case = roster_stop address =", address, "pid =", proc.pid, "exit =", proc.returncode,
+            "closed =", closed, file = sys.stderr)
+        print(log.read_bytes()[-5200:].decode(errors = "replace"), file = sys.stderr)
+    raise ValueError("validator exit differs")
 
 def records(api, start, count, *, committed = False):
     query = urlencode({"from_epoch": start, "max_epochs": count})
@@ -84,9 +85,53 @@ def published(api, height):
         raise ValueError(("payout certificate differs", height))
     return rows[0]["state_root"]
 
+def funded_start(seconds):
+    minute = int(seconds) // 60 + 1
+    if minute % 4 == 3:
+        minute += 1
+    return minute * 60 + 3
+
+def funded_clock():
+    began = time.monotonic()
+    wall = time.time()
+    start = funded_start(wall)
+    delay = start - wall
+    if not 0 < delay <= 123:
+        raise ValueError("wallet alignment outside schedule")
+    time.sleep(delay)
+    now = time.monotonic()
+    wall = time.time()
+    if now - began >= 128 or not start <= wall < start + 5:
+        raise ValueError(("funded window start missed", start, wall))
+    print("event = funded_start minute =", start // 60, "offset_s =", round(wall % 60, 3), flush = True)
+    return now + 360
+
+def member_ready(data, address, api, root, reference):
+    if "event = consensus_start role = validator" not in data or "wallet loaded addr = " + address not in data:
+        return False
+    if reference is None:
+        return "vote_floor_seeded head = 13" in data
+    if reference["state_root"] != root:
+        raise ValueError("wallet opening root differs")
+    rows = records(api, 13, 1)
+    if not rows:
+        return False
+    if len(rows) != 1:
+        raise ValueError("wallet opening range differs")
+    observer_link.check_certificate(rows[0], 13, reference)
+    return True
+
+def funded_window(seen, weights, seconds, certified):
+    slot, elapsed = divmod(int(seconds), 60)
+    period, window = divmod(slot, 4)
+    return (certified is not None and int(certified) // 60 == slot and 3 <= elapsed < 15
+        and seen.get(("work", str(period), window)) == weights.keys())
+
 def window_block(api, start, count, seen, weights, payout):
+    certified = None
     for row in records(api, start, count):
         height = int(row["epoch_id"])
+        certified = row["epoch_ts"]
         if height != start:
             raise ValueError("history height differs")
         for text in row["txs_json"]:
@@ -101,7 +146,7 @@ def window_block(api, start, count, seen, weights, payout):
                     members = seen.setdefault(scope, set())
                     members.add(tx["from"])
                     if not payout and (not weights or 3 * sum(weights[name] for name in members) > 2 * sum(weights.values())):
-                        return height + 1, height
+                        return height + 1, height, certified
                 elif payout and ("reward_close" in message or "reward_resume" in message) and fields[1] >= 4:
                     period = fields[0]
                     closing = seen.setdefault(("close", period), set())
@@ -109,9 +154,9 @@ def window_block(api, start, count, seen, weights, payout):
                     def enough(owners):
                         return 3 * sum(weights[name] for name in owners) > 2 * sum(weights.values())
                     if enough(closing) and any(enough(seen.get(("work", period, i), set())) for i in range(4)):
-                        return height + 1, height
+                        return height + 1, height, certified
         start += 1
-    return start, None
+    return start, None, certified
 
 def main():
     node, lib, first, second, chain, config, voters, root, txid = sys.argv[1:10]
@@ -144,7 +189,6 @@ def main():
         return list((path / "vote_log").glob("*.vote"))
     if any(votes(path) for path in paths):
         raise ValueError("observer already has signed votes")
-    sockets = ports(3 * len(paths))
     with ExitStack() as group:
         join = {}
         if active:
@@ -154,11 +198,19 @@ def main():
             join = {"OCTRA_JOIN_RPC": f"http://127.0.0.1:{server[0]}"}
         entries = []
         plans = []
+        funded = mode in ("funded", "distinct")
+        reference = json.loads(sys.argv[14])[1] if funded else None
+        funded_deadline = funded_clock() if funded else None
         if mode == "pace":
             if json.loads((origin / "HEAD.json").read_bytes())["epoch_id"] != 13 or any(
                 json.loads((p / "HEAD.json").read_bytes())["epoch_id"] >= 14 for p in paths):
                 raise ValueError("new pace certificates already present")
             started = time.monotonic_ns()
+        held = reserve_ports(group, 3 * len(paths))
+        sockets = [sock.getsockname()[1] for sock in held]
+        def release(i):
+            for sock in held[3 * i:3 * i + 3]:
+                sock.close()
         for i, path in enumerate(paths):
             api, p2p, port = sockets[3 * i:3 * i + 3]
             log = path.parent / ("signer-" + str(i) + ".log")
@@ -176,15 +228,16 @@ def main():
                 plans.append((path, env, api))
                 continue
             out = group.enter_context(log.open("w"))
+            release(i)
             proc = subprocess.Popen([node], cwd = path.parent, env = env, stdin = subprocess.DEVNULL,
                 stdout = out, stderr = subprocess.STDOUT, start_new_session = True)
             group.callback(close, proc)
             entries.append((proc, log, api, names[i]))
         if mode == "reopen":
             from roster_reopen import check_reopen
-            check_reopen(node, plans, records, close, root, sys.argv[13])
+            check_reopen(node, plans, records, close, root, sys.argv[13], release)
             return
-        end = time.monotonic() + (360 if payout else 145)
+        end = funded_deadline if funded else time.monotonic() + (360 if payout else 145)
         started_nodes = set()
         cursor, last = 14, None
         split = False
@@ -201,7 +254,7 @@ def main():
                     continue
                 data = "" if i in started_nodes else log.read_text()
                 refused = "reason = validator_membership_missing" if mode == "former" else (
-                    "snapshot signer list differs from release" if i == 0 else "local validator schedule is not part of opening")
+                    "snapshot signer list differs from release" if i == 0 else "mainnet rejects OCTRA_VALIDATORS_NEXT")
                 if not active and proc.poll() == 1 and refused in data:
                     if "event = consensus_start role = validator" in data:
                         raise ValueError("refused voter started the driver")
@@ -214,7 +267,7 @@ def main():
                     for other, file, _, who in entries:
                         print("validator", who, other.poll(), file.read_text()[-5200:], file = sys.stderr)
                     raise ValueError(("validator did not reach expected state", address, proc.poll()))
-                if active and "vote_floor_seeded head = 13" in data and "event = consensus_start role = validator" in data and "wallet loaded addr = " + address in data:
+                if active and i not in started_nodes and member_ready(data, address, api, root, reference):
                     started_nodes.add(i)
                 if i in started_nodes:
                     head = json.loads((log.parent / "data" / "HEAD.json").read_bytes())
@@ -242,24 +295,27 @@ def main():
                     elapsed = time.monotonic_ns() - started
                     if elapsed >= 70_000_000_000:
                         raise ValueError(("wall time floor not excluded", high, elapsed))
-                    if high >= 21:
+                    if high >= 21 and all(published(api, 21) is not None for _, _, api, _ in entries):
                         print("case = pace epochs = 8 wall_ms =", elapsed // 1_000_000, flush = True)
                         break
                 if (payout or mode in ("member", "window")) and not last and high >= cursor:
-                    cursor, last = window_block(entries[0][2], cursor, min(8, high - cursor + 1), seen, weights, payout)
-                    if mode in ("funded", "distinct") and payment is None and any(
-                        scope[0] == "work" and owners == weights.keys() for scope, owners in seen.items()):
+                    cursor, last, certified = window_block(entries[0][2], cursor, min(8, high - cursor + 1), seen, weights, payout)
+                    if funded and payment is None and funded_window(seen, weights, time.time(), certified):
                         digest, tx = json.loads(subprocess.check_output([sys.argv[13], "--funded-call"], timeout = 10))
+                        submitted = time.time()
+                        if not funded_window(seen, weights, submitted, certified):
+                            continue
                         reply = rpc(entries[0][2], "octra_submit", [tx])
                         if reply.get("status") != "accepted" or reply.get("tx_hash") != digest:
                             raise ValueError(("circle submission differs", reply))
                         payment = digest
                         marked_at = cursor - 1
-                        print("case = live_call observed =", marked_at, "head =", high, "hash =", payment, flush = True)
+                        print("case = live_call observed =", marked_at, "head =", high, "certified_s =", certified,
+                            "submitted_s =", submitted, "hash =", payment, flush = True)
                 if mode == "fees":
                     last = 29
                 if last and high >= last:
-                    roots = [published(api, last) for _, _, api, _ in entries] if payout else []
+                    roots = [published(api, last) for _, _, api, _ in entries]
                     if None not in roots:
                         if len(set(roots)) > 1:
                             raise ValueError(("published payout roots differ", last, roots))
@@ -280,10 +336,10 @@ def main():
                     raise ValueError("other range reference accepted")
         return report
     reports = []
+    if active:
+        check_stops(entries)
     for i, (proc, log, _, _) in enumerate(entries):
         if active:
-            if proc.returncode != 0 or "event = node_stop status = closed" not in log.read_text():
-                raise ValueError("validator exit differs")
             if mode == "pair":
                 if i in (1, 2):
                     report = subprocess.check_output([sys.argv[13], "--pair-votes", paths[i], str(keys[i]), root, str(height)], timeout = 60)

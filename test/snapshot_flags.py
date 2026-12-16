@@ -25,7 +25,7 @@ other = "f" * 64 if not release or release["config"] != "f" * 64 else "e" * 64
 refused(stock, chain, other, "mainnet rule plan missing" if release is None else "snapshot release differs")
 refused(assigned, chain, other, "snapshot release differs")
 refused(assigned, chain, "c" * 64, "invalid signer entry", ["--validator", "missing"])
-refused(assigned, chain, "c" * 64, "invalid program release key entry", extra = {"OCTRA_PROGRAM_RELEASE_KEYS": "missing"})
+refused(assigned, chain, "c" * 64, "program release keys are not permitted", extra = {"OCTRA_PROGRAM_RELEASE_KEYS": "missing"})
 refused(assigned, chain, "c" * 64, "snapshot ready configuration differs", extra = {"OCTRA_FEE_RECIPIENT": "different"})
 refused(assigned, chain, "c" * 64, "snapshot ready configuration differs", extra = {"OCTRA_PRIVATE_RESULT_ACTIVATION_EPOCH": "100"})
 refused(assigned, chain, "c" * 64, "at least one source is required", extra = {"OCTRA_PRIVATE_RESULT_ACTIVATION_EPOCH": "0"})

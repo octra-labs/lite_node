@@ -48,7 +48,7 @@ type lag_mode =
   | Quarantine_lag
 
 type lag_plan =
-  | Snapshot_fallback of int
+  | Snapshot_sync of int
   | Lagging_soft of int
   | Lagging_quarantine of int
 
@@ -92,12 +92,12 @@ val in_sync_plan :
   in_sync_plan
 
 val moving_head_plan :
-  stale_retries:int ->
+  moved_retries:int ->
   retry_plan
 
-val stale_sample_plan :
+val moved_sample_plan :
   live_head_attested:bool ->
-  stale_retries:int ->
+  moved_retries:int ->
   retry_plan
 
 val within_ahead_grace : head:int -> ahead_by:int -> grace_epochs:int ->

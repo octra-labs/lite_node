@@ -86,7 +86,7 @@ let () =
   let pk, sk = P.keygen_from_seed (P.default_params ()) (seed 11) in
   let blob = P.serialize_pubkey pk |> Bytes.to_string in
   let owner_cipher = P.enc_value_seeded pk sk 0L (seed 12) in
-  let owner_proof = P.make_zero_proof_bound ~keyed:true ~math:true pk sk owner_cipher 0L
+  let owner_proof = P.make_zero_proof_amount ~keyed:true ~math:true pk sk owner_cipher 0L
     (C.Pvac_registry.owner_blinding owner) |> F.encode_zero_proof in
   let register = transaction 1 0 T.KeySwitch ["new_pubkey", `String (Base64.encode_exn blob);
     "aes_kat", `String (C.Pvac_registry.expected_kat ());
@@ -94,14 +94,14 @@ let () =
   let cipher = P.enc_value_seeded pk sk 10L (seed 13) in
   let blind = seed 14 in
   let fields cipher = ["cipher", `String (F.encode_cipher cipher);
-    "zero_proof", `String (P.make_zero_proof_bound ~keyed:true ~math:true pk sk cipher 10L blind |> F.encode_zero_proof);
+    "zero_proof", `String (P.make_zero_proof_amount ~keyed:true ~math:true pk sk cipher 10L blind |> F.encode_zero_proof);
     "amount_commitment", `String (P.pedersen_commit_amount 10L blind |> b64);
     "blinding", `String (b64 blind)] in
   let encrypt = transaction 2 10 T.EncryptOp (fields cipher) in
   let delta = P.enc_value_seeded pk sk 10L (seed 16) in
   let zero = P.ct_sub pk cipher delta in
   let decrypt = transaction 3 10 T.DecryptOp
-    (("range_proof_balance", `String (P.make_zero_proof_bound_range ~keyed:true ~math:true
+    (("range_proof_balance", `String (P.make_zero_proof_amount_range ~keyed:true ~math:true
       pk sk zero 0L (seed 15) |> F.encode_keyed_range_proof)) :: fields delta) in
   let results = List.map (fun single -> Test_workspace.with_dir "private-routes" (fun dir ->
     let scoped tx = T.sign_with_privkey

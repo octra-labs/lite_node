@@ -186,7 +186,7 @@ let check dir profile original members certify =
       = Ok (L.Signed {capacity = Some capacity}));
     need "link table tags differ" (tagged graph height);
     let scope = K.Tx_signature.assigned (Some graph) ~chain_id:A.chain ~epoch:(Int64.of_int height) |> ok in
-    need "link table signature is not scoped" (scope <> K.Tx_signature.Historical);
+    need "link table signature is not scoped" (match scope with Scoped _ -> true | Network _ -> false);
     let nonce = (K.Ledger.find (K.Ledger.create store) owner.address).nonce in
     let deployed, deploy, load, least, spent, floor =
       linked graph store members certify opening head scope owner nonce linked_target package dir in

@@ -49,7 +49,7 @@ let short_hash h =
     Printf.sprintf "%02x" (Char.code h.[i])))
 
 let hello_sign_bytes (h : hello) =
-  Hash_domain.hash_encoded "octra:p2p_hello:v1" (fun buf ->
+  Hash_domain.hash_encoded "octra:p2p_hello" (fun buf ->
     Oce1.put_string buf h.chain_id;
     Oce1.put_u16 buf h.proto_version;
     Oce1.put_string buf h.node_id;
@@ -100,7 +100,7 @@ let decode_hello payload =
   Oce1.decode get_hello payload
 
 let hello_ack_sign_bytes ack =
-  Hash_domain.hash_encoded "octra:p2p_hello_ack:v1" (fun buf ->
+  Hash_domain.hash_encoded "octra:p2p_hello_ack" (fun buf ->
     Oce1.put_hash32 buf (hello_sign_bytes ack.hello);
     Oce1.put_hash32 buf ack.challenge_nonce)
 
@@ -126,7 +126,7 @@ let decode_hello_ack payload =
     { hello; challenge_nonce; signature }) payload
 
 let hello_finish_sign_bytes finish =
-  Hash_domain.hash_encoded "octra:p2p_hello_finish:v1" (fun buf ->
+  Hash_domain.hash_encoded "octra:p2p_hello_finish" (fun buf ->
     Oce1.put_string buf finish.chain_id;
     Oce1.put_hash32 buf finish.consensus_config_hash;
     Oce1.put_string buf finish.initiator_node_id;
@@ -172,7 +172,7 @@ let decode_hello_finish payload =
       initiator_nonce; responder_nonce; signature }) payload
 
 let profile_sign_bytes ~chain_id ~node_id profile =
-  Hash_domain.hash_encoded "octra:p2p_profile:v1" (fun buf ->
+  Hash_domain.hash_encoded "octra:p2p_profile" (fun buf ->
     Oce1.put_string buf chain_id;
     Oce1.put_string buf node_id;
     Oce1.put_u64 buf profile.epoch;
@@ -207,7 +207,7 @@ let random_nonce () =
   Mirage_crypto_rng.generate 32
 
 let node_id_of_pubkey (pubkey_raw : string) =
-  Hash_domain.hash_hex "octra:node_id:v1" pubkey_raw
+  Hash_domain.hash_hex "octra:peer_identity" pubkey_raw
 
 let verify_hello_signature (h : hello) : bool =
   Octra_ed25519.verify

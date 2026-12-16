@@ -21,8 +21,14 @@ let wallet sign_seed enc_seed =
 
 let batch_wallet i = wallet (Char.chr (128 + i)) (Char.chr (159 + i))
 
+let signed_for rule wallet tx =
+  let signed = Octra_core.Tx_signature.sign rule tx wallet.signing in
+  match Octra_core.Tx_signature.check rule signed with
+  | Ok () -> signed
+  | Error reason -> failwith reason
+
 let amount_proof wallet delta amount blind =
-  FB.encode_zero_proof (P.make_zero_proof_bound ~keyed:true ~math:true wallet.pk wallet.sk delta amount blind)
+  FB.encode_zero_proof (P.make_zero_proof_amount ~keyed:true ~math:true wallet.pk wallet.sk delta amount blind)
 
 let operation ?(nonce = 1) ~fee ~timestamp wallet op_type amount delta blind extra =
   let fields =
@@ -39,7 +45,7 @@ let deposit ~fee ~timestamp w seed blind =
   operation ~fee ~timestamp w T.EncryptOp 10L (P.enc_value_seeded w.pk w.sk 10L seed) blind []
 
 let range b remaining balance proof =
-  let range = P.make_zero_proof_bound_range ~keyed:true ~math:true b.pk b.sk
+  let range = P.make_zero_proof_amount_range ~keyed:true ~math:true b.pk b.sk
     remaining balance (seed proof) in
   FB.encode_keyed_range_proof range
 

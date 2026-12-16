@@ -3,6 +3,11 @@
 
 set -eu
 
+if [ "$#" -eq 1 ] && [ "$1" = "--systemd" ]; then
+  /usr/bin/systemctl --no-pager show --property=Result,ExecMainStatus,ExecMainExitTimestamp octra-progress.service
+  exec /usr/bin/systemctl --no-pager status octra-node.service octra-progress.timer
+fi
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CONFIG=${OCTRA_OPERATOR_CONFIG:-"$ROOT/.keys/validator/node.env"}
 

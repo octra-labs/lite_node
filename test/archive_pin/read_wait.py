@@ -4,13 +4,39 @@
 import json
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
 from unittest import TestCase, main
 from unittest.mock import Mock, patch
 from roster_quorum import opening_row, rpc, wait_for
+from cold_vote import check as cold_vote
+from stopped import install_area
 from paid_vote import pending
 from prior_peer import member_profiles
 
 class ReadWait(TestCase):
+    def test_stop_before_peer_reads(self):
+        with install_area() as area:
+            data = Path(area)
+            journal = data / "vote_log"
+            journal.mkdir()
+            (data / "HEAD.json").write_text(json.dumps({"epoch_id": 57, "state_root": "parent"}))
+            (journal / "floor").write_text("58")
+            (journal / f"{58:020d}_00000000_prevote.vote").touch()
+            member = Mock()
+            sites = {i: (data, i, None) for i in range(2)}
+            nodes = {i: (i, Mock(poll = lambda: None), None) for i in sites}
+            reads = []
+            def head(port, method, args):
+                reads.append(member.close.call_count)
+                return {"head_epoch": 57}
+            def profile(port):
+                return {"runtime_profiles": [{"from_epoch": 58}] if port == 1 else []}
+            with patch("cold_vote.rpc", side_effect = head), patch("cold_vote.version", side_effect = profile):
+                with self.assertRaisesRegex(ValueError, "^signer head or vote floor moved past the previous epoch$"):
+                    cold_vote(58, sites, nodes, member, None, wait_for, None, None, None, None)
+            member.close.assert_called_once_with()
+            self.assertNotIn(0, reads)
+
     def test_retry_replies(self):
         changed = {"code": -32012, "message": "committed state changed during read; retry"}
         busy = {"code": 107, "message": "epoch page reader is busy; retry"}

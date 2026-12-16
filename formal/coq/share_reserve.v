@@ -118,10 +118,10 @@ Proof.
   pose proof (Z.div_mod (lo * m) n ltac:(lia)).
   pose proof (Z.div_mod (a * k) n ltac:(lia)).
   pose proof (Z.div_mod (b * k) n ltac:(lia)).
-  pose proof (Z.mod_pos_bound (hi * m) n Hn).
-  pose proof (Z.mod_pos_bound (lo * m) n Hn).
-  pose proof (Z.mod_pos_bound (a * k) n Hn).
-  pose proof (Z.mod_pos_bound (b * k) n Hn).
+  pose proof (Z_mod_lt (hi * m) n (Z.lt_gt _ _ Hn)).
+  pose proof (Z_mod_lt (lo * m) n (Z.lt_gt _ _ Hn)).
+  pose proof (Z_mod_lt (a * k) n (Z.lt_gt _ _ Hn)).
+  pose proof (Z_mod_lt (b * k) n (Z.lt_gt _ _ Hn)).
   nia.
 Qed.
 
@@ -197,7 +197,7 @@ Proof.
   rewrite Z.sub_diag in H. unfold pos in H. cbn in H.
   set (d := sumf rows dust) in *.
   pose proof (Z.div_mod (d + scale - 1) scale ltac:(lia)).
-  pose proof (Z.mod_pos_bound (d + scale - 1) scale Hs).
+  pose proof (Z_mod_lt (d + scale - 1) scale (Z.lt_gt _ _ Hs)).
   pose proof (raw_gap (sumf rows (fun r => sumf ids (part (parts r))))
     (sumf rows (fun r => whole ids (joined r))) opening scale
     (sumf rows extra_burn + (d + scale - 1) / scale) Hs ltac:(nia)). lia.

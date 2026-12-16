@@ -1,6 +1,8 @@
 (* SPDX-License-Identifier: BSD-3-Clause *)
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
+type reply = peer:string -> now:float -> hash:string -> bytes:int -> bool
+
 type orders = {
   find : string -> Octra_core.Transaction.fee_order option;
   stage : Submit_rpc.program;
@@ -18,7 +20,7 @@ type io = {
   find_account : string -> Octra_core.Ledger.account option;
   add_tx : Octra_core.Transaction.t -> (string, string) result Lwt.t;
   send_payload : string -> unit;
-  send_batch : (unit -> string option) list -> unit;
+  send_batch : (unit -> (string * string) option) list -> unit;
   broadcast_payload : string -> unit;
   report_bad_peer : string -> unit;
   close_peer : unit -> unit;
@@ -39,12 +41,16 @@ val handle_legacy :
   ?bft_mode:bool -> io -> unit Lwt.t
 
 val handle_plan :
+  ?reply:reply ->
+  ?known:(string -> unit) ->
   ?orders:orders ->
   ?duty:(int64 * Octra_core.Rule_graph.mode) option ->
   ?ingress:Octra_core.Tx_envelope.ingress ->
   ?bft_mode:bool -> io -> unit Lwt.t
 
 val handle :
+  ?reply:reply ->
+  ?known:(string -> unit) ->
   ?orders:orders ->
   ?duty:(int64 * Octra_core.Rule_graph.mode) option ->
   ?ingress:Octra_core.Tx_envelope.ingress ->

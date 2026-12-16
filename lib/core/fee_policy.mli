@@ -38,6 +38,7 @@ type tariff = private { priced : series; floors : (Transaction.op_type * Z.t) li
 type due = { required : Z.t; charge : Z.t }
 type quote = private { minimum_fee : Z.t; surcharge : Z.t; required : Z.t }
 type basis = Listed | Work
+val floor : tariff -> Transaction.op_type -> Z.t option
 val basis : Transaction.op_type -> basis
 val sized : Transaction.op_type -> bool
 val basis_label : basis -> string

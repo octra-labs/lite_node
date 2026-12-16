@@ -27,7 +27,7 @@ let counts ?range ~strict mode index txn head =
   let retained before segment offset length = match range with
     | None -> true
     | Some r ->
-      require "transaction index crosses archive boundary"
+      require "transaction index crosses archive end"
         (offset <= max_int - 4 - length &&
         (if before r.Stopped_files.head then (segment, offset + 4 + length) <= r.tx
          else (segment, offset) >= r.tx));

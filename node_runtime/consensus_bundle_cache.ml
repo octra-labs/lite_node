@@ -55,12 +55,32 @@ type check_job = {
   mutable users : int;
 }
 
+type 'a memo = {
+  key : Octra_core.Rule_graph.t option * C_types.epoch_header;
+  value : 'a;
+}
+
+type entry = {
+  raw : encoded;
+  size : int;
+  body : Consensus_bundle_validation.accepted memo option;
+  members : Transaction.request list memo option;
+}
+
+type 'a check = {
+  rules : Octra_core.Rule_graph.t option;
+  validate : header:C_types.epoch_header -> encoded -> ('a, string) result;
+  read : entry -> 'a memo option;
+  write : entry -> 'a memo -> entry;
+}
+
 type t = {
-  cache : (string, encoded * int) Hashtbl.t;
+  cache : (string, entry) Hashtbl.t;
   changed : unit Lwt_condition.t;
   texts : Text.t;
   fifo : string Queue.t;
   cap : int;
+  remembered : string Queue.t;
   mutable cache_bytes : int;
   check_limit : int;
   mutable check_bytes : int;
@@ -81,6 +101,7 @@ type t = {
 
 type node_runtime = {
   saved_members : C_types.epoch_header -> (string list * Transaction.request list * string list) option;
+  checked_members : rules:Octra_core.Rule_graph.t option -> C_types.epoch_header -> (string list * Transaction.request list * string list) option;
   wait_members : C_types.epoch_header -> unit Lwt.t;
   restore_members : proposal_id:string -> tx_hashes:string list -> txs:Transaction.request list -> receipts_json:string list -> unit;
   cached_bundle : C_types.epoch_header -> (string list * Transaction.t list * string list) option;
@@ -105,6 +126,7 @@ let create_with_limits ~cap ~check_limit ~shared_cap ~shared_limit =
     texts = Text.create 16;
     fifo = Queue.create ();
     cap = max 0 cap;
+    remembered = Queue.create ();
     cache_bytes = 0;
     check_limit = max 0 check_limit;
     check_bytes = 0;
@@ -214,9 +236,9 @@ let evict_excess t =
       | Some old_pid ->
         begin match Hashtbl.find_opt t.cache old_pid with
         | None -> ()
-        | Some (_, bytes) ->
+        | Some entry ->
           Hashtbl.remove t.cache old_pid;
-          t.cache_bytes <- t.cache_bytes - bytes;
+          t.cache_bytes <- t.cache_bytes - entry.size;
           t.evictions <- t.evictions + 1
         end;
         loop ()
@@ -224,15 +246,25 @@ let evict_excess t =
   in
   loop ()
 
+let same_raw (hashes, wires, receipts) (hashes', wires', receipts') =
+  List.equal String.equal hashes hashes'
+  && List.equal String.equal wires wires'
+  && List.equal String.equal receipts receipts'
+
+let renew old raw size =
+  match old with
+  | Some entry when same_raw entry.raw raw -> entry
+  | Some _ | None -> {raw; size; body = None; members = None}
+
 let store_bytes t ~pid (hashes, wires, receipts) =
   let share = List.map (Text.merge t.texts) in
   let raw = share hashes, share wires, share receipts in
-  let bytes = encoded_bytes pid raw in
+  let size = encoded_bytes pid raw in
   let old = Hashtbl.find_opt t.cache pid in
   let is_new = Option.is_none old in
   if is_new then Queue.push pid t.fifo;
-  t.cache_bytes <- t.cache_bytes + bytes - Option.fold ~none:0 ~some:snd old;
-  Hashtbl.replace t.cache pid (raw, bytes);
+  t.cache_bytes <- t.cache_bytes + size - Option.fold ~none:0 ~some:(fun entry -> entry.size) old;
+  Hashtbl.replace t.cache pid (renew old raw size);
   t.stores <- t.stores + 1;
   evict_excess t;
   Lwt_condition.broadcast t.changed ();
@@ -247,29 +279,32 @@ let block_matches id (block : _ frozen_block) =
     | h :: hs, tx :: rest -> h = id tx && same hs rest
     | _ -> false in
   block.header.receipt_root = C_hash.receipt_root block.receipts_json &&
-  block.header.tx_list_hash = Octra_net.Hash_domain.hash "octra:tx_list:v1" (String.concat "" block.tx_hashes) &&
+  block.header.tx_list_hash = Octra_net.Hash_domain.hash "octra:tx_list" (String.concat "" block.tx_hashes) &&
   same block.tx_hashes block.txs
 
 let peek_raw t pid =
-  Option.map fst (Hashtbl.find_opt t.cache pid)
+  Option.map (fun entry -> entry.raw) (Hashtbl.find_opt t.cache pid)
 
-let lookup_raw t pid =
+let find_entry t pid =
   match Hashtbl.find_opt t.cache pid with
-  | Some (raw, _) ->
+  | Some entry ->
     t.hits <- t.hits + 1;
-    Some raw
+    Some entry
   | None ->
     t.misses <- t.misses + 1;
     None
 
+let lookup_raw t pid =
+  Option.map (fun entry -> entry.raw) (find_entry t pid)
+
 let parse_txs (hashes, wires, _) = Consensus_bundle_validation.exact_members ~hashes wires
 
-let decode (tx_hashes, _, receipts_json as raw) =
+let decode ?hosts (tx_hashes, _, receipts_json as raw) =
   let ( let* ) = Result.bind in
   let* parsed = parse_txs raw in
   let* artifacts = Octra_core.Tx_outcome.split_admit receipts_json
     |> Result.map_error (fun why -> "bundle outcome: " ^ why) in
-  let* () = Octra_core.Preverify_commit.check_strings artifacts.preverify
+  let* () = Octra_core.Preverify_commit.check_strings ?hosts artifacts.preverify
     (Octra_core.Tx_outcome.executed ~confirmed:parsed artifacts.rejections)
     |> Result.map_error (fun why -> "bundle preverify: " ^ why) in
   let* _ = Octra_core.Tx_outcome.merge ~confirmed:parsed ~rejections:artifacts.rejections
@@ -284,16 +319,77 @@ let cached t pid =
     | Ok bundle -> Cached bundle
     | Error e -> Decode_error e
 
-let cached_header ?rules t header =
-  Option.bind (lookup_raw t (C_hash.proposal_id header)) (fun raw ->
-    Result.to_option (Consensus_bundle_validation.body ?rules ~header raw))
+let fresh rules header memo =
+  let seen_rules, seen_header = memo.key in
+  Option.equal ( == ) seen_rules rules && seen_header = header
 
-let wait_header valid t header =
+let remembered_cap = 64
+
+let forget t pid =
+  match Hashtbl.find_opt t.cache pid with
+  | Some entry -> Hashtbl.replace t.cache pid {entry with body = None; members = None}
+  | None -> ()
+
+let rec trim_remembered t =
+  if Queue.length t.remembered > remembered_cap then begin
+    let oldest = Queue.pop t.remembered in
+    if not (Queue.fold (fun seen pid -> seen || String.equal pid oldest) false t.remembered) then forget t oldest;
+    trim_remembered t
+  end
+
+let remember t ~pid raw write memo =
+  match Hashtbl.find_opt t.cache pid with
+  | Some entry when entry.raw == raw ->
+    Hashtbl.replace t.cache pid (write entry memo);
+    Queue.push pid t.remembered;
+    trim_remembered t
+  | Some _ | None -> ()
+
+let accept t check ~pid header entry =
+  match check.read entry with
+  | Some memo when fresh check.rules header memo -> Ok memo.value
+  | Some _ | None ->
+    match check.validate ~header entry.raw with
+    | Error _ as error -> error
+    | Ok value ->
+      remember t ~pid entry.raw check.write {key = (check.rules, header); value};
+      Ok value
+
+let body_check rules = {
+  rules;
+  validate = Consensus_bundle_validation.body ?rules;
+  read = (fun entry -> entry.body);
+  write = (fun entry memo -> {entry with body = Some memo});
+}
+
+let stored_body t rules ~header raw =
+  let pid = C_hash.proposal_id header in
+  match Hashtbl.find_opt t.cache pid with
+  | Some entry when entry.raw == raw -> accept t (body_check rules) ~pid header entry
+  | Some _ | None -> Consensus_bundle_validation.body ?rules ~header raw
+
+let members_check t rules = {
+  rules;
+  validate = Consensus_bundle_validation.certified_with ~body:(stored_body t rules) ?rules;
+  read = (fun entry -> entry.members);
+  write = (fun entry memo -> {entry with members = Some memo});
+}
+
+let checked t check header =
+  let pid = C_hash.proposal_id header in
+  Option.bind (find_entry t pid) (fun entry ->
+    Result.to_option (accept t check ~pid header entry)
+    |> Option.map (fun value -> entry.raw, value))
+
+let cached_header ?rules t header =
+  Option.map snd (checked t (body_check rules) header)
+
+let wait_header check t header =
   let pid = C_hash.proposal_id header in
   let rec read () =
-    match peek_raw t pid with
-    | Some body when Result.is_ok (valid ~header body) -> Lwt.return_unit
-    | _ ->
+    match Hashtbl.find_opt t.cache pid with
+    | Some entry when Result.is_ok (accept t check ~pid header entry) -> Lwt.return_unit
+    | Some _ | None ->
       let open Lwt.Syntax in
       let* () = Lwt_condition.wait t.changed in
       read () in
@@ -348,20 +444,27 @@ let store_empty_header_with_log t header =
   let pid = C_hash.proposal_id header in
   store_with_log t ~pid ~tx_hashes:[] ~txs:[] ~receipts_json:[]
 
+let checked_members t rules header =
+  match Hashtbl.find_opt t.cache (C_hash.proposal_id header) with
+  | Some {raw = (hashes, _, receipts); members = Some memo; _} when fresh rules header memo ->
+    Some (hashes, memo.value, receipts)
+  | Some _ | None -> None
+
 let node_runtime ?rules t =
+  let body = body_check rules and members = members_check t rules in
   {
     saved_members = (fun header ->
-      Option.bind (lookup_raw t (C_hash.proposal_id header)) (fun (hashes, _, receipts as raw) ->
-        Result.to_option (Consensus_bundle_validation.certified ?rules ~header raw)
-        |> Option.map (fun txs -> hashes, txs, receipts)));
-    wait_members = wait_header (Consensus_bundle_validation.certified ?rules) t;
+      checked t members header
+      |> Option.map (fun ((hashes, _, receipts), txs) -> hashes, txs, receipts));
+    checked_members = (fun ~rules header -> checked_members t rules header);
+    wait_members = wait_header members t;
     restore_members = (fun ~proposal_id ~tx_hashes ~txs ~receipts_json ->
       store_bytes t ~pid:proposal_id (tx_hashes, List.map Transaction.request_bytes txs, receipts_json)
       |> Option.iter log_summary);
-    wait_bundle = wait_header (Consensus_bundle_validation.body ?rules) t;
+    wait_bundle = wait_header body t;
     cached_bundle = (fun header ->
-      cached_header ?rules t header
-      |> Option.map (fun (bundle : Consensus_bundle_validation.accepted) ->
+      checked t body header
+      |> Option.map (fun (_, (bundle : Consensus_bundle_validation.accepted)) ->
         bundle.tx_hashes,
         bundle.txs,
         bundle.receipts_json));
@@ -415,7 +518,7 @@ let preverify_item_key ~epoch ~purpose ~state_root ~tx_hash =
   add_key_part buffer tx_hash;
   if epoch <> 0 then add_key_part buffer (string_of_int epoch);
   Octra_net.Hash_domain.hash
-    "octra:consensus_preverify_item_cache:v1"
+    "octra:consensus_preverify_item_cache"
     (Buffer.contents buffer)
 
 let forget_preverify t key ticket =
@@ -447,7 +550,7 @@ let checked_bytes = function
     tx_bytes item.tx
     + Option.fold ~none:0
         ~some:(fun receipt ->
-          Octra_core.Preverify_receipt.canonical receipt |> String.length)
+          Octra_core.Preverify_receipt.receipt_text receipt |> String.length)
         item.receipt
   | Octra_core.Preverify_worker.Checked_skip item ->
     tx_bytes item.tx + String.length item.reason

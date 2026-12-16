@@ -248,7 +248,8 @@ let check wallets dir old profile store members certify =
     |> List.sort (fun (_, (a : Cipher_payment.wallet)) (_, (b : Cipher_payment.wallet)) -> String.compare a.address b.address)
     |> List.filteri (fun i _ -> i < 40) in
   let make () = List.map (fun (i, wallet) -> Cipher_payment.deposit ~fee:5001 ~timestamp:0.001 wallet
-    (Cipher_payment.seed (Char.chr (32 + i))) (Cipher_payment.seed (Char.chr (128 + i)))) senders in
+    (Cipher_payment.seed (Char.chr (32 + i))) (Cipher_payment.seed (Char.chr (128 + i)))
+    |> Cipher_payment.signed_for (Network A.chain) wallet) senders in
   let small, large = split (T.consensus_order (pinned "deposits" make)) in
   need "apply deposits differ" (List.length small = 8 && List.length large = 32 && List.for_all (fun (tx : T.t) ->
     tx.op_type = T.EncryptOp && tx.nonce = 1) (small @ large));

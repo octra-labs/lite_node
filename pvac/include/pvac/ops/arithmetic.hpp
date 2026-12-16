@@ -205,7 +205,7 @@ template<typename LayerGen, typename TargetGen>
 inline Cipher build_product_cipher_seeded(const PubKey& pk, const Cipher& A, const Cipher* B,
                                           LayerGen&& layer_gen, TargetGen&& target_gen,
                                           size_t num_prods, size_t S, const char* tag, SeedableRng& rng,
-                                          size_t draw_factor = 0) {
+                                          size_t draw_factor = 0, bool compact_before_scale = true) {
     Cipher C;
     C.slots = A.slots;
     C.c0 = field::Op::zeros(A.slots);
@@ -240,14 +240,15 @@ inline Cipher build_product_cipher_seeded(const PubKey& pk, const Cipher& A, con
     });
 
     guard_budget(pk, C, tag);
-    compact_layers(C);
+    if (compact_before_scale) compact_layers(C);
     return C;
 }
 
 template<typename LayerGen, typename TargetGen>
 inline Cipher build_product_cipher(const PubKey& pk, const Cipher& A, const Cipher* B,
                                    LayerGen&& layer_gen, TargetGen&& target_gen,
-                                   size_t num_prods, size_t S, const char* tag) {
+                                   size_t num_prods, size_t S, const char* tag,
+                                   bool compact_before_scale = true) {
     Cipher C;
     C.slots = A.slots;
     C.c0 = field::Op::zeros(A.slots);
@@ -282,7 +283,7 @@ inline Cipher build_product_cipher(const PubKey& pk, const Cipher& A, const Ciph
     });
 
     guard_budget(pk, C, tag);
-    compact_layers(C);
+    if (compact_before_scale) compact_layers(C);
     return C;
 }
 
@@ -356,7 +357,8 @@ inline Cipher ct_mul(const PubKey& pk, const Cipher& A, const Cipher& B, size_t 
         [](const auto& gA, const auto& gB, uint32_t la, uint32_t lb) {
             return field::Op::mul(gA[la], gB[lb]);
         },
-        static_cast<size_t>(LA) * LB, S ? S : 1, "mul");
+        static_cast<size_t>(LA) * LB, S ? S : 1, "mul",
+        !(math && (LA == 0 || LB == 0)));
 
     detail::append_scaled_edges(C.E, B_g.E, a0, off);
     detail::append_scaled_edges(C.E, A_g.E, b0, 0);
@@ -422,7 +424,8 @@ inline Cipher ct_mul_seeded(const PubKey& pk, const Cipher& A, const Cipher& B, 
         [](const auto& gA, const auto& gB, uint32_t la, uint32_t lb) {
             return field::Op::mul(gA[la], gB[lb]);
         },
-        static_cast<size_t>(LA) * LB, S ? S : 1, "mul", rng, draw_factor);
+        static_cast<size_t>(LA) * LB, S ? S : 1, "mul", rng, draw_factor,
+        !(math && (LA == 0 || LB == 0)));
 
     detail::append_scaled_edges(C.E, B_g.E, a0, off);
     detail::append_scaled_edges(C.E, A_g.E, b0, 0);

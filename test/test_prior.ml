@@ -91,7 +91,7 @@ let packages () =
       expect (name ^ " published hash differs") (digest expected = reference);
       let encoded = Base64.encode_exn compiled.package in
       begin match P.admit_base64 ~point_ops:false encoded with
-      | Ok admitted -> expect (name ^ " admission differs") (admitted.envelope = expected)
+      | Ok admitted -> expect (name ^ " acceptance differs") (admitted.envelope = expected)
       | Error error -> failwith (name ^ ": " ^ P.error_message error)
       end;
       Printf.printf "event = prior_package case = %s hash = %s reference = c54167b\n"

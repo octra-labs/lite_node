@@ -281,9 +281,9 @@ let () =
   check "q16_round_negative" (Fixed_q16.round16 (Z.of_int (-32768))) (Z.neg Z.one);
   check "q16_round_exact" (Fixed_q16.round16 (Z.mul (Z.of_int 3) one)) (Z.of_int 3);
   check "q16_exp_zero" (Fixed_q16.exp Z.zero) (Z.of_int 65536);
-  check "q16_exp_negative_bound" (Fixed_q16.exp (Z.of_int (-10000000))) Z.zero;
+  check "q16_exp_negative_limit" (Fixed_q16.exp (Z.of_int (-10000000))) Z.zero;
   let exp_positive = Fixed_q16.exp (Z.of_int 10000000) in
-  check "q16_exp_positive_bound"
+  check "q16_exp_positive_limit"
     (Z.of_int (if Z.compare (Z.abs (Z.sub exp_positive (Z.of_int 195360063)))
                   (Z.of_int 4096) < 0 then 1 else 0)) Z.one;
   check "q16_inverse_pow_range"

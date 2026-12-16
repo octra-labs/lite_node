@@ -13,7 +13,7 @@ let fee_order wire =
   let get = function Ok v -> v | Error why -> failwith why in
   let tx = get (S.read_order scope wire) in
   let id = T.request_id (T.Budgeted tx) in
-  if id <> "e50df0763942e9b7b4a53ed0d6d3d6108d64ebc1419a4e6dd8e0e4941bb49d25" then failwith "signed Program ID differs from independent digest";
+  if id <> "70e673fee6fc01130cbe5f44f251116d6b6502e627bd2a551e48ff4afddeb121" then failwith "signed Program ID differs from independent digest";
   let differs ou = T.request_id (T.Budgeted {tx with ou}) <> id in
   if not (differs {tx.ou with max_fee = Z.succ tx.ou.max_fee}
     && differs {tx.ou with vm_budget = Z.succ tx.ou.vm_budget})
@@ -24,7 +24,8 @@ let fee_order wire =
   let seconds = get (T.read_limits (change "timestamp" (`Int 1700000000))) in
   if seconds.timestamp <> 1700000000. || Result.is_ok (T.read_limits (change "timestamp" (`Int 9007199254740993)))
   then failwith "fee order seconds changed precision";
-  let checks = [change "max_fee" (`String "8201"); change "vm_budget" (`String "1999999");
+  let checks = [change "signature" (`String "orOXE4hrp4CtdJL8zuD9LQAuQlAYvtm/2aEgYzkP2sO4vHyBisx5sIHIvVlQZJECAlT/J5Vo8FRh22Vu+Z+8DQ==");
+    change "max_fee" (`String "8201"); change "vm_budget" (`String "1999999");
     change "amount" (`String "6"); change "message" (`String "other"); change "nonce" (`Int 4);
     change "op_type" (`String "standard"); change "timestamp" (`Float 1700000001.125);
     change "to_" (`String "other"); change "from" (`String "other"); change "public_key" `Null;
@@ -35,7 +36,7 @@ let fee_order wire =
     change "ou" (`String "2000000")] in
   List.iter (fun other -> if Result.is_ok (S.read_order scope other) then failwith "edited fee order accepted") checks;
   List.iter (fun mode -> if Result.is_ok (S.read_order mode wire) then failwith "fee order domain differs")
-    [S.Historical; S.Network "octra-mainnet"; S.Scoped ("other", "rehearsal.fee"); S.Scoped ("octra-mainnet", "other")];
+    [S.Network ""; S.Network "octra-mainnet"; S.Scoped ("other", "rehearsal.fee"); S.Scoped ("octra-mainnet", "other")];
   let exact = ("ou", `String "8200") :: List.remove_assoc "vm_budget" (List.remove_assoc "max_fee" fields) in
   let legacy = get (T.of_network_yojson (`Assoc exact)) in
   if Result.is_ok (S.check scope legacy) then failwith "fee order accepted as exact payment";
@@ -50,7 +51,7 @@ let wallet_order () =
     "nonce", `Int 3; "timestamp", `Float 1700000000.125; "op_type", `String "program_exec";
     "max_fee", `String "8200"; "vm_budget", `String "2000000"; "message", `String "meter";
     "public_key", `String "dYS4PfbpaBKO9wG/Zv4pjIro7O6lBL96/Q1iNH4lXLQ=";
-    "signature", `String "orOXE4hrp4CtdJL8zuD9LQAuQlAYvtm/2aEgYzkP2sO4vHyBisx5sIHIvVlQZJECAlT/J5Vo8FRh22Vu+Z+8DQ=="])
+    "signature", `String "eqRlYIL8TWuj2OLTSU9TOk2YeiKGMz+wlyn6uvaAPfjqnZ8lYiJIGEvAUmrCop9w0QUjSOh57vBlKAy/zsjgCg=="])
 
 let () =
   match Array.to_list Sys.argv with
@@ -63,14 +64,17 @@ let () =
     | Ok tx when mode = "--order-id" -> print_endline (T.request_id (T.Budgeted tx))
     | Ok tx -> Printf.printf "op = %s max_raw = %s vm_budget = %s\n" (T.op_type_to_string tx.op_type)
       (Z.to_string tx.ou.max_fee) (Z.to_string tx.ou.vm_budget))
-  | [_; ("--hash" | "--signed" | "--signing" as mode)] ->
+  | [_; "--signed"; chain_id; domain] ->
+    let module S = Octra_core.Tx_signature in
+    let module T = Octra_core.Transaction in
     let value = Yojson.Safe.from_channel stdin in
-    if mode = "--signed" then begin
-      match Octra_core.Transaction.of_yojson value with
-      | Ok tx when Option.fold ~none:false
-          ~some:(Octra_core.Transaction.verify tx) tx.public_key -> ()
-      | _ -> failwith "transaction signature differs"
-    end;
+    (match T.of_network_yojson value with
+     | Ok tx when Yojson.Safe.equal value (T.to_yojson tx) ->
+       (match S.check (S.for_domain ~chain_id ~domain) tx with
+        | Ok () -> print_endline (T.hash tx) | Error why -> failwith why)
+     | _ -> failwith "signed transaction fields differ")
+  | [_; ("--hash" | "--signing" as mode)] ->
+    let value = Yojson.Safe.from_channel stdin in
     if mode = "--signing" then begin
       match Octra_core.Transaction.of_yojson value with
       | Ok tx -> print_endline (Octra_core.Transaction.serialize_for_signing tx)

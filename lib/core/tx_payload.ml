@@ -54,7 +54,7 @@ let message_limit limits tx =
   | Transaction.CircleRelayCancel
   | Transaction.CircleIngressCommit
   | Transaction.LegacyDeploy
-  | Transaction.ProgramDeploy
+  | Transaction.ProgramDeploy | Transaction.ProgramUpgrade
   | Transaction.CircleDeploy
   | Transaction.CircleProgramUpdate -> limits.message_program_len
   | Transaction.ValidatorSetUpdate

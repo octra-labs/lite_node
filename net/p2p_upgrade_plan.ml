@@ -100,7 +100,7 @@ let rollback_active ~epoch = function
     | Some rb -> Int64.compare epoch rb.rollback_epoch >= 0
 
 let schedule_hash ~base_config_hash plan =
-  Hash_domain.hash_encoded "octra:p2p_upgrade_schedule:v1" (fun buf ->
+  Hash_domain.hash_encoded "octra:p2p_upgrade_schedule" (fun buf ->
     Oce1.put_hash32 buf base_config_hash;
     Oce1.put_u64 buf plan.activate_epoch;
     Oce1.put_hash32 buf plan.target_binary_hash;

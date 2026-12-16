@@ -28,6 +28,7 @@ type callbacks = {
 }
 
 val create : unit -> t
+val latest : t -> int
 val find_finalized : t -> int -> Octra_consensus.C_types.finalize option
 val find_finalized_with_set :
   t ->

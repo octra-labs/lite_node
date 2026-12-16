@@ -210,7 +210,6 @@ def identity():
 def network_values():
     validators = ",".join(":".join(identity()) for _ in range(5))
     exporter = ":".join(identity())
-    program_key = base64.b64encode(bytes(SigningKey.generate().verify_key)).decode("ascii")
     return {
         "OCTRA_BFT_PROPOSAL_BUILD_GRACE_MS": "180000",
         "OCTRA_BFT_PROPOSAL_VERIFY_GRACE_MS": "180000",
@@ -228,13 +227,12 @@ def network_values():
         "OCTRA_PREVERIFY_RECEIPT_ACTIVATION_EPOCH": "100",
         "OCTRA_PRIVATE_RESULT_ACTIVATION_EPOCH": "200",
         "OCTRA_PROPOSAL_PROTOCOL_ACTIVATION_EPOCH": "150",
-        "OCTRA_PROGRAM_RELEASE_KEYS": f"release={program_key}",
         "OCTRA_PVAC_MIGRATION_ACTIVATION_EPOCH": "100",
         "OCTRA_PVAC_MIGRATION_ROOT": "2" * 64,
         "OCTRA_STEALTH_MAX_PER_EPOCH": "1",
         "OCTRA_STATE_SYNC_EXPORTERS": exporter,
         "OCTRA_STATE_SYNC_SOURCES": "https://seed-a.example,https://seed-b.example",
-        "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH": "200",
+        "OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH": "200",
         "OCTRA_VALIDATORS": validators,
     }
 
@@ -3555,6 +3553,11 @@ class ValidatorToolsTest(unittest.TestCase):
         self.assertEqual(loaded["OCTRA_BFT_PROPOSE_TIMEOUT_MS"], "180000")
         self.assertEqual(loaded["OCTRA_PEERS"], values["OCTRA_BOOTSTRAP_PEERS"])
 
+    def test_program_keys_not_permitted(self):
+        for value in ("", "lab=+kg0FH9uaQw2k+/2EzYEZAPNiuKhTzGzxAc1hWkjlWU="):
+            with self.subTest(value=value), self.assertRaisesRegex(ValidatorError, "OCTRA_PROGRAM_RELEASE_KEYS"):
+                validate_network({**network_values(), "OCTRA_PROGRAM_RELEASE_KEYS": value}, WORK)
+
     def test_network_override(self):
         values = network_values()
         values["OCTRA_ALLOW_UNSAFE_QUORUM"] = "1"
@@ -3599,7 +3602,7 @@ class ValidatorToolsTest(unittest.TestCase):
 
     def test_network_validator_epoch(self):
         values = network_values()
-        del values["OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH"]
+        del values["OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH"]
         with self.assertRaises(ValidatorError):
             validate_network(values, WORK)
 
@@ -3625,7 +3628,7 @@ class ValidatorToolsTest(unittest.TestCase):
 
     def test_validator_epoch_order(self):
         values = network_values()
-        values["OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH"] = "99"
+        values["OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH"] = "99"
         with self.assertRaises(ValidatorError):
             validate_network(values, WORK)
 
@@ -4177,7 +4180,7 @@ class ValidatorToolsTest(unittest.TestCase):
     def test_join_epoch(self):
         values = {
             "OCTRA_API_PORT": "8080",
-            "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH": "100",
+            "OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH": "100",
         }
         with mock.patch(
             "validator_enroll.call",
@@ -4403,7 +4406,7 @@ class ValidatorToolsTest(unittest.TestCase):
     def test_validator_chain_ready(self):
         values = {
             "OCTRA_OPERATOR_ROLE": "validator",
-            "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH": "100",
+            "OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH": "100",
             "OCTRA_VALIDATOR_READY_STRICT": "1",
         }
         self.assertEqual(promotion_readiness(values, WORK), "unknown")
@@ -4445,7 +4448,7 @@ class ValidatorToolsTest(unittest.TestCase):
         net["OCTRA_VALIDATORS"] = ",".join(entries)
         guard(198, "validator", "ready-to-vote marker is invalid")
         def signed(epoch, root, records):
-            message = "|".join(["octra:observer-ready:v1", net["OCTRA_CHAIN_ID"], wallet["address"],
+            message = "|".join(["octra:observer:readiness", net["OCTRA_CHAIN_ID"], wallet["address"],
                 str(epoch), root, str(records)])
             signature = SigningKey(base64.b64decode(wallet["priv"])).sign(message.encode()).signature
             return {"version": "octra-observer-ready", "status": "observer_ready", "chain_id": net["OCTRA_CHAIN_ID"],
@@ -4925,7 +4928,7 @@ class ValidatorToolsTest(unittest.TestCase):
             "OCTRA_PROPOSAL_PROTOCOL_ACTIVATION_EPOCH", "OCTRA_PVAC_MIGRATION_ROOT",
             "OCTRA_STEALTH_INLINE_VERIFY", "OCTRA_STEALTH_MAX_DEFER",
             "OCTRA_STEALTH_MAX_PER_EPOCH", "OCTRA_STEALTH_MIN_OU",
-            "OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH",
+            "OCTRA_VALIDATOR_ENTRY_ACTIVATION_EPOCH",
         )
         self.assertEqual(set(names), validator_config.CONSENSUS_INPUTS)
         for name in names:
@@ -5030,7 +5033,8 @@ class ValidatorToolsTest(unittest.TestCase):
         self.assertIn('"setenv+=RUSTUP_HOME=\\\"$RUSTUP_HOME\\\""', script)
         self.assertIn('"setenv+=PATH+=\\\"$CARGO_HOME/bin\\\""', script)
         self.assertIn('env -C "$ROOT"', script)
-        self.assertIn('if ! command -v pm2', script)
+        self.assertIn('if [ "$SYSTEMD" -eq 0 ]; then\n  PACKAGES="$PACKAGES nodejs npm"\nfi', script)
+        self.assertIn('if [ "$SYSTEMD" -eq 0 ] && ! command -v pm2', script)
         self.assertIn('systemctl is-enabled --quiet "$PM2_SERVICE"', script)
         self.assertNotIn("pm2-logrotate", script)
         self.assertNotIn("pm2 install", script)
@@ -5219,7 +5223,8 @@ class ValidatorToolsTest(unittest.TestCase):
     def test_gate_modes(self):
         source = Path(__file__).resolve().parent
         gate = source.parent / "check.sh"
-        controls = WORK / "controls"
+        work = WORK / "release"
+        controls = work / "controls"
         modules = controls / "lib"
         modules.mkdir(parents=True)
         scripts = re.findall(r"sh -n controls/([a-z_]+\.sh)", gate.read_text())
@@ -5232,47 +5237,52 @@ class ValidatorToolsTest(unittest.TestCase):
             shutil.copyfile(source.parent / name, controls / name)
         for name in ("fee_scan.py", "measure_scan.py"):
             shutil.copyfile(source / name, modules / name)
+        host = Path("circle_runtime/wasm/circle_wasm_host.mjs")
+        (work / host).parent.mkdir(parents = True)
+        shutil.copyfile(source.parents[1] / host, work / host)
         for area in ("lib", "node_runtime", "bin", "net", "circle_runtime"):
-            (WORK / area).mkdir(exist_ok = True)
+            (work / area).mkdir(exist_ok = True)
             for path in (source.parents[1] / area).rglob("*.ml*"):
                 if path.suffix in (".ml", ".mli"):
-                    output = WORK / path.relative_to(source.parents[1])
+                    output = work / path.relative_to(source.parents[1])
                     output.parent.mkdir(parents = True, exist_ok = True)
                     shutil.copyfile(path, output)
         for name in ("test_gc_source.py", "test_validator_tools.py"):
             (modules / name).write_text('raise RuntimeError("test suite invoked")\n')
-        (WORK / "test").mkdir()
-        cases = WORK / "test/cases"
+        (work / "test").mkdir()
+        cases = work / "test/cases"
         cases.mkdir()
         shutil.copyfile(source.parents[1] / "test/cases/hfhe_range.bin", cases / "hfhe_range.bin")
-        (WORK / "test/python_check.py").write_text("")
-        (WORK / "nodes.config").write_text("")
-        (WORK / "octra_node.opam.locked").write_text("")
-        (WORK / "SOURCE_COMMIT").write_text(hashlib.sha1(b"gate").hexdigest())
-        paths = sorted(path for path in WORK.rglob("*") if path.is_file())
-        (WORK / "MANIFEST.sha256").write_text("".join(
-            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(WORK)}\n"
+        (work / "test/python_check.py").write_text("")
+        (work / "test/test_join_import.py").write_text(
+            'import sys\nif sys.argv[1:] != ["--empty"]:\n    sys.exit("unexpected join arguments")\n')
+        (work / "nodes.config").write_text("")
+        (work / "octra_node.opam.locked").write_text("")
+        (work / "SOURCE_COMMIT").write_text(hashlib.sha1(b"gate").hexdigest())
+        paths = sorted(path for path in work.rglob("*") if path.is_file())
+        (work / "MANIFEST.sha256").write_text("".join(
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(work)}\n"
             for path in paths
         ))
         command = ["sh", str(controls / "check.sh")]
-        result = subprocess.run(command, capture_output=True, text=True)
+        result = subprocess.run(command, capture_output = True, text = True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        manifest = WORK / "MANIFEST.sha256"
+        manifest = work / "MANIFEST.sha256"
         content = manifest.read_text()
-        sample = WORK / "test/case.ml"
-        sample.write_text('let value = "' + "fixt" + 'ure"\n')
+        sample = work / "test" / ("fixt" + "ure.ml")
+        sample.write_text("let value = true\n")
         manifest.write_text(content +
-            f"{hashlib.sha256(sample.read_bytes()).hexdigest()}  test/case.ml\n")
+            f"{hashlib.sha256(sample.read_bytes()).hexdigest()}  {sample.relative_to(work)}\n")
         result = subprocess.run(command, capture_output = True, text = True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("reason = test_layout", result.stderr)
         sample.unlink()
         manifest.write_text(content)
-        readme = WORK / "README.md"
+        readme = work / "README.md"
         readme.write_text("documentation is not a node input")
         result = subprocess.run(command, capture_output = True, text = True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        manifest = WORK / "MANIFEST.sha256"
+        manifest = work / "MANIFEST.sha256"
         content = manifest.read_text()
         manifest.write_text(content +
                             f"{hashlib.sha256(readme.read_bytes()).hexdigest()}  README.md\n")
@@ -5286,18 +5296,18 @@ class ValidatorToolsTest(unittest.TestCase):
         for args in (["--other"], ["--tests", "--tests"]):
             result = subprocess.run(command + args, capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)
-        (WORK / "nodes.config").write_text("changed")
+        (work / "nodes.config").write_text("changed")
         result = subprocess.run(command, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("reason = manifest_mismatch", result.stderr)
         self.assertIn("path = nodes.config", result.stderr)
         self.assertNotIn("test suite invoked", result.stderr)
-        (WORK / "nodes.config").unlink()
+        (work / "nodes.config").unlink()
         result = subprocess.run(command, capture_output = True, text = True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("reason = manifest_missing path = nodes.config", result.stderr)
-        (WORK / "nodes.config").write_text("")
-        manifest = WORK / "MANIFEST.sha256"
+        (work / "nodes.config").write_text("")
+        manifest = work / "MANIFEST.sha256"
         content = manifest.read_text()
         for value in ("", "invalid\n", content + "invalid\n"):
             manifest.write_text(value)
@@ -5484,6 +5494,16 @@ class ValidatorToolsTest(unittest.TestCase):
                     {**network_values(), "OCTRA_JOIN_RPC": "https://head.example"},
                     ["https://seed-a.example"],
                 )
+
+    def test_sync_mainnet_route(self):
+        base = "https://sync.example"
+        values = network_values() | dict(OCTRA_CHAIN_ID = "octra-mainnet", OCTRA_STATE_SYNC_SOURCES = base,
+            OCTRA_JOIN_RPC = base, OCTRA_PEERS = "peer.example:19000", OCTRA_GC_KEEP_EPOCHS = "8192")
+        values["OCTRA_STATE_SYNC_EXPORTERS"] = values["OCTRA_VALIDATORS"]
+        probe = subprocess.CompletedProcess([], 1, "", "error = snapshot exceeds configured byte limit")
+        with mock.patch("validator_config.subprocess.run", return_value = probe) as invoke:
+            check_sync_sources(WORK / "client", WORK / "stage", values, [base])
+            invoke.assert_called_once()
 
     def test_sync_same_route(self):
         values = {**network_values(), "OCTRA_JOIN_RPC": "https://seed-a.example"}
@@ -6448,7 +6468,7 @@ class ValidatorToolsTest(unittest.TestCase):
             "validator_recover.sync_snapshot", side_effect=install
         ), mock.patch("validator_recover.sync_head", return_value = {"head": 3100, "snapshot": 100}
         ):
-            with self.assertRaisesRegex(ValidatorError, "below recovery boundary"):
+            with self.assertRaisesRegex(ValidatorError, "^signed snapshot is below recovery floor$"):
                 recover(config, replace_state=True)
         self.assertEqual((data / "HEAD.json").read_bytes(), head_bytes)
         self.assertIsNotNone(read_need(data, network["OCTRA_CHAIN_ID"]))
@@ -6823,7 +6843,7 @@ class ValidatorToolsTest(unittest.TestCase):
         payload = json.loads(tx["message"])
         public_key = base64.b64decode(wallet["pub"])
         fields = [
-            b"octra:validator_bond:v1",
+            b"octra:validator_bond",
             b"octra-devnet-9871-cluster",
             wallet["address"].encode("ascii"),
             b"1000000",

@@ -52,6 +52,21 @@ let refill ~now ~capacity ~rate bucket =
   let earned = Int64.mul (Int64.min cap elapsed) (Int64.of_int rate) in
   {at = Int64.max now bucket.at; credit = Int64.min cap (Int64.add bucket.credit earned)}
 
+let public_group network = "public:" ^ network
+
+let page_cost state ~now ~peer ~network ~validator requested =
+  if validator || requested <= 4 then requested
+  else if List.exists (fun item ->
+    not item.lane && item.who <> peer && now < item.until) state.waiting then 4
+  else
+    let available map key = match Peers.find_opt key map with
+      | None -> credit 16
+      | Some saved -> (refill ~now ~capacity:16 ~rate:1 saved.bucket).credit in
+    let global = (refill ~now ~capacity:16 ~rate:4 state.public).credit in
+    let group = available state.networks (public_group network) in
+    let funds = Int64.min global (Int64.min group (available state.peers peer)) in
+    min requested (max 4 (Int64.to_int (Int64.div funds unit_credit)))
+
 let step state = function
   | Finish id -> {state with active = List.filter (fun job -> job.id <> id) state.active}, None
   | Prepared {id; bytes; cost} ->
@@ -72,7 +87,7 @@ let step state = function
            {found with phase = Writing bytes; cost} else found) state.active}, Some id
      | _ -> state, None)
   | Start {now; peer; network; validator; cost} ->
-    let network = if validator then "validator:" ^ peer else "public:" ^ network in
+    let network = if validator then "validator:" ^ peer else public_group network in
     let busy = List.exists (fun job -> String.equal job.peer peer) state.active in
     let count = List.fold_left (fun count job ->
       if job.validator = validator && job.phase = Building then count + 1 else count) 0 state.active in

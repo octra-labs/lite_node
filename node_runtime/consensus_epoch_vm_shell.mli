@@ -173,6 +173,8 @@ type vm_tx_deps = {
     Transaction.t ->
     (Octra_vm.Program_package.admitted * int, string) result Lwt.t;
   program_record : Transaction.t -> Octra_vm.Program_package.admitted -> (unit, string) result;
+  upgrade_state : Transaction.t -> Octra_core.Store_irmin.t * Program_journal.t * int;
+  from_opening : string -> bool;
   ensure_account : string -> unit;
   circle_exec :
     Transaction.t ->
@@ -446,6 +448,7 @@ val run_program_call_tx :
 
 val run_program_upgrade_tx :
   slots:bool ->
+  from_opening:(string -> bool) ->
   ?scalar_work:bool ->
   ?metered:bool ->
   ?records:Octra_core.Rule_graph.mode ->

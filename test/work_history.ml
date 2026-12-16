@@ -152,7 +152,7 @@ let resumed ~packet ~directory ~anchor ~origin name =
     apply ~store ~directory ~rules ~parent ~index ~index_hash ~resume:true ~refusals:(packet <> "prior") (B.read (path directory name)))
 
 let funding_scope ~anchor fund =
-  Octra_core.Tx_signature.check Historical fund |> ok;
+  Octra_core.Tx_signature.check (Network B.chain_id) fund |> ok;
   need "work funding operation differs" (fund.Tx.op_type = ComputeFund);
   List.iter (fun (bytes, settle) ->
     let rules = Compute_table_case.rules ~bytes ~chain_id:B.chain_id ~root:anchor settle in

@@ -6,7 +6,7 @@ open Lwt.Syntax
 type declaration = {
   method_name : string;
   circle_id : string;
-  canonical_path : string;
+  asset_path : string;
   path_key : string;
   offset : int;
   max_bytes : int;
@@ -15,7 +15,7 @@ type declaration = {
 type snapshot = {
   snapshot_root : string;
   circle_id : string;
-  canonical_path : string;
+  asset_path : string;
   offset : int;
   max_bytes : int;
   metadata_json : string;
@@ -78,8 +78,8 @@ let declaration_of_yojson method_name = function
             int_field "offset" offset_json,
             int_field "max_bytes" max_bytes_json
           with
-          | Ok (canonical_path, path_key), Ok offset, Ok max_bytes
-            when String.equal canonical_path path
+          | Ok (asset_path, path_key), Ok offset, Ok max_bytes
+            when String.equal asset_path path
                  && Crypto.Address.is_valid_address circle_id
                  && offset >= 0
                  && max_bytes > 0
@@ -87,7 +87,7 @@ let declaration_of_yojson method_name = function
             Ok {
               method_name;
               circle_id;
-              canonical_path;
+              asset_path;
               path_key;
               offset;
               max_bytes;
@@ -126,7 +126,7 @@ let declarations_of_method = function
                 declarations
                 |> List.map
                      (fun (declaration : declaration) ->
-                       declaration.circle_id ^ "\000" ^ declaration.canonical_path)
+                       declaration.circle_id ^ "\000" ^ declaration.asset_path)
                 |> List.sort_uniq String.compare
                 |> List.length in
               if total > max_total_bytes || unique_assets > max_unique_assets then
@@ -179,7 +179,7 @@ let declarations_of_manifest = function
                     "%s\000%s\000%s\000%d\000%d"
                     declaration.method_name
                     declaration.circle_id
-                    declaration.canonical_path
+                    declaration.asset_path
                     declaration.offset
                     declaration.max_bytes)
                 declarations
@@ -277,7 +277,7 @@ let metadata_json
       "circle_id", `String info.Circles.circle_id;
       "circle_version", `String (Int64.to_string info.Circles.version);
       "assets_root", `String info.Circles.assets_root;
-      "canonical_path", `String meta.Circles.canonical_path;
+      "canonical_path", `String meta.Circles.asset_path;
       "content_type", `String meta.Circles.content_type;
       "encoding", `String meta.Circles.encoding;
       "size_bytes", `String (Int64.to_string meta.Circles.size_bytes);
@@ -311,7 +311,7 @@ let load_one ?snapshot ?charge store snapshot_root current_epoch (declaration : 
              || meta.Circles.locator_mode <> Circles.Path_locator
              || meta.Circles.metadata_mode <> Circles.Metadata_reveal
              || Option.is_some meta.Circles.key_id
-             || not (String.equal meta.Circles.canonical_path declaration.canonical_path) ->
+             || not (String.equal meta.Circles.asset_path declaration.asset_path) ->
         Lwt.return (Error "wasm public read asset is not public")
       | Some meta ->
         let size = meta.Circles.size_bytes in
@@ -363,7 +363,7 @@ let load_one ?snapshot ?charge store snapshot_root current_epoch (declaration : 
                       (Ok {
                          snapshot_root;
                          circle_id = declaration.circle_id;
-                         canonical_path = declaration.canonical_path;
+                         asset_path = declaration.asset_path;
                          offset = declaration.offset;
                          max_bytes = declaration.max_bytes;
                          metadata_json =
@@ -420,7 +420,7 @@ let load ?snapshot ?charge store current_epoch (declarations : declaration list)
         declarations
         |> List.map
              (fun (declaration : declaration) ->
-               declaration.circle_id ^ "\000" ^ declaration.canonical_path)
+               declaration.circle_id ^ "\000" ^ declaration.asset_path)
         |> List.sort_uniq String.compare
         |> List.length in
       if List.length declarations > max_reads_per_method
@@ -457,7 +457,7 @@ let yojson_of_snapshot snapshot =
   `Assoc [
     "snapshot_root", `String snapshot.snapshot_root;
     "circle_id", `String snapshot.circle_id;
-    "canonical_path", `String snapshot.canonical_path;
+    "canonical_path", `String snapshot.asset_path;
     "offset", `Int snapshot.offset;
     "max_bytes", `Int snapshot.max_bytes;
     "metadata_json", `String snapshot.metadata_json;

@@ -86,7 +86,9 @@ let decode_b64_cap
       let raw = Base64.decode_exn value in
       if raw_allowed raw then Ok raw
       else Error (label ^ " exceeds resource policy")
-    with _ ->
+    with (Out_of_memory | Stack_overflow | Exec_resource.Unavailable _) as fault ->
+      raise fault
+    | _ ->
       Error ("invalid " ^ label)
 
 let require_pubkey fields key =
@@ -127,8 +129,8 @@ let require_seckey fields key =
         begin
           try
             Ok (Pvac_ffi.deserialize_seckey (Bytes.of_string raw))
-          with e ->
-            Error (Printexc.to_string e)
+          with Failure reason when String.starts_with ~prefix:"pvac_ser: " reason ->
+            Error ("invalid " ^ key)
         end
     end
 
@@ -144,7 +146,9 @@ let require_amount fields key =
           Error ("invalid " ^ key)
         else
           Ok amount
-      with _ ->
+      with (Out_of_memory | Stack_overflow | Exec_resource.Unavailable _) as fault ->
+        raise fault
+      | _ ->
         Error ("invalid " ^ key)
     end
 
@@ -156,9 +160,16 @@ let require_int64 fields key =
     begin
       try
         Ok (Int64.of_string value)
-      with _ ->
+      with (Out_of_memory | Stack_overflow | Exec_resource.Unavailable _) as fault ->
+        raise fault
+      | _ ->
         Error ("invalid " ^ key)
     end
+
+let require_nonnegative_int64 fields key =
+  match require_int64 fields key with
+  | Ok amount when amount < 0L -> Error ("invalid " ^ key)
+  | result -> result
 
 let require_blinding fields key =
   match require_string fields key with
@@ -167,17 +178,10 @@ let require_blinding fields key =
   | Ok value ->
     if not (Hfhe_policy.commitment_allowed value) then
       Error (key ^ " exceeds resource policy")
-    else begin
-      try
-        let raw = Base64.decode_exn value in
-        let bytes = Bytes.of_string raw in
-        if Bytes.length bytes <> 32 then
-          Error (key ^ " must decode to 32 bytes")
-        else
-          Ok bytes
-      with e ->
-        Error (Printexc.to_string e)
-    end
+    else match Base64.decode value with
+      | Error _ -> Error ("invalid " ^ key)
+      | Ok raw when String.length raw <> 32 -> Error (key ^ " must decode to 32 bytes")
+      | Ok raw -> Ok (Bytes.of_string raw)
 
 let require_seed fields key =
   match require_string fields key with
@@ -208,7 +212,9 @@ let decode_verifier_cipher ~cap value =
           Ok cipher
         else
           Error "ciphertext exceeds verifier resource policy"
-      with _ ->
+      with (Out_of_memory | Stack_overflow | Exec_resource.Unavailable _) as fault ->
+        raise fault
+      | _ ->
         Error "ciphertext exceeds verifier resource policy"
     end
 
@@ -234,7 +240,9 @@ let decode_range_proof_cap value =
           range_proof_prefix_len
           (String.length value - range_proof_prefix_len) in
       Ok (Bytes.of_string (Base64.decode_exn encoded))
-    with _ ->
+    with (Out_of_memory | Stack_overflow | Exec_resource.Unavailable _) as fault ->
+      raise fault
+    | _ ->
       Error "invalid range proof"
 
 let verify_zero_cap ?(verify = verify_request) ~keyed ~math ~cap pk ciphertext proof =
@@ -308,13 +316,13 @@ let next_key slot =
 let run_action_cap ?(read_key = ordinary_key) ?(verify = verify_request) ~pairs ~keyed ~math ~cap fields =
   let open Crypto.FheBalance in
   match List.assoc_opt "action" fields with
-  | Some (`String ("inputs_zero" | "inputs_range" | "inputs_bound")) ->
+  | Some (`String ("inputs_zero" | "inputs_range" | "inputs_keyed")) ->
     (match read_key ~inputs:true fields with
     | Ok _ -> value_json `Null
     | Error reason -> error_json reason)
   | Some (`String "encrypt_value_seeded") ->
     begin
-      match require_pubkey fields "pubkey_b64", require_seckey fields "seckey_b64", require_int64 fields "amount", require_seed fields "seed_b64" with
+      match require_pubkey fields "pubkey_b64", require_seckey fields "seckey_b64", require_nonnegative_int64 fields "amount", require_seed fields "seed_b64" with
       | Ok pk, Ok sk, Ok amount, Ok seed ->
         value_json (`String (encode_cipher (Pvac_ffi.enc_value_seeded pk sk amount seed)))
       | Error e, _, _, _
@@ -340,7 +348,15 @@ let run_action_cap ?(read_key = ordinary_key) ?(verify = verify_request) ~pairs 
         begin
           match decode_cipher_cap ~cap ciphertext with
           | Ok ct ->
-            value_json (`String (Int64.to_string (Pvac_ffi.dec_value pk sk ct)))
+            if (Pvac_ffi.cipher_shape ct).slots <> 1 then
+              error_json "hfhe slot count mismatch"
+            else if not (Pvac_ffi.cipher_matches_key pk ct) then
+              error_json "hfhe key shape mismatch"
+            else
+              (match Pvac_ffi.dec_value pk sk ct with
+              | value -> value_json (`String (Int64.to_string value))
+              | exception Failure reason when reason = "pvac: decrypted field value is outside int64 range" ->
+                error_json "hfhe operation rejected")
           | Error e ->
             error_json e
         end
@@ -442,7 +458,7 @@ let run_action_cap ?(read_key = ordinary_key) ?(verify = verify_request) ~pairs 
     end
   | Some (`String "pedersen_commit") ->
     begin
-      match require_int64 fields "amount", require_blinding fields "blinding_b64" with
+      match require_nonnegative_int64 fields "amount", require_blinding fields "blinding_b64" with
       | Ok amount, Ok blinding ->
         let commitment = compute_amount_commitment amount blinding in
         value_json (`String (Base64.encode_exn (Bytes.to_string commitment)))
@@ -465,14 +481,14 @@ let run_action_cap ?(read_key = ordinary_key) ?(verify = verify_request) ~pairs 
       | _, Error e ->
         error_json e
     end
-  | Some (`String "bound_commitment") ->
+  | Some (`String "keyed_commitment") ->
     begin
       match require_pubkey fields "pubkey_b64", require_string fields "ciphertext", require_amount fields "amount" with
       | Ok pk, Ok ciphertext, Ok amount ->
         if not (Hfhe_policy.ciphertext_allowed ciphertext) then
           error_json "ciphertext exceeds resource policy"
         else begin
-          match compute_bound_commitment ~cap pk ciphertext amount with
+          match compute_cipher_amount_commitment ~cap pk ciphertext amount with
           | Some value -> value_json (`String value)
           | None -> error_json "bound commitment failed"
         end
@@ -534,7 +550,7 @@ let run_action_cap ?(read_key = ordinary_key) ?(verify = verify_request) ~pairs 
       | _, _, _, _, Error e ->
         error_json e
     end
-  | Some (`String "verify_bound") ->
+  | Some (`String "verify_keyed") ->
     begin
       match
         read_key ~inputs:false fields,

@@ -51,6 +51,43 @@ let test_credit () =
   check "tracking exhausted other lane" (snd (start 26_000_000_000L "observer" full) <> None);
   check "expired tracking never released" (snd (start 90_000_000_000L "new" full) <> None)
 
+let test_page_cost () =
+  let page state now peer network requested =
+    Q.page_cost state ~now ~peer ~network ~validator:false requested in
+  let full = Q.create 0L in
+  let spend cost =
+    let state, id = start ~network:"shared" ~cost 0L "a" full in
+    finish state id in
+  let used = spend 16 in
+  let at = 2_500_000_000L in
+  check "public credit was not shared" (page used at "b" "other" 16 = 10);
+  check "subnet debt crossed a new identity" (page used at "b" "shared" 16 = 4);
+  check "fractional debt allowed a lookup"
+    (snd (start ~network:"shared" ~cost:(page used at "b" "shared" 16) at "b" used) = None);
+  check "reader credit was not shared" (page used 7_999_999_999L "a" "other" 16 = 7);
+  check "small range expanded" (page full 0L "a" "shared" 3 = 3);
+  let queued, id = start ~network:"shared" 0L "b" used in
+  check "no turn saved" (id = None && queued.waiting <> []);
+  check "larger page took a waiting turn" (page queued 8_000_000_000L "a" "other" 16 = 4);
+  check "expired wait reduced page" (page queued 17_000_000_000L "a" "other" 16 = 16);
+  check "validator page used public credit"
+    (Q.page_cost used ~now:0L ~peer:"v" ~network:"shared" ~validator:true 16 = 16);
+  let rec follow tick state applied =
+    let target = 3381 + tick * 26 / 4 in
+    if applied = target then tick, applied else begin
+      check "page service fell behind" (tick < 410 && applied < target);
+      let now = Int64.mul (Int64.of_int tick) 15_000_000_000L in
+      let cost = page state now "a" "shared" (min 16 (target - applied)) in
+      let next, id = start ~network:"shared" ~cost now "a" state in
+      check "paced request lost credit" (Option.is_some id);
+      check "rate exceeds peer credit" (applied + cost <= 16 + tick * 15);
+      if applied + cost = target then tick, target
+      else follow (tick + 1) (finish next id) (applied + cost)
+    end in
+  let ticks, applied = follow 0 full 0 in
+  check "paced service below twice the tip rate" (applied * 4 >= ticks * 52);
+  Printf.printf "event = range_model steps = %d epochs = %d seconds = %d\n" (ticks + 1) applied (ticks * 15)
+
 let test_prepared () =
   List.iter (fun validator ->
     let prepare state id = fst (Q.step state (Q.Prepared {
@@ -242,6 +279,7 @@ let () =
   test_capacity ();
   test_fair_share ();
   test_credit ();
+  test_page_cost ();
   test_retry_cadence ();
   test_prepared ();
   test_wait_turn ();

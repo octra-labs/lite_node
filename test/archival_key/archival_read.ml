@@ -159,7 +159,7 @@ let () =
     let path = Filename.concat dir "irmin_store" in
     let old, latest, current = match Array.to_list Sys.argv with
       | [_; "--raw-only"] -> "older raw sample", "published raw sample", "current raw sample"
-      | [_] -> key 'k' Pvac_ffi.serialize_pubkey_legacy_v2, key 'n' Pvac_ffi.serialize_pubkey,
+      | [_] -> key 'k' Pvac_ffi.serialize_pubkey_historical, key 'n' Pvac_ffi.serialize_pubkey,
         key 'k' Pvac_ffi.serialize_pubkey
       | _ -> invalid_arg "unexpected arguments" in
     let tags = prepare path old latest current in

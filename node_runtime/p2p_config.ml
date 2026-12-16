@@ -319,8 +319,8 @@ let startup_with_source ?opening ?profile ?policy ?eviction_source ~getenv ~chai
   match Consensus_profile.validate ~chain_id getenv with
   | Error error -> Error error
   | Ok () ->
-    match Octra_vm.Program_trust.of_env getenv with
-    | Error error -> Error (Octra_vm.Program_trust.error_message error)
+    match Program_launch.trust getenv with
+    | Error error -> Error error
     | Ok trust ->
       let program_trust_hash = Octra_vm.Program_trust.config_hash trust in
       let ( let* ) = Result.bind in

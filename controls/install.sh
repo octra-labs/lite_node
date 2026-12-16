@@ -21,9 +21,29 @@ case "$DATA_ROOT" in
     ;;
 esac
 
+SYSTEMD=0
+if [ "${1:-}" = "--systemd" ]; then
+  SYSTEMD=1
+  shift
+fi
 if [ "${1:-}" = "--source-build" ]; then
   SOURCE_BUILD=1
-elif [ "$#" -ne 0 ]; then
+  shift
+fi
+
+PACKAGES='ca-certificates curl libev4 libgmp10 liblmdb0 python3 python3-nacl'
+if [ "$SYSTEMD" -eq 0 ]; then
+  PACKAGES="$PACKAGES nodejs npm"
+fi
+if [ "$SOURCE_BUILD" -eq 1 ]; then
+  PACKAGES="$PACKAGES build-essential clang git libev-dev libgmp-dev liblmdb-dev m4 opam pkg-config"
+fi
+
+if [ "$SYSTEMD" -eq 1 ] && [ "$#" -eq 1 ] && [ "$1" = "--packages" ]; then
+  printf '%s\n' "$PACKAGES"
+  exit 0
+fi
+if [ "$#" -ne 0 ]; then
   printf 'status = refused reason = unsupported_argument value = %s\n' "$1" >&2
   exit 1
 fi
@@ -126,17 +146,11 @@ bind_build_toolchains() {
   fi
 }
 
-PACKAGES='ca-certificates curl libev4 libgmp10 liblmdb0 nodejs npm python3 python3-nacl'
-
-if [ "$SOURCE_BUILD" -eq 1 ]; then
-  PACKAGES="$PACKAGES build-essential clang git libev-dev libgmp-dev liblmdb-dev m4 opam pkg-config"
-fi
-
 printf 'event = install phase = packages\n'
 run_root apt-get update
 run_root apt-get install -y $PACKAGES
 PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/test/python_check.py"
-if ! command -v pm2 >/dev/null 2>&1; then
+if [ "$SYSTEMD" -eq 0 ] && ! command -v pm2 >/dev/null 2>&1; then
   run_root npm install -g pm2
 fi
 run_root chown -R "$OPERATOR_USER:$OPERATOR_USER" "$ROOT"
@@ -145,6 +159,11 @@ if [ "$SOURCE_BUILD" -eq 1 ]; then
   install_ocaml_toolchain
   install_rust_toolchain
   bind_build_toolchains
+fi
+
+if [ "$SYSTEMD" -eq 1 ]; then
+  printf 'status = ready source_build = %s user = %s data_root = %s manager = systemd\n' "$SOURCE_BUILD" "$OPERATOR_USER" "$DATA_ROOT"
+  exit 0
 fi
 
 printf 'event = install phase = process_manager user = %s\n' "$OPERATOR_USER"

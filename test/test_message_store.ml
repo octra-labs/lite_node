@@ -59,6 +59,8 @@ let fee_calls path address ctx =
     let ledger = K.Ledger.create store in
     run (S.begin_epoch_batch store);
     K.Ledger.add_account_with_pubkey ledger payer initial public |> Result.get_ok;
+    run (S.save_program_abi store payer "[]");
+    run (S.save_program_abi store address "[]");
     run (K.Ledger.flush_dirty_lwt ledger);
     finish store h.epoch_id h.ts) in
   let circle, pvac, fhe, raw = Price_opening.terms "2" in
@@ -222,8 +224,9 @@ let fee_calls path address ctx =
       let module Submit = Octra_node_runtime.Submit_rpc in
       let head () = Some parent and hash = T.request_id member in
       let saved = ref 0 in
-      let intake ?(fees = Some book) ?(read = head) ?(role = fun () -> "bft") ?(time = order.timestamp) () =
-        Octra_node_runtime.Node_rest_facade.program_intake ~now:(fun () -> time)
+      let intake ?(fees = Some book) ?(read = head) ?(role = fun () -> "bft") ?(time = order.timestamp)
+          ?(rpc = false) ?(available = fun () -> true) () =
+        Octra_node_runtime.Node_rest_facade.program_intake ~rpc ~available ~now:(fun () -> time)
           ~mode:(fun () -> Octra_node_runtime.Consensus_mode.of_inputs ~cli_observer:false ~env_mode:(Some (role ())))
           ~window:(fun () -> 1) ~opening:(fun () -> None) ~head:read ~rules ~fees
           ~saved:(fun _ -> incr saved) store in
@@ -384,6 +387,58 @@ let fee_calls path address ctx =
         let answer = batch [signed other order; member; member] in
         need "batch did not isolate the signed Program" (field "accepted" answer = `Int 1
           && field "total" answer = `Int 3 && pick parent = [member] && !saved = 2);
+        Pool.clear ();
+        let sent = ref [] and offered = ref [] in
+        let announce wire = sent := wire :: !sent in
+        let route ?(role = "observer") ?available rpc =
+          let module P = Octra_node_runtime.P2p_tx_handler in
+          let route = Octra_node_runtime.Submit_relay.{
+            mode = (fun () -> Octra_node_runtime.Consensus_mode.of_inputs ~cli_observer:false ~env_mode:(Some role));
+            available = Option.value ~default:(fun () -> true) available;
+            offer = (fun h -> offered := h :: !offered; Pool.Notices.offer h)} in
+          Option.map (fun stage -> Octra_node_runtime.Node_rest_facade.program_submit ~route ~announce P.{find = (fun _ -> None); stage})
+            (intake ~rpc ?available ~role:(fun () -> role) ()) in
+        let denied accept item code =
+          need "Program refusal changed queue or reason"
+            ((match one ?program:accept item with Error (actual, _) -> actual = code | Ok _ -> false)
+             && Pool.staging_size () = 0 && !saved = 2 && !sent = [] && !offered = []) in
+        begin
+          denied (route ~available:(fun () -> false) true) member 110;
+          let first = ref true in
+          denied (route ~available:(fun () -> let ready = !first in first := false; ready) true) member 110;
+          denied (route false) member 117;
+          denied (route ~role:"single" true) member 116;
+          denied (route true) (signed other order) 101;
+          let received = one ?program:(route true) member in
+          let module G = Octra_net.P2p_tx_gossip in
+          need "observer did not forward signed Program payment"
+            (received = Ok accepted && Pool.find_member hash = Some member && !saved = 3
+             && !sent = [] && !offered = [hash]);
+          let ids = snd (Pool.relay_page ~after:None ~now:order.timestamp ~drift:300.
+            ~duty:(fun _ -> false) ~limit:G.max_hashes) in
+          need "reserved payment missing from repeat" (ids = [hash]);
+          let module P = Octra_node_runtime.P2p_tx_handler in
+          let handle ~source payload =
+            let sent = ref [] in
+            let send msg = sent := msg :: !sent in
+            let orders = P.{stage = program; find = (fun id -> if source then
+              match Pool.find_member id with Some (T.Budgeted order) -> Some order | _ -> None else None)} in
+            run (P.handle ~orders ~bft_mode:true P.{guard = Octra_net.P2p_tx_gossip_guard.create ();
+              peer_id = "priced-peer"; payload; now = (fun () -> order.timestamp); max_drift = 300.;
+              timed = (fun () -> false); signing = (fun () -> scope); sender_pk = (fun _ -> None);
+              find_account = (fun _ -> None); has_tx = (fun _ -> false); find_tx = (fun _ -> None);
+              add_tx = (fun _ -> failwith "fee order entered fixed payment queue");
+              send_payload = send; send_batch = List.iter (fun build -> Option.iter (fun (_, p) -> send p) (build ()));
+              broadcast_payload = send; close_peer = (fun () -> failwith "peer closed"); report_bad_peer = failwith});
+            match !sent with [frame] -> frame | _ -> failwith "expected one fee order frame" in
+          let request = handle ~source:false (G.encode (G.Inv ids)) in
+          need "voter did not request fee order" (G.decode request = Get [hash]);
+          let frame = handle ~source:true request in
+          need "fee order bytes changed" (G.decode frame = Tx {hash; tx_json = T.request_bytes member});
+          Pool.clear ();
+          need "voter did not retain fee order" (G.decode (handle ~source:false frame) = Inv [hash]
+            && Pool.find_member hash = Some member && !saved = 4)
+        end;
         need "acceptance mutated the priced ledger" ((run (S.get_commit_hash store), run (S.get_account store payer)) = baseline);
         block, selected)
     | _ -> failwith "priced Program member missing" in
@@ -762,7 +817,7 @@ let () =
       let circle = run (Octra_node_runtime.Consensus_circle_code_check.admit
         ~scalar_work:true ~store ~point_ops:true ~program_trust:V.Program_trust.empty create) in
       need "unsigned Circle refusal differs" (circle = Error ("circle_program_invalid",
-        "program compiler attestation: program compiler attestation missing"));
+        "Circle source package required"));
       let journal = V.Program_journal.create () in
       let address, receipt = V.Program.deploy ~ctx ~journal ~admitted:package.program
         store caller "CUSTOM" [||] package.envelope 1 in

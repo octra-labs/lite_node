@@ -66,6 +66,6 @@ let pvac_pubkey ~existing ~kat_mismatch params =
           | Pvac_registry.Existing_key_requires_key_switch ->
             err_lwt (Rpc.err (-32000)
               "pvac pubkey already registered: use key_switch transaction to rotate" None)
-          | Pvac_registry.Canonical_key_switch_required ->
+          | Pvac_registry.Key_switch_required ->
             err_lwt (Rpc.err (-32000)
-              "pvac pubkey registration must be submitted as a canonical key_switch transaction" None)
+              "pvac pubkey registration requires a key_switch transaction" None)

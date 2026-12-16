@@ -9,7 +9,7 @@ type 'prepared binding =
 type 'artifact verification =
   | Verification_ready of 'artifact
   | Verification_rejected of 'artifact * string
-  | Verification_stale
+  | Verification_source_changed
 
 type ('artifact, 'prepared) deps = {
   eligible : Octra_core.Transaction.t -> bool;

@@ -135,7 +135,7 @@ type read_snapshot = {
 }
 
 type circle_public_asset = {
-  canonical_path : string;
+  asset_path : string;
   path_key : string;
   browser_mode : string;
   resource_mode : string;
@@ -731,7 +731,7 @@ let prove_account_tree t tree addr =
       match Option.bind raw (fun raw -> Result.to_option (Account_pack.data raw)) with
       | Some (Account_pack.Parts _) -> "irmin_account_tree", ["accounts"; addr]
       | Some (Account_pack.Old _)
-      | None -> "irmin_account_path_v1", proof_path addr
+      | None -> "irmin_account_path", proof_path addr
     in
     let* proof, value =
       Store.Tree.produce_proof t.repo key (fun view ->
@@ -1301,12 +1301,12 @@ let insert_stealth_output t ~stealth_tag ~eph_pub ~enc_amount ~amount
   let* () = write t ["stealth"; Int64.to_string id] so_json in
   Lwt.return (Ok id)
 
-let stealth_output_of_string ~fallback_id s =
+let stealth_output_of_string ~default_id s =
   try
     let j = Yojson.Safe.from_string s in
     let open Yojson.Safe.Util in
     Some Ledger_types.{
-      id = (try j |> member "id" |> to_int with _ -> fallback_id);
+      id = (try j |> member "id" |> to_int with _ -> default_id);
       stealth_tag = j |> member "stealth_tag" |> to_string;
       eph_pub = j |> member "eph_pub" |> to_string;
       enc_amount = j |> member "enc_amount" |> to_string;
@@ -1327,7 +1327,7 @@ let get_stealth_output_by_id t output_id =
   let* v = read t ["stealth"; string_of_int output_id] in
   match v with
   | None -> Lwt.return_none
-  | Some s -> Lwt.return (stealth_output_of_string ~fallback_id:output_id s)
+  | Some s -> Lwt.return (stealth_output_of_string ~default_id:output_id s)
 
 type stealth_page = {
   outputs : Ledger_types.stealth_output list;
@@ -1371,7 +1371,7 @@ let get_stealth_outputs_page t ~from_epoch ~before_id ~limit =
       | None ->
         scan id outputs found scanned
       | Some raw ->
-        match stealth_output_of_string ~fallback_id:(Int64.to_int id) raw with
+        match stealth_output_of_string ~default_id:(Int64.to_int id) raw with
         | None ->
           scan id outputs found scanned
         | Some output when output.Ledger_types.epoch_id < from_epoch ->
@@ -1391,7 +1391,7 @@ let get_stealth_outputs_by_ids t ids =
         match raw with
         | Some value ->
           begin
-            match stealth_output_of_string ~fallback_id:id value with
+            match stealth_output_of_string ~default_id:id value with
             | Some output -> output :: outputs
             | None -> outputs
           end
@@ -1574,7 +1574,7 @@ let program_meta_json meta =
     "version", `String meta.version;
     "owner", `String meta.owner;
     "ctype", `String meta.ctype;
-    "admission", `String meta.check;
+    "check", `String meta.check;
   ])
 
 let deploy_program t ~address ~code_hash ~version ~owner ~ctype ~check
@@ -1630,7 +1630,7 @@ let get_program_meta ?snapshot t addr =
             | `String value -> value
             | _ -> "CUSTOM");
          check =
-           (match j |> member "admission" with
+           (match j |> member "check" with
             | `String value -> value
             | _ -> "binary");
        }
@@ -2028,7 +2028,8 @@ let read_circle_stable_inline_value ?snapshot t circle_id raw_key =
   | Some { Circles.value = Circles.Inline value; _ } -> Lwt.return (Some value)
   | _ -> Lwt.return_none
 
-let load_circle_stable_storage ?snapshot ?charge t circle_id =
+let load_circle_stable_storage ?snapshot ?charge ?(enhanced_update = false)
+    ?(precharge_table_entries = false) t circle_id =
   match charge with
   | Some charge ->
     let exception Read_refused of string in
@@ -2040,19 +2041,32 @@ let load_circle_stable_storage ?snapshot ?charge t circle_id =
         | None -> Lwt.return_unit
         | Some tree ->
           let* count = Store.Tree.length tree [] in
-          if not (charge (Z.mul (Z.of_int 16) (Z.of_int count))) then
+          let entry_work = if enhanced_update then Circle_storage_work.entry_work else 16 in
+          let entry_cost = Z.mul (Z.of_int entry_work) (Z.of_int count) in
+          let entry_cost = if enhanced_update && precharge_table_entries then
+            Z.mul (Z.of_int 3) entry_cost else entry_cost in
+          if not (charge entry_cost) then
             fail "circle storage read effort exceeds limit"
-          else Store.Tree.fold ~order:`Sorted ~depth:(`Eq 1)
+          else
+            let loaded_bytes = ref Z.zero in
+            Store.Tree.fold ~order:`Sorted ~depth:(`Eq 1)
             ~contents:(fun _ raw () ->
-              if not (charge (Z.cdiv (Z.of_int (String.length raw)) (Z.of_int 16))) then
+              let byte_chunk = if enhanced_update then Circle_storage_work.byte_chunk else 16 in
+              let next_bytes = Z.add !loaded_bytes (Z.of_int (String.length raw)) in
+              let byte_work = if enhanced_update then
+                Z.sub (Circle_storage_work.bytes_work next_bytes)
+                  (Circle_storage_work.bytes_work !loaded_bytes)
+              else Z.cdiv (Z.of_int (String.length raw)) (Z.of_int byte_chunk) in
+              if not (charge byte_work) then
                 fail "circle storage read effort exceeds limit"
-              else match Circles.stable_entry_of_yojson (Yojson.Safe.from_string raw) with
+              else (loaded_bytes := next_bytes;
+                match Circles.stable_entry_of_yojson (Yojson.Safe.from_string raw) with
                 | Error error -> fail error
                 | Ok entry -> match entry.Circles.value with
                   | Circles.Blob_ref _ -> fail "circle stable storage contains non-inline values"
                   | Circles.Inline value ->
                     Hashtbl.replace values entry.raw_key value;
-                    Lwt.return_unit)
+                    Lwt.return_unit))
             tree () in
       Lwt.return (Ok values))
       (function Read_refused error -> Lwt.return (Error error) | error -> Lwt.fail error)
@@ -2136,7 +2150,7 @@ let get_circle_public_asset_at ~max_bytes snapshot circle_id raw_path =
   if max_bytes < 0 then Lwt.return (Error "circle asset size exceeds limit") else
   match Circles.path_key_of_raw_path raw_path with
   | Error message -> Lwt.return (Error message)
-  | Ok (canonical_path, path_key) ->
+  | Ok (asset_path, path_key) ->
     let root = ["circles"; circle_id] in
     let asset_root = root @ ["assets"; "by_hash"; path_key] in
     let* browser_mode = read_snapshot snapshot (root @ ["browser"; "mode"]) in
@@ -2157,14 +2171,14 @@ let get_circle_public_asset_at ~max_bytes snapshot circle_id raw_path =
             Lwt.return (Error "circle asset size exceeds limit")
           | Ok meta
             when meta.Circles.path_key = path_key
-                 && meta.canonical_path = canonical_path ->
+                 && meta.asset_path = asset_path ->
             let* body_b64 = read_snapshot snapshot (asset_root @ ["body_b64"]) in
             begin match body_b64 with
             | None -> Lwt.return (Error "circle asset missing")
             | Some body_b64 ->
               Lwt.return
                 (Ok {
-                   canonical_path;
+                   asset_path;
                    path_key;
                    browser_mode;
                    resource_mode;
@@ -2240,18 +2254,18 @@ let update_circle_program t circle_id ~version ~code_hash ~code_b64 =
   save_circle_program_code_b64 t circle_id code_b64
 
 let save_circle_outbox_intent t circle_id (intent : Circles.outbox_intent) =
-  let root = ["circles"; circle_id; "egress"; "outbox"; intent.intent_id] in
+  let root = ["circles"; circle_id; "outbound"; "outbox"; intent.intent_id] in
   let json = Yojson.Safe.to_string (Circles.yojson_of_outbox_intent intent) in
   let* () = write t (root @ ["meta"]) json in
   let* () = write t (root @ ["status"]) (Circles.string_of_outbox_status Circles.Open) in
   match intent.delivery_key_id with
   | Some key_id ->
-    write t ["circles"; circle_id; "egress"; "by_delivery_key"; key_id; "intents"; intent.intent_id] "1"
+    write t ["circles"; circle_id; "outbound"; "by_delivery_key"; key_id; "intents"; intent.intent_id] "1"
   | None ->
     Lwt.return_unit
 
 let circle_outbox_claim_root circle_id intent_id relay_id =
-  ["circles"; circle_id; "egress"; "outbox"; intent_id; "claims"; relay_id]
+  ["circles"; circle_id; "outbound"; "outbox"; intent_id; "claims"; relay_id]
 
 let circle_outbox_claim_resolution_root circle_id intent_id relay_id =
   circle_outbox_claim_root circle_id intent_id relay_id @ ["resolution"]
@@ -2265,7 +2279,7 @@ let clear_circle_outbox_claim_resolution t circle_id intent_id relay_id =
   remove_path t (circle_outbox_claim_resolution_root circle_id intent_id relay_id)
 
 let save_circle_outbox_claim t circle_id (claim : Circles.relay_claim) =
-  let root = ["circles"; circle_id; "egress"; "outbox"; claim.intent_id; "claim"] in
+  let root = ["circles"; circle_id; "outbound"; "outbox"; claim.intent_id; "claim"] in
   let json = Yojson.Safe.to_string (Circles.yojson_of_relay_claim claim) in
   let* () = save_circle_outbox_claim_for_relay t circle_id claim in
   let* () = clear_circle_outbox_claim_resolution t circle_id claim.intent_id claim.relay_id in
@@ -2277,12 +2291,12 @@ let save_circle_outbox_claim_resolution t circle_id relay_id (resolution : Circl
   write t (root @ ["meta"]) json
 
 let save_circle_outbox_resolution t circle_id (resolution : Circles.outbox_resolution) =
-  let root = ["circles"; circle_id; "egress"; "outbox"; resolution.intent_id; "resolution"] in
+  let root = ["circles"; circle_id; "outbound"; "outbox"; resolution.intent_id; "resolution"] in
   let json = Yojson.Safe.to_string (Circles.yojson_of_outbox_resolution resolution) in
   write t (root @ ["meta"]) json
 
 let get_circle_outbox_intent ?snapshot t circle_id intent_id =
-  let* v = read ?snapshot t ["circles"; circle_id; "egress"; "outbox"; intent_id; "meta"] in
+  let* v = read ?snapshot t ["circles"; circle_id; "outbound"; "outbox"; intent_id; "meta"] in
   match v with
   | None -> Lwt.return_none
   | Some s ->
@@ -2293,7 +2307,7 @@ let get_circle_outbox_intent ?snapshot t circle_id intent_id =
     end
 
 let get_circle_outbox_claim t circle_id intent_id =
-  let* v = read t ["circles"; circle_id; "egress"; "outbox"; intent_id; "claim"; "meta"] in
+  let* v = read t ["circles"; circle_id; "outbound"; "outbox"; intent_id; "claim"; "meta"] in
   match v with
   | None -> Lwt.return_none
   | Some s ->
@@ -2315,7 +2329,7 @@ let get_circle_outbox_claim_for_relay ?snapshot t circle_id intent_id relay_id =
     end
 
 let list_circle_outbox_claims ?snapshot t circle_id intent_id =
-  let* tree_opt = read_tree ?snapshot t ["circles"; circle_id; "egress"; "outbox"; intent_id; "claims"] in
+  let* tree_opt = read_tree ?snapshot t ["circles"; circle_id; "outbound"; "outbox"; intent_id; "claims"] in
   match tree_opt with
   | None -> Lwt.return []
   | Some tree ->
@@ -2338,7 +2352,7 @@ let get_circle_outbox_claim_resolution ?snapshot t circle_id intent_id relay_id 
     end
 
 let list_circle_outbox_claim_resolutions ?snapshot t circle_id intent_id =
-  let* tree_opt = read_tree ?snapshot t ["circles"; circle_id; "egress"; "outbox"; intent_id; "claims"] in
+  let* tree_opt = read_tree ?snapshot t ["circles"; circle_id; "outbound"; "outbox"; intent_id; "claims"] in
   match tree_opt with
   | None -> Lwt.return []
   | Some tree ->
@@ -2350,7 +2364,7 @@ let list_circle_outbox_claim_resolutions ?snapshot t circle_id intent_id =
     Lwt.return resolutions
 
 let get_circle_outbox_resolution ?snapshot t circle_id intent_id =
-  let* v = read ?snapshot t ["circles"; circle_id; "egress"; "outbox"; intent_id; "resolution"; "meta"] in
+  let* v = read ?snapshot t ["circles"; circle_id; "outbound"; "outbox"; intent_id; "resolution"; "meta"] in
   match v with
   | None -> Lwt.return_none
   | Some s ->
@@ -2361,7 +2375,7 @@ let get_circle_outbox_resolution ?snapshot t circle_id intent_id =
     end
 
 let get_circle_outbox_status ?snapshot t circle_id intent_id =
-  let* v = read ?snapshot t ["circles"; circle_id; "egress"; "outbox"; intent_id; "status"] in
+  let* v = read ?snapshot t ["circles"; circle_id; "outbound"; "outbox"; intent_id; "status"] in
   match v with
   | None -> Lwt.return_none
   | Some s ->
@@ -2372,11 +2386,11 @@ let get_circle_outbox_status ?snapshot t circle_id intent_id =
     end
 
 let set_circle_outbox_status t circle_id intent_id status =
-  write t ["circles"; circle_id; "egress"; "outbox"; intent_id; "status"]
+  write t ["circles"; circle_id; "outbound"; "outbox"; intent_id; "status"]
     (Circles.string_of_outbox_status status)
 
 let list_circle_outbox_intents_by_delivery_key t circle_id key_id =
-  let* tree_opt = read_tree t ["circles"; circle_id; "egress"; "by_delivery_key"; key_id; "intents"] in
+  let* tree_opt = read_tree t ["circles"; circle_id; "outbound"; "by_delivery_key"; key_id; "intents"] in
   match tree_opt with
   | None -> Lwt.return []
   | Some tree ->
@@ -2656,27 +2670,63 @@ type pvac_blob_check = {
   corrupt : string list;
 }
 
-let inspect_pvac_blobs t =
-  let keyed = ref 0 in
-  let missing = ref [] in
-  let corrupt = ref [] in
-  let inspect wallet addr hash =
-      if hash <> "none" then begin
-        if wallet then incr keyed;
-        if not (key_digest hash) then corrupt := addr :: !corrupt else
-        match key_file t (pvac_blob_path t hash) read_file with
-        | None -> missing := addr :: !missing
-        | Some blob when String.equal (pvac_hash blob) hash -> ()
-        | Some _ -> corrupt := addr :: !corrupt
-      end in
-  let* () = iter_subtree t ["pvac_hashes"] (inspect true) in
+let blob_stream_hash path =
+  let buffer = Bytes.create 65536 in
+  let rec feed channel state =
+    match In_channel.input channel buffer 0 (Bytes.length buffer) with
+    | 0 -> Digestif.SHA256.to_hex (Digestif.SHA256.get state)
+    | count -> feed channel (Digestif.SHA256.feed_bytes state ~len:count buffer) in
+  try Some (In_channel.with_open_bin path (fun channel -> feed channel Digestif.SHA256.empty))
+  with Sys_error _ -> None
+
+let digest_fault hash = function
+  | None -> Some `Missing
+  | Some digest when String.equal digest hash -> None
+  | Some _ -> Some `Corrupt
+
+let blob_digest_fault t hash =
+  match file_source t (pvac_blob_path t hash) with
+  | `View stored -> digest_fault hash (Option.map pvac_hash stored)
+  | `Disk path ->
+    match Unix.stat path with
+    | { Unix.st_kind = Unix.S_REG; _ } -> digest_fault hash (blob_stream_hash path)
+    | _ -> Some `Corrupt
+    | exception Unix.Unix_error _ -> Some `Missing
+
+let blob_size_fault ~sized t hash =
+  match file_source t (pvac_blob_path t hash) with
+  | `View None -> Some `Missing
+  | `View (Some blob) -> if sized (String.length blob) then None else Some `Corrupt
+  | `Disk path ->
+    match Unix.stat path with
+    | { Unix.st_kind = Unix.S_REG; st_size; _ } when sized st_size -> None
+    | _ -> Some `Corrupt
+    | exception Unix.Unix_error _ -> Some `Missing
+
+let pvac_key_refs t =
+  let wallet = ref [] in
+  let opening = ref [] in
+  let keep refs addr hash = refs := (addr, hash) :: !refs in
+  let* () = iter_subtree t ["pvac_hashes"] (fun addr hash -> if hash <> "none" then keep wallet addr hash) in
   let* dir = read_tree t ["pvac_hashes"; "opening"] in
-  let* () = public_refs dir (inspect false) in
-  Lwt.return {
-    keyed = !keyed;
-    missing = List.sort String.compare !missing;
-    corrupt = List.sort String.compare !corrupt;
-  }
+  let+ () = public_refs dir (keep opening) in
+  !wallet, !opening
+
+let blob_report wallet faults =
+  let pick wanted =
+    List.filter_map (fun (addr, fault) -> if fault = wanted then Some addr else None) faults
+    |> List.sort String.compare in
+  {keyed = List.length wallet; missing = pick `Missing; corrupt = pick `Corrupt}
+
+let inspect_pvac_refs ~opening t =
+  let+ wallet, refs = pvac_key_refs t in
+  let fault check (addr, hash) =
+    Option.map (fun found -> addr, found) (if key_digest hash then check t hash else Some `Corrupt) in
+  blob_report wallet (List.filter_map (fault blob_digest_fault) wallet @ List.filter_map (fault opening) refs)
+
+let inspect_pvac_blobs t = inspect_pvac_refs ~opening:blob_digest_fault t
+
+let inspect_pvac_start ~sized t = inspect_pvac_refs ~opening:(blob_size_fault ~sized) t
 
 let registered_pvac_hashes t =
   let hashes = ref [] in

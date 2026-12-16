@@ -210,7 +210,7 @@ let charges state ledger book (head : H.t) (owner : Cipher_payment.wallet) =
   let lose tx = K.Head_manifest.set_cached {head with epoch_id = head.epoch_id + 1}; accept tx in
   let answer ?(validate = accept) tx = Fun.protect ~finally:(fun () -> K.Head_manifest.set_cached head)
     (fun () -> reply state ledger book validate tx) in
-  let sign tx = K.Tx_signature.sign Historical tx owner.signing in
+  let sign tx = K.Tx_signature.sign (state.R.signing ()) tx owner.signing in
   let work = sign (offer owner T.CircleCall 9 5000) and wide = sign (offer owner T.Standard 9 5310) in
   let quoted tx cost = accepted tx ["ou_cost", `String cost; "parent_epoch", `Int head.epoch_id] in
   need ("accepted submit charges differ: " ^ shown (`List [answer work; answer wide]))
@@ -226,7 +226,7 @@ let previous (tx : T.t) =
   {|{"tx_hash":"|} ^ T.hash tx ^ {|","status":"accepted","nonce":|} ^ string_of_int tx.nonce ^ {|,"ou_cost":"|} ^ Z.to_string (T.ou_cost tx) ^ {|"}|}
 
 let unpriced graph state ledger book (owner : Cipher_payment.wallet) (sent : T.t) =
-  let tx = K.Tx_signature.sign Historical (offer owner T.Standard 9 5310) owner.signing in
+  let tx = K.Tx_signature.sign (Network (K.Rule_graph.chain_id graph)) (offer owner T.Standard 9 5310) owner.signing in
   let text = J.to_string (reply state ledger book (fun tx -> Lwt.return_ok (T.hash tx)) tx) in
   need ("three row reply differs: " ^ text) (text = previous tx);
   let taken = Result.fold ~ok:J.to_string ~error:(fun (e : K.Rpc.rpc_error) -> e.message ^ " " ^ shown (Option.value e.data ~default:`Null))
@@ -239,7 +239,7 @@ let failed cases = List.filter_map (fun (name, kept) -> if kept then None else S
 
 let reads runtime graph lines ledger (head : H.t) (owner : Cipher_payment.wallet) =
   let book graph = K.Fee_opening.read graph |> ok |> Option.get in
-  let tx = K.Tx_signature.sign Historical (offer owner T.Standard 9 5310) owner.signing in
+  let tx = K.Tx_signature.sign (Network (K.Rule_graph.chain_id graph)) (offer owner T.Standard 9 5310) owner.signing in
   let price graph check_ingress = run (R.owed ~fees:(book graph) {(runtime graph) with R.check_ingress} ledger tx) in
   let answer graph check_ingress validate = Fun.protect ~finally:(fun () -> K.Head_manifest.set_cached head)
     (fun () -> reply {(runtime graph) with R.check_ingress} ledger (book graph) validate tx) in

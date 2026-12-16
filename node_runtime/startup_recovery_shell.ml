@@ -34,13 +34,13 @@ let marker_label = function
 let log_recovery r =
   if r.Octra_core.Startup_recovery.index_repaired > 0 then
     Octra_log.warn "init"
-      "event = startup_recovery status = repaired marker_phase = %s repaired = %d txlog_last = %d irmin_before = %d irmin_after = %d boundary_ok = %b"
+      "event = startup_recovery status = repaired marker_phase = %s repaired = %d txlog_last = %d irmin_before = %d irmin_after = %d heights_ok = %b"
       (marker_label r.marker_phase)
       r.index_repaired
       r.txlog_last_epoch
       r.irmin_last_epoch_before
       r.irmin_last_epoch_after
-      r.boundary_ok
+      r.heads_match
   else
     Octra_log.info "init"
       "event = startup_recovery status = clean txlog_last = %d irmin_last = %d marker = %s"
@@ -80,7 +80,7 @@ let index_match ~irmin_last_epoch ~chain_last_epoch ~skip_index_match =
 
 let log_mismatch ~irmin_last_epoch ~chain_last_epoch =
   Octra_log.fatal "init"
-    "event = storage_boundary_mismatch irmin_last = %d chaindata_last = %d action = refuse_start hint = restore_snapshot_or_replay"
+    "event = store_height_mismatch irmin_last = %d chaindata_last = %d action = refuse_start hint = restore_snapshot_or_replay"
     irmin_last_epoch
     chain_last_epoch
 
@@ -90,10 +90,10 @@ let run_index_match deps =
           ~chain_last_epoch:(deps.chain_last_epoch ())
           ~skip_index_match:(deps.skip_index_match ()) with
   | Index_matched epoch ->
-    Octra_log.info "init" "event = reconciliation status = ok epoch = %d" epoch
+    Octra_log.info "init" "event = index_match status = ok epoch = %d" epoch
   | Index_match_skipped { irmin_last_epoch; chain_last_epoch } ->
     Octra_log.warn "init"
-      "event = reconciliation status = skipped irmin_last = %d chain_last = %d env = OCTRA_SKIP_RECONCILE"
+      "event = index_match status = skipped irmin_last = %d chain_last = %d env = OCTRA_SKIP_INDEX_MATCH"
       irmin_last_epoch chain_last_epoch
   | Index_mismatch { irmin_last_epoch; chain_last_epoch } ->
     log_mismatch ~irmin_last_epoch ~chain_last_epoch;

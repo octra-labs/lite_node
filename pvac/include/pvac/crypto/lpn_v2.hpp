@@ -11,7 +11,7 @@
 
 namespace pvac {
 
-namespace lpn_v2 {
+namespace lpn_prf {
 
 inline constexpr const char* R1 = "pvac.v2.prf.r.1";
 inline constexpr const char* R2 = "pvac.v2.prf.r.2";

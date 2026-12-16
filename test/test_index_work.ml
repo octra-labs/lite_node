@@ -74,11 +74,11 @@ let check_quota () =
         st.regs.(index) <- input;
         let original = Array.copy st.regs in
         let before = Gc.allocated_bytes () in
-        require (not (reserve_numbers st op)) "index admission ignored quota";
-        require (Gc.allocated_bytes () -. before < 100_000.) "index parsed before admission";
+        require (not (reserve_numbers st op)) "index check ignored quota";
+        require (Gc.allocated_bytes () -. before < 100_000.) "index parsed before check";
         require (Byte_work.available work = alloc && st.effort_used = 0)
           "index refusal spent partial quote";
-        require (st.regs = original) "index admission changed registers")
+        require (st.regs = original) "index check changed registers")
         [0, 1_000_000; 8_000_000, 0]) indices) cases
 
 let check_overflow () =
@@ -211,7 +211,7 @@ let check_machine_edges () =
         List.iter (fun value ->
           let st = state ~work:(budget ()) () in
           st.regs.(index) <- value;
-          require (reserve_numbers st op = accepted) "machine edge admission")
+          require (reserve_numbers st op = accepted) "machine edge check")
           [VInt number; VString (Z.to_string number)]) values) indices) cases
 
 let check_aliases () =
@@ -222,7 +222,7 @@ let check_aliases () =
       let st = state ~work () in
       st.regs.(0) <- VString "1";
       let accepted = reserve_numbers st op in
-      require (accepted = (space >= alloc)) "aliased index admission";
+      require (accepted = (space >= alloc)) "aliased index check";
       require (Byte_work.available work = (if accepted then space - alloc else space))
         "aliased index allocation";
       require (st.effort_used = (if accepted then passes * 7 else 0))

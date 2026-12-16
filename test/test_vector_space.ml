@@ -140,7 +140,7 @@ let check_shared () =
   let no_cache = state ~alloc:0 () in
   require (prepare_int_work no_cache Int_work.Mul 2
     (fun _ -> incr seen; Z.zero, Z.zero) = None && !seen = 0)
-    "integer operands read before admission"
+    "integer operands read before check"
 
 let check_early () =
   let measure n =

@@ -368,7 +368,7 @@ let live_ledger_tx_deps (args : live_ledger_tx_args) : tx_deps =
         ());
     accept = (fun tx output_id plan ->
       Log.info "epoch"
-        "event = stealth_v5 sender = %s tag = %s output_id = %Ld"
+        "event = stealth_send sender = %s tag = %s output_id = %Ld"
         (args.short_addr tx.Transaction.from)
         plan.stealth_tag
         output_id;

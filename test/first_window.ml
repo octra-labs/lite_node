@@ -54,13 +54,17 @@ let check ~first_ns ~close_ns ~qualified ~key ~address ~sign ~dir ~path ~rules ~
     ~store ~chain_id ~data_dir:dir ~read_floor in
   let duty = N.Reward_pool.wallet_parent source in
   let current () = H.load dir in
+  let memo = N.Reward_pool.head_reader ~rules ~policy:(fun () -> K.Rule_graph.table_quorum rules) duty
+    ~store ~head:current ~chain_id in
   let profile ~epoch = Some (N.Reward_pool.view_profile ~rules ~chain_id ~epoch:(epoch - 1)) in
   let draft at i =
     let who = address i in
     let tx = run (N.Ready_sender.read_duty ~parent:duty ~profile ~store ~head:current ~address:who ~now_ms:(fun () -> Z.of_int at)
       (N.Ready_sender.draft ~address:who ~key:(key i))) |> ok |> Option.get in
     let pool = run (N.Reward_pool.read_with ~rules duty ~store ~head:current ~chain_id) in
+    let saved = run (memo ()) in
     need "window wallet refused" (tx.from = who && N.Reward_pool.check pool tx = Ok ());
+    need "window memo differs" (N.Reward_pool.check saved tx = Ok () && run (memo ()) == saved);
     tx in
   let append (head : H.t) parent stamp txs =
     let epoch = head.epoch_id + 1 in

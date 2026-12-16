@@ -60,7 +60,9 @@ type exclusion =
   | Pulse_short of { first : int64; last : int64 }
   | Marks_short of { low : int64; high : int64; signed : int; required : int }
 
-type cap_mode = Reject | Prune
+type bonds
+type cap_mode = Reject | Prune | By_bond of bonds
+val by_bond : (unit -> (string * Z.t) list) -> cap_mode
 
 val apply_mark_claims : ?cap_mode:cap_mode -> cfg -> chain_id:string -> epoch:int64 ->
   active:bool -> address:string -> sets:mark_set list -> mark_claim list -> t -> (t, string) result

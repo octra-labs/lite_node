@@ -19,8 +19,8 @@ let saved_marks chain active next key =
   let module Pool = Octra_node_runtime.Reward_pool in
   let clock = T.schedule ~chain_id:chain ~origin_ms:Z.zero ~window_ms:(z 60000)
     ~grace_ms:(z 120000) ~skew_ms:(z 2000) ~windows:8 |> get |> T.finalized_clock in
-  let boundary = T.funding_edge clock ~at_ms:(z 599999) |> get in
-  let time = T.funded_time clock boundary ~opening:(String.make 64 'a') ~validators:active |> get in
+  let point = T.funding_edge clock ~at_ms:(z 599999) |> get in
+  let time = T.funded_time clock point ~opening:(String.make 64 'a') ~validators:active |> get in
   let head = T.{height = 12L; root = String.make 64 'b'} in
   let mark t w = let sig_ = T.sign_work ~validators:next t ~window:w ~head ~key
     ~now_ms:(z ((8 + w) * 60000 + 30000)) |> get in
@@ -235,18 +235,18 @@ let post_ready db rules signers ~epoch ~parent_ts ~now =
   run (S.commit_epoch_batch db "funded operator mark");
   tx, run (S.state_hash db)
 
-let funded_close db rules signers ~epoch ~boundary ~close_ms =
+let funded_close db rules signers ~epoch ~edge_ms ~close_ms =
   let module T = K.Reward_time in
-  let parent_ts = Z.to_float (Z.succ boundary) /. 1000. and stamp = Z.to_float close_ms /. 1000. in
+  let parent_ts = Z.to_float (Z.succ edge_ms) /. 1000. and stamp = Z.to_float close_ms /. 1000. in
   let terms, root, _, authority = payment_parent db rules signers ~parent_ts ~epoch in
   let voters = terms.context.validators and clock = terms.context.clock in
   let proposer = (List.hd voters.validators).address in
   let ledger = K.Ledger.create db and write = S.set_meta db in
   let time = Option.get (run (S.get_meta db K.Reward_ready.meta_key)) |> T.decode clock ~validators:voters |> get in
   let through = T.windows clock in
-  let window = (T.funding_edge clock ~at_ms:boundary |> get).skipped in
+  let window = (T.funding_edge clock ~at_ms:edge_ms |> get).skipped in
   let head = T.{height = Int64.of_int (epoch - 1); root = X.normalize_ready_state_root root} in
-  let now_ms = Z.(add boundary (of_int 30000)) in
+  let now_ms = Z.(add edge_ms (of_int 30000)) in
   let time = List.fold_left (fun time (address, key) ->
     let mark = if address = proposer then
       let tx = funded_ready db rules ~epoch ~root ~authority ~parent_ts ~address ~key ~now:now_ms in
@@ -687,11 +687,11 @@ let election (terms : K.Reward_profile.t) first bind =
     Option.iter (fun _ ->
       let first = Z.succ slot and first_stamp = stamp in
       let signers = List.map (fun i -> (member i).address, key i) entrants in
-      let boundary = K.Reward_time.opening_ms clock first in
+      let edge_ms = K.Reward_time.opening_ms clock first in
       List.iter (fun (nonce, ms, pool) ->
         let epoch = Int64.to_int at + nonce and stamp = Z.to_float ms /. 1000. in
-        need "payment timestamp differs from window boundary" (Octra_consensus.Epoch_time.of_seconds stamp = Ok (Z.to_int64 ms));
-        let parent_ts = if nonce = 1 then first_stamp else Z.to_float (Z.pred boundary) /. 1000. in
+        need "payment timestamp differs from window edge" (Octra_consensus.Epoch_time.of_seconds stamp = Ok (Z.to_int64 ms));
+        let parent_ts = if nonce = 1 then first_stamp else Z.to_float (Z.pred edge_ms) /. 1000. in
         let proposer = (List.hd next.validators).address in
         let operator = post && nonce = 2 in
         let amount = if operator then 1000 else 17 in
@@ -712,11 +712,11 @@ let election (terms : K.Reward_profile.t) first bind =
           need "fee assigned to wrong window" (match book with None -> pool = 0
             | Some b -> b.slot = first && b.first = Z.zero && b.last = Z.zero && b.total = z 720 && b.spent = Z.zero);
           get (run (K.Reward_restart.check rules ~read:find ~balance:(S.get_balance db) ~epoch ~stamp))))
-        [1, Z.pred boundary, 0; 2, Z.succ boundary, 720];
+        [1, Z.pred edge_ms, 0; 2, Z.succ edge_ms, 720];
       Printf.printf "event = funded_window_fees paid = 2002 burned = 402 author = 160 new_held = 720 booked = 720 issued = 0\n%!";
       if post then begin
-        let epoch = Int64.to_int at + 3 and now = Z.add boundary (z 30000) in
-        let tx, root = use (fun db -> post_ready db rules signers ~epoch ~parent_ts:(Z.to_float (Z.succ boundary) /. 1000.) ~now) in
+        let epoch = Int64.to_int at + 3 and now = Z.add edge_ms (z 30000) in
+        let tx, root = use (fun db -> post_ready db rules signers ~epoch ~parent_ts:(Z.to_float (Z.succ edge_ms) /. 1000.) ~now) in
         use (fun db ->
           let read = S.get_meta db and balance = S.get_balance db in
           let row = Option.get (run (S.get_account db tx.from)) in
@@ -733,7 +733,7 @@ let election (terms : K.Reward_profile.t) first bind =
       end else
       let period_end = Z.mul (Z.succ (Z.ediv first (z width))) (z width) in
       let close_ms = K.Reward_time.opening_ms clock (Z.add period_end (z 3)) and epoch = Int64.to_int at + 3 in
-      let root, signed_close = use (fun db -> funded_close db rules signers ~epoch ~boundary ~close_ms) in
+      let root, signed_close = use (fun db -> funded_close db rules signers ~epoch ~edge_ms ~close_ms) in
       use (fun db ->
         let find = S.get_meta db and balance = S.get_balance db in
         let proposer = (List.hd next.validators).address in

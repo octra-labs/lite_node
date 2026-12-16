@@ -119,7 +119,7 @@ let run_tx (deps : tx_deps) tx =
   }
 
 let log_accept claimant output_id =
-  Log.info "epoch" "event = stealth_claim_v5 claimant = %s output_id = %d"
+  Log.info "epoch" "event = stealth_claim claimant = %s output_id = %d"
     claimant output_id
 
 let live_tx_deps args =

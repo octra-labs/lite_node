@@ -3,7 +3,7 @@
 
 open Lwt.Infix
 
-type opening = {chain : string; first : int; domain : string}
+type opening = {chain : string; first : int; signing : Octra_core.Tx_signature.t}
 
 let fail msg =
   prerr_endline msg;
@@ -128,27 +128,23 @@ let report_field key = function
 
 let signing ~rpc_url ~chain_id ~plan ~domain ~opening ~local =
   let module S = Octra_core.Tx_signature in
-  if local then Lwt.return (S.Historical, None) else
+  let expected = match opening with Some row -> row.signing
+    | None -> S.for_domain ~chain_id ~domain:(Option.value domain ~default:chain_id) in
+  if local then Lwt.return (expected, None) else
     rpc ~url:rpc_url ~method_name:"octra_runtimeVersion" ~params:[]
     >|= fun status ->
     (match report_field "chain_id" status with
      | None -> fail "missing chain_id" | Some (`String name) when name = chain_id -> ()
      | Some _ -> fail "transaction network mismatch");
+    Option.iter (fun _ ->
+      if json_int "profile_epoch" status < 0 then fail "transaction epoch is invalid") plan;
     Option.iter (fun row -> match report_field "profile_epoch" status with
       | Some (`Int epoch) when epoch >= row.first -> ()
       | _ -> fail "operator opening is not active") opening;
-    let expected = match domain, plan with
-      | Some name, _ -> S.for_domain ~chain_id ~domain:name
-      | None, None -> S.Historical
-      | None, Some _ ->
-        let epoch = json_int "profile_epoch" status in
-        if epoch < 0 then fail "transaction epoch is invalid";
-        S.at_plan ~chain_id ~activation_epoch:plan ~epoch:(Int64.of_int epoch) in
-    (match report_field "tx_signing" status, expected with
-     | None, S.Historical -> ()
-     | None, (S.Network _ | S.Scoped _) -> fail "transaction signing profile unavailable"
-     | Some report, mode ->
-       let name, pinned = S.report mode in
+    (match report_field "tx_signing" status with
+     | None -> fail "transaction signing profile unavailable"
+     | Some report ->
+       let name, pinned = S.report expected in
        if report_field "mode" report <> Some (`String name) || report_field "domain" report <> Some (`String pinned)
        then fail "transaction signing profile differs");
     let target = match report_field "profile_epoch" status with Some (`Int epoch) -> Some epoch | _ -> None in
@@ -239,8 +235,9 @@ let main ?(args = Array.to_list Sys.argv |> List.tl) ?(opening = fun () -> Ok No
     | None -> domain
     | Some row ->
       if row.chain <> chain_id then fail "operator chain differs from opening";
-      if Option.fold ~none:false ~some:((<>) row.domain) domain then fail "operator domain differs from opening";
-      Some row.domain in
+      let _, pinned = Octra_core.Tx_signature.report row.signing in
+      if Option.fold ~none:false ~some:((<>) pinned) domain then fail "operator domain differs from opening";
+      Some pinned in
   let plan = match Octra_core.Rule_graph.control_network network chain_id with
     | Ok plan -> plan | Error reason -> fail reason in
   if List.mem_assoc "--check-payment" args then begin

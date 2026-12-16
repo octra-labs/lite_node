@@ -231,6 +231,7 @@ type commit_request = {
   plan : Epoch_exec.reward_plan;
   reward_recipients : Epochlog.reward_recipient list;
   reward_source : Octra_consensus.C_types.reward_source;
+  coins_burned : Z.t;
   epoch_receipts_json : string list;
   commit_id : string;
   prev_generation : int;
@@ -258,7 +259,7 @@ let parent_log ~pre_state_hash ~irmin_last_before_meta
       level = `Warn;
       line =
         Printf.sprintf
-          "event = wal_boundary action = refuse reason = head_root_mismatch head_epoch = %d head_root = %s live_root = %s irmin_meta = %d"
+          "event = wal_head action = refuse reason = head_root_mismatch head_epoch = %d head_root = %s live_root = %s irmin_meta = %d"
           h.Head_manifest.epoch_id
           (head_ledger_root h)
           pre_state
@@ -269,7 +270,7 @@ let parent_log ~pre_state_hash ~irmin_last_before_meta
       level = `Warn;
       line =
         Printf.sprintf
-          "event = wal_boundary action = fallback_irmin_meta head_epoch = %d ledger_root = %s pre_state = %s irmin_meta = %d"
+          "event = wal_head action = use_irmin_meta head_epoch = %d ledger_root = %s pre_state = %s irmin_meta = %d"
           h.Head_manifest.epoch_id
           (head_ledger_root h)
           pre_state
@@ -280,7 +281,7 @@ let parent_log ~pre_state_hash ~irmin_last_before_meta
       level = `Warn;
       line =
         Printf.sprintf
-          "event = wal_boundary action = fallback_irmin_meta head_epoch = missing pre_state = %s irmin_meta = %d"
+          "event = wal_head action = use_irmin_meta head_epoch = missing pre_state = %s irmin_meta = %d"
           pre_state
           irmin_last_before_meta;
     }
@@ -598,6 +599,7 @@ let epoch_header ~epoch_id ~state_root ~prev_state_root ~parent_commit
     proposer;
     fees_total = Z.to_string confirmed_fees;
     fees_burned = Z.to_string plan.fees_burned;
+    coins_burned = "0";
     base_reward = Z.to_string plan.base_reward;
     total_reward = Z.to_string plan.total_reward;
     proposer_reward = Z.to_string plan.proposer_total;
@@ -661,8 +663,7 @@ let run_commit_effects (effects : commit_effects) (request : commit_request) =
   effects.write_receipts
     ~epoch_id:request.epoch_id
     ~receipts:request.epoch_receipts_json;
-  effects.set_epoch
-    (epoch_header
+  let header = epoch_header
        ~epoch_id:request.epoch_id
        ~state_root:request.post_consensus_root
        ~prev_state_root:request.prev_state_root
@@ -675,7 +676,8 @@ let run_commit_effects (effects : commit_effects) (request : commit_request) =
        ~confirmed_fees:request.confirmed_fees
        ~plan:request.plan
        ~reward_recipients:request.reward_recipients
-       ~reward_source:request.reward_source);
+       ~reward_source:request.reward_source in
+  effects.set_epoch {header with coins_burned = Z.to_string request.coins_burned};
   effects.set_epoch_index_commitment
     ~epoch_id:request.epoch_id
     ~epoch_hash:request.epoch_index_hash

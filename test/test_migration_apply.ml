@@ -43,8 +43,9 @@ let transaction ?(nonce = 1) fields =
     ou = Z.of_int 1000; timestamp = 1.; signature = ""; public_key = Some public;
     message = None; op_type = KeySwitch;
     encrypted_data = Some (Yojson.Safe.to_string (`Assoc fields))} in
-  let tx = T.sign_with_privkey tx secret in
-  check "signed transaction" (T.verify tx public);
+  let signing = Octra_core.Tx_signature.Network chain_id in
+  let tx = Octra_core.Tx_signature.sign signing tx secret in
+  check "signed transaction" (Octra_core.Tx_signature.verify signing tx public);
   tx
 
 let replace name value fields = (name, value) :: List.remove_assoc name fields
@@ -55,7 +56,7 @@ let records ~root ~cipher commitment =
     reason = "authenticated history requires commitment proof"} in
   let entry = A.{address; source_cipher_hash = source_cipher_hash cipher;
     total = 2; decision = audit} in
-  A.create ~classifier:A.Receipt_v1 ~chain_id ~snapshot_epoch:0 ~state_root:root
+  A.create ~classifier:A.Receipt_class ~chain_id ~snapshot_epoch:0 ~state_root:root
     ~activation_epoch:1 [entry] |> get
 
 let capture store ledger =
@@ -124,7 +125,7 @@ let test_apply math =
   let point amount = P.pedersen_commit_amount amount blind |> b64 in
   let payload amount =
     let ct = P.enc_value_seeded pk sk amount (bytes '\005') in
-    let proof = P.make_zero_proof_bound ~keyed:false ~math pk sk ct amount blind in
+    let proof = P.make_zero_proof_amount ~keyed:false ~math pk sk ct amount blind in
     ["migration_mode", `String "historical_owner_proof";
      "new_pubkey", `String (Base64.encode_exn key);
      "aes_kat", `String (Octra_core.Pvac_registry.expected_kat ());
@@ -165,11 +166,11 @@ let test_apply math =
       check_bad "cipher rebinding" "legacy ciphertext rebinding is not statement preserving"
         (replace "migration_mode" (`String "rejected_rebinding") good);
       let tx = transaction good in
-      refused ~reason:"migration entitlement artifact unavailable"
-        ~math ~epoch:1 store ledger (A.disabled ~chain_id) "missing admission" tx;
+      refused ~reason:"migration record artifact unavailable"
+        ~math ~epoch:1 store ledger (A.disabled ~chain_id) "missing record" tx;
       let wrong = records ~root:state_root ~cipher:(source ^ "other") (point 3L) in
-      refused ~reason:"migration entitlement source ciphertext mismatch"
-        ~math ~epoch:1 store ledger wrong "admission source" tx;
+      refused ~reason:"migration record source ciphertext mismatch"
+        ~math ~epoch:1 store ledger wrong "record source" tx;
       let before = capture store ledger in
       let inactive = execute ~owner_mode:G.Prior ~math ~epoch:1 store ledger admitted tx |> get in
       check "owner activation required" (inactive.artifacts.confirmed = []);
@@ -240,7 +241,7 @@ let test_recovery input =
   let blind = Bytes.make 32 '\000' in
   let statement keyed amount blind seed =
     let ct = P.enc_value_seeded pk sk amount (bytes seed) in
-    let proof = P.make_zero_proof_bound ~keyed ~math:true pk sk ct amount blind in
+    let proof = P.make_zero_proof_amount ~keyed ~math:true pk sk ct amount blind in
     `String (FB.encode_cipher ct), `String (FB.encode_zero_proof proof) in
   let owner =
     let ct, proof = statement true 0L (Octra_core.Pvac_registry.owner_blinding address) '\068' in
@@ -380,7 +381,7 @@ let test_record_source () =
   let commitment = P.pedersen_commit_amount 3L blind |> b64 in
   let ct = encrypt 3L 'n' and zero = encrypt 0L 'o' in
   let proof ct amount blind =
-    FB.encode_zero_proof (P.make_zero_proof_bound ~keyed:true ~math:true pk sk ct amount blind) in
+    FB.encode_zero_proof (P.make_zero_proof_amount ~keyed:true ~math:true pk sk ct amount blind) in
   let tx = transaction [
     "migration_mode", `String "commitment_history"; "new_pubkey", `String (b64 (P.serialize_pubkey pk));
     "aes_kat", `String (Octra_core.Pvac_registry.expected_kat ());
@@ -429,7 +430,7 @@ let test_zero () =
   let key = P.serialize_pubkey pk |> raw in
   let blind = bytes '\104' in
   let cipher = P.enc_value_seeded pk sk 0L (bytes '\105') in
-  let proof = P.make_zero_proof_bound ~keyed:false ~math:true pk sk cipher 0L blind in
+  let proof = P.make_zero_proof_amount ~keyed:false ~math:true pk sk cipher 0L blind in
   let fields = [
     "migration_mode", `String "verified_zero_reset";
     "new_pubkey", `String (Base64.encode_exn key);

@@ -180,21 +180,21 @@ let yojson_of_put_payload (payload : put_payload) =
   ]
 
 let compatible_hfhe_profile = function
-  | Circle_state_descriptor.Register_cell_v1
-  | Circle_state_descriptor.Ciphertext_v1 ->
+  | Circle_state_descriptor.Register_cell_profile
+  | Circle_state_descriptor.Ciphertext_profile ->
     true
   | Circle_state_descriptor.No_hfhe
-  | Circle_state_descriptor.Balance_cell_v1
-  | Circle_state_descriptor.Commit_bound_v1 ->
+  | Circle_state_descriptor.Balance_cell_profile
+  | Circle_state_descriptor.Amount_commit ->
     false
 
 let proof_kind_allowed = function
   | None
-  | Some Circle_hfhe_proof.Zero_receipt_v1
-  | Some Circle_hfhe_proof.Range_v1
-  | Some Circle_hfhe_proof.Range_receipt_v1
-  | Some Circle_hfhe_proof.Bound_zero_v1
-  | Some Circle_hfhe_proof.Bound_zero_receipt_v1 ->
+  | Some Circle_hfhe_proof.Zero_receipt
+  | Some Circle_hfhe_proof.Range_proof
+  | Some Circle_hfhe_proof.Range_receipt
+  | Some Circle_hfhe_proof.Amount_zero
+  | Some Circle_hfhe_proof.Amount_zero_receipt ->
     true
   | Some Circle_hfhe_proof.No_proof ->
     false
@@ -269,7 +269,7 @@ let resolve_put_payload (payload : put_payload) =
             hfhe_profile =
               Some
                 (Option.value
-                   ~default:Circle_state_descriptor.Register_cell_v1
+                   ~default:Circle_state_descriptor.Register_cell_profile
                    payload.hfhe_profile);
             mutable_state = payload.mutable_state;
           }

@@ -33,22 +33,22 @@ let z_value raw ~default =
   | Some s -> (try Z.of_string s with _ -> default)
   | None -> default
 
-let bounded_int env name ~fallback ~low ~high =
-  let value = env.int_value name fallback in
-  if value < low || value > high then fallback else value
+let limited_int env name ~default ~low ~high =
+  let value = env.int_value name default in
+  if value < low || value > high then default else value
 
-let bounded_z raw ~fallback ~high =
-  let value = z_value raw ~default:fallback in
-  if Z.sign value <= 0 || Z.gt value high then fallback else value
+let limited_z raw ~default ~high =
+  let value = z_value raw ~default:default in
+  if Z.sign value <= 0 || Z.gt value high then default else value
 
 let private_limits env =
   {
     max_stealth_defer =
-      bounded_int env "OCTRA_STEALTH_MAX_DEFER" ~fallback:30 ~low:0 ~high:10_000;
+      limited_int env "OCTRA_STEALTH_MAX_DEFER" ~default:30 ~low:0 ~high:10_000;
     max_stealth_per_epoch =
-      bounded_int env "OCTRA_STEALTH_MAX_PER_EPOCH" ~fallback:4 ~low:0 ~high:128;
+      limited_int env "OCTRA_STEALTH_MAX_PER_EPOCH" ~default:4 ~low:0 ~high:128;
     max_fhe_per_epoch =
-      bounded_int env "OCTRA_FHE_MAX_PER_EPOCH" ~fallback:8 ~low:0 ~high:128;
+      limited_int env "OCTRA_FHE_MAX_PER_EPOCH" ~default:8 ~low:0 ~high:128;
     stealth_inline_verify_allowed =
       bool_flag (env.opt "OCTRA_STEALTH_INLINE_VERIFY");
   }
@@ -59,41 +59,41 @@ let consensus_limits env =
   in
   {
     quarantine_mismatch_threshold =
-      bounded_int env "OCTRA_QUARANTINE_MISMATCH_THRESHOLD"
-        ~fallback:3 ~low:1 ~high:100;
+      limited_int env "OCTRA_QUARANTINE_MISMATCH_THRESHOLD"
+        ~default:3 ~low:1 ~high:100;
     quarantine_poll_sec =
-      float_of_int (bounded_int env "OCTRA_QUARANTINE_POLL_SEC"
-        ~fallback:15 ~low:1 ~high:300);
+      float_of_int (limited_int env "OCTRA_QUARANTINE_POLL_SEC"
+        ~default:15 ~low:1 ~high:300);
     quarantine_ahead_streak_threshold =
-      bounded_int env "OCTRA_QUARANTINE_AHEAD_STREAK_THRESHOLD"
-        ~fallback:5 ~low:1 ~high:100;
+      limited_int env "OCTRA_QUARANTINE_AHEAD_STREAK_THRESHOLD"
+        ~default:5 ~low:1 ~high:100;
     quarantine_ahead_grace_epochs =
-      bounded_int env "OCTRA_QUARANTINE_AHEAD_GRACE_EPOCHS"
-        ~fallback:32 ~low:0 ~high:100_000;
+      limited_int env "OCTRA_QUARANTINE_AHEAD_GRACE_EPOCHS"
+        ~default:32 ~low:0 ~high:100_000;
     quarantine_ahead_drift_tolerance =
-      bounded_int env "OCTRA_QUARANTINE_AHEAD_DRIFT_TOLERANCE"
-        ~fallback:2 ~low:0 ~high:10_000;
+      limited_int env "OCTRA_QUARANTINE_AHEAD_DRIFT_TOLERANCE"
+        ~default:2 ~low:0 ~high:10_000;
     soft_catchup_max_lag =
-      bounded_int env "OCTRA_CATCHUP_SOFT_MAX_LAG"
-        ~fallback:4 ~low:0 ~high:10_000;
+      limited_int env "OCTRA_CATCHUP_SOFT_MAX_LAG"
+        ~default:4 ~low:0 ~high:10_000;
     consensus_liveness_stall_sec =
-      float_of_int (bounded_int env "OCTRA_BFT_LIVENESS_STALL_SEC"
-        ~fallback:liveness_floor ~low:liveness_floor ~high:3_600);
+      float_of_int (limited_int env "OCTRA_BFT_LIVENESS_STALL_SEC"
+        ~default:liveness_floor ~low:liveness_floor ~high:3_600);
     bundle_cache_cap =
-      bounded_int env "OCTRA_BUNDLE_CACHE_CAP"
-        ~fallback:4096 ~low:64 ~high:65_536;
+      limited_int env "OCTRA_BUNDLE_CACHE_CAP"
+        ~default:4096 ~low:64 ~high:65_536;
   }
 
 let proposal_limits env ~default_max_ou =
-  let max_txs = bounded_int env "OCTRA_BFT_PROPOSAL_MAX_TXS"
-    ~fallback:1000 ~low:1 ~high:10_000 in
-  let max_bytes = bounded_int env "OCTRA_BFT_PROPOSAL_MAX_BYTES"
-    ~fallback:5_000_000 ~low:1024 ~high:(32 * 1024 * 1024) in
+  let max_txs = limited_int env "OCTRA_BFT_PROPOSAL_MAX_TXS"
+    ~default:1000 ~low:1 ~high:10_000 in
+  let max_bytes = limited_int env "OCTRA_BFT_PROPOSAL_MAX_BYTES"
+    ~default:5_000_000 ~low:1024 ~high:(32 * 1024 * 1024) in
   let max_ou =
-    bounded_z (env.opt "OCTRA_BFT_PROPOSAL_MAX_OU")
-      ~fallback:default_max_ou ~high:default_max_ou
+    limited_z (env.opt "OCTRA_BFT_PROPOSAL_MAX_OU")
+      ~default:default_max_ou ~high:default_max_ou
   in
   Consensus_proposal.limits ~max_txs ~max_bytes ~max_ou
 
 let multi_exec_max env =
-  bounded_int env "OCTRA_MULTI_EXEC_MAX_CALLS" ~fallback:8 ~low:1 ~high:64
+  limited_int env "OCTRA_MULTI_EXEC_MAX_CALLS" ~default:8 ~low:1 ~high:64

@@ -219,7 +219,7 @@ def main():
     emit("promotion_readiness", promotion_readiness(values, data_dir))
     emit(
         "validator_entry_epoch",
-        values["OCTRA_VALIDATOR_ADMISSION_ACTIVATION_EPOCH"],
+        values[JOIN_EPOCH],
     )
     binary = Path(values["OCTRA_OPERATOR_BINARY"])
     emit("binary", sha256_file(binary) if binary.is_file() else "missing")

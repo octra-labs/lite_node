@@ -337,7 +337,7 @@ def recover_state(config, values, replace_state, plan, min_epoch):
             raise ValidatorError(f"snapshot staged at {snapshot}; local vote journal retained, state not replaced")
         head = validate_checkpoint(data_path, values, allow_progress=True)
         if head["epoch"] < floor:
-            raise ValidatorError("signed snapshot is below recovery boundary")
+            raise ValidatorError("signed snapshot is below recovery floor")
         if load_wallet(data_path / "wallet.json") != identity:
             raise ValidatorError("installed state identity differs")
     except BaseException:

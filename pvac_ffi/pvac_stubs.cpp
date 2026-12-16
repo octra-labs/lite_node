@@ -231,9 +231,9 @@ static bool read_layer_safe(pvac_ser::Reader& r, uint8_t ver, pvac::Layer& layer
         layer.pa = r.u32();
         layer.pb = r.u32();
     }
-    if (ver < pvac_ser::VERSION_V4)
+    if (ver < pvac_ser::WIRE_PUBLIC)
         r.raw(layer.R_com.data(), 32);
-    if (ver >= pvac_ser::VERSION_V3 && ver < pvac_ser::VERSION_V4) {
+    if (ver >= pvac_ser::WIRE_KEYED && ver < pvac_ser::WIRE_PUBLIC) {
         size_t n_rpc = r.u64();
         r.check_count(n_rpc, 32);
         if (r.failed)
@@ -245,7 +245,7 @@ static bool read_layer_safe(pvac_ser::Reader& r, uint8_t ver, pvac::Layer& layer
                 return false;
         }
     }
-    if (ver >= pvac_ser::VERSION_V2 && ver < pvac_ser::VERSION_V4) {
+    if (ver >= pvac_ser::WIRE_COMMITTED && ver < pvac_ser::WIRE_PUBLIC) {
         size_t n_pc = r.u64();
         r.check_count(n_pc, 32);
         if (r.failed)
@@ -259,7 +259,7 @@ static bool read_layer_safe(pvac_ser::Reader& r, uint8_t ver, pvac::Layer& layer
     }
     if (r.failed)
         return false;
-    if (ver >= pvac_ser::VERSION_V4)
+    if (ver >= pvac_ser::WIRE_PUBLIC)
         pvac_ser::mark_public_base_layer(layer, slots);
     return !r.failed;
 }
@@ -358,10 +358,10 @@ static bool parse_range_any_safe(const uint8_t* data, size_t len, pvac_ser::Rang
             return false;
         uint8_t tag = data[5];
         out = pvac_ser::RangeProofAny{};
-        if (tag != pvac_ser::TAG_BOUND_RANGE_PROOF)
+        if (tag != pvac_ser::TAG_AMOUNT_RANGE_PROOF)
             return false;
-        out.format = pvac_ser::RP_BOUND;
-        out.bound_proof = pvac_ser::deserialize_bound_range_proof(data, len);
+        out.format = pvac_ser::RP_AMOUNT;
+        out.amount_proof = pvac_ser::deserialize_amount_range_proof(data, len);
         return true;
     } catch (const std::bad_alloc&) {
         throw;
@@ -378,11 +378,11 @@ static bool verify_range_any_safe(
     const pvac_ser::RangeProofAny& proof,
     bool strict, pvac::ScalarRule rule, bool keyed) {
     try {
-        if (proof.format != pvac_ser::RP_BOUND)
+        if (proof.format != pvac_ser::RP_AMOUNT)
             return false;
         return strict
-            ? pvac::verify_zero_bound_range(pk, ct, proof.bound_proof, rule, keyed)
-            : pvac::verify_range_amount_prior(pk, ct, proof.bound_proof, rule, keyed);
+            ? pvac::verify_zero_amount_range(pk, ct, proof.amount_proof, rule, keyed)
+            : pvac::verify_range_amount_prior(pk, ct, proof.amount_proof, rule, keyed);
     } catch (const std::bad_alloc&) {
         throw;
     } catch (const std::exception& e) {
@@ -819,7 +819,7 @@ CAMLprim value caml_pvac_commit_ct(value v_pk, value v_ct) {
     }));
 }
 
-CAMLprim value caml_pvac_cipher_has_key_bound_material(value v_ct) {
+CAMLprim value caml_pvac_cipher_has_key_linked_material(value v_ct) {
     CAMLparam1(v_ct);
     pvac::Cipher& ct = *Handle_val(pvac::Cipher, v_ct);
     if (cipher_structure_error(ct) != nullptr)
@@ -840,8 +840,8 @@ CAMLprim value caml_pvac_cipher_has_key_bound_material(value v_ct) {
 CAMLprim value caml_pvac_historical_source_shape(value v_ct) {
     CAMLparam1(v_ct);
     const auto& ct = *Handle_val(pvac::Cipher, v_ct);
-    const auto limit = pvac::key_bound_key_switch_base_layer_limit(pvac::CircuitPrfProfile::MIMC_X3_V6);
-    CAMLreturn(Val_bool(pvac::key_bound_verify_shape_ok_with_limit(ct, limit)));
+    const auto limit = pvac::key_linked_key_switch_base_layer_limit(pvac::CircuitPrfProfile::MIMC_X3);
+    CAMLreturn(Val_bool(pvac::key_linked_verify_shape_ok_with_limit(ct, limit)));
 }
 
 CAMLprim value caml_pvac_cipher_base_layers(value v_ct) {
@@ -1031,30 +1031,30 @@ static bool int_vec_eq(const std::vector<int>& a, const std::vector<int>& b) {
     return a == b;
 }
 
-static bool pubkey_is_key_bound_extension_impl(const pvac::PubKey& legacy, const pvac::PubKey& bound) {
-    if (!params_eq(legacy.prm, bound.prm)) return false;
-    if (legacy.canon_tag != bound.canon_tag) return false;
-    if (legacy.H_digest != bound.H_digest) return false;
-    if (!fp_eq(legacy.omega_B, bound.omega_B)) return false;
-    if (!fp_vec_eq(legacy.powg_B, bound.powg_B)) return false;
-    if (legacy.H.size() != bound.H.size()) return false;
+static bool pubkey_is_key_linked_extension_impl(const pvac::PubKey& legacy, const pvac::PubKey& linked) {
+    if (!params_eq(legacy.prm, linked.prm)) return false;
+    if (legacy.canon_tag != linked.canon_tag) return false;
+    if (legacy.H_digest != linked.H_digest) return false;
+    if (!fp_eq(legacy.omega_B, linked.omega_B)) return false;
+    if (!fp_vec_eq(legacy.powg_B, linked.powg_B)) return false;
+    if (legacy.H.size() != linked.H.size()) return false;
     for (size_t i = 0; i < legacy.H.size(); ++i)
-        if (!bitvec_eq(legacy.H[i], bound.H[i]))
+        if (!bitvec_eq(legacy.H[i], linked.H[i]))
             return false;
-    if (!int_vec_eq(legacy.ubk.perm, bound.ubk.perm)) return false;
-    if (!int_vec_eq(legacy.ubk.inv, bound.ubk.inv)) return false;
-    if (bytes32_zero(bound.circuit_prf_key_commit)) return false;
+    if (!int_vec_eq(legacy.ubk.perm, linked.ubk.perm)) return false;
+    if (!int_vec_eq(legacy.ubk.inv, linked.ubk.inv)) return false;
+    if (bytes32_zero(linked.circuit_prf_key_commit)) return false;
     if (!bytes32_zero(legacy.circuit_prf_key_commit) &&
-        legacy.circuit_prf_key_commit != bound.circuit_prf_key_commit)
+        legacy.circuit_prf_key_commit != linked.circuit_prf_key_commit)
         return false;
     return true;
 }
 
-CAMLprim value caml_pvac_pubkey_is_key_bound_extension(value v_legacy, value v_bound) {
-    CAMLparam2(v_legacy, v_bound);
+CAMLprim value caml_pvac_pubkey_is_key_linked_extension(value v_legacy, value v_linked) {
+    CAMLparam2(v_legacy, v_linked);
     pvac::PubKey& legacy = *Handle_val(pvac::PubKey, v_legacy);
-    pvac::PubKey& bound = *Handle_val(pvac::PubKey, v_bound);
-    CAMLreturn(Val_bool(pubkey_is_key_bound_extension_impl(legacy, bound)));
+    pvac::PubKey& linked = *Handle_val(pvac::PubKey, v_linked);
+    CAMLreturn(Val_bool(pubkey_is_key_linked_extension_impl(legacy, linked)));
 }
 
 CAMLprim value caml_pvac_pubkey_powers_ok(value v_pk) {
@@ -1082,6 +1082,50 @@ CAMLprim value caml_pvac_balance_key(value v_pk) {
     CAMLreturn(Val_bool(accepted));
 }
 
+static bool matrix_from(const pvac::PubKey& pk, void (*generate)(pvac::PubKey&)) {
+    pvac::PubKey expected;
+    expected.prm = pk.prm;
+    expected.canon_tag = pk.canon_tag;
+    generate(expected);
+    if (pk.H_digest != expected.H_digest || pk.H.size() != expected.H.size())
+        return false;
+    for (size_t i = 0; i < pk.H.size(); ++i)
+        if (pk.H[i].nbits != expected.H[i].nbits || pk.H[i].w != expected.H[i].w)
+            return false;
+    return true;
+}
+
+static bool historical_key(const pvac::PubKey& pk) {
+    const auto& terms = pvac::balance_terms;
+    pvac::ExtPoint point;
+    if (pk.circuit_prf_profile != pvac::CircuitPrfProfile::MIMC_X3 || !pvac::legacy_params_equal(pk.prm, terms)
+        || !pvac::pubkey_powers_ok(pk) || !pvac::fp_is_reduced(pk.omega_B) || !pvac::ct::fp_is_nonzero(pk.omega_B)
+        || (!bytes32_zero(pk.circuit_prf_key_commit) && !pvac::rist_decode(point, pk.circuit_prf_key_commit)))
+        return false;
+    const auto permutation = pvac::gen_ubk_public(pk.canon_tag, terms.m_bits);
+    return pk.ubk.perm == permutation.perm && pk.ubk.inv == permutation.inv
+        && (matrix_from(pk, pvac::gen_H) || matrix_from(pk, pvac::legacy_matrix));
+}
+
+CAMLprim value caml_pvac_historical_key(value v_pk) {
+    CAMLparam1(v_pk);
+    const auto& pk = *Handle_val(pvac::PubKey, v_pk);
+    bool accepted = false;
+    bool exhausted = false;
+    bool failed = false;
+    try {
+        Runtime_scope scope;
+        accepted = historical_key(pk);
+    } catch (const std::bad_alloc&) {
+        exhausted = true;
+    } catch (...) {
+        failed = true;
+    }
+    if (exhausted) caml_raise_out_of_memory();
+    if (failed) caml_failwith("historical public key profile check did not finish");
+    CAMLreturn(Val_bool(accepted));
+}
+
 CAMLprim value caml_pvac_pubkey_supports_alias_rejection(value v_pk) {
     CAMLparam1(v_pk);
     pvac::PubKey& pk = *Handle_val(pvac::PubKey, v_pk);
@@ -1092,56 +1136,56 @@ CAMLprim value caml_pvac_has_historical_commitment(value v_pk) {
     CAMLparam1(v_pk);
     const auto& pk = *Handle_val(pvac::PubKey, v_pk);
     pvac::ExtPoint point;
-    CAMLreturn(Val_bool(pk.circuit_prf_profile == pvac::CircuitPrfProfile::MIMC_X3_V6
+    CAMLreturn(Val_bool(pk.circuit_prf_profile == pvac::CircuitPrfProfile::MIMC_X3
         && !bytes32_zero(pk.circuit_prf_key_commit) && pvac::rist_decode(point, pk.circuit_prf_key_commit)));
 }
 
-static bool legacy_layer_matches_bound_extension(
+static bool legacy_layer_matches_linked_extension(
     const pvac::Layer& legacy,
-    const pvac::Layer& bound,
+    const pvac::Layer& linked,
     size_t slots
 ) {
-    if (legacy.rule != bound.rule) return false;
-    if (!rseed_eq(legacy.seed, bound.seed)) return false;
-    if (legacy.pa != bound.pa || legacy.pb != bound.pb) return false;
-    if (legacy.R_com != bound.R_com) return false;
+    if (legacy.rule != linked.rule) return false;
+    if (!rseed_eq(legacy.seed, linked.seed)) return false;
+    if (legacy.pa != linked.pa || legacy.pb != linked.pb) return false;
+    if (legacy.R_com != linked.R_com) return false;
     if (legacy.rule == pvac::RRule::PROD)
-        return legacy.R_PC.empty() && bound.R_PC.empty() && point_vec_eq(legacy.PC, bound.PC);
+        return legacy.R_PC.empty() && linked.R_PC.empty() && point_vec_eq(legacy.PC, linked.PC);
     if (legacy.R_PC.empty()) {
-        if (bound.R_PC.size() != slots || bound.PC.size() != slots)
+        if (linked.R_PC.size() != slots || linked.PC.size() != slots)
             return false;
-    } else if (!point_vec_eq(legacy.R_PC, bound.R_PC)) {
+    } else if (!point_vec_eq(legacy.R_PC, linked.R_PC)) {
         return false;
-    } else if (!point_vec_eq(legacy.PC, bound.PC)) {
+    } else if (!point_vec_eq(legacy.PC, linked.PC)) {
         return false;
     }
-    if (bound.PC.empty())
+    if (linked.PC.empty())
         return legacy.PC.empty();
     if (legacy.R_PC.empty())
-        return bound.PC.size() == slots;
-    return point_vec_eq(legacy.PC, bound.PC);
+        return linked.PC.size() == slots;
+    return point_vec_eq(legacy.PC, linked.PC);
 }
 
-static bool cipher_is_key_bound_extension_impl(const pvac::Cipher& legacy, const pvac::Cipher& bound) {
+static bool cipher_is_key_linked_extension_impl(const pvac::Cipher& legacy, const pvac::Cipher& linked) {
     if (cipher_structure_error(legacy) != nullptr) return false;
-    if (cipher_structure_error(bound) != nullptr) return false;
-    if (legacy.slots != bound.slots) return false;
-    if (!fp_vec_eq(legacy.c0, bound.c0)) return false;
-    if (legacy.L.size() != bound.L.size() || legacy.E.size() != bound.E.size()) return false;
+    if (cipher_structure_error(linked) != nullptr) return false;
+    if (legacy.slots != linked.slots) return false;
+    if (!fp_vec_eq(legacy.c0, linked.c0)) return false;
+    if (legacy.L.size() != linked.L.size() || legacy.E.size() != linked.E.size()) return false;
     for (size_t i = 0; i < legacy.L.size(); ++i)
-        if (!legacy_layer_matches_bound_extension(legacy.L[i], bound.L[i], legacy.slots))
+        if (!legacy_layer_matches_linked_extension(legacy.L[i], linked.L[i], legacy.slots))
             return false;
     for (size_t i = 0; i < legacy.E.size(); ++i)
-        if (!edge_eq(legacy.E[i], bound.E[i]))
+        if (!edge_eq(legacy.E[i], linked.E[i]))
             return false;
     return true;
 }
 
-CAMLprim value caml_pvac_cipher_is_key_bound_extension(value v_legacy, value v_bound) {
-    CAMLparam2(v_legacy, v_bound);
+CAMLprim value caml_pvac_cipher_is_key_linked_extension(value v_legacy, value v_linked) {
+    CAMLparam2(v_legacy, v_linked);
     pvac::Cipher& legacy = *Handle_val(pvac::Cipher, v_legacy);
-    pvac::Cipher& bound = *Handle_val(pvac::Cipher, v_bound);
-    CAMLreturn(Val_bool(cipher_is_key_bound_extension_impl(legacy, bound)));
+    pvac::Cipher& linked = *Handle_val(pvac::Cipher, v_linked);
+    CAMLreturn(Val_bool(cipher_is_key_linked_extension_impl(legacy, linked)));
 }
 
 CAMLprim value caml_pvac_serialize_cipher(value v_ct) {
@@ -1211,7 +1255,7 @@ CAMLprim value caml_pvac_serialize_pubkey(value v_pk) {
     }));
 }
 
-CAMLprim value caml_pvac_serialize_pubkey_legacy_v2(value v_pk) {
+CAMLprim value caml_pvac_serialize_pubkey_historical(value v_pk) {
     CAMLparam1(v_pk);
     CAMLlocal1(v_bytes);
 
@@ -1222,7 +1266,7 @@ CAMLprim value caml_pvac_serialize_pubkey_legacy_v2(value v_pk) {
         auto raw = pvac_ser::serialize_pubkey_raw(pk);
         if (raw.size() < 39)
             throw std::runtime_error("serialize_pubkey_legacy_v2: invalid pubkey size");
-        raw[4] = pvac_ser::VERSION_V2;
+        raw[4] = pvac_ser::WIRE_COMMITTED;
         raw.resize(raw.size() - 33);
         return pvac::compress::pack(raw);
     }));
@@ -1236,7 +1280,7 @@ CAMLprim value caml_pvac_test_set_historical_profile(value v_pk, value v_sk) {
     pvac::set_circuit_prf_profile(
         pk,
         sk,
-        pvac::CircuitPrfProfile::MIMC_X3_V6);
+        pvac::CircuitPrfProfile::MIMC_X3);
 
     CAMLreturn(Val_unit);
 }
@@ -1388,7 +1432,7 @@ CAMLprim value caml_pvac_verify_zero_math(value v_math, value v_pk, value v_ct, 
     }));
 }
 
-CAMLprim value caml_pvac_make_zero_proof_bound_math(value v_math, value v_pk, value v_sk, value v_ct, value v_amount, value v_blinding) {
+CAMLprim value caml_pvac_make_zero_proof_amount_math(value v_math, value v_pk, value v_sk, value v_ct, value v_amount, value v_blinding) {
     CAMLparam5(v_math, v_pk, v_sk, v_ct, v_amount);
     CAMLxparam1(v_blinding);
     const bool math = Bool_val(Field(v_math, 0));
@@ -1404,11 +1448,11 @@ CAMLprim value caml_pvac_make_zero_proof_bound_math(value v_math, value v_pk, va
     pvac::Scalar blind = pvac::sc_reduce256(blind_data);
 
     CAMLreturn(native_handle<pvac::ZeroProof>(&zero_proof_ops,
-        [&] { return pvac::make_zero_proof_bound(pk, sk, ct, amount, blind, rule, keyed); }, zero_proof_mem));
+        [&] { return pvac::make_zero_proof_amount(pk, sk, ct, amount, blind, rule, keyed); }, zero_proof_mem));
 }
 
-CAMLprim value caml_pvac_make_zero_proof_bound_bytecode(value* argv, int) {
-    return caml_pvac_make_zero_proof_bound_math(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
+CAMLprim value caml_pvac_make_zero_proof_amount_bytecode(value* argv, int) {
+    return caml_pvac_make_zero_proof_amount_math(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
 }
 
 CAMLprim value caml_pvac_make_key_balance(value modes, value key, value secret, value cipher, value opening) {
@@ -1423,11 +1467,11 @@ CAMLprim value caml_pvac_make_key_balance(value modes, value key, value secret, 
     auto& sk = *Handle_val(pvac::SecKey, secret);
     auto& ct = *Handle_val(pvac::Cipher, cipher);
     CAMLreturn(native_handle<pvac::ZeroProof>(&zero_proof_ops, [&] {
-        return pvac::make_zero_proof_bound_key_switch(pk, sk, ct, amount, blind, rule, keyed);
+        return pvac::make_zero_proof_amount_key_switch(pk, sk, ct, amount, blind, rule, keyed);
     }, zero_proof_mem));
 }
 
-CAMLprim value caml_pvac_verify_zero_bound_math(value v_math, value v_pk, value v_ct, value v_proof, value v_commitment) {
+CAMLprim value caml_pvac_verify_zero_amount_math(value v_math, value v_pk, value v_ct, value v_proof, value v_commitment) {
     CAMLparam5(v_math, v_pk, v_ct, v_proof, v_commitment);
     const bool math = Bool_val(Field(v_math, 0));
     const bool keyed = Bool_val(Field(v_math, 1));
@@ -1449,7 +1493,7 @@ CAMLprim value caml_pvac_verify_zero_bound_math(value v_math, value v_pk, value 
 
     CAMLreturn(native_check([&] {
         Runtime_scope scope;
-        return pvac::verify_zero_bound(pk, ct, proof, commitment, rule, keyed);
+        return pvac::verify_zero_amount(pk, ct, proof, commitment, rule, keyed);
     }));
 }
 
@@ -1495,7 +1539,7 @@ CAMLprim value caml_pvac_verify_zero_amount_prior_math(value v_math, value v_pk,
         pvac::verify_zero_amount_prior);
 }
 
-CAMLprim value caml_pvac_verify_zero_bound_key_switch_math(value v_math, value v_pk, value v_ct, value v_proof, value v_commitment) {
+CAMLprim value caml_pvac_verify_zero_amount_key_switch_math(value v_math, value v_pk, value v_ct, value v_proof, value v_commitment) {
     CAMLparam5(v_math, v_pk, v_ct, v_proof, v_commitment);
     const bool math = Bool_val(Field(v_math, 0));
     const bool keyed = Bool_val(Field(v_math, 1));
@@ -1517,7 +1561,7 @@ CAMLprim value caml_pvac_verify_zero_bound_key_switch_math(value v_math, value v
 
     CAMLreturn(native_check([&] {
         Runtime_scope scope;
-        return pvac::verify_zero_bound_key_switch(pk, ct, proof, commitment, rule, keyed);
+        return pvac::verify_zero_amount_key_switch(pk, ct, proof, commitment, rule, keyed);
     }));
 }
 
@@ -1531,7 +1575,7 @@ CAMLprim value caml_pvac_verify_zero_amount_key_switch_prior_math(value v_math, 
         pvac::verify_zero_amount_key_switch_prior);
 }
 
-CAMLprim value caml_pvac_make_zero_proof_bound_historical_migration_math(value v_math, value v_pk, value v_sk, value v_ct, value v_amount, value v_blinding) {
+CAMLprim value caml_pvac_make_zero_proof_amount_historical_migration_math(value v_math, value v_pk, value v_sk, value v_ct, value v_amount, value v_blinding) {
     CAMLparam5(v_math, v_pk, v_sk, v_ct, v_amount);
     CAMLxparam1(v_blinding);
     const bool math = Bool_val(Field(v_math, 0));
@@ -1548,15 +1592,15 @@ CAMLprim value caml_pvac_make_zero_proof_bound_historical_migration_math(value v
             "make_zero_proof_bound_historical_migration: blinding must be 32 bytes");
     pvac::Scalar blind = pvac::sc_reduce256(bytes_data(v_blinding));
     CAMLreturn(native_handle<pvac::ZeroProof>(&zero_proof_ops,
-        [&] { return pvac::make_zero_proof_bound_historical_migration(
+        [&] { return pvac::make_zero_proof_amount_historical_migration(
             pk, sk, ct, amount, blind, rule, keyed); }, zero_proof_mem));
 }
 
-CAMLprim value caml_pvac_make_zero_proof_bound_historical_migration_bytecode(value* argv, int) {
-    return caml_pvac_make_zero_proof_bound_historical_migration_math(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
+CAMLprim value caml_pvac_make_zero_proof_amount_historical_migration_bytecode(value* argv, int) {
+    return caml_pvac_make_zero_proof_amount_historical_migration_math(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
 }
 
-CAMLprim value caml_pvac_verify_zero_bound_historical_migration_math(value v_math, value v_pk, value v_ct, value v_proof, value v_commitment) {
+CAMLprim value caml_pvac_verify_zero_amount_historical_migration_math(value v_math, value v_pk, value v_ct, value v_proof, value v_commitment) {
     CAMLparam5(v_math, v_pk, v_ct, v_proof, v_commitment);
     const bool math = Bool_val(Field(v_math, 0));
     const bool keyed = Bool_val(Field(v_math, 1));
@@ -1573,7 +1617,7 @@ CAMLprim value caml_pvac_verify_zero_bound_historical_migration_math(value v_mat
         CAMLreturn(Val_bool(false));
     CAMLreturn(native_check([&] {
         Runtime_scope scope;
-        return pvac::verify_zero_bound_historical_migration(
+        return pvac::verify_zero_amount_historical_migration(
             pk,
             ct,
             proof,
@@ -1591,7 +1635,7 @@ CAMLprim value caml_pvac_verify_zero_amount_historical_prior_math(value v_math, 
         pvac::verify_zero_amount_historical_prior);
 }
 
-CAMLprim value caml_pvac_make_zero_proof_bound_range_math(value v_math, value v_pk, value v_sk, value v_ct, value v_amount, value v_blinding) {
+CAMLprim value caml_pvac_make_zero_proof_amount_range_math(value v_math, value v_pk, value v_sk, value v_ct, value v_amount, value v_blinding) {
     CAMLparam5(v_math, v_pk, v_sk, v_ct, v_amount);
     CAMLxparam1(v_blinding);
     const bool math = Bool_val(Field(v_math, 0));
@@ -1609,11 +1653,11 @@ CAMLprim value caml_pvac_make_zero_proof_bound_range_math(value v_math, value v_
     pvac::Scalar blind = pvac::sc_reduce256(blind_data);
 
     CAMLreturn(native_handle<pvac::ZeroProof>(&zero_proof_ops,
-        [&] { return pvac::make_zero_proof_bound_range(pk, sk, ct, amount, blind, rule, keyed); }, zero_proof_mem));
+        [&] { return pvac::make_zero_proof_amount_range(pk, sk, ct, amount, blind, rule, keyed); }, zero_proof_mem));
 }
 
-CAMLprim value caml_pvac_make_zero_proof_bound_range_bytecode(value* argv, int) {
-    return caml_pvac_make_zero_proof_bound_range_math(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
+CAMLprim value caml_pvac_make_zero_proof_amount_range_bytecode(value* argv, int) {
+    return caml_pvac_make_zero_proof_amount_range_math(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
 }
 
 CAMLprim value caml_pvac_pedersen_commit_amount(value v_amount, value v_blinding) {
@@ -1732,13 +1776,13 @@ CAMLprim value caml_pvac_serialize_zero_proof(value v_zp) {
     }));
 }
 
-CAMLprim value caml_pvac_serialize_bound_range_proof(value v_zp) {
+CAMLprim value caml_pvac_serialize_amount_range_proof(value v_zp) {
     CAMLparam1(v_zp);
     CAMLlocal1(v_bytes);
     DBG_ENTER("serialize_bound_range_proof");
 
     pvac::ZeroProof& zp = *Handle_val(pvac::ZeroProof, v_zp);
-    CAMLreturn(native_bytes([&] { return pvac_ser::serialize_bound_range_proof(zp); }));
+    CAMLreturn(native_bytes([&] { return pvac_ser::serialize_amount_range_proof(zp); }));
 }
 
 CAMLprim value caml_pvac_deserialize_zero_proof(value v_bytes) {
@@ -1832,7 +1876,7 @@ CAMLprim value caml_pvac_verify_range_any_math(value v_math, value v_pk, value v
     }));
 }
 
-CAMLprim value caml_pvac_verify_range_bound_math(value v_math, value v_pk, value v_ct, value v_proof_bytes, value v_commitment) {
+CAMLprim value caml_pvac_verify_range_amount_math(value v_math, value v_pk, value v_ct, value v_proof_bytes, value v_commitment) {
     CAMLparam5(v_math, v_pk, v_ct, v_proof_bytes, v_commitment);
     const bool math = Bool_val(Field(v_math, 0));
     const bool keyed = Bool_val(Field(v_math, 1));
@@ -1854,8 +1898,8 @@ CAMLprim value caml_pvac_verify_range_bound_math(value v_math, value v_pk, value
         Runtime_scope scope;
         pvac_ser::RangeProofAny proof;
         return parse_range_any_safe(input.data(), input.size(), proof) &&
-            proof.format == pvac_ser::RP_BOUND &&
-            pvac::verify_zero_bound_range(pk, ct, proof.bound_proof, commitment, rule, keyed);
+            proof.format == pvac_ser::RP_AMOUNT &&
+            pvac::verify_zero_amount_range(pk, ct, proof.amount_proof, commitment, rule, keyed);
     }));
 }
 
@@ -1881,8 +1925,8 @@ CAMLprim value caml_pvac_verify_range_amount_prior_math(value v_math, value v_pk
         Runtime_scope scope;
         pvac_ser::RangeProofAny proof;
         return parse_range_any_safe(input.data(), input.size(), proof) &&
-            proof.format == pvac_ser::RP_BOUND &&
-            pvac::verify_range_amount_prior(pk, ct, proof.bound_proof, commitment, rule, keyed);
+            proof.format == pvac_ser::RP_AMOUNT &&
+            pvac::verify_range_amount_prior(pk, ct, proof.amount_proof, commitment, rule, keyed);
     }));
 }
 

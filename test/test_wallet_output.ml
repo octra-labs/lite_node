@@ -56,7 +56,7 @@ let state store a b epoch =
     ((left, right, pending) = List.nth [0L,0L,0L; 10L,0L,0L; 3L,0L,7L; 3L,7L,0L; 3L,3L,0L] epoch)
 
 let apply store ledger a epoch tx wire artifacts =
-  get (Core.Tx_signature.check Historical tx);
+  get (Core.Tx_signature.check (Network chain_id) tx);
   let preverify = Gate.create (get (Gate.receipts_of_strings wire)) |> Gate.with_artifacts artifacts in
   let transition = Private.create ~rules:None ~registered:true ~keyed:true ~math:true ~preverify:(Some preverify)
     ~ledger ~epoch_id:epoch ~owner_migration_mode:Rules.Prior ~proof_mode:Rules.Active ~cipher_mode:Rules.Prior
@@ -85,10 +85,10 @@ let inspect store ledger a b tx =
   require "wrong point opened" (Note.open_note b {row with amount_commitment = Note.point 8L (seed 'c')} = None);
   let before = run (S.state_hash store) in
   let item = if row.claimed = 0 then
-      T.sign_with_privkey {tx with T.from = a.address; to_ = a.address; public_key = Some a.public;
+      Core.Tx_signature.sign (Network chain_id) {tx with T.from = a.address; to_ = a.address; public_key = Some a.public;
         nonce = 3; signature = ""} a.signing
-    else T.sign_with_privkey {tx with T.nonce = 2; signature = ""} b.signing in
-  get (Core.Tx_signature.check Historical item);
+    else Core.Tx_signature.sign (Network chain_id) {tx with T.nonce = 2; signature = ""} b.signing in
+  get (Core.Tx_signature.check (Network chain_id) item);
   let reason = if row.claimed = 0 then "invalid_claim_secret" else "already_claimed" in
   (match proof ledger item with
    | W.Skip why -> require ("claim refusal differs: " ^ why) (why = reason)
@@ -101,7 +101,8 @@ let receive path target =
   Fun.protect ~finally:(fun () -> run (S.close store)) (fun () ->
     let row = Option.get (run (S.get_stealth_output_by_id store 0)) in
     require "receipt already spent" (row.claimed = 0);
-    let tx = Note.claim (wallet 'B' 'b') row in
+    let receiver = wallet 'B' 'b' in
+    let tx = Core.Tx_signature.sign (Network chain_id) (Note.claim receiver row) receiver.signing in
     Yojson.Safe.to_file target (T.to_yojson tx))
 
 let signed_claim dir =
@@ -134,6 +135,10 @@ let wallet_path dir cold =
           | 3 -> signed_claim dir
           | 4 -> withdraw ~fee:5000 ~timestamp:1000. ~nonce:2 b ~opening:(cipher store b) ~balance:7L 4L 'f' 'g' 'h'
           | _ -> failwith "unexpected step" in
+        let tx = match epoch with
+          | 1 | 2 -> Core.Tx_signature.sign (Network chain_id) tx a.signing
+          | 4 -> Core.Tx_signature.sign (Network chain_id) tx b.signing
+          | _ -> tx in
         match proof ~prepared:(Pool.await owner) ledger tx with
         | W.Ready receipt ->
           let rows = run (Pool.collect owner [tx]) in

@@ -47,39 +47,78 @@ let offer ?(caller = "proof caller") clock request =
       Lwt.return result)) (fun () -> C.Compute_pool.close_reservation reservation; Lwt.return_unit)
 
 let late_result owner =
-  let hash = "checked request" and caller = "signed call" in
-  let response = P.{request_hash = hash; accepted = false; reason = "proof rejected"} in
-  let finish outcome =
-    let work, wake = Lwt.task () in
-    let expired = ref false in
-    let wait = V.keep_proof owner ~slots:1 ~caller hash work (fun () -> !expired) in
-    expired := true;
-    Lwt.cancel wait;
-    need "expiry cancelled proof" (Lwt.is_sleeping work);
-    Lwt.wakeup wake outcome in
-  List.iter (fun answer ->
-    finish (V.Completed answer);
-    need "another call received verdict" (V.find_reply owner "other call" hash = None);
-    need "another proof received verdict" (V.find_reply owner caller "other proof" = None);
-    need "missed verdict lost" (V.find_reply owner caller hash = Some answer))
-    [response; {response with accepted = true; reason = ""}];
+  let open V.Reply in
+  let answer hash accepted = P.{request_hash = hash; accepted;
+    reason = if accepted then "" else "proof rejected"} in
+  let pairs = ["first", answer "first sum" true; "second", answer "second sum" false;
+    "first", answer "first point" false; "second", answer "second point" true] in
+  let check (rows, count) (caller, response) =
+    let hash = response.P.request_hash in
+    match find owner caller hash rows with
+    | Some saved -> need "verdict changed on retry" (saved = response); rows, count
+    | None -> record ~slots:1 owner caller hash (V.Completed response) rows, count + 1 in
+  let rows, checks = List.fold_left check (empty, 0) pairs in
+  let _, after = List.fold_left check (rows, checks) (pairs @ pairs) in
+  need "two calls repeated their completed checks" (checks = 4 && after = checks);
+  need "another call received verdict" (find owner "second" "first sum" rows = None);
+  let replaced, _ = check (rows, checks) ("third", answer "third point" true) in
+  need "oldest call retained half its replies" (find owner "first" "first sum" replaced = None
+    && find owner "first" "first point" replaced = None
+    && find owner "second" "second point" replaced <> None);
   List.iter (fun outcome ->
-    let before = !(V.replies) in
-    finish outcome;
-    need "non-verdict or different digest retained" (!(V.replies) == before))
+    need "non-verdict or different digest retained"
+      (record ~slots:1 owner "first" "first sum" outcome rows == rows))
     [V.Busy; V.Timed_out; V.Memory_exceeded; V.Unavailable "worker missing";
-     V.Completed {response with request_hash = "other proof"}]
+     V.Completed (answer "other proof" true)]
+
+let cold_round cold request =
+  let caller = "lent proof" and clock = ref 0. in
+  let first = offer ~caller (fun () -> !clock) request in
+  let* () = until "cold proof did not start" (F.now () +. 10.) (fun () -> cold () <> []) in
+  let pid = match cold () with [pid] -> pid | _ -> failwith "unexpected cold processes" in
+  Unix.kill pid Sys.sigstop;
+  let* next = Lwt.finalize (fun () ->
+    clock := 2.;
+    let* () = Lwt.catch (fun () -> let* _ = first in Lwt.fail_with "expired proof returned")
+      (function E.Exhausted (hash, E.Time) when hash = caller -> Lwt.return_unit | e -> Lwt.fail e) in
+    need "expiry discarded the cold proof" (cold () = [pid] && (V.channel_stats ()).active = 1);
+    let next = offer ~caller (fun () -> 0.) request in
+    need "retry did not join the cold proof" (Lwt.is_sleeping next && cold () = [pid]);
+    Lwt.return next) (fun () ->
+      if List.mem pid (cold ()) then Unix.kill pid Sys.sigcont;
+      Lwt.return_unit) in
+  let* result = next in
+  need "cold proof verdict differs" (match result with V.Completed r ->
+    r.accepted && r.reason = "" && r.request_hash = P.request_hash request | _ -> false);
+  let replay = offer ~caller (fun () -> 0.) request in
+  need "cold proof ran twice" (Lwt.state replay = Lwt.Return result && cold () = []
+    && (V.channel_stats ()).active = 0);
+  Lwt.return_unit
+
+let lent_round owner parent request =
+  let paused = Atomic.make V.Continue in
+  Unix.kill parent Sys.sigstop;
+  let held = Lwt_preemptive.detach (fun () ->
+    K.run owner ~control:paused ~deadline:(F.now () +. 120.) P.Ping) () in
+  Lwt.finalize (fun () ->
+    let* () = until "worker was not lent" (F.now () +. 10.) (fun () ->
+      match K.phase owner with C.Proof_warm.Lent _ -> true | _ -> false) in
+    cold_round (fun () -> List.filter ((<>) parent) (F.children (Unix.getpid ()))) request) (fun () ->
+      Unix.kill parent Sys.sigcont;
+      Lwt.map ignore held)
 
 let run path =
   let sample = input path in
   let wanted = sample true and other = sample false in
   need "profiles share a request digest" (P.request_hash wanted <> P.request_hash other);
   let worker = V.worker_path () |> Option.get in
+  let* () = cold_round (fun () -> F.children (Unix.getpid ())) wanted in
   let owner = K.shared ~memory:(V.max_rss_mb ()) worker |> Option.get in
   late_result owner;
   let* () = until "worker did not start" (F.now () +. 120.) (fun () ->
     match K.phase owner with C.Proof_warm.Ready _ -> true | _ -> false) in
   let parent = Option.get (K.stats owner).parent in
+  let* () = lent_round owner parent wanted in
   let memory = C.Compute_memory.stats C.Compute_memory.shared in
   let child reason = until reason (F.now () +. 10.) (fun () -> F.children parent <> []) in
   let steady () = 0. in
@@ -118,7 +157,7 @@ let run path =
   let* () = Lwt.catch (fun () -> let* _ = late in Lwt.fail_with "late verdict escaped expiry")
     (function E.Exhausted ("proof caller", E.Time) -> Lwt.return_unit | error -> Lwt.fail error) in
   let* () = until "missed proof did not finish" (F.now () +. 120.)
-    (fun () -> !(V.offered) = [] && (V.channel_stats ()).active = 0) in
+    (fun () -> (K.stats owner).refused = checks + 1 && (V.channel_stats ()).active = 0) in
   let before = K.stats owner in
   need "late check missed its equation" (before.refused = checks + 1);
   let* verdict = offer steady refused in

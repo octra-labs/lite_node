@@ -206,6 +206,13 @@ let append digest (v : Octra_consensus.C_types.vote) =
     O.put_hash32 b v.proposal_id) in
   S.digest_string (S.to_raw_string digest ^ row)
 
+let signer_session ~packet ~height ~public ~votes =
+  Octra_net.Hash_domain.hash_encoded "octra:opening:signer_session" (fun b ->
+    Octra_net.Oce1.put_hash32 b packet;
+    Octra_net.Oce1.put_u64 b height;
+    Octra_net.Oce1.put_hash32 b public;
+    Octra_net.Oce1.put_hash32 b votes)
+
 let vote_digest ~sha256 ~address ~pubkey votes =
   let module S = Digestif.SHA256 in
   let initial = S.digest_string ("octra:signer:decisions\x00" ^ Base64.decode_exn pubkey ^ S.(to_raw_string (of_hex sha256))) in
@@ -283,7 +290,7 @@ type node = {
 let node ~resume ~wait ~env ~dir (source : Opening_release.archive) use =
   Option.iter (fun reason -> raise (K.Startup_recovery.Refused reason))
     (Startup_node_boot_shell.recovery_override_error ~consensus_mode:true ~recovery_required:false
-      ~skip_recovery:(env "OCTRA_SKIP_RECOVERY" = Some "1") ~skip_index_match:(env "OCTRA_SKIP_RECONCILE" = Some "1"));
+      ~skip_recovery:(env "OCTRA_SKIP_RECOVERY" = Some "1") ~skip_index_match:(env "OCTRA_SKIP_INDEX_MATCH" = Some "1"));
   let entered = ref false in
   try
     checked ~reader:Local ~resume ~wait ~env ~dir ~predecessor:source.predecessor ~sha256:source.sha256 source.raw
@@ -308,13 +315,9 @@ let node ~resume ~wait ~env ~dir (source : Opening_release.archive) use =
           require "opening signer wallet differs" (not resume && parent = None && K.Crypto.Address.verify_address_pubkey address pubkey
             && Octra_consensus.C_types.pubkey_of_addr origin.voters address = Some public);
           let digest = vote_digest ~sha256:source.sha256 ~address ~pubkey votes in
-          let binding = Octra_net.Oce1.encode (fun b ->
-            Buffer.add_string b "octra:opening:session:v1\x00";
-            Octra_net.Oce1.put_hash32 b S.(to_raw_string (of_hex source.sha256));
-            Octra_net.Oce1.put_u64 b height;
-            Octra_net.Oce1.put_hash32 b public;
-            Octra_net.Oce1.put_hash32 b (S.to_raw_string digest)) in
-          S.(to_raw_string (digest_string binding)), List.assoc_opt address source.devices,
+          let binding = signer_session ~packet:S.(to_raw_string (of_hex source.sha256))
+            ~height ~public ~votes:(S.to_raw_string digest) in
+          binding, List.assoc_opt address source.devices,
           restore ~dir ~rules ~members:origin.voters ~address ~public ~height ~votes digest in
         let received = match parent, D.get_meta data K.Stopped_cursor.key with
           | None, Some pin when pin = source.sha256 -> Some head

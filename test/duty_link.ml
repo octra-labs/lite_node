@@ -113,7 +113,8 @@ let receive site fd build limits =
   run (N.P2p_tx_handler.handle ~duty:(ok (site.runtime.duty ())).point
     ~ingress:site.runtime.check_ingress ~bft_mode:true io);
   let tx = match Pool.all () with
-    | [tx] when !count = 1 && T.verify tx (Base64.encode_exn member.public) -> tx
+    | [tx] when !count = 1 && tx.from = member.address
+        && Core.Tx_signature.verify (Network chain_id) tx (Base64.encode_exn member.public) -> tx
     | _ -> failwith "receiver did not stage signed marks" in
   let claims = match ok (F.evidence_of_message ~marks:true F.participating tx.message) with
     | F.Marks claims -> claims | _ -> failwith "receiver lost grouped evidence" in

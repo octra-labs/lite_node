@@ -2,6 +2,7 @@
 (* Copyright (c) 2023-2026 Octra Labs <dev@octra.org> *)
 
 type t = {
+  mutable latest : int;
   finalized : (int, Octra_consensus.C_types.finalize) Hashtbl.t;
   finalized_sets :
     (int, Octra_consensus.C_types.validator_set) Hashtbl.t;
@@ -35,6 +36,7 @@ type callbacks = {
 }
 
 let create () = {
+  latest = 0;
   finalized = Hashtbl.create 16;
   finalized_sets = Hashtbl.create 16;
   proposers = Hashtbl.create 16;
@@ -54,6 +56,8 @@ let apply_error (t : t) epoch =
   match t.apply_error with
   | Some (at, reason) when at = epoch -> Some reason
   | _ -> None
+
+let latest t = t.latest
 
 let find_finalized t epoch =
   Hashtbl.find_opt t.finalized epoch
@@ -78,6 +82,7 @@ let store_finalized t epoch finalize =
   Hashtbl.remove t.finalized_sets epoch
 
 let store_finalized_with_set t epoch validator_set finalize =
+  t.latest <- max t.latest epoch;
   Hashtbl.replace t.finalized epoch finalize;
   Hashtbl.replace t.finalized_sets epoch validator_set
 
@@ -130,6 +135,7 @@ let prune_after table epoch =
   ) table
 
 let prune_after_epoch (t : t) epoch =
+  t.latest <- min t.latest epoch;
   (match t.apply_error with
    | Some (at, _) when at > epoch -> t.apply_error <- None
    | _ -> ());

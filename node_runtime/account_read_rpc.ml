@@ -152,21 +152,68 @@ let pvac_status ~rules ~chain_id ~epoch store ~params =
       let status = Octra_core.Pvac_registry.status_of_blob ~key_linked:linked key in
       ok (Rpc_view.pvac_status ~payments ~addr status))
 
-let entry_offer graph store ~epoch addr =
+module Addresses = Map.Make (String)
+
+type entries = {
+  store : Octra_core.Store_irmin.t;
+  head : Octra_core.Head_manifest.t;
+  epoch : int64;
+  count : int;
+  open_to : bool Addresses.t;
+}
+
+let entry_limit = 4096
+
+let entry_reads = Circle_view_capacity.create ~limit:4
+
+let entry_memo : entries option ref = ref None
+
+let status_busy = Rpc.err (-32005) "pvac migration status busy" None
+
+let same_entries memo store head epoch = memo.store == store && memo.head = head && memo.epoch = epoch
+
+let recall memo store head epoch addr = match memo with
+  | Some memo when same_entries memo store head epoch -> Addresses.find_opt addr memo.open_to
+  | _ -> None
+
+let remember memo store head epoch addr fresh = match memo with
+  | Some memo when same_entries memo store head epoch && memo.count < entry_limit ->
+    {memo with count = memo.count + 1; open_to = Addresses.add addr fresh memo.open_to}
+  | _ -> {store; head; epoch; count = 1; open_to = Addresses.singleton addr fresh}
+
+let entry_read epoch = function
+  | Ok current -> Some (current epoch)
+  | Error "wallet entry already occupied" -> Some false
+  | Error _ -> None
+
+let entry_open ~pin store ~epoch addr =
+  let module H = Octra_core.Head_manifest in
+  let read () = Lwt.map (entry_read epoch) (pin store ~head:H.get_cached ~epoch addr) in
+  let keep head found =
+    let current = H.get_cached () = Some head in
+    Option.iter (fun fresh -> if current then entry_memo := Some (remember !entry_memo store head epoch addr fresh)) found;
+    Ok (Option.value found ~default:false) in
+  match H.get_cached () with
+  | None -> Lwt.return_ok false
+  | Some head ->
+    match recall !entry_memo store head epoch addr with
+    | Some fresh -> Lwt.return_ok fresh
+    | None ->
+      Circle_view_capacity.with_slot entry_reads ~busy:(fun () -> Lwt.return_error status_busy)
+        (fun () -> Lwt.map (keep head) (read ()))
+
+let entry_offer ?(pin = Octra_core.Wallet_entry.pin) graph store ~epoch addr =
   let module C = Octra_core in
   let module G = C.Rule_graph in
-  let open Lwt.Syntax in
   match graph with
   | Some rules when G.chain_id rules = "octra-mainnet" && G.wallet_entry rules ~epoch = Ok G.Active ->
     let chain_id = G.chain_id rules and height = Int64.of_int epoch in
     (match C.Reward_profile.active graph ~chain_id ~epoch, C.Tx_signature.assigned graph ~chain_id ~epoch:height with
     | Ok true, Ok signing ->
-      let+ pinned = C.Wallet_entry.pin store ~head:C.Head_manifest.get_cached ~epoch:height addr in
-      (match pinned with
-      | Ok current when current height -> Some (chain_id, snd (C.Tx_signature.report signing))
-      | _ -> None)
-    | _ -> Lwt.return_none)
-  | _ -> Lwt.return_none
+      let offer = (chain_id, snd (C.Tx_signature.report signing)) in
+      Lwt_result.map (fun fresh -> if fresh then Some offer else None) (entry_open ~pin store ~epoch:height addr)
+    | _ -> Lwt.return_ok None)
+  | _ -> Lwt.return_ok None
 
 let pvac_migration_status
     ~bft_rules
@@ -196,25 +243,16 @@ let pvac_migration_status
   match status with
   | Error Pvac_status_actor.Busy
   | Error Pvac_status_actor.Stopped ->
-    Lwt.return_error
-      (Rpc.err (-32005) "pvac migration status busy" None)
+    Lwt.return_error status_busy
   | Error Pvac_status_actor.Read_failed ->
     Lwt.return_error
       (Rpc.err (-32005) "pvac migration status unavailable" None)
   | Ok status ->
-    let* entry = if keyed && math && key_hash = None && account.Ledger.encrypted_balance = None
-      then entry_offer bft_rules store ~epoch addr else Lwt.return_none in
-    ok
-      (Rpc_view.pvac_migration_status ?entry ~bft_rules ~keyed
-         ~addr
-         ~cipher
-         ~epoch
-         ~math
-         ~owner_migration_mode
-         ~cipher_mode
-         ~proof_mode
-         status
-         checks)
+    let+ entry = if keyed && math && key_hash = None && account.Ledger.encrypted_balance = None
+      then entry_offer bft_rules store ~epoch addr else Lwt.return_ok None in
+    Result.map (fun entry ->
+      Rpc_view.pvac_migration_status ?entry ~bft_rules ~keyed ~addr ~cipher ~epoch ~math ~owner_migration_mode
+        ~cipher_mode ~proof_mode status checks) entry
 
 let encrypted_cipher ~addr ~account =
   Lwt.return (Result.map (fun cipher -> Rpc_view.encrypted_cipher ~addr ~cipher)

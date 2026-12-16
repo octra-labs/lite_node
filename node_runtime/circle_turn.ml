@@ -7,7 +7,7 @@ module H = Octra_consensus.C_hash
 module Ready = Octra_core.Validator_ready_policy
 
 let tx_root txs =
-  Octra_net.Hash_domain.hash "octra:tx_list:v1"
+  Octra_net.Hash_domain.hash "octra:tx_list"
     (String.concat "" (List.map T.hash txs))
 
 let previous ~chain_id ~epoch ~lookup parent =

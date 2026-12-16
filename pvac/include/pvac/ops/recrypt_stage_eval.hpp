@@ -41,7 +41,7 @@ struct NativeResetStageChainDecision {
     bool privacy = false;
     bool rejects_visible = false;
     bool rejects_raw = false;
-    bool rejects_unbound = false;
+    bool rejects_unlinked = false;
     bool rejects_basis_oracle = false;
     bool rejects_query_budget = false;
     bool rejects_wide = false;
@@ -84,7 +84,7 @@ inline NativeResetStageRecord make_native_reset_stage_record(const NativeResetCh
         throw std::runtime_error("pvac: native reset stage request rejected");
     NativeResetStageRecord record;
     record.material = make_native_reset_stage_material(source, req.next_terms, req.alpha_bits, req.row_bits);
-    record.stmt = make_native_reset_chosen_stmt(req.alpha, record.material.coeff.bound, record.material.target_terms, record.material.slots, req.query);
+    record.stmt = make_native_reset_chosen_stmt(req.alpha, record.material.coeff.limit, record.material.target_terms, record.material.slots, req.query);
     record.output = make_native_reset_hidden_output(record.material, record.stmt);
     record.transcript = make_native_reset_chosen_transcript(record.material, record.stmt, record.output);
     record.decision = decide_native_reset_stage_link(policy, source, record.material, record.stmt, record.output, record.transcript);
@@ -122,7 +122,7 @@ inline NativeResetStageChainDecision decide_native_reset_stage_chain(const Nativ
         stages_ok = stages_ok && stage.admitted;
         decision.rejects_visible = decision.rejects_visible || stage.rejects_visible;
         decision.rejects_raw = decision.rejects_raw || stage.rejects_raw;
-        decision.rejects_unbound = decision.rejects_unbound || stage.rejects_unbound;
+        decision.rejects_unlinked = decision.rejects_unlinked || stage.rejects_unlinked;
         decision.rejects_basis_oracle = decision.rejects_basis_oracle || stage.rejects_basis_oracle;
         decision.rejects_query_budget = decision.rejects_query_budget || stage.rejects_query_budget;
         decision.rejects_wide = decision.rejects_wide || stage.rejects_wide;
@@ -137,7 +137,7 @@ inline NativeResetStageChainDecision decide_native_reset_stage_chain(const Nativ
         decision.final_output &&
         !decision.rejects_visible &&
         !decision.rejects_raw &&
-        !decision.rejects_unbound &&
+        !decision.rejects_unlinked &&
         !decision.rejects_basis_oracle &&
         !decision.rejects_query_budget &&
         !decision.rejects_wide;

@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import errno
 import hashlib
 import ipaddress
 import json
@@ -126,7 +127,7 @@ def preflight(args, env):
         for number, handler in saved.items():
             signal.signal(number, handler)
     if received is not None:
-        sys.exit(128 + received)
+        sys.exit(0)
     if code != 0:
         sys.exit(code if code > 0 else 128 - code)
 
@@ -135,18 +136,34 @@ def start(root, check, member = None, session = None):
     require("_build" not in root.parts, "release must not run from a build tree")
     directory(root / "bin")
     pins = json.loads(load_file(root / "pins.json"), object_pairs_hook = fields)
-    require(isinstance(pins, dict) and set(pins) == set(PROGRAMS) | {"network_sha256"}
+    required = set(PROGRAMS) | {"network_sha256"}
+    require(isinstance(pins, dict) and set(pins) in (required, required | {"rules_sha256"})
         and all(isinstance(v, str) and HEX64.fullmatch(v) for v in pins.values()), "invalid release pins")
     raw = load_file(root / "network.env")
     require(hashlib.sha256(raw).hexdigest() == pins["network_sha256"], "network hash differs")
-    network = env_values(raw.decode("utf-8"), NETWORK | SYNC | {"OCTRA_VALIDATORS", SITE})
+    extra = {}
+    if "rules_sha256" in pins:
+        import join_network
+        require(member is None and session is None, "opening session is unavailable for join")
+        values, anchor = join_network.network(raw, pins["network_sha256"])
+        runtime = NETWORK | SYNC | {"OCTRA_VALIDATORS"}
+        require(runtime | {"OCTRA_JOIN_RPC"} <= values.keys(), "operator settings are incomplete")
+        join_network.routes(values)
+        network = {key: values[key] for key in runtime}
+        path = root / "verified_rules.json"
+        require(hashlib.sha256(load_file(path)).hexdigest() == pins["rules_sha256"], "rules digest differs")
+        extra = join_network.context(anchor, path, pins["rules_sha256"])
+    else:
+        network = env_values(raw.decode("utf-8"), NETWORK | SYNC | {"OCTRA_VALIDATORS", SITE})
     host = env_values(load_file(root / "host.env").decode("utf-8"), HOST | {SERVE, PUBLISH, SOURCES, READS})
     template = SITE in network or SOURCES in host or READS in host
+    require(not (extra and template), "join cannot use site settings")
     network_fields = set(network) - {"OCTRA_VALIDATORS"}
     require(network_fields in ((NETWORK | SYNC | {SITE},) if template else (NETWORK, NETWORK | SYNC))
         and set(host) - {SERVE, PUBLISH, SOURCES, READS} == HOST, "operator settings are incomplete")
     require(SERVE not in host or host[SERVE] == "1", "invalid snapshot serving option")
-    require(PUBLISH not in host or host[PUBLISH] == "1" and host.get(SERVE) == "1", "snapshot publishing requires serving")
+    require(PUBLISH not in host or host[PUBLISH] == "0" or
+        host[PUBLISH] == "1" and host.get(SERVE) == "1", "snapshot publishing requires serving")
     if template:
         require({SOURCES, READS} <= host.keys() and host.get(SERVE) == "1", "snapshot host settings are incomplete")
         count = 1 + len(endpoint_list(network["OCTRA_PEERS"]))
@@ -179,14 +196,15 @@ def start(root, check, member = None, session = None):
         require(host["OCTRA_CONSENSUS_MODE"] == ("bft" if voting else "observer"), "site role differs from pinned roster")
         require((keep == "all") == (not voting), "history retention differs from pinned role")
         require(voting or identity[0] not in writers, "archive wallet is an opening exporter")
-        require(PUBLISH not in host or voting and writers.get(identity[0]) == identity[1], "site cannot force snapshot publication")
+        require(PUBLISH not in host or host[PUBLISH] == "0" or
+            voting and writers.get(identity[0]) == identity[1], "site cannot force snapshot publication")
         wallet = json.loads(load_file(Path(host["OCTRA_DATA_DIR"]) / "wallet.json"), object_pairs_hook = fields)
         require(isinstance(wallet, dict) and (wallet.get("address"), wallet.get("pub")) == identity,
             "local wallet differs from pinned site identity")
     programs = {key: str(root / "bin" / name) for key, name in PROGRAMS.items()}
     for key, path in programs.items():
         require(load_file(Path(path), binary = True) == pins[key], "program hash differs: " + key)
-    env = {**host, **network, "PATH": os.defpath, "OCTRA_BINARY_HASH": pins["node_sha256"],
+    env = {**host, **network, **extra, "PATH": os.defpath, "OCTRA_BINARY_HASH": pins["node_sha256"],
         "OCTRA_PVAC_VERIFY_WORKER": programs["worker_sha256"], "OCTRA_PVAC_VERIFY_WORKER_HASH": pins["worker_sha256"],
         "OCTRA_OPERATOR_RPC_URL": urlunsplit(("http", "127.0.0.1:" + ports[0], "/rpc", "", ""))}
     args = [programs["store_sha256"], "--restart", host["OCTRA_DATA_DIR"]]
@@ -220,5 +238,8 @@ if __name__ == "__main__":
     try:
         start(args.directory, args.check, args.opening_member, args.opening_session)
     except (OSError, ValidatorError, ValueError) as error:
+        if isinstance(error, OSError) and error.errno in (errno.EAGAIN, errno.ENOMEM):
+            print("event = mainnet_start status = retry errno =", error.errno, file = sys.stderr)
+            sys.exit(75)
         print("event = mainnet_start status = refused reason =", error, file = sys.stderr)
         sys.exit(78)

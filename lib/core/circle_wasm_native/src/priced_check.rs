@@ -30,7 +30,7 @@ pub(super) fn action(method: &str) -> Result<(&'static str, &'static str), HostF
     match method {
         "fhe_verify_zero" => Ok(("verify_zero", "inputs_zero")),
         "fhe_verify_range" => Ok(("verify_range", "inputs_range")),
-        "fhe_verify_bound" => Ok(("verify_bound", "inputs_bound")),
+        "fhe_verify_keyed" => Ok(("verify_keyed", "inputs_keyed")),
         _ => Err(HostFailure::Unavailable("circle check method differs".into())),
     }
 }
@@ -62,7 +62,7 @@ pub(super) fn consume(caller: &mut Caller<'_, HostState>, method: &str, request:
 {
     let result = expected_hfhe_receipt_entry(caller).and_then(|expected| {
         let response = frame_bool(expected.result.ok_or("hfhe verifier result missing")?);
-        let entry = hfhe_receipt_entry(caller.data().hfhe_strict, caller.data().proof_key,
+        let entry = hfhe_receipt_entry(caller.data().host_name.as_ref(), caller.data().hfhe_strict, caller.data().proof_key,
             method, request, &response)?;
         consume_hfhe_receipt_entry(caller, entry)?;
         Ok(response)
@@ -75,7 +75,8 @@ pub(super) fn work(caller: &mut Caller<'_, HostState>, request: &[u8]) -> Result
         let Some(body) = request.strip_prefix(REQUEST_MAGIC) else { return false; };
         let Some(length) = body.get(..2) else { return false; };
         let size = u16::from_be_bytes([length[0], length[1]]) as usize;
-        body.get(2..2 + size).and_then(|name| std::str::from_utf8(name).ok()).is_some_and(is_hfhe_verify_method)
+        body.get(2..2 + size).and_then(|name| std::str::from_utf8(name).ok())
+            .is_some_and(|wire| is_hfhe_verify_method(HostName::method(caller.data().host_name.as_ref(), wire)))
     }).unwrap_or(HFHE_INVOKE_FUEL);
     charge_host_fuel(caller, cost)
 }

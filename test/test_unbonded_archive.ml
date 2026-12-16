@@ -161,11 +161,12 @@ let paid label dir (old : H.t) packet signers voters (tx : K.Transaction.t) =
     A.require "signed payment bundle refused" (Result.is_ok (verify tx));
     Option.iter (fun (_, domain) ->
       let sign mode = K.Tx_signature.sign mode tx (Cipher_payment.wallet 'A' 'x').signing in
-      let prior = sign Historical in
-      A.require "old signing format changed" (K.Tx_signature.at_graph rules ~epoch:10L = Historical
-        && K.Tx_signature.check (K.Tx_signature.at_graph rules ~epoch:10L) prior = Ok ());
-      List.iter (fun height -> A.require "assigned signing domain differs"
-        (K.Tx_signature.at_graph rules ~epoch:height = Scoped (P.chain, domain))) [11L; 12L];
+      let prior = K.Transaction.sign_with_privkey tx (Cipher_payment.wallet 'A' 'x').signing in
+      List.iter (fun epoch ->
+        let scope = K.Tx_signature.assigned (Some rules) ~chain_id:P.chain ~epoch |> get in
+        A.require "opening signature scope differs" (scope = Scoped (P.chain, domain));
+        A.require "opening accepted an unscoped signature" (Result.is_error (K.Tx_signature.check scope prior)))
+        [10L; 11L; 12L];
       List.iter (fun other ->
         A.require "bundle accepted another signing domain"
           (verify other = Error (N.Consensus_proposal.Invalid_tx_envelope "transaction network signature is invalid"));
@@ -221,8 +222,8 @@ let check profile mode dir =
   let tx = K.Transaction.{from = signer.address; to_ = target.address; amount = z 7;
     ou = z 1000; nonce = 1; timestamp = 0.; message = None; encrypted_data = None;
     op_type = Standard; public_key = Some signer.public; signature = ""} in
-  let tx = K.Tx_signature.sign Historical tx signer.signing in
-  K.Tx_signature.check Historical tx |> get;
+  let tx = K.Tx_signature.sign (Network P.chain) tx signer.signing in
+  K.Tx_signature.check (Network P.chain) tx |> get;
   let source = run (S.open_store (at "source")) in
   let old, funded, opened = Fun.protect ~finally:(fun () -> run (S.close source)) (fun () ->
     let ledger = L.create source in
@@ -337,7 +338,7 @@ let check profile mode dir =
     (Some "opening cannot import a registry without bond escrow");
   invoke (packet ~registry:`Null funded) (Some "reward origin output differs");
   Price_bridge.stopped_reward ~owner:target.address ~copy:"first" ~stamp:0.001 dir old valid signers voters;
-  let next = K.Tx_signature.sign Historical {tx with nonce = 2; amount = z 13; ou = z 1001; timestamp = 601.} signer.signing in
+  let next = K.Tx_signature.sign (Network P.chain) {tx with nonce = 2; amount = z 13; ou = z 1001; timestamp = 601.} signer.signing in
   ignore (paid "paid" dir old valid signers voters next);
   let scoped = K.Tx_signature.sign (Scoped (P.chain, scope)) next signer.signing in
   ignore (paid "observed" dir old (observed_packet scope) signers voters scoped);

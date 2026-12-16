@@ -8,13 +8,13 @@ let network = function
 
 let () = match Array.to_list Sys.argv |> List.tl with
   | "--opening-case" :: args ->
-    let opening () = Ok (Some Control_command.{chain = "octra-mainnet"; first = 100; domain = "rehearsal.operator"}) in
+    let opening () = Ok (Some Control_command.{chain = "octra-mainnet"; first = 100; signing = Octra_core.Tx_signature.Scoped ("octra-mainnet", "rehearsal.operator")}) in
     Control_command.main ~args ~opening ~network ()
   | "--full-case" :: args ->
-    let opening () = Ok (Some Control_command.{chain = "octra-mainnet"; first = 100; domain = "rehearsal.operator"}) in
+    let opening () = Ok (Some Control_command.{chain = "octra-mainnet"; first = 100; signing = Octra_core.Tx_signature.Scoped ("octra-mainnet", "rehearsal.operator")}) in
     Control_command.main ~args ~opening ~priced:(fun _ -> Ok true) ~network ()
   | "--successor-case" :: args ->
-    let opening () = Ok (Some Control_command.{chain = "octra-mainnet"; first = 100; domain = "rehearsal.operator"}) in
+    let opening () = Ok (Some Control_command.{chain = "octra-mainnet"; first = 100; signing = Octra_core.Tx_signature.Scoped ("octra-mainnet", "rehearsal.operator")}) in
     let priced = function Some epoch -> Ok (epoch >= 105) | None -> Ok false in
     Control_command.main ~args ~opening ~priced ~network ()
   | "--local-case" :: args ->

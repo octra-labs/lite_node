@@ -14,13 +14,13 @@ let () =
   let amount = 23L and blind = seed 'b' in
   let cipher = P.enc_value_seeded pk sk amount (seed 'c') in
   let point = P.pedersen_commit_amount amount blind in
-  let proof = P.make_zero_proof_bound_range ~keyed:true ~math:true pk sk cipher amount blind
-    |> P.serialize_bound_range_proof in
+  let proof = P.make_zero_proof_amount_range ~keyed:true ~math:true pk sk cipher amount blind
+    |> P.serialize_amount_range_proof in
   let encoded = F.encode_cipher_public cipher in
   let public = F.decode_cipher ~strict:true encoded |> Result.get_ok in
-  if not (P.verify_range_bound ~keyed:true ~math:true pk public proof point) then
+  if not (P.verify_range_amount ~keyed:true ~math:true pk public proof point) then
     failwith "range statement refused";
-  if P.verify_range_bound ~keyed:true ~math:true pk public proof (P.pedersen_commit_amount 24L blind) then
+  if P.verify_range_amount ~keyed:true ~math:true pk public proof (P.pedersen_commit_amount 24L blind) then
     failwith "different amount commitment accepted";
   let request = K.Circle_wasm_codec.encode_request ~method_name:"fhe_verify_range"
     [`String (b64 (P.serialize_pubkey pk)); `String encoded;

@@ -85,12 +85,16 @@ let row_copy source target (head : H.t) change =
     need "changed archive cursor or row differs" (head.epochlog_off = Some (D.epochlog_offset db)
       && D.checked_epoch_header db head.epoch_id = Ok other && row <> other))
 
+let signed_before_opening (tx : Tx.t) =
+  Option.fold ~none:false ~some:(fun key ->
+    K.Crypto.Address.verify_address_pubkey tx.from key && Tx.verify tx key) tx.public_key
+
 let prior db (head : H.t) =
   match D.get_tx_by_txid db 0L with
   | Some (hash, bytes) ->
     let tx = Tx.of_yojson (Yojson.Safe.from_string bytes) |> Opening_chain.get in
     need "retained transfer differs" (Tx.hash tx = hash && D.get_tx_by_hash db hash = Some (9, bytes)
-      && K.Tx_signature.check Historical tx = Ok ());
+      && signed_before_opening tx);
     need "retained index differs" (D.get_epoch_index_commitment db 10 = (head.epoch_index_hash, head.epoch_index_root));
     hash, bytes
   | None -> failwith "retained transfer missing"

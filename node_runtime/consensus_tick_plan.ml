@@ -13,7 +13,7 @@ type finalized_state =
 type action =
   | Wait
   | Apply
-  | Clear_stale_trigger
+  | Clear_headerless_trigger
   | Store_empty_bundle_and_apply
   | Queue_missing_bundle of {
       target_epoch : int64;
@@ -63,7 +63,7 @@ let finalized_state ~consensus_mode ~consensus_finalized ~current_epoch
 
 let consensus_action = function
   | No_trigger -> Wait
-  | Missing_header -> Clear_stale_trigger
+  | Missing_header -> Clear_headerless_trigger
   | Cached_bundle -> Apply
   | Empty_bundle -> Store_empty_bundle_and_apply
   | Missing_bundle { target_epoch } ->
@@ -74,7 +74,7 @@ let consensus_action = function
 
 let should_apply = function
   | Apply | Store_empty_bundle_and_apply -> true
-  | Wait | Clear_stale_trigger | Queue_missing_bundle _ -> false
+  | Wait | Clear_headerless_trigger | Queue_missing_bundle _ -> false
 
 let apply_action ~current_epoch ~clear_trigger ~store_empty_bundle
     ~queue_missing_bundle ~warn ~clear_finalized = function
@@ -87,10 +87,10 @@ let apply_action ~current_epoch ~clear_trigger ~store_empty_bundle
       ~reason:queue.reason;
     warn
       (Printf.sprintf
-         "BFT finalize trigger epoch = %d deferred = canonical_bundle_missing"
+         "BFT finalize trigger epoch = %d deferred = cert_bundle_missing"
          current_epoch);
     if clear_trigger then clear_finalized ()
-  | Clear_stale_trigger ->
+  | Clear_headerless_trigger ->
     warn
       (Printf.sprintf
          "BFT finalize trigger epoch = %d pending_finalized_header = missing action = clear_stale_trigger"

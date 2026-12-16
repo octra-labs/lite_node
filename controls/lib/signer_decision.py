@@ -53,5 +53,5 @@ def history(fd, offset, pub, pin):
     return last, digest
 
 def message(epoch, row):
-    return sha256(b"octra:vote:v2\x00" + struct.pack(">I", len(CHAIN)) + CHAIN
+    return sha256(b"octra:consensus:vote\x00" + struct.pack(">I", len(CHAIN)) + CHAIN
         + struct.pack(">Q", epoch) + row).digest()

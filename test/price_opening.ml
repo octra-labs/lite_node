@@ -12,7 +12,7 @@ module R = Octra_node_runtime.Opening_release
 let require = Opening_chain.require
 let ok = Opening_chain.get
 
-let wire ?domain ?(work = false) ?(public_debit = false) ?(bonded = false) ?(retain = false) ?(marks = false) prices point =
+let wire ?domain ?terms ?(work = false) ?(public_debit = false) ?(bonded = false) ?(retain = false) ?(marks = false) prices point =
   let rows = if bonded then ["set_fold"; "set_live"; "set_open"; "set_fold_cap"; "validator_ready";
     "ready_ref"; "ready_exec"; "duty_marks"; "set_plan"; "exit"] else [] in
   let rows = if retain then "vm_bytes" :: rows else rows in
@@ -20,6 +20,7 @@ let wire ?domain ?(work = false) ?(public_debit = false) ?(bonded = false) ?(ret
   P.table ~work ~public_debit ~private_work:8123L ~extra point ^
     W.encode (fun buf -> W.put_string buf "verification_prices"; W.put_string buf prices;
       if bonded then W.put_string buf "bonded_entry";
+      Option.iter (fun row -> W.put_string buf "set_terms"; W.put_string buf (K.Set_terms.encode row)) terms;
       if marks then W.put_string buf "paid_marks";
       Option.iter (fun value -> W.put_string buf "tx_domain"; W.put_string buf value) domain)
 
@@ -59,10 +60,11 @@ let standard_row =
 
 let circle_room tool sample =
   let module L = K.Resource_lanes in
-  let make ?(suffix = "") ?(full = false) shared floor =
+  let make ?(suffix = "") ?(full = false) ?(batch = true) shared floor =
     let circle, pvac, fhe, raw = terms ~ceiling:"8" ~circle_floor:(string_of_int floor) "2" in
     let rows = raw ((if full then [standard_row] else []) @ [circle; pvac "17"; fhe]) in
-    let extra = ["circle"; "wasm_compute"; "proof_exec"; "circle_batch"; "private_payload"] in
+    let extra = ["circle"; "vm_bytes"; "wasm_compute"; "proof_exec"; "private_payload"] in
+    let extra = if batch then "circle_batch" :: extra else extra in
     packet sample (fun head -> P.table ~extra head ^ W.encode (fun buf ->
       W.put_string buf "circle_calls";
       if shared then W.put_string buf "shared_calls";
@@ -79,39 +81,47 @@ let circle_room tool sample =
         let+ status = child#status in status, out ^ err)) in
       require ("Circle price inspection differs: " ^ text) (status = Unix.WEXITED code && text = expected ^ "\n");
       require "Circle price inspection changed file" (In_channel.with_open_bin path In_channel.input_all = bytes) in
-    let row ?(full = false) shared floor low_work low_slots high_work high_slots =
-      let bytes = make ~full shared floor in
+    let row ?(full = false) ?(batch = true) shared floor low_work low_slots high_work high_slots =
+      let bytes = make ~full ~batch shared floor in
       let rate = if full then L.Signed {capacity = None} else L.Declared in
       let pin = Opening_chain.digest bytes in
       let high = floor + 1 in
       let input = Fee_input.offer K.Transaction.CircleCall high in
-      require "Circle price and input budget differ" (Result.is_ok (L.circle_check ~rate input) = (high_slots > 0)
-        && Result.is_ok (L.circle_work ~rate [input]) = (high_slots > 0));
+      require "Circle price and input budget differ" (Result.is_ok (L.circle_check ~rate ~enhanced_update:batch input) = (high_slots > 0)
+        && Result.is_ok (L.circle_work ~rate ~enhanced_update:batch [input]) = (high_slots > 0));
       check bytes pin (if high_slots > 0 then 0 else 2)
         (Printf.sprintf "event = circle_room min_fee = %d min_reserve = %d min_slots = %d peak_fee = %d peak_reserve = %d peak_slots = %d sha256 = %s"
           floor low_work low_slots high high_work high_slots pin) in
     row false 1000 1000000 1 1000000 1;
     row true 1000 1000000 20 1000000 20;
-    row true 1000000 1000000 20 1000001 19;
-    row true 19999999 19999999 1 20000000 1;
-    row true 20000000 20000000 1 20000001 0;
-    row ~full:true true 1001 1001000 19 1002000 19;
+    row true 7700000 7700000 20 7700001 19;
+    row true 153999999 153999999 1 154000000 1;
+    row true 154000000 154000000 1 154000001 0;
+    row ~batch:false false 19999999 19999999 1 20000000 1;
+    row ~batch:false false 20000000 20000000 1 20000001 0;
+    row ~full:true true 7700 7700000 20 7701000 19;
     row ~full:true false 1001 1001000 1 1002000 1;
-    row ~full:true true 20000000 20000000 1 20000000 1;
+    row ~full:true true 154000 154000000 1 154000000 1;
+    row ~full:true ~batch:false false 20000 20000000 1 20000000 1;
     let refused reason = Printf.sprintf "event = circle_room status = refused reason = %S" reason in
     let digest = Opening_chain.digest in
     let money = "circle opening money" and amounts = "circle opening amounts" in
     let suffix = W.encode (fun buf -> List.iter (W.put_string buf)
       ["opening_ledger"; String.make 128 'e'; digest money; digest amounts]) in
-    let plain = make ~suffix true 1000000 in
+    let plain = make ~suffix true 7700000 in
     let fields = J.Util.to_assoc (J.from_string plain) in
     let funding money amounts = "funding", `Assoc ["money", `String money; "amounts", `String amounts; "registry", `Null] in
     let original = funding money amounts in
     let packed rows = J.to_string (`Assoc (rows @ fields)) in
     let complete = packed [original] in
-    check complete (digest complete) 0
-      ("event = circle_room min_fee = 1000000 min_reserve = 1000000 min_slots = 20 peak_fee = 1000001 peak_reserve = 1000001 peak_slots = 19 sha256 = " ^ digest complete);
+    let room bytes = check bytes (digest bytes) 0
+      ("event = circle_room min_fee = 7700000 min_reserve = 7700000 min_slots = 20 peak_fee = 7700001 peak_reserve = 7700001 peak_slots = 19 sha256 = " ^ digest bytes) in
+    room complete;
+    let stopped = "predecessor", `String "stopped_ledger" in
+    room (packed [original; stopped]);
     let deny bytes why = check bytes (digest bytes) 2 (refused why) in
+    deny (packed [original; "predecessor", `String "other"]) "opening predecessor differs";
+    deny (packed [original; stopped; stopped]) "opening release fields differ";
     deny plain "invalid opening funding";
     deny (packed [funding amounts amounts]) "reward opening record differs";
     deny (packed [funding money money]) "opening amounts digest differs";

@@ -3,6 +3,7 @@
 
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -12,20 +13,26 @@ import time
 def head(path):
     return json.loads((path / "HEAD.json").read_bytes())
 
-def launch(group, node, path, env, name, close):
+def launch(group, node, path, env, name, close, phase = None):
     log = path.parent / (name + ".log")
     out = group.enter_context(log.open("w"))
-    proc = subprocess.Popen([node], cwd = path.parent, env = env, stdin = subprocess.DEVNULL,
+    proc = subprocess.Popen([node], cwd = path.parent, env = env, stdin = subprocess.DEVNULL if phase is None else subprocess.PIPE,
         stdout = out, stderr = subprocess.STDOUT, start_new_session = True)
     group.callback(close, proc)
+    if phase is not None:
+        with proc.stdin as pipe:
+            pipe.write(phase.encode() + b"\n")
     return proc, log
 
-def check_reopen(node, plans, records, close, root, inspect):
+def check_reopen(node, plans, records, close, root, inspect, release):
     with ExitStack() as group:
         idle = group.enter_context(socket.socket())
         idle.bind(("127.0.0.1", 0))
         peer = "127.0.0.1:" + str(idle.getsockname()[1])
-        starts = [launch(group, node, path, {**env, "OCTRA_PEERS": peer}, "seed", close) for path, env, _ in plans]
+        starts = []
+        for index, (path, env, _) in enumerate(plans):
+            release(index)
+            starts.append(launch(group, node, path, {**env, "OCTRA_PEERS": peer}, "seed", close))
         end = time.monotonic() + 90
         for (path, _, _), (proc, log) in zip(plans, starts, strict = True):
             while "vote_floor_seeded head = 13" not in log.read_text():
@@ -35,10 +42,27 @@ def check_reopen(node, plans, records, close, root, inspect):
             if head(path)["state_root"] != root or head(path)["epoch_id"] != 13:
                 raise ValueError("voter did not reach the common signed parent")
     with ExitStack() as group:
-        starts = [launch(group, node, path, {**env, **({"OCTRA_CHAOS_KILL_AT": "after_head_write"} if i == 3 else {})},
-            "commit", close) for i, (path, env, _) in enumerate(plans)]
+        step = Path(os.environ["OCTRA_TEST_COMMIT_STEP"]).resolve(strict = True)
         path, env, api = plans[3]
-        saved, point = interrupted(path, starts[3], root, plans[0][2], records)
+        target = launch(group, step, path, env, "commit", close, "after_head_write")
+        for peer_path, peer_env, _ in plans[:2]:
+            launch(group, node, peer_path, peer_env, "commit", close)
+        saved, point = interrupted(path, target, root, plans[0][2], records)
+        peer_path, peer_env, peer_api = plans[2]
+        peer, log = launch(group, node, peer_path, peer_env, "commit", close)
+        end = time.monotonic() + 30
+        while time.monotonic() < end and peer.poll() is None:
+            try:
+                rows = records(peer_api, 14, 1)
+            except ConnectionRefusedError:
+                rows = []
+            if rows:
+                if len(rows) != 1 or rows[0]["prev_state_root"] != root or not matches(rows[0], point, saved):
+                    raise ValueError("fourth copy of certified block differs")
+                break
+            time.sleep(0.05)
+        else:
+            raise ValueError(("peer did not publish certified block", peer.poll(), log.read_text()[-1200:]))
     restart = {k: v for k, v in env.items() if k != "OCTRA_JOIN_RPC"}
     with socket.socket() as idle:
         idle.bind(("127.0.0.1", 0))
@@ -49,7 +73,7 @@ def interrupted(path, started, root, peer, records):
     proc, log = started
     proc.wait(timeout = 80)
     text = log.read_text()
-    if proc.returncode != 137 or "event = kill phase = after_head_write" not in text or "event = local_finalize_vote height = 14 " not in text:
+    if proc.returncode != 137 or "event = interrupted_write phase = after_head_write" not in text or "event = precommit_signed chain = octra-mainnet epoch = 14 " not in text:
         raise ValueError(("validator did not reach the commit step", proc.returncode, text[-2400:]))
     point = head(path)
     if point["epoch_id"] != 14 or point["state_root"] == root:

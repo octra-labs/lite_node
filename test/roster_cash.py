@@ -94,6 +94,11 @@ def check(rows, names, expected, after):
 
 def verify(report, names, expected = None, after = 13):
     rows = [json.loads(line) for line in report.splitlines() if line.startswith(b"{")]
+    if expected:
+        fees = [row["ms"] // 60000 for row in rows if row.get("hash") == expected]
+        marks = [(row["height"], int(row["period"]) * 4 + row["slot"], row["mark"]) for row in rows
+            if "mark" in row and 13 < row["height"] <= after]
+        print("event = payout_window observed =", after, "charged =", fees, "prior_marks =", marks, flush = True)
     paid, issue, fees, burned = check(rows, names, expected, after)
     def refuse(changed, reason = "individual payout differs"):
         try:

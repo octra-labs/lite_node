@@ -19,7 +19,7 @@ let validator ~parent ~chain_id ~(head : C.Head_manifest.t) ~store ledger =
   let state = Lwt_main.run (N.Reward_pool.read_state ~parent ~store ~head:(fun () -> Some head) ~chain_id head) in
   if not (N.Reward_pool.timed state) then failwith "missing committed reward profile";
   let runtime = N.Node_rest_facade.{swarm_ref = ref None;
-    signing = (fun () -> C.Tx_signature.at ~chain_id ~epoch:(Int64.succ epoch));
+    signing = (fun () -> C.Tx_signature.Network chain_id);
     duty = (fun () -> Ok {cfg = Octra_core.Set_fold.participating; point = Some (epoch, C.Rule_graph.Active); marks = true}); reward_state = (fun () -> state);
     proof_mode = C.Resource_lanes.queue_after None ~chain_id;
     pin_duty = Test_workspace.no_duty_read;
