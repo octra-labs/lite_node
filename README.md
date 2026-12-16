@@ -23,152 +23,181 @@ Among the good providers for infra there are also Contabo and several others.
 sudo apt-get update
 sudo apt-get install -y ca-certificates git
 sudo install -d -m 0755 /opt/octra
-sudo git clone --branch main --single-branch \
+sudo git clone --branch mainnet --single-branch \
   https://github.com/octra-labs/lite_node.git \
-  /opt/octra/libv_litecore
+  /opt/octra/mainnet
 
-cd /opt/octra/libv_litecore
+cd /opt/octra/mainnet
+sudo git rev-parse HEAD
 cat SOURCE_COMMIT
+sha256sum --check --quiet MANIFEST.sha256
+
+sudo install -d -m 0755 /opt/octra/start /opt/octra/start/controls \
+  /opt/octra/start/controls/lib /opt/octra/start/controls/systemd
+for f in controls/check_start.py controls/start.sh controls/run.sh \
+  controls/stop.sh controls/stat.sh controls/lib/mainnet_start.py \
+  controls/lib/validator_common.py controls/lib/join_network.py \
+  controls/lib/join_health.py controls/systemd/start.sha256; do
+  sudo install -m 0644 -o root -g root "$f" "/opt/octra/start/$f"
+done
+sudo install -m 0644 -o root -g root \
+  controls/systemd/octra-node.service \
+  controls/systemd/octra-progress.service \
+  controls/systemd/octra-progress.timer \
+  /etc/systemd/system/
 
 sudo env OCTRA_OPERATOR_USER=octra OCTRA_DATA_ROOT=/var/lib/octra \
-  sh controls/install.sh --source-build
+  sh controls/install.sh --systemd --source-build
 
 sudo -iu octra
-cd /opt/octra/libv_litecore
 ```
 
 ## How to verify the package
 
 ```bash
-sh controls/check.sh
+cd /opt/octra/mainnet
+umask 077
+DUNE_CACHE=disabled sh controls/config_val.sh --build-only
+sh controls/check.sh --systemd
+python3 -IB controls/lib/join_release.py list
 ```
 
 ```bash
-printf 'Public DNS name or IP: '
-read -r PUBLIC_HOST
-printf 'Node name: '
-read -r NODE_NAME
+cd /opt/octra/mainnet
+umask 077
+printf 'Public IPv4 of this machine: '
+read -r PUBLIC_IP
 
-sha256sum -c config/network.env.sha256
-NETWORK_SHA256=$(awk '{print $1}' config/network.env.sha256)
+(cd config && sha256sum -c network.env.sha256)
+NETWORK_FILE="$PWD/config/network.env"
+NETWORK_SHA=$(awk '{print $1}' config/network.env.sha256)
+INVENTORY_SHA=$(python3 -IB controls/lib/join_release.py list | awk '$1 == "inventory_sha256" {print $3}')
+CLIENT_SHA=$(python3 -IB controls/lib/join_release.py list | awk '$3 == "octra_state_sync_client.exe" {print $6}')
+RELEASE=/var/lib/octra/release
+STAGE=/var/lib/octra/stage
+DATA=/var/lib/octra/data
+df -h /var/lib/octra
+df -i /var/lib/octra
 
-sh controls/config_val.sh \
-  --role observer \
-  --name "$NODE_NAME" \
-  --advertise "$PUBLIC_HOST:19000" \
-  --api-port 8080 \
-  --consensus-port 19000 \
+python3 -IB controls/lib/join_release.py place \
+  --inventory-sha "$INVENTORY_SHA" \
+  --root "$RELEASE" \
+  --network "$NETWORK_FILE" \
+  --network-sha "$NETWORK_SHA"
+
+python3 -IB controls/lib/join_prepare.py \
+  --root "$RELEASE" \
+  --network-sha "$NETWORK_SHA" \
+  --client "$RELEASE/bin/octra_state_sync_client.exe" \
+  --client-sha "$CLIENT_SHA" \
+  --fetch \
+  --stage "$STAGE" \
+  --data "$DATA"
+
+python3 -IB controls/lib/join_layout.py \
+  --root "$RELEASE" \
+  --network-sha "$NETWORK_SHA" \
+  --data "$DATA" \
+  --advertise "$PUBLIC_IP:19000" \
+  --api-port 32010 \
   --p2p-port 9000 \
-  --data-dir /var/lib/octra/devnet \
-  --sync-stage /var/lib/octra/devnet.state_sync \
-  --network config/network.env \
-  --network-sha "$NETWORK_SHA256" \
-  --build \
-  --sync \
-  --yes
+  --consensus-port 19000 \
+  --write
+
+python3 -IB controls/lib/join_layout.py \
+  --root "$RELEASE" \
+  --network-sha "$NETWORK_SHA" \
+  --data "$DATA" \
+  --advertise "$PUBLIC_IP:19000" \
+  --api-port 32010 \
+  --p2p-port 9000 \
+  --consensus-port 19000 \
+  --new-identity
 ```
 
 ## How to start and check things
 
 ```bash
-sh controls/run.sh
-sh controls/stat.sh
-sh controls/stat.sh --logs
+exit
+```
+
+```bash
+sudo apt-get install -y ufw
+sudo ufw allow OpenSSH
+sudo ufw allow 19000/tcp
+sudo ufw --force enable
+
+cd /opt/octra/start
+sha256sum --check --strict controls/systemd/start.sha256
+sudo -u octra /usr/bin/python3 -ISB controls/check_start.py
+sudo -u octra sh controls/start.sh --check /var/lib/octra/release
+
+sudo systemd-analyze verify \
+  /etc/systemd/system/octra-node.service \
+  /etc/systemd/system/octra-progress.service \
+  /etc/systemd/system/octra-progress.timer
+sudo systemctl daemon-reload
+systemctl --no-pager cat octra-node.service octra-progress.service octra-progress.timer
+sudo sh controls/run.sh --systemd
+sh controls/stat.sh --systemd
+sudo journalctl -u octra-node.service -n 200 --no-pager
+
+sudo systemctl enable octra-node.service
+sudo systemctl enable --now octra-progress.timer
+```
+
+```bash
+sudo journalctl -u octra-progress.service -n 20 --no-pager
 ```
 
 ## How to join the net
 
 ```bash
-sh controls/enroll.sh join --amount 1000000
-sh controls/enroll.sh status
-sh controls/stat.sh
+cd /opt/octra/mainnet
+sudo -u octra env OCTRA_OPERATOR_CONFIG=/var/lib/octra/release/node.env \
+  sh controls/enroll.sh status
+ADDRESS=$(sudo -u octra env OCTRA_OPERATOR_CONFIG=/var/lib/octra/release/node.env \
+  sh controls/enroll.sh status | awk '$3 == "identity" {print $6}')
+curl -sS -w '\n' -H 'Content-Type: application/json' \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"octra_balance\",\"params\":[\"$ADDRESS\"]}" \
+  http://127.0.0.1:32010/rpc
+```
+
+```bash
+cd /opt/octra/mainnet
+sudo -u octra env OCTRA_OPERATOR_CONFIG=/var/lib/octra/release/node.env \
+  sh controls/enroll.sh join --amount 10000000000
+sudo -u octra env OCTRA_OPERATOR_CONFIG=/var/lib/octra/release/node.env \
+  sh controls/enroll.sh status
+sh /opt/octra/start/controls/stat.sh --systemd
 ```
 ## How to leave the active set
 
 ```bash
-sh controls/enroll.sh exit
-sh controls/enroll.sh status
-sh controls/enroll.sh withdraw
+cd /opt/octra/mainnet
+sudo -u octra env OCTRA_OPERATOR_CONFIG=/var/lib/octra/release/node.env \
+  sh controls/enroll.sh exit
+sudo -u octra env OCTRA_OPERATOR_CONFIG=/var/lib/octra/release/node.env \
+  sh controls/enroll.sh status
+```
+
+```bash
+cd /opt/octra/mainnet
+sudo -u octra env OCTRA_OPERATOR_CONFIG=/var/lib/octra/release/node.env \
+  sh controls/enroll.sh status
+sudo -u octra env OCTRA_OPERATOR_CONFIG=/var/lib/octra/release/node.env \
+  sh controls/enroll.sh withdraw
 ```
 
 ## How to stop the node
 
 ```bash
-sh controls/stop.sh
-```
-
-## How to update (if you are already a validator)
-> **MUST be taken into account before everything else:**
-> Don't run `--sync` again, don't change `config/network.env`, and don't re-enroll the node. Consider the conditions of your config and your data paths as needed.
-
-An additional feature that eliminates the need for manual updates and troubleshooting of node management issues is now a single command that monitors the repo, checks packages, helps build a fresh build, restarts the node, and waits until the node is guaranteed to be operational (the upgrade works with pm2 and systemd and never restarts in a loop).
-
-> You can first test the script's mechanics, it doesn't affect anything (a rule of thumb for reliability: check first).
-
-```bash
-sudo -iu octra
-cd /opt/octra/libv_litecore
-sh controls/upgrade.sh
-```
-Then apply:
-```bash
-sh controls/upgrade.sh --apply
-```
-Upon completion, the upgrade should return the output status of either validator_active or observer_synced (depending on whether you launched your node as a validator or observer and indexer). This response means everything is fine: your node is online, the local RPC answers, the running binary is exactly the one that was just built, the commits match, the head is caught up with the network, and the upgrade can be considered complete. Your node is either in voting mode (if you're running a full node) or in observer mode (also fully operational).
-
-This is the first version of the upgrade script, and we anticipate possible complications. If you receive status = pending during execution (do not restart the node), or if you receive status = refused, the reason why something went wrong will be in the output (send it to us in the general community channel or in the validator channel, and we'll help you fix it).
-
-Additional options if the default ones don't suit you and you want to customize them:
-- `--sudo` the node runs as another user
-- `--config /path/node.env` the config lives outside the source tree
-- `--unit octra-node.service` systemd unit name, if autodetection fails
-- `--user-unit` the unit is a `--user` service
-- `--wait-seconds 900` slower machines
-- `--public-commit <sha>` and `--source-commit <sha>` pin an announced release
-
-### Manual update (when the tool cannot run)
-```bash
-sudo -iu octra
-cd /opt/octra/libv_litecore
-
-git pull --ff-only
-cat SOURCE_COMMIT
-sh controls/check.sh
-
-SWITCH="$PWD/runtime_data/toolchains/ocaml"
-
-make -C mcl MCL_FP_BIT=256 MCL_FR_BIT=256 lib/libmcl.a
-
-opam exec --switch "$SWITCH" -- dune build --profile release \
-  bin/octra_node.exe \
-  bin/octra_pvac_worker.exe \
-  bin/octra_state_sync_client.exe \
-  bin/octra_state_sync_manifest.exe \
-  bin/bft_control_tx.exe
-
-sh controls/stop.sh
-sh controls/run.sh --rebind-runtime
-sh controls/stat.sh
+sudo sh /opt/octra/start/controls/stop.sh --systemd
 ```
 
 ## Storage check
 ```bash
-sh controls/storage.sh
-```
-
-## Remove preserved states
-```bash
-sh controls/storage.sh
-sh controls/storage.sh --prune-prior --yes
-sh controls/storage.sh
-```
-
-## Recover an oversized store
-```bash
-sh controls/stop.sh
-sh controls/recover.sh --replace-state
-sh controls/run.sh
-sh controls/stat.sh
-sh controls/storage.sh --prune-prior --yes
-sh controls/storage.sh
+cd /opt/octra/mainnet
+sudo -u octra env OCTRA_OPERATOR_CONFIG=/var/lib/octra/release/node.env \
+  sh controls/storage.sh
 ```
