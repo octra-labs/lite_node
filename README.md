@@ -65,13 +65,11 @@ python3 -IB controls/lib/join_release.py list
 ```bash
 cd /opt/octra/mainnet
 umask 077
-printf 'Public IPv4 of this machine: '
-read -r PUBLIC_IP
 
 (cd config && sha256sum -c network.env.sha256)
 NETWORK_FILE="$PWD/config/network.env"
-NETWORK_SHA=$(awk '{print $1}' config/network.env.sha256)
 INVENTORY_SHA=$(python3 -IB controls/lib/join_release.py list | awk '$1 == "inventory_sha256" {print $3}')
+NETWORK_SHA=$(awk '{print $1}' config/network.env.sha256)
 CLIENT_SHA=$(python3 -IB controls/lib/join_release.py list | awk '$3 == "octra_state_sync_client.exe" {print $6}')
 RELEASE=/var/lib/octra/release
 STAGE=/var/lib/octra/stage
@@ -93,6 +91,36 @@ python3 -IB controls/lib/join_prepare.py \
   --fetch \
   --stage "$STAGE" \
   --data "$DATA"
+```
+
+```bash
+cd /opt/octra/mainnet
+umask 077
+NETWORK_SHA=$(awk '{print $1}' config/network.env.sha256)
+CLIENT_SHA=$(python3 -IB controls/lib/join_release.py list | awk '$3 == "octra_state_sync_client.exe" {print $6}')
+RELEASE=/var/lib/octra/release
+STAGE=/var/lib/octra/stage
+DATA=/var/lib/octra/data
+
+python3 -IB controls/lib/join_prepare.py \
+  --root "$RELEASE" \
+  --network-sha "$NETWORK_SHA" \
+  --client "$RELEASE/bin/octra_state_sync_client.exe" \
+  --client-sha "$CLIENT_SHA" \
+  --fetch \
+  --stage "$STAGE" \
+  --data "$DATA" \
+  --resume
+```
+
+```bash
+cd /opt/octra/mainnet
+umask 077
+printf 'Public IPv4 of this machine: '
+read -r PUBLIC_IP
+NETWORK_SHA=$(awk '{print $1}' config/network.env.sha256)
+RELEASE=/var/lib/octra/release
+DATA=/var/lib/octra/data
 
 python3 -IB controls/lib/join_layout.py \
   --root "$RELEASE" \
@@ -113,6 +141,26 @@ python3 -IB controls/lib/join_layout.py \
   --p2p-port 9000 \
   --consensus-port 19000 \
   --new-identity
+```
+
+```bash
+cd /opt/octra/mainnet
+umask 077
+printf 'Public IPv4 of this machine: '
+read -r PUBLIC_IP
+NETWORK_SHA=$(awk '{print $1}' config/network.env.sha256)
+RELEASE=/var/lib/octra/release
+DATA=/var/lib/octra/data
+
+python3 -IB controls/lib/join_layout.py \
+  --root "$RELEASE" \
+  --network-sha "$NETWORK_SHA" \
+  --data "$DATA" \
+  --advertise "$PUBLIC_IP:19000" \
+  --api-port 32010 \
+  --p2p-port 9000 \
+  --consensus-port 19000 \
+  --finish-identity
 ```
 
 ## How to start and check things
