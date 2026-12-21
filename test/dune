@@ -3712,3 +3712,8 @@
   %{dep:../node_runtime/consensus_health_shell.ml}
   %{dep:../node_runtime/consensus_pending_commit_recovery.ml}
   %{dep:../node_runtime/consensus_driver_boot_shell.ml})))
+
+(test
+ (name test_ledger_thaw_owned)
+ (modules test_ledger_thaw_owned)
+ (libraries octra_core lwt lwt.unix zarith yojson unix))

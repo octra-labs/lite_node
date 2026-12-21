@@ -195,6 +195,18 @@ let thaw store snap =
       epoch_journals = [];
     }
 
+let thaw_owned store snap =
+  {
+      store;
+      cache = snap.items;
+      dirty_addrs = Hashtbl.create 64;
+      dirty = false;
+      total_supply = snap.supply;
+      active_accounts = snap.active;
+      spent_nonces = Hashtbl.create 1000;
+      epoch_journals = [];
+    }
+
 let clone_clean store source =
   Result.map (thaw store) (freeze source)
 

@@ -56,7 +56,7 @@ let csv_env env name =
 
 let gc_config ~env =
   {
-    max_overhead = 1_000_000;
+    max_overhead = int_env env "OCTRA_GC_MAX_OVERHEAD" 1_000_000;
     space_overhead = int_env env "OCTRA_GC_SPACE_OVERHEAD" 80;
     minor_heap_size = int_env env "OCTRA_GC_MINOR_HEAP" 2_097_152;
   }

@@ -51,7 +51,7 @@ let detached ?rules base_store base_ledger epoch_id head f =
     let* store = Store_irmin.Store.of_commit head in
     let store = view base_store store in
     let ledger = match snap with
-      | Some snap -> Ledger.thaw store snap
+      | Some snap -> Ledger.thaw_owned store snap
       | None ->
         let assigned = Option.bind rules (fun graph ->
           if Rule_graph.table_started graph ~epoch:(Int64.of_int epoch_id) then Some graph else None) in
